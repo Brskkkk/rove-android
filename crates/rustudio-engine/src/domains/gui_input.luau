@@ -3362,11 +3362,20 @@ local function advance_prompt_holds()
     end
 end
 
-local function prompt_context()
-    local player = local_player()
+local function prompt_char_root(player)
     local char = player and player.Character
     local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
-    local camera = workspace.CurrentCamera
+    return char, root
+end
+
+local function prompt_camera()
+    return workspace.CurrentCamera
+end
+
+local function prompt_context()
+    local player = profile_step(32, local_player)
+    local char, root = profile_step(33, prompt_char_root, player)
+    local camera = profile_step(34, prompt_camera)
     return char, root, camera
 end
 

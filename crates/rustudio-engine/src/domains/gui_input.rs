@@ -1396,6 +1396,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 29 => "input_prompt_publish",
                 30 => "input_prompt_service",
                 31 => "input_prompt_enabled",
+                // The three lookups inside `prompt_context`, so a costly
+                // phase 27 splits into its player/character/camera pieces.
+                32 => "input_prompt_player",
+                33 => "input_prompt_char",
+                34 => "input_prompt_camera",
                 _ => return Err(rt_err("unknown GUI step phase")),
             };
             let _scope = rustudio_core::bench::scope(name);
