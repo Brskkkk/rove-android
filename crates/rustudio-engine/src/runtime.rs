@@ -2516,7 +2516,7 @@ fn brightness_write(lua: &Lua, r: Ref, atom: i32, value: f32) -> Option<mlua::Re
         return Some(Ok(no_dispatch));
     }
     let quiet = no_dispatch && !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on();
-    Some(store_prop_in_world(lua, w, r, info.canon, value, true).map(|_| quiet))
+    Some(store_prop_in_world(lua, w, r, info.canon, value, true, false).map(|_| quiet))
 }
 
 /// A written value read straight off the Lua stack (`typed_write`).
@@ -2608,7 +2608,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         if instance.properties.get(&*CFRAME) == Some(&value) {
             return Some(Ok(no_dispatch));
         }
-        return Some(store_prop_in_world(lua, w, r, *CFRAME, value, true).map(|_| no_dispatch));
+        return Some(store_prop_in_world(lua, w, r, *CFRAME, value, true, false).map(|_| no_dispatch));
     }
     let canon = info.canon.as_str();
     if key == "FontSize" || canon == "Disabled" || (matches!(canon, "Health" | "MaxHealth") && class == "Humanoid")
@@ -2685,7 +2685,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         }
         return Some(Ok(true));
     }
-    let done = store_prop_in_world(lua, w, r, info.canon, value, true).map(|_| quiet);
+    let done = store_prop_in_world(lua, w, r, info.canon, value, true, false).map(|_| quiet);
     if done.is_ok() && carry.is_some() {
         return Some(carry_assembly(lua, r, carry).map(|_| quiet));
     }
@@ -3482,6 +3482,17 @@ fn weld_rejoined(w: &mut World, j: Ref) {
     } else {
         None
     };
+    // A re-derivation that discards a non-identity offset is the local
+    // script case rewriting what the wire delivered; the counter says how
+    // often it happens (wire sets must not reach here at all).
+    if let Some(Variant::CFrame(old)) = d.prop(j, "CFrame0") {
+        let old = Xform::from_cframe(&old);
+        let identity = old.pos.length() < 1e-6 && old.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-6);
+        let kept = rel.is_some_and(|r| (r.pos - old.pos).length() < 1e-6 && r.rot.abs_diff_eq(old.rot, 1e-6));
+        if !identity && !kept {
+            rustudio_core::bench::add("weld_rejoin_clobber", 1.0, 1);
+        }
+    }
     set_weld_offset(w.dm(), j, rel);
 }
 
@@ -3765,7 +3776,19 @@ pub(crate) fn store_prop(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Res
 /// already posed them. Posing the joint here walked the whole assembly for
 /// every weld of a streaming map (a Play load freeze).
 pub(crate) fn store_prop_arrived(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Result<()> {
-    store_prop_in_world(lua, world(lua)?, r, ustr(name), v, false)
+    store_prop_in_world(lua, world(lua)?, r, ustr(name), v, false, true)
+}
+
+/// A property set arriving on the live wire: pose it like any other change
+/// (the server's part poses are authority), but never re-derive a
+/// WeldConstraint's offset from it. Part0, Part1 and Enabled from the wire
+/// arrive beside the server's own CFrame0 and State, and Studio's property
+/// setters do not rewrite those — only activation does. Re-deriving here
+/// replaced the delivered offset with the client's current part frames,
+/// which at join are the creation poses: every weld in the world held
+/// nothing.
+pub(crate) fn store_prop_wire(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Result<()> {
+    store_prop_in_world(lua, world(lua)?, r, ustr(name), v, true, true)
 }
 
 /// `store_prop` by an interned name.
@@ -3775,7 +3798,7 @@ fn store_prop_key(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: Variant) -> mlu
     let grip = if key.as_str() == "Grip" {
         if let Variant::CFrame(cf) = &v { Some(*cf) } else { None }
     } else { None };
-    store_prop_in_world(lua, world(lua)?, r, key, v, true)?;
+    store_prop_in_world(lua, world(lua)?, r, key, v, true, false)?;
     if let Some(cf) = grip {
         let weld = {
             let w = world(lua)?;
@@ -3797,6 +3820,7 @@ fn store_prop_in_world(
     key: rbx_dom_weak::Ustr,
     v: Variant,
     pose_joints: bool,
+    wire: bool,
 ) -> mlua::Result<()> {
     let name = key.as_str();
     if name == "Contents" {
@@ -3924,7 +3948,29 @@ fn store_prop_in_world(
         if w.side == Side::Server && w.has_peer {
             w.record(RepOp::Prop(r, name.to_string()));
         }
-        if matches!(name, "Part0" | "Part1" | "Enabled") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
+        // Weld replication evidence for the report: what the wire delivered
+        // (state_int32 says whether State decoded as an Int32, which is the
+        // type the offset's active bit reads) and what the pose walk did
+        // with it.
+        if w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
+            match name {
+                "State" => {
+                    rustudio_core::bench::add("weld_set_state", 1.0, 1);
+                    if matches!(&v, Variant::Int32(_)) {
+                        rustudio_core::bench::add("weld_state_int32", 1.0, 1);
+                    }
+                }
+                "CFrame0" => rustudio_core::bench::add("weld_set_cframe0", 1.0, 1),
+                "Part0" | "Part1" | "Part0Internal" | "Part1Internal" => {
+                    rustudio_core::bench::add("weld_set_endpoints", 1.0, 1);
+                }
+                "Enabled" => rustudio_core::bench::add("weld_set_enabled", 1.0, 1),
+                _ => {}
+            }
+        }
+        // Script sets only: a wire set must not re-derive the offset (see
+        // `store_prop_wire`).
+        if !wire && matches!(name, "Part0" | "Part1" | "Enabled") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
             weld_rejoined(&mut w, r);
         }
         if pose_joints
@@ -3936,6 +3982,9 @@ fn store_prop_in_world(
             && w.d().class_of(r).is_some_and(|class| joint_pose_property(class.as_str(), name))
         {
             let moves = domains::world::part::joint_property_moves(w.d(), r, name, old_frame.as_ref());
+            if w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
+                rustudio_core::bench::add("weld_pose_writes", moves.len() as f64, 1);
+            }
             apply_assembly_pose(&mut w, moves);
         }
         // (Physics sees the change through the document's marks.)
@@ -9620,7 +9669,7 @@ impl Runtime {
             _ => None,
         };
         let stored = if pose_joints {
-            store_prop(&self.lua, r, name, v)
+            store_prop_wire(&self.lua, r, name, v)
         } else {
             store_prop_arrived(&self.lua, r, name, v)
         };

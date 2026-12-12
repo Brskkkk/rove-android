@@ -740,6 +740,13 @@ impl Editor {
                 // the hand-over is wired: without both names a split that does
                 // nothing and a split that works look the same.
                 "r_finish", "render_thread_perform", "render_thread_wait",
+                // Weld replication evidence: which WeldConstraint properties
+                // landed (state_int32: State decoded as the Int32 the offset's
+                // active bit reads), how often a local re-derivation discarded a
+                // received offset, and whether the property-set pose walk wrote
+                // anything for a weld.
+                "weld_set_state", "weld_state_int32", "weld_set_cframe0", "weld_set_endpoints",
+                "weld_set_enabled", "weld_rejoin_clobber", "weld_pose_writes",
             ];
             let timing = &mut self.join_win.live_frame_timing;
             if timing.sections.is_none() {
@@ -840,6 +847,8 @@ impl Editor {
                                 || name == "fire_unlistened"
                                 || name == "fire_listened_instance"
                                 || name == "p1_streamed_roots"
+                                // Weld replication evidence: counts, not ms.
+                                || name.starts_with("weld_")
                             {
                                 counts.push(entry);
                             } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped" | "ss_dep_pose_skipped" | "skin_rig_full_scans")
