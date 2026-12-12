@@ -240,7 +240,22 @@ mod joint_endpoint_tests {
         joint.properties.insert(ustr("Part0Internal"), Variant::Ref(a));
         joint.properties.insert(ustr("Part1Internal"), Variant::Ref(b));
         assert_eq!(joint_parts(&doc, weld), Some((a, b)));
+        // A weld that never activated (no State bit 2, identity CFrame0 —
+        // what a Studio save writes for a template) holds nothing: the
+        // pose walk must not get a frame pair to snap parts through.
+        assert!(joint_frames(&doc, weld).is_none(), "a template weld holds nothing");
+        // Activated, the aliased endpoints resolve with the stored offset.
+        let joint = doc.dom.get_by_ref_mut(weld).unwrap();
+        joint.properties.insert(ustr("State"), Variant::Int32(3));
+        joint.properties.insert(
+            ustr("CFrame0"),
+            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(1.0, 2.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            )),
+        );
         let frames = joint_frames(&doc, weld).expect("aliased endpoints resolve");
         assert_eq!((frames.0, frames.1), (a, b));
+        assert_eq!(frames.2.pos, Vec3::new(1.0, 2.0, 0.0));
     }
 }
