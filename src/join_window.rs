@@ -737,6 +737,21 @@ impl Editor {
                 // prompt_context's three lookups (phases 32/34), so a costly
                 // context phase names which lookup pays.
                 "input_prompt_player", "input_prompt_char", "input_prompt_camera",
+                // The cell grid behind `select_prompts`, split from the loop
+                // that filters its candidates: a 19 ms input_prompt_select over
+                // forty tracked prompts (no candidates in range) is
+                // input_prompt_candidates, and the counters say whether the
+                // grid rebuilt over the whole Workspace (prompt_grid_rebuilds /
+                // prompt_grid_scanned) or walked the frame's marks
+                // (prompt_grid_marks / prompt_grid_dirty), and how many
+                // candidates the loop then looked at (prompt_grid_candidates).
+                "input_prompt_candidates", "prompt_grid_sync", "prompt_grid_rebuild", "prompt_grid_nearby",
+                "prompt_grid_marks", "prompt_grid_dirty", "prompt_grid_candidates",
+                "prompt_grid_rebuilds", "prompt_grid_scanned", "prompt_grid_found",
+                // Frames whose prompt query was skipped outright because the
+                // grid saw no prompt-relevant mark and the character stayed in
+                // the same cell (the Lua side reuses its last candidate set).
+                "prompt_grid_skips",
                 "input_mouse", "input_focus", "input_topbar",
                 "input_roots", "input_state", "input_fx", "input_inspect", "input_tracking",
                 "input_tools", "input_tools_watch", "input_tools_player", "input_tools_character", "input_tools_find", "input_tools_events",
@@ -880,6 +895,12 @@ impl Editor {
                                 || name.starts_with("weld_")
                                 // Server-emit pipeline: counts, not ms.
                                 || name.starts_with("fx_")
+                                // The prompt grid's marks and instances walked,
+                                // and the candidates the selection loop then
+                                // looked at: counts, not ms (its three timing
+                                // scopes stay in the list above).
+                                || (name.starts_with("prompt_grid_")
+                                    && !matches!(name, "prompt_grid_sync" | "prompt_grid_rebuild" | "prompt_grid_nearby"))
                             {
                                 counts.push(entry);
                             } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped" | "ss_dep_pose_skipped" | "skin_rig_full_scans")
@@ -937,9 +958,19 @@ impl Editor {
                         share("dis_all", &["dis_immediate", "sig_flush", "dis_start", "dis_deferred", "dis_events"]),
                         share("frame", &["play_tick", "viewport", "scene_sync"]),
                     );
+                    // Where the proximity-prompt step's 19 ms is: the query
+                    // (input_prompt_candidates, the only piece that walks the
+                    // document) or the per-candidate loop after it, and whether
+                    // the grid rebuilt or walked this frame's marks.
+                    log::info!(
+                        "Live: prompt coverage (the proximity-prompt step's parts; a part over 100% nests): {} | {} | {}",
+                        share("dstep_gui_input", &["input_prompts"]),
+                        share("input_prompts", &["input_prompt_start", "input_prompt_holds", "input_prompt_context", "input_prompt_select", "input_prompt_publish"]),
+                        share("input_prompt_select", &["input_prompt_candidates"]),
+                    );
                     log::info!("Live: chat heap samples per frame (KiB before/after, decrease fraction; not proof of GC time): {}", heap.join(" "));
                     log::info!("Live: scene candidate parts/frame (incremental scene sets overlap; includes viewport frames; resolve includes rebuilds): {}", parts.join(" "));
-                    log::info!("Live: per-frame counts (not milliseconds: world ticks excluding environment catch-up; sj_* = the joint sync's full re-reads, joints and dirty descriptions; sig_fires = immediate fires the flush queued): {}", counts.join(" "));
+                    log::info!("Live: per-frame counts (not milliseconds: world ticks excluding environment catch-up; sj_* = the joint sync's full re-reads, joints and dirty descriptions; sig_fires = immediate fires the flush queued; prompt_grid_* = what the proximity-prompt cell grid walked): {}", counts.join(" "));
                 }
             }
         } else {

@@ -3395,13 +3395,25 @@ local function prompt_context()
     return char, root, camera
 end
 
-local function select_prompts(char, root, camera, baseline)
+-- Kept inside a `do` block: the enclosing domain is close to Luau's 200-local
+-- register limit. `last_want` is the set the previous selection returned, for
+-- the frames the cell grid answers "nothing changed" (no prompt-relevant mark
+-- and the character is still in the same cell): the candidates are then the
+-- ones still held here, so the selection is too. Publication never writes to
+-- it, so handing the same table back is safe.
+local select_prompts
+do
+local last_want
+select_prompts = function(char, root, camera, baseline)
     local want = {}
     if root and camera then
         local origin = root.Position
         local view = camera.CFrame
         local best_key, best_all = {}, nil
-        local candidates = if baseline then tracked.ProximityPrompt else G.prompt_candidates(workspace, origin)
+        local candidates = if baseline then tracked.ProximityPrompt else profile_step(35, G.prompt_candidates, workspace, origin)
+        if candidates == nil then
+            return last_want or want
+        end
         for k, v in candidates do
             local p = if baseline then k else v
             local order = if baseline then v else tracked.ProximityPrompt[p]
@@ -3429,8 +3441,10 @@ local function select_prompts(char, root, camera, baseline)
         end
         for _, c in best_key do want[c.p] = true end
         if best_all then want[best_all.p] = true end
+        last_want = want
     end
     return want
+end
 end
 
 -- Read-only empty set: publication never writes to `want`. Reuse it when

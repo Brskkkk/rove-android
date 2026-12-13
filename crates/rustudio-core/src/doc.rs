@@ -1218,7 +1218,19 @@ impl Document {
         let (prompts, tags) = match m {
             Mark::Tree(_) => (true, true),
             Mark::Prop(_, name) => (
-                matches!(name.as_str(), "Position" | "CFrame" | "Transform" | "MaxActivationDistance" | "PrimaryPart" | "WorldPivot" | "WorldPivotData" | "PivotOffset" | "Size"),
+                // What the proximity-prompt step reads: the holder's frame
+                // (Position / CFrame / Transform / WorldPivot / ...) and the
+                // prompt's own activation distance, plus **everything the
+                // selection loop compares a candidate on**. The prompt cell
+                // grid skips its query on a frame whose prompt marks are empty
+                // and the character has not left its cell (`prompt_grid_skips`),
+                // so a property the loop reads but this list omits would leave
+                // the prompt UI stale until something else moved: Enabled,
+                // Exclusivity, the key code, line of sight, the drawn offset
+                // and the texts are here for that reason, not for the grid.
+                matches!(name.as_str(), "Position" | "CFrame" | "Transform" | "MaxActivationDistance" | "PrimaryPart" | "WorldPivot" | "WorldPivotData" | "PivotOffset" | "Size"
+                    | "Enabled" | "Exclusivity" | "KeyboardKeyCode" | "RequiresLineOfSight" | "UIOffset"
+                    | "HoldDuration" | "Style" | "ObjectText" | "ActionText" | "ClickablePrompt"),
                 name == "Tags",
             ),
         };

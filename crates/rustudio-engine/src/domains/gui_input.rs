@@ -822,6 +822,10 @@ struct PromptGrid {
     dependents: rustc_hash::FxHashMap<Ref, PromptRefs>,
     cells: rustc_hash::FxHashMap<PromptCell, PromptRefs>,
     fallback: PromptRefs,
+    /// The cell the candidates were last taken in. A frame that changed no
+    /// prompt and left the character in the same cell can reuse them instead
+    /// of rebuilding the answer the Lua side already holds.
+    last_cell: Option<PromptCell>,
 }
 
 impl PromptGrid {
@@ -896,23 +900,50 @@ impl PromptGrid {
         self.entries.insert(r, (cell, ancestry));
     }
 
-    fn sync(&mut self, d: &mut rustudio_core::doc::Document, workspace: Option<Ref>) {
+    /// Brings the grid up to date with the document's prompt-relevant marks.
+    ///
+    /// A live frame brings thousands of marks (every streamed part's `CFrame`
+    /// and every effect's creation), so which path this takes decides the
+    /// step's cost, and the counters say it rather than leaving the report to
+    /// guess: `prompt_grid_rebuilds` counts frames that re-walked every
+    /// instance in the Workspace (`prompt_grid_scanned` the instances that
+    /// took), a normal frame walks only the marked subtrees
+    /// (`prompt_grid_marks` the marks it walked, `prompt_grid_dirty` the
+    /// prompts that had to be re-read). Without them a 19 ms
+    /// `input_prompt_select` over forty tracked prompts is indistinguishable
+    /// from a 19 ms rebuild of a 34 000-instance world.
+    /// Returns whether the candidates could differ from the previous call's:
+    /// `false` means no prompt-relevant mark touched a prompt this frame and
+    /// no rebuild happened, so the selection reading them again would get the
+    /// same answer.
+    fn sync(&mut self, d: &mut rustudio_core::doc::Document, workspace: Option<Ref>) -> bool {
         use rustudio_core::doc::{Mark, Marks, Reader};
+        let _sync = rustudio_core::bench::scope("prompt_grid_sync");
 
         let workspace = workspace.filter(|&ws| {
             d.dom.get_by_ref(ws).is_some_and(|i| i.parent() == d.dom.root_ref())
         });
         let marks = d.marks_for(Reader::Prompts);
         if self.doc_id != d.id || self.workspace != workspace || matches!(marks, Marks::All) {
+            let _rebuild = rustudio_core::bench::scope("prompt_grid_rebuild");
+            rustudio_core::bench::add("prompt_grid_rebuilds", 1.0, 1);
             *self = Self { doc_id: d.id, workspace, ..Self::default() };
             if let Some(ws) = workspace {
-                for prompt in d.dom.descendants_of(ws).filter(|i| i.class == "ProximityPrompt") {
-                    self.refresh(d, ws, prompt.referent());
+                let (mut scanned, mut found) = (0u64, 0u64);
+                for prompt in d.dom.descendants_of(ws) {
+                    scanned += 1;
+                    if prompt.class == "ProximityPrompt" {
+                        found += 1;
+                        self.refresh(d, ws, prompt.referent());
+                    }
                 }
+                rustudio_core::bench::add("prompt_grid_scanned", scanned as f64, 1);
+                rustudio_core::bench::add("prompt_grid_found", found as f64, 1);
             }
-            return;
+            return true;
         }
-        let (Some(ws), Marks::Some(marks)) = (workspace, marks) else { return };
+        let (Some(ws), Marks::Some(marks)) = (workspace, marks) else { return true };
+        rustudio_core::bench::add("prompt_grid_marks", marks.len() as f64, 1);
         let mut dirty = PromptRefs::default();
         let mut visited = PromptRefs::default();
         for mark in marks {
@@ -934,6 +965,19 @@ impl PromptGrid {
                         }
                         parent = Some(inst.parent());
                     }
+                    // A childless instance's subtree is itself. Every instance
+                    // a subtree is made of is marked separately (tree marks are
+                    // not filtered), so walking `descendants_of` for a streamed
+                    // part, an Attachment, a ParticleEmitter or a bullet hole
+                    // re-visits one instance through an iterator that walks a
+                    // whole subtree — the common case in a live world, and the
+                    // one a burst of effects makes thousands of times a frame.
+                    if d.dom.get_by_ref(r).is_some_and(|i| i.children().is_empty()) {
+                        if d.class_of(r).as_deref() == Some("ProximityPrompt") && d.is_ancestor(ws, r) {
+                            dirty.insert(r);
+                        }
+                        continue;
+                    }
                     if !visited.contains(&r) && (r == ws || d.is_ancestor(ws, r)) {
                         for inst in d.dom.descendants_of(r) {
                             visited.insert(inst.referent());
@@ -948,10 +992,14 @@ impl PromptGrid {
                 }
             }
         }
+        let changed = !dirty.is_empty();
+        rustudio_core::bench::add("prompt_grid_dirty", dirty.len() as f64, 1);
         for r in dirty { self.refresh(d, ws, r); }
+        changed
     }
 
     fn nearby(&self, origin: glam::Vec3) -> Vec<Ref> {
+        let _near = rustudio_core::bench::scope("prompt_grid_nearby");
         if !origin.is_finite() { return Vec::new() }
         let [x, y, z] = Self::cell(origin);
         let mut out: Vec<_> = self.fallback.iter().copied().collect();
@@ -964,6 +1012,10 @@ impl PromptGrid {
                 }
             }
         }
+        // How many candidates the loop in `select_prompts` then filters: the
+        // per-prompt cost of `input_prompt_select` is this count times the
+        // property reads, so it belongs beside the grid's own timings.
+        rustudio_core::bench::add("prompt_grid_candidates", out.len() as f64, 1);
         out
     }
 }
@@ -1307,18 +1359,32 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let prompt_grid = std::cell::RefCell::new(PromptGrid::default());
     g.set(
         "prompt_candidates",
-        lua.create_function(move |lua, (workspace, origin): (Value, LVector3)| {
+        lua.create_function(move |lua, (workspace, origin): (Value, LVector3)| -> mlua::Result<Value> {
+            // `nil` when the answer cannot differ from the previous call's: no
+            // prompt-relevant mark touched a prompt since then and the
+            // character is still in the same cell, so the candidates are the
+            // ones the Lua side still holds. A live frame gave this query
+            // 19 ms (`input_prompt_select` over forty tracked prompts, none in
+            // range) while the world moved around it; the caller keeping its
+            // last set makes such a frame cost nothing here.
+            let finite = origin.0.is_finite();
+            let cell = finite.then(|| PromptGrid::cell(origin.0));
             let found = {
                 let mut w = world(lua)?;
                 let mut grid = prompt_grid.borrow_mut();
-                grid.sync(w.dm(), opt_inst(&workspace));
+                let changed = grid.sync(w.dm(), opt_inst(&workspace));
+                if !changed && cell.is_some() && grid.last_cell == cell {
+                    rustudio_core::bench::add("prompt_grid_skips", 1.0, 1);
+                    return Ok(Value::Nil);
+                }
+                grid.last_cell = cell;
                 grid.nearby(origin.0)
             };
             let out = lua.create_table_with_capacity(found.len(), 0)?;
             for (i, r) in found.into_iter().enumerate() {
                 out.raw_set(i + 1, inst_value(lua, r)?)?;
             }
-            Ok(out)
+            Ok(Value::Table(out))
         })?,
     )?;
     // In the idle path, preserve GetService("Players")'s lazy creation if
@@ -1401,6 +1467,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 32 => "input_prompt_player",
                 33 => "input_prompt_char",
                 34 => "input_prompt_camera",
+                // The one query in `select_prompts` that walks the document
+                // (the cell grid), apart from the per-prompt loop after it: a
+                // frame whose `input_prompt_select` is 19 ms over forty
+                // tracked prompts is this call, not the loop.
+                35 => "input_prompt_candidates",
                 _ => return Err(rt_err("unknown GUI step phase")),
             };
             let _scope = rustudio_core::bench::scope(name);
@@ -2117,6 +2188,30 @@ mod prompt_grid_tests {
 
     fn at(x: f32, y: f32, z: f32) -> CFrame {
         CFrame::new(Vector3::new(x, y, z), Matrix3::identity())
+    }
+
+    /// The skip the live report measures (`prompt_grid_skips`): a frame that
+    /// marked nothing prompt-relevant must say so, and every property the
+    /// selection loop compares a candidate on must mark. `Enabled` is the one
+    /// that is not a frame, and the one whose absence would freeze the prompt
+    /// UI behind a skip.
+    #[test]
+    fn gui_prompt_grid_reports_whether_its_answer_could_have_changed() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let prompt = d.dom.insert(part, InstanceBuilder::new("ProximityPrompt").with_property("MaxActivationDistance", 10.0f32));
+        d.mark_tree(prompt);
+        let mut grid = PromptGrid::default();
+        // The first call rebuilds: a reader's first `marks_for` is All.
+        assert!(grid.sync(&mut d, Some(ws)));
+        assert_eq!(grid.nearby(Vec3::ZERO), [prompt]);
+        // Nothing marked since: the selection reading it again would get the
+        // same candidates, so the Lua side may reuse the ones it holds.
+        assert!(!grid.sync(&mut d, Some(ws)));
+        d.set_prop_live(prompt, ustr("Enabled"), Variant::Bool(false));
+        assert!(grid.sync(&mut d, Some(ws)));
+        assert!(!grid.sync(&mut d, Some(ws)));
     }
 
     #[test]
