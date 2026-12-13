@@ -516,9 +516,25 @@ impl Schema {
             // 0x07 Enum
             0x07 => PropValue::Enum(c.varint()? as u32),
             // 0x08 BinaryString
+            //
+            // A trailing length that cannot fit the buffer is the other
+            // reading of these bytes: the engine's `ContentId` in its
+            // compressed form (`u8 hdr`: prefix index `hdr >> 1`, then
+            // `zigzag64` when `hdr & 1` else a string; `docs/rove-docs.md`
+            // PropertyType 8, `sub_104EB0C64` with `compressed=true`). Both
+            // readings consume the same bytes while that bit is clear, which
+            // is why join data decodes either way; when they disagree, the
+            // plain reading loses the rest of the item loop, so fall back
+            // instead of desyncing the whole packet.
             0x08 => {
+                let start = c.o;
                 let n = c.varint()? as usize;
-                PropValue::BinaryString(c.take(n)?.to_vec())
+                if n > c.left() {
+                    c.o = start;
+                    PropValue::String(self.content_id(c, compress_content)?)
+                } else {
+                    PropValue::BinaryString(c.take(n)?.to_vec())
+                }
             }
             // 0x09 bool
             0x09 => PropValue::Bool(c.u8()? != 0),

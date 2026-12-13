@@ -98,6 +98,15 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   local Animate script owns the rig) but are counted now as
   `anim_slot_own_dropped` — a server-side emote on the local character would
   otherwise be invisible with no trace.
+* **`PropertyType 8` no longer desyncs a packet when it is the engine's
+  compressed `ContentId`.** `docs/rove-docs.md` documents type 8 as
+  `ContentId` (compressed: `u8 hdr` = prefix index in `hdr >> 1`, then a
+  `zigzag64` when `hdr & 1` else a string) while type 33 `BinaryString` is
+  `readContentId` — the two readings consume the same bytes while that bit
+  is clear, which is why join data decodes either way, so `0x08` keeps its
+  plain read and only falls back to the content-id form when the claimed
+  length cannot fit the buffer. A wrong guess there used to lose the rest of
+  the item loop rather than one value.
 * **Server-made emitters that draw nothing now name the way out**:
   `fx_emit_list`, `fx_emit_nohost`, `fx_emit_off`, `fx_emit_far`,
   `fx_emit_empty` per frame, next to the existing `fx_emit_lost` for a burst
