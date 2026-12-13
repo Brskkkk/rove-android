@@ -98,6 +98,15 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   local Animate script owns the rig) but are counted now as
   `anim_slot_own_dropped` — a server-side emote on the local character would
   otherwise be invisible with no trace.
+* **A destroyed root part no longer panics the rig read.** The carry walk
+  added with the assembly-scope fix (`rigid_edges_under`) called
+  `descendants_of` on whatever ref it was handed, and a live update that
+  removes the root part leaves a joint still naming it (and the rig's own
+  root as `Ref::none()`): `descendants_of` panics on a ref that is not in the
+  DOM, which took the frame down in `Live character rig regression`. The walk
+  now returns for a ref the document no longer has, the placed-set loop skips
+  a rig without a root, and `rig` has a test for the sequence (read, destroy
+  the root, read again, refresh).
 * **Animator slots now have one set of meanings, the wire's.** The play
   state, metadata and weight slots are stored in the wire's layouts and field
   meanings everywhere (`u8 playing, f32 speed, f64 ref_step` / `u8 looped,

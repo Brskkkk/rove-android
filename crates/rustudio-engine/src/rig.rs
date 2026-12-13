@@ -1198,6 +1198,12 @@ fn rigid_edges_under(
     seen: &mut std::collections::HashSet<Ref>,
     out: &mut Vec<(Ref, Ref, Option<Xform>)>,
 ) {
+    // A joint's endpoint, the model that holds it, or the rig's own root can
+    // be a ref that has been destroyed since the rig was read (a live update
+    // removes the root part first), and `descendants_of` panics on one.
+    if !doc.exists(root) {
+        return;
+    }
     for i in doc.dom.descendants_of(root) {
         // (AnimationConstraint is the rig's own; the rest hold parts
         // rigidly. Parts are read alias-aware: a live Team Create place
@@ -1349,7 +1355,7 @@ impl Rig {
         // hand, its parts held together by its own welds — following the hand
         // with the rest of itself left behind: *it followed, but it was off*.
         for p in placed.clone() {
-            if in_model(p) {
+            if !p.is_some() || in_model(p) {
                 continue;
             }
             rigid_edges_under(doc, p, &motors, &mut seen_joints, &mut edges);
@@ -1667,6 +1673,38 @@ mod tests {
             ),
         );
         (d, m)
+    }
+
+    /// A live update can remove the root part while a Motor6D still names it.
+    /// The next read has no root and must not walk into a dead referent:
+    /// `descendants_of` panics on one, and that panic took the whole frame
+    /// down (`Live character rig regression`).
+    #[test]
+    fn a_destroyed_root_part_leaves_a_rig_with_no_root_and_no_walk_into_it() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let m = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("M"));
+        let root = d
+            .dom
+            .insert(m, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let limb = d.dom.insert(m, InstanceBuilder::new("Part").with_name("UpperTorso"));
+        d.dom.insert(
+            m,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Joint")
+                .with_property("Part0", root)
+                .with_property("Part1", limb),
+        );
+        let rig = Rig::read(&d, m);
+        assert_eq!(rig.root, root);
+        assert_eq!(rig.joints.len(), 1);
+        d.dom.destroy(root);
+        let mut rig = Rig::read(&d, m);
+        assert!(rig.root.is_none(), "the root part is gone");
+        assert!(rig.joints.is_empty(), "a joint whose Part0 is gone is not placed");
+        let carried = rig.refresh_attached(&d, m);
+        assert!(carried.is_empty(), "{carried:?}");
     }
 
     #[test]
