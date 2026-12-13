@@ -249,7 +249,11 @@ mod tests {
         presentation.record(&doc, Some(model), &[(part, at(0.0))], t);
         assert!(presentation.tracks.is_empty(), "local character is excluded");
         // A Humanoid model's *root* is the part a remote owner sends; it is
-        // tracked here and the whole rig follows its sample.
+        // tracked here and the whole rig follows its sample. It takes a rig to
+        // be one: `eligible` asks the Model for a Humanoid, and a root part in
+        // a Model without one is an ordinary part (which is what keeps its
+        // siblings from being dragged along).
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
         let root = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
         doc.replicated_peer.insert(root, 1);
         doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(1));
