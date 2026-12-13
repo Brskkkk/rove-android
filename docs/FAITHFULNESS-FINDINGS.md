@@ -51,6 +51,16 @@ with a commit hash were changed; items without one already matched.
   id.
 * **Emote resolution source** — the name comes from the Humanoid's own
   `HumanoidDescription` (`GetEmotes`), as `playEmoteLua` does.
+* **A replicated `Sound.Playing` write is a property assignment, not
+  `Play()`.** `LegacySoundImpl::playingUpdatedFromServer` (0x106607b48) sets
+  the hidden `PlayingSetOnly` boolean and calls `setIsPlaying`, which reloads
+  only when turning on, then pauses/resumes the playback channel and raises
+  `Playing` — the position survives, and nothing restarts from zero.
+  `runtime::notify_live_sound` maps `true`→`Play`/`Resume` and `false`→`Pause`
+  off the property, and `notify_live_sound_playing` (the hidden boolean) does
+  the same without manufacturing events. A `TimePosition` write seeks the
+  channel and raises `TimePosition` only when the value actually changed
+  (`timePositionUpdatedFromServer`, 0x106607b70).
 
 ## Divergences found and still open
 
