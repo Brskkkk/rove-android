@@ -3403,16 +3403,23 @@ end
 -- it, so handing the same table back is safe.
 local select_prompts
 do
-local last_want
+local last_want, last_eligible
+-- Returned while there is no character or camera: nothing can be eligible, so
+-- a prompt's indicator has to be taken away rather than left standing.
+local no_candidates = {}
 select_prompts = function(char, root, camera, baseline)
     local want = {}
     if root and camera then
         local origin = root.Position
         local view = camera.CFrame
         local best_key, best_all = {}, nil
+        -- Every prompt that passed range, on-screen and line-of-sight, in the
+        -- order the selection compares them: publication needs the ones that
+        -- were eligible but not selected (their indicator), so they are kept.
+        local eligible = {}
         local candidates = if baseline then tracked.ProximityPrompt else profile_step(35, G.prompt_candidates, workspace, origin)
         if candidates == nil then
-            return last_want or want
+            return last_want or want, last_eligible
         end
         for k, v in candidates do
             local p = if baseline then k else v
@@ -3426,7 +3433,15 @@ select_prompts = function(char, root, camera, baseline)
                     local sightline = pos - view.Position
                     if on_screen and (not p.RequiresLineOfSight or prompt_clear(p, char, view.Position, sightline)) then
                         local ex = p.Exclusivity
-                        local c = { p = p, order = order, alignment = view.LookVector:Dot(sightline.Unit) }
+                        local c = {
+                            p = p,
+                            order = order,
+                            alignment = view.LookVector:Dot(sightline.Unit),
+                            -- A Custom prompt is drawn by the game, so the
+                            -- engine gives it no indicator either.
+                            custom = p.Style == Enum.ProximityPromptStyle.Custom,
+                        }
+                        eligible[#eligible + 1] = c
                         if ex == Enum.ProximityPromptExclusivity.AlwaysShow then
                             want[p] = true
                         elseif ex == Enum.ProximityPromptExclusivity.OneGlobally then
@@ -3442,8 +3457,10 @@ select_prompts = function(char, root, camera, baseline)
         for _, c in best_key do want[c.p] = true end
         if best_all then want[best_all.p] = true end
         last_want = want
+        last_eligible = eligible
     end
-    return want
+    if not (root and camera) then return want, no_candidates end
+    return want, last_eligible or no_candidates
 end
 end
 
@@ -3477,30 +3494,97 @@ end)()
 local function prompt_service_enabled(pps)
     return pps.Enabled
 end
-local function publish_prompts(want)
-    local pps = profile_step(30, prompt_publication_service)
-    -- Keep GetService's lazy creation/replacement semantics, but when there is
-    -- nothing to show or hide, Enabled cannot affect any publication. Its
-    -- Luau property lookup can be expensive in a large streamed world.
-    if next(want) == nil and next(shown_prompts) == nil then return end
-    if pps and not profile_step(31, prompt_service_enabled, pps) then want = empty_prompt_want end
-    for p in shown_prompts do
-        if not want[p] then
-            shown_prompts[p] = nil
-            if holds[p] then hold_end(p) end
-            if pps then fire(pps, "PromptHidden", p) end
-            fire(p, "PromptHidden")
+-- Publication. `PromptShown`/`PromptHidden` report what the engine shows,
+-- capped by ProximityPromptService.MaxPromptsVisible; the eligible prompts
+-- left over get an indicator (`IndicatorShown`/`IndicatorHidden`), capped by
+-- MaxIndicatorsVisible — that is how a prompt in range that is not the
+-- selected one still shows a dot. Both sets are diffed, so each event fires
+-- once per transition, and the wanted sets handed in are never written to.
+local publish_prompts = (function()
+    local indicated = {}
+    local function best_first(a, b)
+        return a.alignment > b.alignment
+            or (a.alignment == b.alignment and a.order < b.order)
+    end
+    local function run(want, eligible)
+        local pps = profile_step(30, prompt_publication_service)
+        -- Keep GetService's lazy creation/replacement semantics, but when there
+        -- is nothing to show, hide or indicate, Enabled cannot affect any
+        -- publication. Its Luau property lookup can be expensive in a large
+        -- streamed world.
+        if next(want) == nil and next(shown_prompts) == nil and next(indicated) == nil
+            and (eligible == nil or next(eligible) == nil) then return end
+        if pps and not profile_step(31, prompt_service_enabled, pps) then
+            want = empty_prompt_want
+            if eligible then eligible = empty_prompt_want end
+        end
+        -- A cap of 0 (an unset stub) is not a cap: the engine's default is 16.
+        local shown = want
+        local max_shown = (pps and pps.MaxPromptsVisible) or 0
+        if eligible and max_shown > 0 then
+            local keep = {}
+            for _, c in eligible do
+                if want[c.p] then keep[#keep + 1] = c end
+            end
+            if #keep > max_shown then
+                table.sort(keep, best_first)
+                shown = {}
+                for i = 1, max_shown do shown[keep[i].p] = true end
+            end
+        end
+        local want_ind = nil
+        if eligible then
+            local max_ind = (pps and pps.MaxIndicatorsVisible) or 0
+            if max_ind > 0 then
+                local rest = {}
+                for _, c in eligible do
+                    if not shown[c.p] and not c.custom then rest[#rest + 1] = c end
+                end
+                table.sort(rest, best_first)
+                want_ind = {}
+                for i = 1, math.min(max_ind, #rest) do want_ind[rest[i].p] = true end
+            end
+        end
+        for p in shown_prompts do
+            if not shown[p] then
+                shown_prompts[p] = nil
+                if holds[p] then hold_end(p) end
+                if pps then fire(pps, "PromptHidden", p) end
+                fire(p, "PromptHidden")
+            end
+        end
+        for p in shown do
+            if not shown_prompts[p] then
+                shown_prompts[p] = true
+                local input_type = if G.prompt_uses_touch() then Enum.ProximityPromptInputType.Touch else Enum.ProximityPromptInputType.Keyboard
+                if pps then fire(pps, "PromptShown", p, input_type) end
+                fire(p, "PromptShown", input_type)
+            end
+        end
+        -- No eligibility list (the idle path) means nothing to indicate.
+        if eligible == nil then return end
+        for p in indicated do
+            if not (want_ind and want_ind[p]) then
+                indicated[p] = nil
+                if pps then fire(pps, "IndicatorHidden", p) end
+                fire(p, "IndicatorHidden")
+            end
+        end
+        for p in want_ind or empty_prompt_want do
+            if not indicated[p] then
+                indicated[p] = true
+                if pps then fire(pps, "IndicatorShown", p) end
+                fire(p, "IndicatorShown")
+            end
         end
     end
-    for p in want do
-        if not shown_prompts[p] then
-            shown_prompts[p] = true
-            local input_type = if G.prompt_uses_touch() then Enum.ProximityPromptInputType.Touch else Enum.ProximityPromptInputType.Keyboard
-            if pps then fire(pps, "PromptShown", p, input_type) end
-            fire(p, "PromptShown", input_type)
-        end
+    -- No indicator is published, so the idle path can skip publication
+    -- entirely (its one remaining job there is the lazy service lookup).
+    local function idle()
+        return next(indicated) == nil
     end
-end
+    return { run = run, idle = idle }
+end)()
 
 -- Sample only occasionally, with aggregate counts and no instance names.
 local prompt_diag_steps = 0
@@ -3561,14 +3645,16 @@ step_prompts = function()
         -- A present service makes empty publication a no-op. Still run the
         -- original lookup immediately if it is missing, so lazy creation and
         -- replacement keep their existing timing.
-        if not G.prompt_idle_service_exists(game) then
-            profile_step(29, publish_prompts, empty_prompt_want)
+        if not G.prompt_idle_service_exists(game) or not publish_prompts.idle() then
+            -- Both arguments are empty: the idle path still has to clear any
+            -- indicator left over from the frame a prompt was removed.
+            profile_step(29, publish_prompts.run, empty_prompt_want, empty_prompt_want)
         end
         return
     end
     local char, root, camera = profile_step(27, prompt_context)
-    local want = profile_step(28, select_prompts, char, root, camera)
-    profile_step(29, publish_prompts, want)
+    local want, eligible = profile_step(28, select_prompts, char, root, camera)
+    profile_step(29, publish_prompts.run, want, eligible)
     if G.diagnostics_enabled then
         local ok, err = pcall(prompt_diagnostics, char, root, camera)
         if not ok then log("warn", "Prompt diagnostic failed: " .. tostring(err)) end
@@ -3581,8 +3667,8 @@ if G.test_mode then
         profile_step(26, advance_prompt_holds)
         if G.diagnostics_enabled then G.prompt_count(prompt_count) end
         local char, root, camera = profile_step(27, prompt_context)
-        local want = profile_step(28, select_prompts, char, root, camera, true)
-        profile_step(29, publish_prompts, want)
+        local want, eligible = profile_step(28, select_prompts, char, root, camera, true)
+        profile_step(29, publish_prompts.run, want, eligible)
     end
     M.test_prompt_candidate = step_prompts
 end

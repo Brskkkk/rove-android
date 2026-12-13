@@ -98,6 +98,40 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   local Animate script owns the rig) but are counted now as
   `anim_slot_own_dropped` — a server-side emote on the local character would
   otherwise be invisible with no trace.
+* **Animator slots now have one set of meanings, the wire's.** The play
+  state, metadata and weight slots are stored in the wire's layouts and field
+  meanings everywhere (`u8 playing, f32 speed, f64 ref_step` / `u8 looped,
+  i16 priority` / `f32 weight, f32 fade, f64 ref_step`), instead of a private
+  Play-mode 16-byte state that carried a 24-bit restart generation and a
+  plain-seconds double. The restart signal is the moved reference step in
+  both paths, which is what the engine itself uses
+  (`Animator::computeTimePositionFromRefStepId` /
+  `computeRefStepIdFromTimePosition`). Consequence: a speed or weight change
+  keeps the anchor, so the far side adjusts the track it is running instead
+  of restarting it, and only a start, a replay or a mid-flight placement
+  moves it.
+* **A server's track on your own character now plays.** The live reader
+  dropped every slot whose Animator sat inside the local character ("the
+  local `Animate` script owns it"), so a server-driven emote, cutscene or
+  emote replay on the local rig did nothing. The engine applies a replicated
+  play state to the local player's Animator like any other rig's; that is how
+  a server-side `LoadAnimation(...):Play()` on a player's character reaches
+  that player. Counted as `anim_slot_own_applied`.
+* **A fade received late fades shorter.** `Animator::computeRemainingFadeTime`
+  is `fade − (step_now − ref_step)/240` off the weight slot's own reference
+  step; we passed the slot's fade through as a fresh duration. A `ServerClock`
+  estimate (origin-ed on the last play state received, zero latency assumed)
+  supplies `step_now`; it is only used for this difference, so a track's
+  position still starts at zero on receipt.
+* **Proximity prompts: `MaxPromptsVisible` and indicators.** Publication now
+  caps what it reports as shown at `ProximityPromptService.MaxPromptsVisible`
+  (measured default 16) and fires `IndicatorShown`/`IndicatorHidden` on the
+  prompt and the service for the eligible prompts that did not make the cut,
+  capped by `MaxIndicatorsVisible`, skipping `Style = Custom` prompts (the
+  game draws those itself). The signals were already in the table; nothing
+  ever fired them. `select_prompts` now returns its eligible candidates
+  alongside the selection so publication can tell the two sets apart, and the
+  idle path clears a leftover indicator for a prompt that was removed.
 * **`Humanoid:PlayEmote` now follows the engine's order, and works on a
   streamed rig.** `Humanoid::playEmoteInternal` (0x105ac00a8) checks, in this
   order: a `Players`-and-DataModel context, then "You can only play emotes on

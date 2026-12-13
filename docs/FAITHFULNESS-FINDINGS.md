@@ -62,47 +62,52 @@ with a commit hash were changed; items without one already matched.
   channel and raises `TimePosition` only when the value actually changed
   (`timePositionUpdatedFromServer`, 0x106607b70).
 
+## Divergences found and fixed, second pass
+
+| Behaviour | Engine rule | What we did | Where |
+|---|---|---|---|
+| A server's track on *our own* Animator | A replicated play state is applied to the local player's Animator like any other rig's: that is how a server-side `LoadAnimation(...):Play()` on a player's character reaches that player | The live reader dropped every slot whose Animator sat inside the local character, assuming the local `Animate` script owned it — so a server-driven emote or cutscene on your own character never played | `anim_replicate::sync_live_slot` (now counted as `anim_slot_own_applied`) |
+| A fade already in progress | `Animator::computeRemainingFadeTime` measures what is left of a fade from the weight slot's own reference step: `fade − (step_now − ref_step)/240`. The fade is a state, not a duration | Took the slot's `fade` as a duration starting now, so a weight change received late faded longer than the engine would | `anim_replicate` (`sync_live_slot`, with a `ServerClock` estimate origin-ed on the last play state received) |
+| Play-mode slot layouts | The wire's `PropertyType 65/66/67`: `u8 playing, f32 speed, f64 ref_step` (13 B), `u8 looped, i16 priority` (3 B), `f32 weight, f32 fade, f64 ref_step` (16 B) | Stored a private 16-byte play state (`f64 seconds, f32 speed, u8 playing, 24-bit generation`) and a private metadata order — two sets of meanings for one concept, and the generation byte is what hid the replay bug for so long | `anim_replicate` (`play_state`/`weight`/`metadata`, `publish`, `sync_slot`) |
+| `MaxPromptsVisible` | At most that many prompts are reported shown (`ProximityPromptService`, measured default 16) | Every selected prompt was reported, however many there were | `domains/gui_input.luau` (`publish_prompts`) |
+| Indicators | A prompt in range that is not the selected one gets an *indicator*: `IndicatorShown`/`IndicatorHidden` on the prompt and on the service, capped by `MaxIndicatorsVisible` (measured default 16); a `Style = Custom` prompt is drawn by the game and gets no built-in indicator | The events existed in the signal table but were never fired | `domains/gui_input.luau` (`select_prompts` now also hands back the eligible candidates) |
+
 ## Divergences found and still open
 
-1. **Server-driven tracks on our own Animator are dropped**
-   (`anim_replicate::sync_live_slot` → `forget_live`). The real client shows a
-   track the server started on the local character; we assume the local
-   `Animate` script owns the rig and discard the slot. Counted now as
-   `anim_slot_own_dropped` so a capture can show whether it happens. Fixing it
-   needs the echo of our own published tracks filtered out (`RemoteTracks`),
-   else movement animations play twice.
-2. **`AnimTrackWeight`'s own `ref_step` is ignored.** The fade is a state, not
-   a duration: `Animator::evalWeight` / `computeRemainingFadeTime` (0x1058d8f8a
-   / 0x1058d9004) subtract `(step_now − ref_step)/240` from the fade time, so
-   a fade received late should be shorter than the slot says. We apply the
-   slot's fade as received.
-3. **Play-mode slots use a private layout** (16 bytes: seconds, speed,
-   playing, 3 bytes of generation) while the wire is 13 bytes with a step
-   anchor. Self-consistent, but two layouts for one concept is what caused the
-   replay bug; consolidating on the wire layout would remove the class.
-4. **Server-made `ParticleEmitter`s draw nothing** — still unexplained. The
-   receive path is fine (the emit arrives as `ID_DATA` item 7, an event
-   invocation on the emitter) and the draw path now counts its exits per frame
-   (`fx_emit_list`, `fx_emit_nohost`, `fx_emit_off`, `fx_emit_far`,
-   `fx_emit_empty`). The Studio graphics-side `CustomEmitter::requestEmit(int)`
-   in this slice does not even read its count argument, so the decompile adds
-   nothing there.
-5. **Prompt selection** — no `MaxPromptsVisible`, no indicator publication
-   (`ENGINE-FIDELITY-AUDIT.md` already records this).
-6. **`api_stubs.rs` is a defaults table, not a gap list.** Reading it as
-   evidence of a missing implementation is a trap: `PlayEmote` looked stubbed
-   and is implemented in `anim_lib.luau`. Before calling something missing,
-   grep the `.luau` domains too.
+1. **Server-made `ParticleEmitter`s draw nothing** — still unexplained, and this one
+   cannot be settled by reading: the receive path is right (the emit arrives as
+   `ID_DATA` item 7, an event invocation on the emitter) and the frame loop counts
+   each way an emitter can leave without drawing (`fx_emit_list`, `fx_emit_nohost`,
+   `fx_emit_off`, `fx_emit_far`, `fx_emit_empty`, plus `fx_emit_lost` for particles
+   over budget). A capture with those counters says which exit it takes: no host
+   means the parent part is never posed, `nohost`/`off` mean configuration, `far`
+   would be a distance bug. The Studio side adds nothing — its
+   `CustomEmitter::requestEmit(int)` never reads the count.
+2. **`ProximityPrompt.MaxIndicatorDistance` is not applied.** Its documented rule
+   (0 means "use `MaxActivationDistance`") is not something I could confirm from the
+   decompile, so indicators currently use the activation distance. Worth a device
+   check before implementing.
+3. **Prompt selection has no `Style` gate on `PromptShown`**: a `Custom` prompt still
+   fires `PromptShown`/`PromptHidden` (only the indicator is skipped). Whether the
+   engine suppresses the events as well is unverified.
+4. **A live session still starts a received track at zero** instead of at the
+   position its reference step implies, because the server's step clock is not
+   shared. The clock estimate this pass added is used only for a fade's remaining
+   time (a difference of two server-side steps, so no shared origin is needed).
+5. **`api_stubs.rs` is a defaults table, not a gap list.** Reading it as evidence of
+   a missing implementation is a trap: `PlayEmote` looked stubbed and is implemented
+   in `anim_lib.luau`, and the prompt signal table already had
+   `IndicatorShown`/`IndicatorHidden` while nothing ever fired them. Before calling
+   something missing, grep the `.luau` domains too.
 
 ## Next candidates (unchecked, cheap to check)
 
-* `Sound` start/stop rules: which property writes start, restart or stop a
-  replicated `Sound` (the class does not appear in this decompile slice, so it
-  needs another capture or the 2020 RCCService artifact).
-* `Tool` / `RightGrip`: `Humanoid` names `getGrip` only for the `Weld` placed
-  on equip; a game that ships its own grip weld is a separate case.
+* `Sound` start/stop rules for a *replicating* property write beyond `Playing`
+  (`TimePosition` seeks; `PlaybackSpeed`, `Looped`, `Volume` are ordinary writes).
+* `Tool` / `RightGrip`: `Humanoid` names `getGrip` only for the `Weld` placed on
+  equip; a game that ships its own grip weld is a separate case.
 * `Explosion` and `Fire`/`Smoke`/`Sparkles` — legacy effects, drawn from class
-  defaults we take from Studio 0.745.
-* `Humanoid` state on *received* characters: we interpolate and do not run the
-  state machine for them, which is the danger of anything reading
-  `Humanoid:GetState()` on another player.
+  defaults taken from Studio 0.745.
+* `Humanoid` state on *received* characters: we interpolate and do not run the state
+  machine for them, which is the danger of anything reading `Humanoid:GetState()` on
+  another player.
