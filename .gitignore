@@ -41,3 +41,5 @@ crates/rustudio-android/libs/**/*.so
 
 /.cache/luaur-engine-probe/
 .aider*
+.cache/
+out/
