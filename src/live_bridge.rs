@@ -140,6 +140,9 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     // report, and `notify_parent` would name a ref the document
                     // no longer has.
                     if rt.has(child) && !departing.contains(&child) {
+                        // Before the signals: a ChildAdded handler reads the
+                        // posed parts, as after a script's Parent write.
+                        rt.pose_streamed_enter(child, Ref::none());
                         rt.notify_created_refs(child);
                         rt.notify_live_sound(child, false);
                         rt.notify_parent(child, Ref::none(), parent, vec![child]);
@@ -151,6 +154,7 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                 }
                 LiveChange::Reparented { child, old, new } => {
                     if rt.has(child) && !departing.contains(&child) {
+                        rt.pose_streamed_enter(child, old);
                         rt.notify_parent(child, old, new, vec![child]);
                         rt.reconcile_received_tool_parent(child, old, new);
                         rt.start_scripts_in(child);

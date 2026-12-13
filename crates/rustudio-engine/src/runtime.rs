@@ -9973,6 +9973,36 @@ impl Runtime {
         }
     }
 
+    /// A streamed subtree the document already holds (`live_bridge`): pose it
+    /// the way `set_parent_opts` poses a parent write into Workspace, because
+    /// `notify_parent` only reports the edge. Without this a clone the server
+    /// welds arrives at its creation frames and never moves — the first clone
+    /// can look right (its sent frames were already final) and the second not.
+    /// `old` is where it came from: only entering Workspace from outside it
+    /// poses, as `set_parent_opts` does.
+    pub fn pose_streamed_enter(&self, r: Ref, old: Ref) {
+        let Ok(mut w) = world(&self.lua) else { return };
+        let in_ws = |d: &Document, p: Ref| {
+            p.is_some() && d.workspace().is_some_and(|ws| p == ws || d.is_ancestor(ws, p))
+        };
+        if in_ws(w.d(), old) || !in_ws(w.d(), r) {
+            return;
+        }
+        let descendants: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
+        if descendants.is_empty() {
+            return;
+        }
+        let moves = domains::world::part::entering_joint_moves(
+            w.d(),
+            &descendants,
+            domains::world::part::EnterPose::Replicated,
+        );
+        if !moves.is_empty() {
+            rustudio_core::bench::add("weld_entered_writes", moves.len() as f64, 1);
+            apply_assembly_pose(&mut w, moves);
+        }
+    }
+
     /// A received parent correction was already applied to the shared document.
     /// Detach only client-created grips left on the old hand: server-owned
     /// welds remain under server authority and must await their own removal.
