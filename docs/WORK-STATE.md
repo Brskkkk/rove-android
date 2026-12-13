@@ -51,6 +51,22 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   newly attached parts out of the loose simulation (and releases parts that
   leave), so a part welded on after spawn rides the body instead of being
   simulated loose and falling away.
+* **The proximity-prompt query no longer runs on frames that cannot change its
+  answer** (`140b084`). The 2026-12-14 capture put ~18-19 ms of every 41 ms
+  live frame in `dstep_gui_input` → `input_prompts`, in `input_prompt_context`
+  on the older build and in `input_prompt_select` on the newer one — the same
+  constant cost in whichever prompt phase ran the document query first. The
+  selection sample says the loop cannot be it (`in_range=0` always, the closest
+  of twenty to forty tracked prompts 21-25 studs away), so `PromptGrid::sync`
+  now reports whether any prompt-relevant mark touched a prompt and
+  `G.prompt_candidates` answers `nil` when none did and the character stayed in
+  the same cell; the Lua side reuses the candidate set it holds. The
+  prompt-relevant property list gained `Enabled`, `Exclusivity`,
+  `KeyboardKeyCode`, `RequiresLineOfSight`, `UIOffset`, `HoldDuration`, `Style`,
+  `ObjectText`, `ActionText`, `ClickablePrompt` — the skip is only sound if
+  every input marks. Counters (`prompt_grid_skips`, `_marks`, `_dirty`,
+  `_rebuilds`, `_scanned`, `_candidates`) and `input_prompt_candidates` (phase
+  35) say which path a frame took on the next capture. Not device-measured.
 
 ## Done earlier on this branch (committed and pushed)
 
@@ -70,6 +86,27 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
 * Remotes: instance arguments resolve to the nearest replicated ancestor.
 
 ## Next, in order
+
+0. **Re-capture with `140b084` and read the prompt line first.** Steady state
+   was 41 ms with `dstep_gui_input` 19.5-19.8 ms; the skip should take those
+   frames to `dstep_gui_input` ≈ 0.5-1 ms and `play_tick` ≈ 13-14 ms, with
+   `prompt_grid_skips` ≈ 1.0/frame. `prompt_grid_rebuilds` at 1.0/frame with
+   `prompt_grid_scanned` ≈ 34 000 instead means the grid is told `Marks::All`
+   every frame (a `mark_all` in the frame path, or a reader falling
+   `JOURNAL_READER_LAG` behind) — that becomes the bug to fix.
+1. **The rig's weld churn, from `Live: character rig status`.** In the same
+   capture the counts run 6/9 → 19/30 → 6/9 within a second (`acc=3`, `open`
+   1-2) with every `weld_*` wire counter at zero: welds and Motor6Ds inside
+   our own character are created and removed repeatedly, and one weld always
+   names a part that is not in the document. Decide what creates them before
+   touching the joint code; the log line should name the classes that appear
+   and disappear, not just the totals.
+2. **Emitters held at the DataModel root.** `join: effect create
+   class=ParticleEmitter parent=DataModel total=…512` against
+   `parent=Attachment total=…1024`: a create whose parent has not replicated
+   waits at the root (`waiting_for_parent`) and has no host transform there, so
+   a burst on it is one nothing is seen of. Count what is still waiting at the
+   end of a session before changing the create path.
 
 1. **Hermite segments and an adaptive delay** in place of the linear/slerp
    sample (`docs/CHARACTER-REPLICATION.md`). The camera must also follow the
