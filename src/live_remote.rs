@@ -342,11 +342,13 @@ fn fx_number(v: &Value) -> Option<f64> {
         .or_else(|| v.get("value").and_then(Value::as_f64))
 }
 
+// (The file's `Result<T>` alias above fixes the error type to `&'static str`,
+// so a function with an error type of its own spells out the std one.)
 pub(crate) fn server_fx_request(
     action: &Value,
     live: &rustudio_live::live::Live,
     doc: &rustudio_core::doc::Document,
-) -> Result<(Ref, FxReq), FxRefusal> {
+) -> std::result::Result<(Ref, FxReq), FxRefusal> {
     let name = action.get("name").and_then(Value::as_str).ok_or(FxRefusal::UnknownEvent)?;
     let emit = match name {
         "OnEmitRequested" | "Emit" => true,
@@ -510,9 +512,11 @@ pub(crate) fn apply_ordered(
                     static FX_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                     let n = FX_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n <= 16 || n.is_power_of_two() {
+                        // (`class_of` is a `Ustr`; the log line takes a string.)
                         let class = action.get("id").and_then(Value::as_str)
                             .and_then(|id| live.referent(id))
                             .and_then(|r| game.doc.class_of(r))
+                            .map(|c| c.to_string())
                             .unwrap_or_else(|| "unresolved".to_owned());
                         log::warn!(
                             "join: fx emit not applied name={} class={class} reason={} ({n} so far)",
