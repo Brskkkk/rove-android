@@ -78,6 +78,26 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   (a holder with a `Humanoid`) or an equipped `Tool`. A joint outside the
   character subtree that touches a carried part now marks the rig dirty.
   Test: `a_model_jointed_onto_the_body_beside_it_is_carried_whole`.
+* **A replayed animation is a moved reference step — the "the emote worked
+  once" report.** `docs/rove-docs.md` gives the real `AnimTrackPlayState`
+  codec (`PropertyType 65`: `bool playing + f32 speed + f64 ref_step`, 13 B;
+  `66`: `bool looped + i16 priority`; `67`: `f32 weight + f32 fade + f64
+  ref_step`) and the 2026 Studio decompilation gives the arithmetic:
+  `Animator::computeTimePositionFromRefStepId` = `speed · (step_now −
+  ref_step) / 240` and its inverse `computeRefStepIdFromTimePosition`
+  (`animation/Animator.c`, 0x1058d8f14 / 0x1058d8f4e). A track replayed in
+  the same slot therefore looks *identical* on the wire — same id, `playing`
+  still true — except that the anchor moves; there is no generation counter.
+  `anim_replicate` only restarted on its own `play_gen` (three padding bytes
+  our Play-mode slots write, which a real server leaves zero), so the first
+  play ran and every replay afterwards was read as "still playing, nothing
+  changed". The live reader now keeps the anchor and re-anchors the mirrored
+  track, landing a replay at 0 through the same 240 Hz arithmetic
+  (`reanchor_time`, test `a_moved_reference_step_re_anchors_the_position`).
+  Slots the server drives on *our own* Animator are still dropped (the
+  local Animate script owns the rig) but are counted now as
+  `anim_slot_own_dropped` — a server-side emote on the local character would
+  otherwise be invisible with no trace.
 * **Server-made emitters that draw nothing now name the way out**:
   `fx_emit_list`, `fx_emit_nohost`, `fx_emit_off`, `fx_emit_far`,
   `fx_emit_empty` per frame, next to the existing `fx_emit_lost` for a burst

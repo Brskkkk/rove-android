@@ -18,6 +18,16 @@
 //!   whole content id string (local and rbxtemp ids have no number).
 //!
 //! Here the structs are stored as BinaryString values in those layouts.
+//!
+//! **The wire's order is not the in-memory order.** `PropertyType 65` is
+//! `bool playing + f32 speed + f64 ref_step` (13 B) and 66/67 are
+//! `bool looped + i16 priority` (3 B) and `f32 weight + f32 fade + f64
+//! ref_step` (16 B) — see `docs/rove-docs.md`'s property table. The Studio
+//! client keeps the same three fields in its own order (decompile
+//! `rbx/AnimatorProp.c`: double at +64, float at +72, bool at +76), which is
+//! what the Play-mode slots above mirror, with the three padding bytes
+//! carrying the play generation. The live reader in this file reads the
+//! **wire** order; do not mix the two.
 
 use std::collections::HashMap;
 
@@ -44,7 +54,16 @@ struct Snap {
     priority: u16,
     /// Play restart counter (24-bit) so calling Play() on an already-playing
     /// track restarts the mirrored track and fires AnimationPlayed again.
+    /// Our own Play-mode slots carry it in the three bytes the engine's
+    /// in-memory struct pads out; the network slot has no such field.
     play_gen: u32,
+    /// The server's reference step for the time position (the network play
+    /// state's double: `Animator::getRefStepIdForTimePositionForSlot`). The
+    /// position is `speed · (step_now − ref_step) / 240`
+    /// (`Animator::computeTimePositionFromRefStepId`), so a replay or a seek
+    /// re-anchors it and that is the only restart signal a real server
+    /// sends. Zero for our own Play-mode slots, which store seconds instead.
+    anchor: f64,
 }
 
 /// Server side: the tracks in each Animator's slots and what was sent.
@@ -192,6 +211,7 @@ pub fn publish(lua: &Lua) {
                 looped: t.looped,
                 priority: t.priority as u16,
                 play_gen: (t.play_gen & 0x00FF_FFFF) as u32,
+                anchor: 0.0,
             };
             match slots.iter().position(|s| s.as_ref().is_some_and(|s| s.0 == t.track)) {
                 Some(i) => fresh[i] = Some((t.track, snap, t.time)),
@@ -356,6 +376,8 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
                 looped: md.get(2).is_some_and(|b| *b != 0),
                 priority: md.get(0..2).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0),
                 play_gen: gen_from_ps(&ps),
+                // Play-mode slots hold seconds in the double, not a step.
+                anchor: 0.0,
             },
             f64_at(&ps, 0),
         )
@@ -363,17 +385,30 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
     apply_snap(lua, helper, animator, slot, snap, time)
 }
 
+/// Where a track stands after the server re-anchored it, in seconds.
+///
+/// `Animator::computeTimePositionFromRefStepId` (`animation/Animator.c`,
+/// 0x1058d8f14) is `speed · (step_now − ref_step) / 240` — a 240 Hz step —
+/// and `computeRefStepIdFromTimePosition` is its inverse. Steps only move
+/// forward, so the shift between the old and the new anchor is the shift in
+/// position, and a replay (the anchor jumps forward to now) lands at 0
+/// without needing the server's step clock.
+fn reanchor_time(prev_anchor: f64, anchor: f64, speed: f32, time: f64) -> f64 {
+    (time + f64::from(speed) * (prev_anchor - anchor) / 240.0).max(0.0)
+}
+
 fn apply_snap(lua: &Lua, helper: &Function, animator: Ref, slot: usize, snap: Snap, time: f64) -> mlua::Result<()> {
     let me = crate::runtime::inst_value(lua, animator)?;
     let old = lua.app_data_mut::<Mirrored>().and_then(|mut m| m.slots.remove(&(animator, slot)));
-    let call = |op: &str, track: &Value, s: &Snap| -> mlua::Result<Value> {
-        helper.call((op, me.clone(), track.clone(), s.id.clone(), s.looped, s.priority, s.fade, s.target, s.speed, time))
+    let mut time = time;
+    let call = |op: &str, track: &Value, s: &Snap, at: f64| -> mlua::Result<Value> {
+        helper.call((op, me.clone(), track.clone(), s.id.clone(), s.looped, s.priority, s.fade, s.target, s.speed, at))
     };
     if snap.id.is_empty() {
         // The track ended on the server (faded out): end ours.
         if let Some((track, s)) = old {
             if s.playing {
-                call("stop", &track, &Snap { fade: 0.0, ..s })?;
+                call("stop", &track, &Snap { fade: 0.0, ..s }, time)?;
             }
         }
         return Ok(());
@@ -382,9 +417,9 @@ fn apply_snap(lua: &Lua, helper: &Function, animator: Ref, slot: usize, snap: Sn
         Some((track, s)) if s.id == snap.id => (track, Some(s)),
         other => {
             if let Some((track, s)) = other {
-                call("stop", &track, &Snap { fade: 0.0, ..s })?;
+                call("stop", &track, &Snap { fade: 0.0, ..s }, time)?;
             }
-            let t = call("load", &Value::Nil, &snap)?;
+            let t = call("load", &Value::Nil, &snap, time)?;
             anim_tracks::mark_mirrored(lua, &t);
             (t, None)
         }
@@ -392,26 +427,35 @@ fn apply_snap(lua: &Lua, helper: &Function, animator: Ref, slot: usize, snap: Sn
     let prev_playing = prev.as_ref().is_some_and(|p| p.playing);
     if let Some(p) = &prev {
         if p.looped != snap.looped || p.priority != snap.priority {
-            call("meta", &track, &snap)?;
+            call("meta", &track, &snap, time)?;
         }
     }
     match (prev_playing, snap.playing) {
         (false, true) => {
-            call("play", &track, &snap)?;
+            call("play", &track, &snap, time)?;
         }
         (true, false) => {
-            call("stop", &track, &snap)?;
+            call("stop", &track, &snap, time)?;
         }
         (true, true) => {
             let p = prev.as_ref().expect("prev");
-            if p.play_gen != snap.play_gen {
-                call("play", &track, &snap)?;
+            // The engine restarts a track by **re-anchoring its reference
+            // step**, not by sending a generation: a reply of the same
+            // animation in the same slot with `playing` still true looks
+            // identical unless the anchor moves. That is why a second emote
+            // did nothing while the first played.
+            let reanchored = snap.anchor != 0.0 && p.anchor != snap.anchor;
+            if p.play_gen != snap.play_gen || reanchored {
+                if reanchored {
+                    time = reanchor_time(p.anchor, snap.anchor, snap.speed, time);
+                }
+                call("play", &track, &snap, time)?;
             } else {
                 if p.speed != snap.speed {
-                    call("speed", &track, &snap)?;
+                    call("speed", &track, &snap, time)?;
                 }
                 if p.target != snap.target || p.fade != snap.fade {
-                    call("weight", &track, &snap)?;
+                    call("weight", &track, &snap, time)?;
                 }
             }
         }
@@ -488,6 +532,7 @@ pub fn owner_updates(lua: &Lua, animators: &std::collections::HashSet<Ref>, sent
             looped: t.looped,
             priority: t.priority.min(u32::from(u16::MAX)) as u16,
             play_gen: (t.play_gen & 0x00FF_FFFF) as u32,
+            anchor: 0.0,
         };
         let key = (t.owner, id);
         if now.get(&key).is_none_or(|(s, _)| !s.playing) {
@@ -876,6 +921,19 @@ fn sync_live_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> m
         mine.is_some_and(|model| animator == model || d.is_ancestor(model, animator))
     };
     if local_character {
+        // A track the server started on *our* rig is dropped here: the local
+        // Animate script owns it. Counted, because a server-driven emote on
+        // the local character is otherwise invisible either way.
+        let playing = {
+            let Ok(w) = crate::runtime::world(lua) else { return Ok(()) };
+            let d = w.d();
+            let ps = d.dom.get_by_ref(animator)
+                .and_then(|i| i.properties.get(&ustr(&format!("AnimTrackPlayState{slot}"))));
+            bytes(ps).first().is_some_and(|b| *b != 0)
+        };
+        if playing {
+            rustudio_core::bench::add("anim_slot_own_dropped", 1.0, 1);
+        }
         forget_live(lua, &[animator].into_iter().collect());
         return Ok(());
     }
@@ -903,14 +961,18 @@ fn sync_live_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> m
         let priority = md.get(1..3).map(|b| i16::from_le_bytes([b[0], b[1]])).unwrap_or(0);
         Snap {
             id: id.clone(),
+            // Wire order, which is not the in-memory order: `bool playing`,
+            // `f32 speed`, `f64 ref_step` (13 B, PropertyType 65).
             playing: ps.first().is_some_and(|b| *b != 0),
             speed: if ps.len() == 13 { f32_at(&ps, 1) } else { 1.0 },
             target: if wt.len() == 16 { f32_at(&wt, 0) } else { 1.0 },
             fade: if wt.len() == 16 { f32_at(&wt, 4).max(0.0) } else { 0.0 },
             looped: md.first().is_some_and(|b| *b != 0),
             priority: u16::try_from(priority).unwrap_or(0),
-            // The network play state has no Studio restart generation.
+            // The network play state has no Studio restart generation; its
+            // restart signal is the reference step below.
             play_gen: 0,
+            anchor: if ps.len() == 13 { f64_at(&ps, 5) } else { 0.0 },
         }
     };
     apply_snap(lua, helper, animator, slot, snap, 0.0)
@@ -1075,6 +1137,7 @@ fn sync_from_client_inner(
             looped: ct.looped,
             priority: ct.priority,
             play_gen: ct.play_gen,
+            anchor: 0.0,
         };
         let (track, prev) = match existing.remove(&ct.track) {
             Some((track, s)) if s.id == snap.id => (track, Some(s)),
@@ -1139,6 +1202,23 @@ mod live_tests {
     use crate::runtime::{RunMode, Runtime, World};
     use rbx_dom_weak::InstanceBuilder;
     use rustudio_core::doc::Document;
+
+    /// A replay of the same animation in the same slot only moves the
+    /// reference step, so that is what has to restart the mirrored track.
+    /// `speed · (step − ref_step) / 240` over the anchor shift puts a replay
+    /// back at the start, and a backwards anchor (a seek forward) keeps the
+    /// elapsed part.
+    #[test]
+    fn a_moved_reference_step_re_anchors_the_position() {
+        // A replay: the anchor jumps forward 120 steps (half a second).
+        assert_eq!(reanchor_time(1000.0, 1120.0, 1.0, 0.0), 0.0);
+        // A seek forward: the anchor goes back 240 steps — one second on.
+        assert!((reanchor_time(1120.0, 880.0, 1.0, 0.5) - 1.5).abs() < 1e-9);
+        // Half speed.
+        assert!((reanchor_time(1000.0, 760.0, 0.5, 0.0) - 0.5).abs() < 1e-9);
+        // Never before the start of the track.
+        assert_eq!(reanchor_time(240.0, 2400.0, 1.0, 0.0), 0.0);
+    }
 
     #[test]
     fn live_animator_retries_after_rig_streams_in() {
