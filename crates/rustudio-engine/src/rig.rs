@@ -1367,6 +1367,7 @@ impl Rig {
         // Whether a part reached through a joint joins this rig: another
         // character's limbs are that rig's to place, an equipped Tool's are
         // its grip's, and nothing outside the Workspace is simulated at all.
+        let other_rigs: std::cell::RefCell<HashMap<Ref, bool>> = std::cell::RefCell::new(HashMap::new());
         let carried = |held: Ref, free: Ref| -> bool {
             if !held.is_some()
                 || in_tool(free)
@@ -1380,8 +1381,16 @@ impl Rig {
             if !doc.workspace().is_some_and(|ws| doc.is_ancestor(ws, free)) {
                 return false;
             }
+            // (one subtree search per holder: a carried model can have
+            // hundreds of parts welded to it)
             let holder = holder_of(doc, free);
-            !(holder.is_some() && holder != model && doc.find_named(holder, "Humanoid").is_some())
+            if !holder.is_some() || holder == model {
+                return true;
+            }
+            !*other_rigs
+                .borrow_mut()
+                .entry(holder)
+                .or_insert_with(|| doc.find_named(holder, "Humanoid").is_some())
         };
         // Which body part each carried part hangs from (through welds), and at what offset.
         let mut from: HashMap<Ref, (Ref, Xform)> = HashMap::new();
