@@ -1104,7 +1104,12 @@ impl Game {
                 ch.dynamic.deferred_server_root = Some(xf);
             }
         }
-        let pose = ch.rig.solve(root_xf, &ch.dynamic.transforms);
+        let mut pose = ch.rig.solve(root_xf, &ch.dynamic.transforms);
+        // Welded parts whose base the rig does not pose (a saw Motor6D'd to the
+        // hand from the Workspace, its parts held by its own WeldConstraints)
+        // follow that base's current CFrame: the animation and the simulation
+        // carry the saw, the rig carries what hangs off it.
+        ch.rig.place_loose(&self.doc, &mut pose);
         // (the server copy keeps a server write until the body has gone there,
         // `hum_server_root`; the stepped pose is the client's)
         let server_pose = ch.dynamic.deferred_server_root.map(|xf| ch.rig.solve(xf, &ch.dynamic.transforms));

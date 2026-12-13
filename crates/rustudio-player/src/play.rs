@@ -691,6 +691,13 @@ pub struct Character {
     /// Parts welded onto the body after it spawned (play_npc.rs `npc_journal`):
     /// taken out of the loose simulation while they hang from it.
     pub(crate) carried: HashSet<Ref>,
+    /// Rigid joints a live reader met in its marks that touch this rig but are
+    /// filed outside the model: a game clones its saw into the Workspace and
+    /// Motor6Ds it to the hand, so the joint that carries the rest of it is
+    /// never under the character model, and `Rig::read` would not see it. The
+    /// marks are the only place such a joint shows up; they are kept here and
+    /// handed to the next read.
+    live_outside_joints: Vec<Ref>,
 }
 
 /// FindLadder's period in a state, vtable : Running (and Landed,
@@ -3333,6 +3340,34 @@ impl Game {
         let marks = self.doc.marks_for(doc::Reader::LiveCharacterRig);
         let Some(ch) = self.play.as_ref().and_then(|s| s.character.as_ref()) else { return };
         let model = ch.model;
+        // Joints that name one of this rig's parts but are filed outside the
+        // model. `Rig::read` scans under the model, so a saw Motor6D'd to the
+        // hand from the Workspace is only ever seen here, in the marks: keep
+        // the ones that touch the rig and hand them to the read below, or the
+        // saw's own WeldConstraints have no base to hang from and the rest of
+        // the saw stays where it spawned while the blade follows the hand.
+        let mut outside_new: Vec<Ref> = Vec::new();
+        if let doc::Marks::Some(list) = &marks {
+            for mark in list.iter() {
+                let r = match mark {
+                    doc::Mark::Tree(r) => *r,
+                    doc::Mark::Prop(r, _) => *r,
+                };
+                if !r.is_some()
+                    || ch.live_outside_joints.contains(&r)
+                    || self.doc.is_ancestor(model, r)
+                    || !self.doc.class_of(r).is_some_and(|k| rustudio_core::body::is_rigid_joint(&k))
+                {
+                    continue;
+                }
+                let Some((a, b)) = rustudio_core::body::joint_parts(&self.doc, r) else { continue };
+                if [a, b].iter().any(|p| ch.live_rig_members.contains(p) || ch.carried.contains(p))
+                    && !outside_new.contains(&r)
+                {
+                    outside_new.push(r);
+                }
+            }
+        }
         let dirty = match marks {
             doc::Marks::All => true,
             doc::Marks::Some(list) => {
@@ -3359,7 +3394,7 @@ impl Game {
                     doc::Mark::Prop(r, name) => {
                         let key = name.as_str();
                         (matches!(key, "Name" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
-                            | "Attachment0" | "Attachment1" | "Enabled" | "C0" | "C1" | "CFrame0" | "CFrame1" | "CFrame")
+                            | "Attachment0" | "Attachment1" | "Enabled" | "State" | "C0" | "C1" | "CFrame0" | "CFrame1" | "CFrame")
                             && (key == "Name" || self.doc.class_of(r).is_some_and(|class| {
                                 (rustudio_core::body::is_rigid_joint(&class) || class == "AnimationConstraint")
                                     && key != "CFrame"
@@ -3367,7 +3402,7 @@ impl Game {
                             }))
                             && (ch.live_rig_members.contains(&r) || self.doc.is_ancestor(model, r)))
                             || (matches!(key, "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
-                                | "Enabled" | "C0" | "C1" | "CFrame0" | "CFrame1")
+                                | "Enabled" | "State" | "C0" | "C1" | "CFrame0" | "CFrame1")
                                 && touch(r))
                     }
                 })
@@ -3376,8 +3411,23 @@ impl Game {
         // Asked before the mutable borrow below: whether the body is this
         // client's to simulate decides whether a newly welded part is carried.
         let locally_owned = self.live_character_owned();
+        if !outside_new.is_empty() {
+            if let Some(c) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+                for r in outside_new {
+                    if c.live_outside_joints.len() < 256 && !c.live_outside_joints.contains(&r) {
+                        c.live_outside_joints.push(r);
+                    }
+                }
+            }
+        }
         if dirty && self.doc.exists(model) {
-            let rig = Rig::read(&self.doc, model);
+            let outside: Vec<Ref> = self
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .map(|c| c.live_outside_joints.clone())
+                .unwrap_or_default();
+            let rig = Rig::read_with(&self.doc, model, &outside);
             let members = self.doc.dom.descendants_of(model).map(|i| i.referent()).chain([model]).collect();
             let lift = rig::root_height(&self.doc, model)
                 - (mech::CHARACTER_HALF_HEIGHT + mech::CHARACTER_RADIUS + mech::CHARACTER_HOVER);
@@ -3407,7 +3457,17 @@ impl Game {
                     // (play_npc.rs does the same for its own rigs; a body the
                     // server owns is not simulated here at all.)
                     if !ch.dead && locally_owned {
-                        let now: HashSet<Ref> = ch.rig.attached.iter().map(|a| a.handle).collect();
+                        // (A `loose` base — a saw jointed to the hand from the
+                        // Workspace — is the animation's and the simulation's to
+                        // carry; taking it out of the loose simulation here
+                        // would freeze the very part its welds follow.)
+                        let now: HashSet<Ref> = ch
+                            .rig
+                            .attached
+                            .iter()
+                            .filter(|a| !a.loose)
+                            .map(|a| a.handle)
+                            .collect();
                         let mut changed = Vec::new();
                         for r in &now {
                             if !s.physics.skip.contains(r) {
@@ -5056,6 +5116,7 @@ impl Game {
             ladder_wait: 0,
             dynamic: Default::default(),
             carried: HashSet::new(),
+            live_outside_joints: Vec::new(),
         }
     }
 

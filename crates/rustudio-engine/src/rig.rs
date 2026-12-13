@@ -1148,6 +1148,12 @@ pub struct Attached {
     pub handle: Ref,
     pub part: Ref,
     pub offset: Xform,
+    /// A base the rig does not pose: the part it hangs from is driven from
+    /// outside the model (a saw Motor6D'd to the hand from the Workspace, whose
+    /// animation and simulation carry it). `solve` leaves these to
+    /// `place_loose`, which reads the base's *current* CFrame from the document
+    /// instead of the joint chain's rest pose.
+    pub loose: bool,
 }
 
 /// A character's joint tree, solved from its HumanoidRootPart.
@@ -1251,6 +1257,14 @@ impl Rig {
     /// Reads the Motor6Ds of a character, ordered from the root outward,
     /// and attaches accessories by matching attachment names.
     pub fn read(doc: &Document, model: Ref) -> Rig {
+        Self::read_with(doc, model, &[])
+    }
+
+    /// `read`, plus the rigid joints filed outside the model that a live reader
+    /// has met (see `refresh_attached_with`): a game's saw Motor6D'd to the hand
+    /// from the Workspace is not under the character model, so the scan below
+    /// would never see the joint that carries the rest of it.
+    pub fn read_with(doc: &Document, model: Ref, outside: &[Ref]) -> Rig {
         let root = doc
             .find_named(model, "HumanoidRootPart")
             .unwrap_or_else(Ref::none);
@@ -1290,7 +1304,7 @@ impl Rig {
             joints: ordered,
             attached: Vec::new(),
         };
-        rig.refresh_attached(doc, model);
+        rig.refresh_attached_with(doc, model, outside);
         rig
     }
 
@@ -1315,7 +1329,53 @@ impl Rig {
     /// and syringes to the limbs: an NPC posed only its Motor6D parts, so
     /// those stayed where the rig was spawned, below the standing body.
     pub fn refresh_attached(&mut self, doc: &Document, model: Ref) -> Vec<Ref> {
+        self.refresh_attached_with(doc, model, &[])
+    }
+
+    /// `refresh_attached`, plus the rigid joints a live reader has met that
+    /// touch this rig but are filed outside the model (`Rig::read_with`).
+    pub fn refresh_attached_with(&mut self, doc: &Document, model: Ref, outside: &[Ref]) -> Vec<Ref> {
         self.refresh_accessories(doc, model);
+        // A Motor6D or AnimationConstraint between a body part and a part filed
+        // outside the model is that part's own drive: a game clones its saw into
+        // the Workspace and Motor6Ds it to the hand, and the rest of the saw is
+        // held together by its own WeldConstraints. The joint is not under the
+        // model, so the scan below never sees it, the saw's welds had no base to
+        // hang from, and the parts the Motor6D does *not* name stayed where they
+        // spawned while the blade followed the hand — "the Motor6D works, the
+        // other welds are broken". The far part is not this rig's to pose
+        // (`loose`): the animation and the simulation carry it, and its welds
+        // are placed from its current CFrame in the document.
+        for j in outside {
+            if !doc.exists(*j) {
+                continue;
+            }
+            let Some(i) = doc.dom.get_by_ref(*j) else { continue };
+            if !matches!(i.class.as_str(), "Motor6D" | "AnimationConstraint")
+                || self.joints.iter().any(|x| x.motor == *j)
+                || !rustudio_core::body::joint_enabled(doc, *j)
+            {
+                continue;
+            }
+            let Some((a, b)) = rustudio_core::body::joint_parts(doc, *j) else { continue };
+            let in_model = |r: Ref| doc.is_ancestor(model, r);
+            let far = if in_model(a) {
+                b
+            } else if in_model(b) {
+                a
+            } else {
+                continue;
+            };
+            if self.attached.iter().any(|x| x.handle == far) {
+                continue;
+            }
+            self.attached.push(Attached {
+                handle: far,
+                part: far,
+                offset: Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                loose: true,
+            });
+        }
         let mut placed: std::collections::HashSet<Ref> = self
             .joints
             .iter()
@@ -1426,6 +1486,7 @@ impl Rig {
                             handle: free,
                             part: body,
                             offset,
+                            loose: false,
                         });
                         from.insert(free, (body, offset));
                         placed.insert(free);
@@ -1579,6 +1640,7 @@ impl Rig {
                     handle,
                     part,
                     offset,
+                    loose: false,
                 });
             }
         }
@@ -1613,7 +1675,7 @@ impl Rig {
         loop {
             let mut grew = false;
             for (i, a) in self.attached.iter().enumerate() {
-                if placed[i] {
+                if placed[i] || a.loose {
                     continue;
                 }
                 let Some(p) = world.get(&a.part).copied() else { continue };
@@ -1645,11 +1707,21 @@ impl Rig {
         for j in &self.joints {
             seen.insert(j.part1);
         }
+        // (A `loose` base is placed from its own current CFrame, so what hangs
+        // off it is not frozen.)
+        for a in &self.attached {
+            if a.loose {
+                seen.insert(a.handle);
+            }
+        }
         let mut placed = vec![false; self.attached.len()];
         loop {
             let mut grew = false;
             for (i, a) in self.attached.iter().enumerate() {
-                if placed[i] || !seen.contains(&a.part) {
+                if placed[i] || a.loose {
+                    continue;
+                }
+                if !seen.contains(&a.part) {
                     continue;
                 }
                 seen.insert(a.handle);
@@ -1660,7 +1732,41 @@ impl Rig {
                 break;
             }
         }
-        placed.iter().filter(|p| !**p).count()
+        self.attached
+            .iter()
+            .zip(placed.iter())
+            .filter(|(a, p)| !a.loose && !**p)
+            .count()
+    }
+
+    /// Places the attached parts `solve` leaves alone: a base the simulation or
+    /// a script carries (`loose` — a saw Motor6D'd to the hand, its blade
+    /// animated) and everything welded to it. Their frame is the base's
+    /// *current* CFrame in the document times the weld's offset, because the
+    /// rig has no rest pose for a part it does not pose.
+    pub fn place_loose(&self, doc: &Document, pose: &mut Vec<(Ref, Xform)>) {
+        if self.attached.is_empty() {
+            return;
+        }
+        loop {
+            let mut grew = false;
+            for a in &self.attached {
+                if pose.iter().any(|(r, _)| *r == a.handle) {
+                    continue;
+                }
+                let base = pose
+                    .iter()
+                    .find(|(r, _)| *r == a.part)
+                    .map(|(_, xf)| *xf)
+                    .or_else(|| rustudio_render::scene::xform_of(doc, a.part));
+                let Some(base) = base else { continue };
+                pose.push((a.handle, cf_mul(&base, &a.offset)));
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
     }
 }
 
@@ -2144,6 +2250,59 @@ mod tests {
         };
         assert!((on_head - Vec3::new(0.0, 1.4, -0.6)).length() < 1e-3,
             "the face did not stay 0.4 above and 0.6 in front of the hat on the head: {on_head:?}");
+    }
+
+    /// A game clones its saw into the Workspace and Motor6Ds it to the hand.
+    /// The joint that carries the saw is filed under the saw, not under the
+    /// character, so the rig's own scan never sees it; its parts are held
+    /// together by WeldConstraints. The part the Motor6D names is not the rig's
+    /// to pose (the animation and the simulation carry it), but everything its
+    /// WeldConstraints hold has to follow it — "the saw is animated, it's a
+    /// model, and all the other welds are broken".
+    #[test]
+    fn a_saw_motor6d_d_to_the_hand_carries_its_own_weld_constraints() {
+        let (mut d, m) = spawn(RigType::R6);
+        let arm = d.find_named(m, "Right Arm").unwrap();
+        let cf = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let ws = d.workspace().unwrap();
+        let saw = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Saw"));
+        let blade = d.dom.insert(saw, InstanceBuilder::new("Part").with_name("Blade"));
+        let handle = d.dom.insert(saw, InstanceBuilder::new("Part").with_name("Handle"));
+        let connector = d.dom.insert(saw, InstanceBuilder::new("Part").with_name("HandleConnector"));
+        d.dom.get_by_ref_mut(handle).unwrap().properties.insert(ustr("CFrame"), cf(0.0, 0.0, -1.0));
+        d.dom.get_by_ref_mut(connector).unwrap().properties.insert(ustr("CFrame"), cf(0.0, 0.0, -2.0));
+        // The joint that carries the saw lives in the saw, not in the character.
+        let motor = d.dom.insert(saw, InstanceBuilder::new("Motor6D").with_name("HandToSaw")
+            .with_property("Part0", Variant::Ref(arm))
+            .with_property("Part1", Variant::Ref(blade)));
+        d.dom.insert(saw, InstanceBuilder::new("WeldConstraint").with_name("BladeToHandle")
+            .with_property("Part0", Variant::Ref(blade))
+            .with_property("Part1", Variant::Ref(handle)));
+        d.dom.insert(saw, InstanceBuilder::new("WeldConstraint").with_name("HandleToConnector")
+            .with_property("Part0", Variant::Ref(handle))
+            .with_property("Part1", Variant::Ref(connector)));
+        // Without the joint from the reader's marks the rig knows nothing of it.
+        assert!(Rig::read(&d, m).attached.iter().all(|a| a.handle != handle),
+            "the saw joined a rig that never met its joint");
+        let rig = Rig::read_with(&d, m, &[motor]);
+        let entry = |r: Ref| rig.attached.iter().find(|a| a.handle == r);
+        assert!(entry(blade).is_some_and(|a| a.loose),
+            "the part the Motor6D names is not the rig's to pose: {:?}", rig.attached);
+        assert!(entry(handle).is_some_and(|a| !a.loose), "the handle never joined the saw: {:?}", rig.attached);
+        assert!(entry(connector).is_some_and(|a| !a.loose), "the connector never joined the saw: {:?}", rig.attached);
+        assert_eq!(rig.frozen_attached(), 0, "nothing about the saw is frozen: {:?}", rig.attached);
+        // `solve` leaves the loose base alone: the animation owns it.
+        let root = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let mut pose = rig.solve(root, &HashMap::new());
+        assert!(pose.iter().all(|(r, _)| *r != blade), "the rig rest-posed the saw where the animation has it");
+        // The blade moves the way the animation puts it; its welds follow it.
+        d.dom.get_by_ref_mut(blade).unwrap().properties.insert(ustr("CFrame"), cf(0.0, 5.0, -2.0));
+        rig.place_loose(&d, &mut pose);
+        let at = |r: Ref| pose.iter().find(|(x, _)| *x == r).map(|(_, xf)| xf.pos);
+        assert!((at(handle).expect("the handle was never placed") - Vec3::new(0.0, 5.0, -3.0)).length() < 1e-3,
+            "the handle did not follow the blade: {:?}", at(handle));
+        assert!((at(connector).expect("the connector was never placed") - Vec3::new(0.0, 5.0, -4.0)).length() < 1e-3,
+            "the connector did not follow the blade: {:?}", at(connector));
     }
 }
 

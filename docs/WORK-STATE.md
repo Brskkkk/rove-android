@@ -9,6 +9,20 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
 
 ## Done on this branch (2026-12-13)
 
+* **A saw Motor6D'd to the hand from the Workspace now carries its own welds.**
+  `Rig::read` scans under the character model, so a joint filed under the saw
+  (the saw's own Motor6D to the arm) was invisible: the blade moved — the
+  simulation and the animation carry it — while the parts its WeldConstraints
+  hold stayed where they spawned. The live rig reader now keeps the rigid
+  joints it meets in its marks that touch the rig but sit outside the model
+  (`Character::live_outside_joints`) and hands them to `Rig::read_with`. The
+  far end of such a Motor6D is not the rig's to pose (`Attached::loose`): its
+  welds are placed from that part's *current* CFrame (`Rig::place_loose`, used
+  by `hum_post` and the NPC post), so the animation keeps owning the saw and
+  the rig owns what hangs off it. A `State` write on a WeldConstraint now
+  re-reads the rig (its activation is what `weld_offset` reads). `rig.rs` has
+  the shape as a test: `a_saw_motor6d_d_to_the_hand_carries_its_own_weld
+  _constraints`.
 * **A welded part hanging from another welded part now follows the body.**
   `Rig::solve` placed every `attached` entry in one pass, so a face mask
   welded to a hat that is itself welded to the head stayed where it arrived

@@ -685,7 +685,9 @@ impl Game {
                 // FallenPartsDestroyHeight while its original stayed hidden).
                 // A part that leaves the character goes back to the loose simulation.
                 if !ch.dead {
-                    let now: HashSet<Ref> = ch.rig.attached.iter().map(|a| a.handle).collect();
+                    // (`loose` bases belong to the animation and the simulation:
+                    // a saw jointed to the hand from the Workspace.)
+                    let now: HashSet<Ref> = ch.rig.attached.iter().filter(|a| !a.loose).map(|a| a.handle).collect();
                     let mut changed: Vec<Ref> = Vec::new();
                     for r in &now {
                         if !s.physics.skip.contains(r) {
@@ -777,13 +779,16 @@ impl Game {
                 None => inputs.into_iter().map(solve).collect::<Vec<_>>(),
             }
         };
-        for (model, root_xf, pose) in poses {
+        for (model, root_xf, mut pose) in poses {
             let Some(s) = self.play.as_mut() else { return };
             let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
             if let Some(c) = s.physics.humanoid_ctl(model) {
                 n.hum = c.hum.clone();
             }
             n.last_root = Some(root_xf);
+            // A welded part whose base the rig does not pose (a saw Motor6D'd to
+            // the hand from the Workspace) follows that base's current CFrame.
+            n.rig.place_loose(&self.doc, &mut pose);
             let state = n.hum.state;
             let humanoid = n.humanoid;
             let floor = match n.floor_part.filter(|_| senses_floor(state) && n.had_floor) {
