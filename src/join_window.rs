@@ -724,6 +724,9 @@ impl Editor {
                 "input_styles_index", "input_styles_match", "input_styles_apply", "input_style_watch_reset",
                 "input_prompts", "input_prompt_start", "input_prompt_holds", "input_prompt_context",
                 "input_prompt_select", "input_prompt_publish", "input_prompt_service", "input_prompt_enabled",
+                // prompt_context's three lookups (phases 32/34), so a costly
+                // context phase names which lookup pays.
+                "input_prompt_player", "input_prompt_char", "input_prompt_camera",
                 "input_mouse", "input_focus", "input_topbar",
                 "input_roots", "input_state", "input_fx", "input_inspect", "input_tracking",
                 "input_tools", "input_tools_watch", "input_tools_player", "input_tools_character", "input_tools_find", "input_tools_events",
@@ -747,6 +750,13 @@ impl Editor {
                 // anything for a weld.
                 "weld_set_state", "weld_state_int32", "weld_set_cframe0", "weld_set_endpoints",
                 "weld_set_enabled", "weld_rejoin_clobber", "weld_pose_writes",
+                // A streamed subtree's pose walk (the live create path; welds
+                // arrive only in creation records, so the set counters stay 0
+                // for them), and the server-emit pipeline: seen = the event
+                // arrived, applied = it reached the effects queue, dropped =
+                // `server_fx_request` refused it (id/class), each with a
+                // bounded log line saying why.
+                "weld_entered_writes", "fx_emit_seen", "fx_emit_applied", "fx_emit_dropped",
             ];
             let timing = &mut self.join_win.live_frame_timing;
             if timing.sections.is_none() {
@@ -849,6 +859,8 @@ impl Editor {
                                 || name == "p1_streamed_roots"
                                 // Weld replication evidence: counts, not ms.
                                 || name.starts_with("weld_")
+                                // Server-emit pipeline: counts, not ms.
+                                || name.starts_with("fx_")
                             {
                                 counts.push(entry);
                             } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped" | "ss_dep_pose_skipped" | "skin_rig_full_scans")

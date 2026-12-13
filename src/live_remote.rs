@@ -426,10 +426,19 @@ pub(crate) fn apply_ordered(
                 pending.send_tool(game, event);
             }
         } else if emit_event {
+            rustudio_core::bench::add("fx_emit_seen", 1.0, 1);
             if let Some((r, req)) = server_fx_request(action, live, &game.doc) {
+                rustudio_core::bench::add("fx_emit_applied", 1.0, 1);
                 match req {
                     FxReq::Emit(n) => rustudio_render::effects::emit(game.doc.id, r, n),
                     FxReq::Clear => rustudio_render::effects::clear(game.doc.id, r),
+                }
+            } else {
+                rustudio_core::bench::add("fx_emit_dropped", 1.0, 1);
+                static FX_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let n = FX_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 16 || n.is_power_of_two() {
+                    log::warn!("join: fx emit not applied name={} ({n} so far)", name.unwrap_or("?"));
                 }
             }
         } else if invoke_result {

@@ -2394,10 +2394,11 @@ impl Gui {
         let mut bytes = match store.content(id, doc_dir) {
             Fetch::Ready(b) => b,
             Fetch::Pending => return None,
-            Fetch::Unavailable(_) => {
-                self.fx_images.insert(id.to_string(), None);
-                return None;
-            }
+            // The store retries its own failures (`failed` drains into
+            // `deferred`), so a miss here is transient: caching None would
+            // poison the emitter for the rest of the session even after the
+            // asset arrives — and the draw path skips texture-less effects.
+            Fetch::Unavailable(_) => return None,
         };
         if bytes.starts_with(b"<roblox") {
             let inner = Document::decode(&bytes).ok().and_then(|dom| {
@@ -2411,7 +2412,9 @@ impl Gui {
             });
             match inner.map(|i| store.content(&i, doc_dir)) {
                 Some(Fetch::Ready(b)) => bytes = b,
-                Some(Fetch::Pending) => return None,
+                // Transient too — the inner id is retried with the outer one.
+                Some(Fetch::Pending) | Some(Fetch::Unavailable(_)) => return None,
+                // No Texture property anywhere in the file: permanent.
                 _ => {
                     self.fx_images.insert(id.to_string(), None);
                     return None;
