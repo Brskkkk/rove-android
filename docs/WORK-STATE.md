@@ -34,6 +34,19 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   `fx_emit_lost`, `fx_request_dropped`) with a bounded log line naming the
   reason. `effects.rs` gained an end-to-end test: a request queued for a
   document is simulated by the frame that draws that document.
+* **The joint graph stops re-reading every connector when a streamed frame only
+  *adds* bodies.** `pj_studio_constraints` was 7.8–11.1 ms of a live frame in
+  both captures, and its cache signature was `(dyn_version, bodies.len(),
+  colliders.len())` — `dyn_version` bumps on adds too, so any frame that
+  streamed a part in re-read every tracked connector's description. A cached
+  description can only go stale when a body *leaves* the world (rapier handles
+  carry a generation; a part changes body only through a rebuild, and `build`
+  drops the whole old assembly, so `drop_part` removes its body). Every removal
+  now goes through `Physics::remove_body`, which counts them, and an add-only
+  frame re-reads just the descriptions with no live body at an end.
+  `sj_add_only` / `sj_add_only_reads` count it; `sj_full_bodies` should fall to
+  zero on a streaming session. Not device-measured — see
+  `docs/LIVE-PERFORMANCE-20261202.md`.
 * **Welds on the client's own character.** `refresh_live_character_rig` claims
   newly attached parts out of the loose simulation (and releases parts that
   leave), so a part welded on after spawn rides the body instead of being

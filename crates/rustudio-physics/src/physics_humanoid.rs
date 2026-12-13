@@ -940,7 +940,7 @@ impl Physics {
                 for (_, gc) in &g.colliders {
                     self.by_collider.remove(gc);
                 }
-                self.world.remove_body(g.body);
+                self.remove_body(g.body);
             }
         }
         // (In body order: the stand-ins' arena slots, and with them the solver's body
@@ -1188,7 +1188,7 @@ impl Physics {
             self.hums.of_part.remove(&p.part);
         }
         self.hums.foreign_descs.retain(|(_, d)| d.a.body != Some(h.body) && d.b.body != Some(h.body));
-        self.world.remove_body(h.body);
+        self.remove_body(h.body);
         self.dyn_version += 1;
     }
 

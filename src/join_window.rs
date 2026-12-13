@@ -668,10 +668,20 @@ impl Editor {
                 // solver's connector sync (physics_joints.rs). Without them a
                 // streaming map's 14 ms ph_joints says nothing about which.
                 "pj_apply_joints", "pj_prune_ropes", "pj_studio_constraints",
+                // What is left of pj_studio_constraints once the full read is
+                // gone: the descriptions a frame did re-read (pj_refresh) and
+                // the per-connector hand-over to the solver (pj_keep).
+                "pj_refresh", "pj_keep",
                 // Why pj_studio_constraints re-read every constraint this window
-                // (a streaming client adds bodies, and that alone is a full read),
-                // and how many joints and dirty reads it took. Counts, not ms.
+                // (a streaming client adds bodies, and that alone used to be a
+                // full read), and how many joints and dirty reads it took.
+                // Counts, not ms. sj_add_only counts the frames that added
+                // bodies without removing any and so re-read only the
+                // descriptions still without a live body
+                // (sj_add_only_reads); with sj_full_bodies at zero and
+                // sj_add_only moving, no frame re-reads the whole graph.
                 "sj_full_reads", "sj_full_new", "sj_full_bodies", "sj_full_refs", "sj_joints", "sj_dirty",
+                "sj_add_only", "sj_add_only_reads",
                 "sv_collide", "sv_gather", "sv_islands", "sv_solve", "sv_integrate", "sv_body_gather", "sv_sleep_pre", "sv_contact_gather", "sv_sleep_post",
                 // The joint gather inside a tick (per tick, unlike the per-frame
                 // pj_studio_constraints): the part of ph_joints the report could not see.

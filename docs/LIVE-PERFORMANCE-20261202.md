@@ -828,3 +828,62 @@ such scans, so this may or may not be significant in that run. The new
 `skin_rig_full_scans` count exposes it; replacing it requires change-stream
 tracking of additions, removals and reparenting rather than another per-frame
 world walk.
+
+### 2026-12-13 The joint graph's signature: an add-only body change is not a full re-read
+
+Both captures put `pj_studio_constraints` at 7.8-11.1 ms of a 61-67 ms frame —
+two thirds of `ph_joints` and the largest single item the engine itself owns
+(the rest of `play_tick` is the dispatch loop running the place's own handlers).
+It is the per-frame pass that reads every tracked connector's description out of
+the document; the cache re-reads one only when the journal marks it, *or* when
+its signature changed:
+
+```
+sig = (dyn_version, world.bodies.len(), world.colliders.len())
+```
+
+`dyn_version` bumps for every dynamic body the world adds **or** removes, so a
+socket-streamed place re-read every constraint's description on any frame that
+brought parts in — which is most frames of a session.
+
+The cache needs less than that. A description holds body handles
+(`solver_joints::End.body`), and a live handle stays the same body for as long
+as the body lives: rapier's handles carry a generation, so a dead one reads as
+absent. A part only changes which body it is on by being dropped and rebuilt,
+and `Physics::build` drops the whole closure it rebuilds — every part of the old
+assembly and every welded neighbour — so the old assembly empties and
+`Physics::drop_part` removes its body. Body removals now all go through
+`Physics::remove_body`, which counts them (`bodies_removed`).
+
+A frame whose signature moved while `bodies_removed` did not and neither the
+body nor the collider count shrank is therefore **add-only**, and it cannot have
+invalidated a description whose ends still hold live bodies. It re-reads only
+the ones with a handle the world no longer holds, and keeps the rest.
+
+An end *without* a body is not retried on its own: it is an anchored part's
+static side or a Ref that has not replicated yet, and both arrive as journal
+marks — a constraint is a dep of its own attachments and their parts, so an
+`Anchored` write, a re-parent, or the instance turning up marks it. A part that
+gains a body any other way rebuilds an assembly first, which removes the old
+body and takes the full path. The one value a description takes from a collider
+is an anchored end's mass (`studio_mass`), which is why a frame that *lost* a
+collider still takes the full read; a new one (a streamed anchored part) does
+not, and a description picks up a replaced collider's mass on the next mark that
+touches it, as it did before this signature existed.
+
+`sj_add_only` counts those frames, `sj_add_only_reads` the descriptions they
+re-read, and `sj_full_bodies` should now stay at zero in a streaming session
+unless a frame also removed a body (a character respawning, a part leaving the
+world, an assembly rebuilt around a change).
+
+Two scopes now divide what is left of the pass: `pj_refresh` (the descriptions a
+non-full frame re-reads — the journal's, the `volatile` ends', a stale handle's)
+and `pj_keep` (the per-connector hand-over to the solver: one `upsert` per
+changed description, one `keep` for every other tracked constraint).
+
+**Not measured on a device**: there is no after-capture. If a later log shows
+`pj_studio_constraints` still at 8-11 ms with `sj_full_bodies` at zero and
+`sj_add_only` rising, the cost is `pj_keep` or `pj_refresh` (the ends that must
+be read every frame whatever the journal says: a Humanoid's own joints and
+client-owned movers), not the full read — and `sj_dirty` against `sj_joints`
+says how many of them there are.

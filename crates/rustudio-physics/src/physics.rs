@@ -1278,6 +1278,12 @@ pub struct Physics {
     external: HashSet<Ref>,
     /// Bumped whenever a dynamic body is added or removed.
     dyn_version: u64,
+    /// How many bodies have left the world (`remove_body`). The joint graph's
+    /// cache holds body handles; only a body leaving can make one stale, so
+    /// `studio_constraints` tells an add-only frame (a live map streaming
+    /// parts in) from a rebuild by this count instead of re-reading every
+    /// connector's description (`sj_add_only`).
+    bodies_removed: u64,
     /// RUSTUDIO_SOLVER=studio: the connector descriptions of the last frame and what
     /// each was read from (physics_joints.rs `studio_constraints`).
     pub(super) sj_cache: Option<joints::SjCache>,
@@ -1549,6 +1555,7 @@ impl Physics {
             dead_parts: HashSet::default(),
             external: HashSet::default(),
             dyn_version: 0,
+            bodies_removed: 0,
             sj_cache: None,
             sj_dirty: Vec::new(),
             sj_seen: Vec::new(),
@@ -1870,6 +1877,18 @@ impl Physics {
         })
     }
 
+    /// Takes a body out of the world, counting it (`bodies_removed`). Every
+    /// removal goes through here: a cached connector description points at a
+    /// body, and a part whose assembly is rebuilt gets a new one, so a removal
+    /// is what can make the joint graph's cache stale. An addition alone cannot
+    /// (rapier's handles carry a generation, so a live handle stays the same
+    /// body), and `studio_constraints` uses the count to tell a frame that only
+    /// streamed bodies in from one that rebuilt them (`sj_add_only`).
+    fn remove_body(&mut self, body: rp::RigidBodyHandle) {
+        self.world.remove_body(body);
+        self.bodies_removed += 1;
+    }
+
     /// Removes a part's collider (and its assembly's body once empty).
     fn drop_part(&mut self, r: Ref) {
         let Some(pb) = self.parts.remove(&r) else {
@@ -1887,7 +1906,7 @@ impl Physics {
                 if a.parts.is_empty() {
                     let body = a.body;
                     self.asms.remove(&id);
-                    self.world.remove_body(body);
+                    self.remove_body(body);
                 }
             }
         }
