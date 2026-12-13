@@ -102,3 +102,82 @@ different design.
   system before the emitter's first `Enabled` write (the write is dropped
   when the node is not yet in the runtime: see `live_bridge.rs`'s
   `rt.has` gates).
+
+## Accessories: what the decompiled studio client does, and what the rig did differently
+
+Read from the 2026 macOS Studio decompilation under `/tmp/rbxstudio`
+(`humanoid/Humanoid.part001.c`, `humanoid/Humanoid.part002.c`,
+`rbx/AccoutrementProp.c`, `free/_free_r.part004.c`). No decompiled code is
+copied here; these are the rules a reader can check against those files.
+
+**The order the client decides an accessory's body part in**
+(`Humanoid::scaleAccessory`, 0x105ab83f4):
+
+1. **The accessory's own joint.** `Accoutrement` carries its joint at a fixed
+   offset (`+35`); the code asks `JointInstanceProp::getPart0` and takes
+   *the other* end when Part0 is the Handle. Whichever way round the joint was
+   written, the joint decides.
+2. **A RigidConstraint's `Attachment1`**, when
+   `DFFlag::UseRigidConstraintForAccessories` is on: the part is
+   `Attachment::findPartAncestor(Attachment1)`.
+3. **The Handle's first Attachment child**, matched against the character by
+   `Accoutrement::findFirstMatchingAttachment` — matched by *name*, over the
+   character. With `DFFlag::AvatarR15PlusAccoutrementAttachmentAncestor` the
+   target is the matched attachment's nearest BasePart ancestor, otherwise
+   its direct BasePart parent.
+4. Nothing (`PartAncestor = nullptr`) — the accessory is not scaled at all.
+
+`RBX::rebuildAllAccoutrementWelds(ModelInstance)` (0x105aba823) walks the
+model's `Accoutrement` children and calls
+`Accoutrement::rebuildWeldOrRigidConstraint(acc, false)` for each:
+**one joint per accessory, re-derived, never accumulated**. The same call is
+made from the description loader (`rbx/DescriptionHelper.c`) and from the
+scale/rig paths, which is why a hat that is resized or re-added does not end
+up with two welds holding it in two places.
+
+The engine's own vocabulary for the standard attachment names is visible in
+the head-scaling code (`Humanoid.part002.c` 0x105aca8a2ff):
+`FaceCenterAttachment`, `FaceFrontAttachment`, `HairAttachment`,
+`HatAttachment`, `NeckRigAttachment`. `Accoutrement.AttachmentPoint` is a
+**stored** CFrame property (`AccoutrementProp::getAttachmentPoint` returns
+`this + 8`), not a derived one; `AttachmentPos` / `Forward` / `Right` / `Up`
+are views of it (`getAttachmentPosCallback` and friends), which is what
+`domains/avatar_props.rs` already models.
+
+**What `Rig::attach_accessories` did instead** (before this change): it went
+straight to rule 3 — attachment names only — and, when nothing matched, put
+the handle at a hard-coded `+0.6` studs above the head's centre. Two things
+followed from that:
+
+* A **server-built** accessory weld was ignored. In a live session the
+  AccessoryWeld arrives with the accessory, already saying where the handle
+  is; the name match either agreed (fine) or found nothing, and then the
+  legacy hat position won. That is a face accessory placed **on top of the
+  head** instead of on the face: "my face looked offset".
+* It won *late*. `Rig::solve` writes the Motor6D/weld chain first and
+  `attached` entries after it, so the guess overwrote the placement the chain
+  had just solved from the same weld.
+
+**Now:** the joint is read first, exactly as rule 1 does — any enabled rigid
+joint under the accessory whose other end is a part of the character and not
+part of the accessory itself supplies the offset (`C0 · C1⁻¹` for a
+JointInstance or RigidConstraint pair, `CFrame0` for a WeldConstraint, both via
+`body::joint_frames`, which is the same call the joint chain uses, so the two
+write the same transform). Attachment matching stays as rule 3, and the legacy
+hat fallback now uses the accessory's `AttachmentPoint`
+(`rig::legacy_accessory_frames`, shared with `avatar::weld_accessory`, which
+already read it) instead of a bare +0.6 — so a hat that *is* authored with an
+attachment point lands where it was authored.
+
+A joint whose `C0 · C1⁻¹` is exactly identity states **no** offset (a wire
+create that carried no C0/C1); it does not decide, and the name match does as
+before, rather than collapsing the handle onto the body part's centre.
+
+**Not changed**: `Motor6D` handling is already the studio rule —
+`Part1 = Part0 · C0 · Transform · C1⁻¹` with the animation's `Transform`
+(`Rig::solve`), and Motor6Ds/Welds/ManualWelds/AnimationConstraints all enter
+the same ordered chain. What is still worth checking against a capture is the
+*churn* the 2026-12-14 log shows (`Live: character rig status` running
+6/9 → 19/30 → 6/9 joints/welds inside a second with `open` 1-2), which is
+joints being created and removed inside our own character, not a placement
+rule.

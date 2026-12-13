@@ -584,15 +584,11 @@ pub fn weld_accessory(dom: &mut WeakDom, model: Ref, acc: Ref) {
             .iter()
             .copied()
             .find(|p| dom.get_by_ref(*p).is_some_and(|i| i.name == "Head"))?;
-        let half = match dom.get_by_ref(head)?.properties.get(&ustr("Size")) {
-            Some(Variant::Vector3(s)) => s.y / 2.0,
-            _ => 0.5,
-        };
-        let c1 = Xform {
-            pos: glam::Vec3::Y * half,
-            rot: glam::Mat3::IDENTITY,
-        };
-        Some((head, cf(dom, acc, "AttachmentPoint"), c1))
+        // The same frames the rig's `Attached` offset is built from
+        // (`rig::legacy_accessory_frames`), so the weld written here and the
+        // placement the rig solves cannot disagree about a legacy hat.
+        let (c0, c1) = crate::rig::legacy_accessory_frames(dom, head, acc);
+        Some((head, c0, c1))
     });
     let Some((part, c0, c1)) = found else {
         return;

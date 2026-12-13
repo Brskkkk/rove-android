@@ -1158,6 +1158,26 @@ pub struct Rig {
     pub attached: Vec<Attached>,
 }
 
+/// The frames a legacy accessory (one with no joint and no attachment that
+/// matches a body attachment) is welded by: `(C0, C1)` = (the accessory's
+/// `AttachmentPoint`, the head's top). The handle goes where a Weld with
+/// those frames puts it, `head · C1 · C0⁻¹`, which is what
+/// `avatar::weld_accessory` writes and what this module's `Attached` offset
+/// must agree with.
+pub(crate) fn legacy_accessory_frames(dom: &rbx_dom_weak::WeakDom, head: Ref, acc: Ref) -> (Xform, Xform) {
+    let cf = |r: Ref, name: &str| match dom.get_by_ref(r).and_then(|i| i.properties.get(&rbx_dom_weak::ustr(name))) {
+        Some(Variant::CFrame(c)) => Xform::from_cframe(c),
+        _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+    };
+    let half = match dom.get_by_ref(head).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("Size"))) {
+        Some(Variant::Vector3(s)) => s.y / 2.0,
+        // (a Head with no Size yet: R6's 1.2-tall head, the classic hat
+        // height — the size is always there for a real BasePart.)
+        _ => 0.6,
+    };
+    (cf(acc, "AttachmentPoint"), Xform { pos: Vec3::Y * half, rot: Mat3::IDENTITY })
+}
+
 fn cf_prop(doc: &Document, r: Ref, name: &str) -> Xform {
     match doc.prop(r, name) {
         Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
@@ -1369,6 +1389,48 @@ impl Rig {
             let Some(handle) = doc.find_named(acc, "Handle") else {
                 continue;
             };
+            // **The joint the accessory already carries decides where it
+            // goes.** In a live session that joint is the server's own
+            // AccessoryWeld, and the studio client reads it first:
+            // `Humanoid::scaleAccessory` takes the accessory's joint and asks
+            // which of its ends is not the Handle, and only when there is no
+            // joint does it fall back to the Handle's first Attachment matched
+            // against the character (`Accoutrement::
+            // rebuildWeldOrRigidConstraint` keeps exactly one joint per
+            // accessory, and `rebuildAllAccoutrementWelds` re-derives it).
+            // Matching names first put a face accessory on top of the head
+            // whenever its attachment name matched nothing, while the weld
+            // that arrived with it said where it belongs — and the entry
+            // written here is applied *after* the joint chain in `solve`, so
+            // the guess overrode the authoritative placement. That is the
+            // "my face looked offset" report.
+            let jointed = doc.dom.descendants_of(acc).find_map(|i| {
+                let j = i.referent();
+                if j == handle
+                    || !rustudio_core::body::is_rigid_joint(&i.class)
+                    || !rustudio_core::body::joint_enabled(doc, j)
+                {
+                    return None;
+                }
+                let (p0, p1, c0, c1) = joint_frames(doc, j)?;
+                let body = if p0 == handle { p1 } else if p1 == handle { p0 } else { return None };
+                // The far end has to be a part of this character, not another
+                // part of the accessory itself.
+                if doc.is_ancestor(acc, body) || !doc.is_ancestor(model, body) {
+                    return None;
+                }
+                // C0 · C1⁻¹ is Part0⁻¹ · Part1. Identity means the joint
+                // states no offset at all (a wire create that carried no
+                // C0/C1): nothing to take, so the name match below decides as
+                // it always did.
+                let rel = cf_mul(&c0, &cf_inv(&c1));
+                if rel.pos.length() < 1e-6 && rel.rot.abs_diff_eq(Mat3::IDENTITY, 1e-6) {
+                    return None;
+                }
+                // Part1 = Part0 · rel: from the body's side the offset is rel
+                // when the Handle is Part1 and its inverse when it is Part0.
+                Some((body, if p1 == handle { rel } else { cf_inv(&rel) }))
+            });
             let atts: Vec<Ref> = doc
                 .dom
                 .get_by_ref(handle)
@@ -1380,24 +1442,26 @@ impl Rig {
                         .collect()
                 })
                 .unwrap_or_default();
-            let found = atts.iter().find_map(|a| {
-                let name = doc.dom.get_by_ref(*a)?.name.clone();
-                let (part, body_cf) = body_atts.get(&name)?;
-                Some((*part, cf_mul(body_cf, &cf_inv(&cf_prop(doc, *a, "CFrame")))))
+            let found = jointed.or_else(|| {
+                atts.iter().find_map(|a| {
+                    let name = doc.dom.get_by_ref(*a)?.name.clone();
+                    let (part, body_cf) = body_atts.get(&name)?;
+                    Some((*part, cf_mul(body_cf, &cf_inv(&cf_prop(doc, *a, "CFrame")))))
+                })
             });
-            // Hats without a matching attachment sit on the head (legacy behaviour).
+            // Hats with no joint and no matching attachment sit on the head
+            // (legacy behaviour), shifted by the accessory's own
+            // `AttachmentPoint` — the frame the studio client keeps for this
+            // (`AccoutrementProp::setAttachmentPoint`) and the one
+            // `avatar::weld_accessory` already reads, so both paths place a
+            // legacy hat the same way.
             let found = found.or_else(|| {
                 let head = body
                     .iter()
                     .copied()
                     .find(|p| doc.dom.get_by_ref(*p).is_some_and(|i| i.name == "Head"))?;
-                Some((
-                    head,
-                    Xform {
-                        pos: Vec3::Y * 0.6,
-                        rot: Mat3::IDENTITY,
-                    },
-                ))
+                let (c0, c1) = legacy_accessory_frames(&doc.dom, head, acc);
+                Some((head, cf_mul(&c1, &cf_inv(&c0))))
             });
             if let Some((part, offset)) = found {
                 self.attached.push(Attached {
@@ -1677,6 +1741,40 @@ mod tests {
         let on_head = local(head, handle);
         assert!((on_head - Vec3::new(0.0, 0.6, 0.0)).length() < 1e-4,
             "handle solved off the head: {on_head:?}");
+    }
+
+    /// A face accessory whose Handle attachment matches nothing on the body
+    /// used to be placed as a hat, on top of the head (+0.6 y), while the
+    /// AccessoryWeld that arrived with it said it hangs 0.7 studs in front of
+    /// the head's centre — the "my face looked offset" report. The studio
+    /// client reads the accessory's joint first (`Humanoid::scaleAccessory`:
+    /// the accessory's joint, and only then the Handle's first attachment
+    /// matched against the character); the rig must place it from the same
+    /// joint, and with the same offset the joint chain solves, since `solve`
+    /// writes `attached` *after* the chain.
+    #[test]
+    fn accessory_joint_places_it_where_the_weld_says_when_no_attachment_matches() {
+        let (mut d, m) = spawn(RigType::R6);
+        let head = d.find_named(m, "Head").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let acc = d.dom.insert(m, InstanceBuilder::new("Accessory").with_name("Face"));
+        let handle = d.dom.insert(acc, InstanceBuilder::new("Handle"));
+        // A name the body does not have: no attachment match is possible.
+        d.dom.insert(handle, InstanceBuilder::new("Attachment").with_name("NoseAttachment"));
+        d.dom.insert(handle, InstanceBuilder::new("Weld").with_name("AccessoryWeld")
+            .with_property("Part0", Variant::Ref(head))
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property("C0", at(0.0, 0.1, -0.7))
+            .with_property("C1", at(0.0, 0.0, 0.0)));
+        let rig = Rig::read(&d, m);
+        let attached = rig.attached.iter().find(|a| a.handle == handle)
+            .unwrap_or_else(|| panic!("the joint never attached the handle: {:?}", rig.attached));
+        assert!((attached.offset.pos - Vec3::new(0.0, 0.1, -0.7)).length() < 1e-4,
+            "the handle was attached at the hat position, not at the weld's: {:?}", attached.offset.pos);
+        let pose: HashMap<Ref, Xform> = rig.solve(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }, &HashMap::new()).into_iter().collect();
+        let on_head = cf_inv(&pose[&head]).apply(pose[&handle].pos);
+        assert!((on_head - Vec3::new(0.0, 0.1, -0.7)).length() < 1e-4,
+            "the solved pose put the face at {on_head:?}");
     }
 }
 

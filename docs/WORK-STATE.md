@@ -51,6 +51,20 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   newly attached parts out of the loose simulation (and releases parts that
   leave), so a part welded on after spawn rides the body instead of being
   simulated loose and falling away.
+* **An accessory is placed by its own joint first, as the studio client does.**
+  The 2026 macOS decompilation's `Humanoid::scaleAccessory` takes the
+  accessory's joint (`Accoutrement` offset `+35`, either end may be the Handle)
+  and only when there is none does it match the Handle's first Attachment name
+  against the character; `rebuildAllAccoutrementWelds` keeps exactly one joint
+  per accessory. `Rig::attach_accessories` went straight to the name match and,
+  failing that, put the handle `+0.6` above the head's centre — and `solve`
+  writes `attached` *after* the joint chain, so the guess overwrote the server's
+  AccessoryWeld. A face accessory whose name matched nothing sat on top of the
+  head: the "my face looked offset" report. The joint now supplies the same
+  `C0 · C1⁻¹` the chain solves (identity means the joint states no offset and
+  the name match decides as before), and the legacy hat fallback uses the
+  accessory's stored `AttachmentPoint` through `rig::legacy_accessory_frames`,
+  shared with `avatar::weld_accessory`. See `docs/CHARACTER-REPLICATION.md`.
 * **The proximity-prompt query no longer runs on frames that cannot change its
   answer** (`140b084`). The 2026-12-14 capture put ~18-19 ms of every 41 ms
   live frame in `dstep_gui_input` → `input_prompts`, in `input_prompt_context`
