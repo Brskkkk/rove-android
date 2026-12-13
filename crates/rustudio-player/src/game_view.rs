@@ -3746,8 +3746,9 @@ impl Game {
         // the scene and DataModel always keep the authoritative transforms.
         self.restore_remote_presentation();
         self.sync_view_draws(&ctx);
-        let presentation_dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt));
-        self.apply_remote_presentation(presentation_dt);
+        // The buffer samples by publication time, not by frame dt, so a fixed
+        // timestep (--fixed-dt) does not change what a remote rig shows.
+        self.apply_remote_presentation();
         self.draw_world(&ctx, &painter, rect, Vec::new(), &[], started);
         let gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true, &[]);
         self.render_viewport_frames(&Default::default());

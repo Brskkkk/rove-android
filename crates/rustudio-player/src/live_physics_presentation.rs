@@ -1,8 +1,10 @@
-//! Bounded, render-only history for received non-humanoid part transforms.
+//! Bounded, render-only history for received part transforms.
 //! Samples use worker publication time (not a server clock), so this absorbs
 //! editor/network arrival jitter without changing the authoritative DataModel.
-//! Humanoids use the single retargeted rig presentation instead: switching
-//! between two independent histories can show alternating old and new poses.
+//! A remote Humanoid's root is tracked here too: it is the one part of the rig
+//! the owner sends, and `live_remote_presentation.rs` applies its sample to the
+//! whole rig as one rigid transform. One history per rig, so a pose can never
+//! alternate between two presenters.
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -138,9 +140,10 @@ impl PhysicsPresentation {
         if before.is_empty() { return; }
         let (Some(ws), Some(owner)) = (doc.workspace(), doc.owner()) else { self.tracks.clear(); return };
         for &(part, old) in before {
-            // A remote humanoid is already controlled by RemotePresentation.
-            // Never start a second independent presentation history for its root.
-            if !matches!(eligible(doc, part, local, ws, owner), Some(None)) {
+            // Both a loose part and a remote Humanoid's root: the root's
+            // sample drives its whole rig (live_remote_presentation.rs). A
+            // limb of a humanoid model is posed from the rig, not tracked.
+            if eligible(doc, part, local, ws, owner).is_none() {
                 self.tracks.remove(&part);
                 continue;
             }
@@ -163,14 +166,13 @@ impl PhysicsPresentation {
         let mut out = Vec::new();
         self.tracks.retain(|&part, track| {
             let Some(model) = eligible(doc, part, local, ws, owner) else { return false };
-            if model.is_some() { return false; }
             let Some(current) = frame(doc, part) else { return false };
             let Some(last) = track.samples.back() else { return false };
             // A client-side write after replication must win immediately.
             if !last.xf.pos.abs_diff_eq(current.pos, 0.001) || !last.xf.rot.abs_diff_eq(current.rot, 0.001) { return false; }
             let Some(xf) = track.sample(now, model.is_some()) else { return false };
-            // Include a zero-offset humanoid so the old tween never runs on
-            // top of a live jitter buffer at the end of a segment.
+            // A humanoid root is always emitted: its sample is what places the
+            // rig, even at zero offset at the end of a segment.
             if model.is_some() || xf != current { out.push((part, model, xf)); }
             true
         });
@@ -246,12 +248,24 @@ mod tests {
         doc.set_prop_live(part, ustr("NetworkOwnerV3"), Variant::Int64(1));
         presentation.record(&doc, Some(model), &[(part, at(0.0))], t);
         assert!(presentation.tracks.is_empty(), "local character is excluded");
-        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
-        presentation.record(&doc, None, &[(part, at(0.0))], t);
-        assert!(presentation.tracks.is_empty(), "humanoid rigs use their shared offset");
+        // A Humanoid model's *root* is the part a remote owner sends; it is
+        // tracked here and the whole rig follows its sample.
+        let root = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        doc.replicated_peer.insert(root, 1);
+        doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(1));
+        doc.set_prop_live(root, ustr("CFrame"), Variant::CFrame(at(1.0).to_cframe()));
+        presentation.record(&doc, None, &[(root, at(0.0))], t);
+        assert_eq!(presentation.tracks.len(), 1, "a remote character root has one presenter");
+        let roots: Vec<_> = presentation
+            .transforms(&doc, None, t + Duration::from_millis(50))
+            .into_iter()
+            .filter(|(_, model, _)| model.is_some())
+            .collect();
+        assert_eq!(roots.len(), 1, "the root sample is emitted with its model");
+        assert_eq!(roots[0].1, Some(model));
     }
     #[test]
-    fn humanoid_root_is_left_to_single_rig_presenter() {
+    fn humanoid_root_drives_its_rig_but_its_limbs_are_not_tracked() {
         use rbx_dom_weak::{ustr, InstanceBuilder};
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
@@ -268,9 +282,16 @@ mod tests {
         let t = Instant::now();
         let mut presentation = PhysicsPresentation::default();
         presentation.record(&doc, None, &[(root, at(0.0)), (limb, at(0.0))], t);
+        // Only the root gets a history; the limb is posed from the rig, so a
+        // second history for it would fight the one the rig produces.
+        assert_eq!(presentation.tracks.len(), 1);
+        assert!(presentation.tracks.contains_key(&root));
         let result = presentation.transforms(&doc, None, t + Duration::from_millis(50));
-        assert!(result.is_empty(), "humanoid roots and limbs must not have a second presenter");
-        assert!(presentation.tracks.is_empty());
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, root);
+        assert_eq!(result[0].1, Some(model));
+        assert!((result[0].2.pos.x - 0.5).abs() < 0.001, "sampled at now - 100 ms");
+        // The local character is never presented, whichever part is asked for.
         assert!(presentation.transforms(&doc, Some(model), t + Duration::from_millis(60)).is_empty());
     }
     #[test]

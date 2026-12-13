@@ -24,6 +24,10 @@ one Luau VM, one world, one frame loop. Design and ground rules:
 [`docs/LIVE-JOIN.md`](docs/LIVE-JOIN.md); milestone notes:
 [`docs/M0-UNDERSTANDING.md`](docs/M0-UNDERSTANDING.md).
 
+rustudio is a Studio, and a client needs none of that editor; what the client
+actually runs, what editor code is still compiled, and what was removed from the
+tree: [`docs/CLIENT.md`](docs/CLIENT.md).
+
 ## Building
 
 Everything is built in CI; see `.github/workflows/android.yml` (APKs for

@@ -3350,6 +3350,9 @@ impl Game {
                 }
             }),
         };
+        // Asked before the mutable borrow below: whether the body is this
+        // client's to simulate decides whether a newly welded part is carried.
+        let locally_owned = self.live_character_owned();
         if dirty && self.doc.exists(model) {
             let rig = Rig::read(&self.doc, model);
             let members = self.doc.dom.descendants_of(model).map(|i| i.referent()).chain([model]).collect();
@@ -3372,12 +3375,47 @@ impl Game {
                         || self.doc.find_named(model, "LowerTorso").is_some() {
                         ch.rig_type = RigType::R15;
                     }
+                    // A part welded to the body since the last read — a gear
+                    // handle, a gown, a tool the server equipped — rides the
+                    // character at its weld offset: out of the loose
+                    // simulation, as every part was at spawn. Left loose it
+                    // was simulated on its own and fell away from the body,
+                    // which is what "the welds are broken" looks like.
+                    // (play_npc.rs does the same for its own rigs; a body the
+                    // server owns is not simulated here at all.)
+                    if !ch.dead && locally_owned {
+                        let now: HashSet<Ref> = ch.rig.attached.iter().map(|a| a.handle).collect();
+                        let mut changed = Vec::new();
+                        for r in &now {
+                            if !s.physics.skip.contains(r) {
+                                s.physics.skip.insert(*r);
+                                ch.carried.insert(*r);
+                                changed.push(*r);
+                            }
+                        }
+                        // A part that left the character (an unequipped tool's
+                        // handle, a removed accessory) goes back to the loose
+                        // simulation. The body's own parts stay in its body.
+                        let gone: Vec<Ref> = ch.carried.iter().copied()
+                            .filter(|r| !now.contains(r) && !self.doc.is_ancestor(model, *r))
+                            .collect();
+                        for r in gone {
+                            ch.carried.remove(&r);
+                            s.physics.skip.remove(&r);
+                            if self.doc.exists(r) {
+                                changed.push(r);
+                            }
+                        }
+                        if !changed.is_empty() {
+                            s.physics.refresh(changed);
+                        }
+                    }
                 }
             }
         }
         // Log only changes: distinguish a missing cached root, missing pose and
         // missing grant without exposing payloads or manufacturing ownership.
-        let owned = self.live_character_owned();
+        let owned = locally_owned;
         let root = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.rig.root).unwrap_or_else(Ref::none);
         let pose = live_character_root_pose(&self.doc, model).is_some();
         // The welds the server built for this character: how many reached

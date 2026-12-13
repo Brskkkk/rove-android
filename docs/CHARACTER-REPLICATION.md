@@ -72,12 +72,31 @@ received character. The visible limits:
 | FFlags client-handled | `crates/rustudio-core/src/client_flags.rs`, `game_menu.rs` | — (feature request) |
 | Frame cap 60/90/120/144 + real display rate | `rustudio_settings.rs`, `app.rs`, `android/jni.rs`, `manifest.yaml` | — (feature request) |
 
+## The receiving side, 2026-12-13
+
+Two of the limits above are closed. Both are render/simulation-side: the wire
+carries the same frames in the same format.
+
+| Change | File | What it fixes |
+| --- | --- | --- |
+| One presenter per remote rig, sampled at `now − 100 ms`, applied as a rigid transform (position *and* rotation) to the whole rig | `crates/rustudio-player/src/live_physics_presentation.rs` (a Humanoid root is now tracked) and `live_remote_presentation.rs` (the position-only tween is gone) | a remote player turning in place slid sideways, limb/weld poses snapped per packet, and two independent histories could alternate an old and a new pose |
+| A part welded to the client's own character after spawn is claimed out of the loose simulation, and released when it leaves the character | `crates/rustudio-player/src/play.rs` (`refresh_live_character_rig`) | a gear handle / gown / accessory welded on mid-game was simulated loose and fell away from the body — the "welds are broken" report |
+
+The sample is not a Hermite spline yet: position and rotation are interpolated
+linearly (slerp for rotation) with the received frame's velocity used only for a
+bounded 80 ms prediction past the newest frame, and a teleport or a 1 s gap
+restarts the segment instead of replaying it. The engine's cubic Hermite
+(`Interpolator::interpolateHermiteSpline`) is a refinement of this, not a
+different design.
+
 ## Still open
 
-* The Hermite buffer above, for received roots (and, where the server sends
-  them, received limbs).
+* The Hermite segment itself (curvature from the frame's velocity) in place of
+  the linear/slerp interpolation, and an adaptive delay instead of the fixed
+  100 ms.
 * `HumanoidRootPart` camera: the camera must follow the *interpolated* root,
-  not the last received one, or it jitters with the packet arrival.
+  not the last received one, or it jitters with the packet arrival. The camera
+  module still reads the document's root.
 * Battlegrounds VFX: Effects' `ParticleEmitter` under a received character
   needs the character's `AncestryChanged`/`ChildAdded` to reach the FX
   system before the emitter's first `Enabled` write (the write is dropped

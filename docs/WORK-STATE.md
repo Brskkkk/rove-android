@@ -1,4 +1,4 @@
-# Work state, 2026-12-09
+# Work state, 2026-12-13
 
 > **Draft:** claims about Roblox internals, timing, and symptom causes require
 > independent verification. The implementation is not device-verified.
@@ -7,7 +7,25 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
 `crates/rustudio-join`, `src/live_bridge.rs`). `rustudio-org/rustudio` v0.10.2 is a separate editor upstream;
 `alexkkork/rove` is a different live-client project. See `docs/UPSTREAM-0.10.2.md`.
 
-## Done on this branch (committed and pushed)
+## Done on this branch (2026-12-13)
+
+* **The stale duplicate of the engine under `src/` is gone** (220 files, 7.7 MB:
+  `src/rig.rs`, `src/runtime.rs`, `src/render.rs`, `src/play.rs`, all of
+  `src/domains/`, `src/solver/`, the old shaders and Luau copies, plus five
+  unreachable files in the crates). None of it was compiled — `src/lib.rs`
+  declared 69 modules — but `build.rs` scanned it for property/event literals,
+  so it polluted the engine's `ENGINE_READS` tables. See `docs/CLIENT.md`.
+* **Remote characters: one presenter, rotation included.**
+  `PhysicsPresentation` now tracks a remote Humanoid's root, and
+  `live_remote_presentation.rs` applies its `now − 100 ms` sample to the
+  whole rig as a rigid transform. The separate position-only tween is removed.
+  Fixes a turning remote player sliding sideways and the per-packet pose snaps.
+* **Welds on the client's own character.** `refresh_live_character_rig` claims
+  newly attached parts out of the loose simulation (and releases parts that
+  leave), so a part welded on after spawn rides the body instead of being
+  simulated loose and falling away.
+
+## Done earlier on this branch (committed and pushed)
 
 * Marker readiness gating restored after finding that the old overlay compared
   marker requests to total replies, not marker replies. The old `1/1345`
@@ -26,15 +44,13 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
 
 ## Next, in order
 
-1. **Hermite receive buffer** for remote roots (`docs/CHARACTER-REPLICATION.md`
-   describes the engine's ~100 ms delay + cubic Hermite). This is the
-   difference between rove and Roblox's smoothness that a person sees
-   first; it also stops the camera-follow jitter on HumanoidRootPart and
-   the "VFX at the wrong place" reads (both sample the last-arrived pose).
-2. **Character assembly on the receiving side**: run
-   `Rig::refresh_attached` for a received character when its joints/welds
-   change, so welded gear handles and accessories ride it, and a ragdoll
-   (no Humanoid pose) falls through the received part CFrames.
+1. **Hermite segments and an adaptive delay** in place of the linear/slerp
+   sample (`docs/CHARACTER-REPLICATION.md`). The camera must also follow the
+   interpolated root rather than the document's, or it still jitters with the
+   packet arrival — that is the next visible smoothness step.
+2. **Ragdolls on the receiving side**: a ragdoll (Humanoid state Ragdoll, joints
+   disabled) has no root pose to buffer, so it must read the received part
+   CFrames per limb, not the Humanoid pose.
 3. **Reset character on the live path**: confirm the client branch before
    changing it (0.10.2's `Health = 0` on the Server side has no consumer
    here).
