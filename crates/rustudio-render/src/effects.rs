@@ -48,7 +48,56 @@ enum Req {
 
 /// `ParticleEmitter:Emit` / `:Clear` from scripts, by document id, until
 /// the viewport next draws that document.
+///
+/// **Live sessions put the server's bursts here too** (`live_remote.rs`:
+/// `OnEmitRequested`, the schema event RCC 2020's
+/// `CustomParticleEmitter::requestBurst` replicates), keyed by the document
+/// those requests belong to — the client's, because that is the one drawn.
 static REQUESTS: Mutex<Vec<(u64, Ref, Req)>> = Mutex::new(Vec::new());
+
+/// How many requests one document may have waiting. The cap is per document
+/// on purpose: a single global one let one document's unclaimed requests
+/// stop every other document's (a Play session's server side, a capture
+/// document, a session just closed).
+const REQUESTS_PER_DOC: usize = 4096;
+
+/// Requests refused because their own document already had
+/// [`REQUESTS_PER_DOC`] waiting. A counted loss, never a silent one.
+static DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `Emit`s waiting for one emitter fold into the request already queued for
+/// it: a server emote that fires `OnEmitRequested(1)` 1,024 times is one
+/// burst of 1,024 particles, not 1,024 queue entries — and the old code
+/// dropped everything past the queue's 4,096th entry, which is exactly a
+/// burst like that one (the log that started this: "1,024+ arrived at one
+/// emote"). Order is kept: an `Emit` only folds into a *later* `Emit`, so
+/// `Emit`, `Clear`, `Emit` stays three requests in that order.
+fn push_request(doc_id: u64, emitter: Ref, req: Req) {
+    let Ok(mut q) = REQUESTS.lock() else { return };
+    if let Req::Emit(n) = req {
+        let waiting = q
+            .iter_mut()
+            .rev()
+            .find(|e| e.0 == doc_id && e.1 == emitter && matches!(e.2, Req::Emit(_)));
+        if let Some((_, _, Req::Emit(prev))) = waiting {
+            *prev = prev.saturating_add(n);
+            return;
+        }
+    }
+    if q.iter().filter(|e| e.0 == doc_id).count() >= REQUESTS_PER_DOC {
+        DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rustudio_core::bench::add("fx_request_dropped", 1.0, 1);
+        return;
+    }
+    q.push((doc_id, emitter, req));
+}
+
+/// How many requests were refused because their document's queue was full
+/// (tests and the live overlay; every other request is either applied or
+/// still waiting).
+pub fn dropped_len() -> usize {
+    DROPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub(crate) struct SnapshotRequests(Vec<(Ref, Req)>);
 
@@ -83,22 +132,12 @@ impl SnapshotRequests {
 
 /// `emitter:Emit(n)`: n particles at once, whether or not it's Enabled.
 pub fn emit(doc_id: u64, emitter: Ref, n: u32) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        // (a script calling Emit every frame on a document nobody shows
-        // doesn't grow the queue for ever)
-        if q.len() < 4096 {
-            q.push((doc_id, emitter, Req::Emit(n)));
-        }
-    }
+    push_request(doc_id, emitter, Req::Emit(n));
 }
 
 /// `emitter:Clear()`: drops its live particles.
 pub fn clear(doc_id: u64, emitter: Ref) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        if q.len() < 4096 {
-            q.push((doc_id, emitter, Req::Clear));
-        }
-    }
+    push_request(doc_id, emitter, Req::Clear);
 }
 
 /// How many requests wait for `doc_id`'s next frame (tests: a received
@@ -114,11 +153,7 @@ pub fn queued_len(doc_id: u64) -> usize {
 /// now (Studio: 0.25 moves the texture a quarter of its length toward
 /// Attachment0) and TextureSpeed carries on from there.
 pub fn set_texture_offset(doc_id: u64, beam: Ref, offset: f32) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        if q.len() < 4096 {
-            q.push((doc_id, beam, Req::Offset(offset)));
-        }
-    }
+    push_request(doc_id, beam, Req::Offset(offset));
 }
 
 // ------------------------------------------------------------- the light
@@ -2393,6 +2428,15 @@ impl Effects {
             }
         }
         drop(_l);
+        // Requests this frame that no emitter claimed: the instance was not
+        // an effect in this document any more (the server destroyed the
+        // burst's model before this frame), it was farther than
+        // FX_MAX_DIST, or its host had no transform. Counted, because a
+        // received burst that lands here is one nothing can be seen of.
+        if !emits.is_empty() {
+            let lost: u32 = emits.values().copied().sum();
+            rustudio_core::bench::add("fx_emit_lost", f64::from(lost), 1);
+        }
         rustudio_core::bench::add("fx_sim", t_sim, 1);
         rustudio_core::bench::add("fx_cfg", t_cfg, 1);
         rustudio_core::bench::add("fx_pose", t_pose, 1);
@@ -2503,6 +2547,76 @@ mod tests {
         assert!(matches!(got.as_slice(), [(a, Req::Emit(7)), (b, Req::Clear), (c, Req::Offset(0.5))]
             if [*a, *b, *c] == [target; 3]));
         assert!(SnapshotRequests::capture(client, Some((server, &map))).0.is_empty());
+    }
+
+    /// A server emote fires `OnEmitRequested(1)` a thousand times before the
+    /// next frame; the queue must hold that as one burst, in wire order, and
+    /// must not spend its capacity on entries one emitter repeats.
+    #[test]
+    fn repeated_emits_for_one_emitter_fold_into_one_burst() {
+        let doc = Document::empty().id;
+        let emitter = Ref::new();
+        let other = Ref::new();
+        emit(doc, emitter, 3);
+        emit(doc, emitter, 4);
+        assert_eq!(queued_len(doc), 1, "two emits for one emitter are one request");
+        // Order survives: an Emit only folds into a later Emit.
+        clear(doc, emitter);
+        emit(doc, emitter, 2);
+        emit(doc, other, 9);
+        let got = SnapshotRequests::capture(doc, None).0;
+        assert!(
+            matches!(got.as_slice(), [(a, Req::Emit(7)), (b, Req::Clear), (c, Req::Emit(2)), (d, Req::Emit(9))]
+                if [*a, *b, *c, *d] == [emitter, emitter, emitter, other]),
+            "Emit/Clear keep wire order; only Emit folds"
+        );
+        assert_eq!(queued_len(doc), 0);
+    }
+
+    /// A burst waiting in the queue is simulated by the frame that draws the
+    /// document it was queued for: the emit path and the draw path have to
+    /// meet on the same document id, which is the half no test covered (a
+    /// live session queued the server's bursts for one document and drew
+    /// another once).
+    #[test]
+    fn a_queued_burst_is_simulated_by_the_frame_that_draws_the_document() {
+        use rbx_dom_weak::types::{CFrame, ContentId, Matrix3, NumberRange, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_name("Burst")
+            .with_property("CFrame", CFrame::new(Vector3::new(0.0, 5.0, 0.0), Matrix3::identity()))
+            .with_property("Size", Vector3::new(4.0, 4.0, 4.0)));
+        // A one-shot emitter: nothing shows unless a received burst does.
+        let emitter = doc.dom.insert(part, InstanceBuilder::new("ParticleEmitter")
+            .with_property("Texture", ContentId::from("rbxassetid://1"))
+            .with_property("Enabled", false)
+            .with_property("Rate", 0.0f32)
+            .with_property("Lifetime", NumberRange::new(1.0, 1.0))
+            .with_property("Speed", NumberRange::new(1.0, 1.0)));
+        emit(doc.id, emitter, 5);
+        let cam = Camera { pos: Vec3::new(0.0, 5.0, 20.0), ..Camera::default() };
+        let light = SceneLight {
+            ambient: Vec3::ZERO, outdoor: Vec3::ZERO, sun: Vec3::ZERO, env: Vec3::ZERO,
+            soft: false, lights: Vec::new(), grid: None,
+        };
+        let mut effects = Effects::default();
+        let mut texture = |_: &str| Some(TextureId::default());
+        effects.frame(FrameIn {
+            quality: None,
+            doc: &mut doc,
+            cam: &cam,
+            rect: Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0)),
+            dt: 1.0 / 60.0,
+            texture: &mut texture,
+            light: &light,
+            glass: &[],
+            server: None,
+        });
+        assert_eq!(queued_len(doc.id), 0, "the frame took the request");
+        let particles = effects.emitters.get(&emitter).map_or(0, |s| s.particles.len());
+        assert_eq!(particles, 5, "the emitter the frame simulates got the burst");
     }
 
     #[test]

@@ -754,9 +754,18 @@ impl Editor {
                 // arrive only in creation records, so the set counters stay 0
                 // for them), and the server-emit pipeline: seen = the event
                 // arrived, applied = it reached the effects queue, dropped =
-                // `server_fx_request` refused it (id/class), each with a
-                // bounded log line saying why.
-                "weld_entered_writes", "weld_snaps_activated", "fx_emit_seen", "fx_emit_applied", "fx_emit_dropped",
+                // `server_fx_request` refused it, split by reason (the id is
+                // not an instance here / the instance is not an emitter /
+                // the name is not modelled), each with a bounded log line.
+                // Then the half after the queue: `fx_emit_lost` counts
+                // requests the next frame could not simulate (the emitter was
+                // gone, farther than FX_MAX_DIST, or had no host transform);
+                // `fx_request_dropped` counts requests refused because this
+                // document already had a full queue.
+                "weld_entered_writes", "weld_snaps_activated",
+                "fx_emit_seen", "fx_emit_applied", "fx_emit_dropped",
+                "fx_emit_unresolved", "fx_emit_not_emitter", "fx_emit_unknown_name",
+                "fx_emit_lost", "fx_request_dropped",
             ];
             let timing = &mut self.join_win.live_frame_timing;
             if timing.sections.is_none() {

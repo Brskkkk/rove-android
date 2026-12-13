@@ -273,44 +273,105 @@ pub(crate) fn apply_replication_action(
     written
 }
 
-/// Apply each interval through a remote event before dispatching it. `changes`
-/// also carries unsignalled changes from earlier batches in the same frame;
-/// the caller replays any remaining changes after the final batch.
 /// A server-side effect request replicated as its schema event:
-/// `ParticleEmitter:Emit(n)` arrives as `OnEmitRequested` with the count
-/// as the event's numeric argument (no argument reads as `Emit()` — one
-/// particle), `:Clear()` as its sibling name. Only a real ParticleEmitter
-/// matches: another class's same-named event is not ours.
+/// `ParticleEmitter:Emit(n)` arrives as `OnEmitRequested` with the count as
+/// the event's numeric argument, `:Clear()` as its sibling name. Only a real
+/// emitter matches: another class's same-named event is not ours.
+///
+/// The wire names are the engine's own (RCCService 2020,
+/// `Client/App/v8datamodel`): `CustomParticleEmitter::requestBurst` fires
+/// its local signal and then `RemoteEventDesc::replicateEvent(...,
+/// OnlyTarget)` for the `"OnEmitRequested"` descriptor, `requestClear` the
+/// same for `"OnClearRequested"`; `Trail::requestClear` replicates
+/// `"OnClearRequested"` too (a Trail has no burst). `Emit`'s bound function
+/// and `Clear`'s are the script-callable halves of those two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FxReq {
     Emit(u32),
     Clear,
+}
+
+/// Why a received effect event did not become a request. Named, because the
+/// three have different causes and one bounded log line should say which:
+/// a silently refused burst is indistinguishable from one that never
+/// arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FxRefusal {
+    /// The event's `id` names no instance this client has: the server
+    /// emitted on something that never replicated here, or whose create is
+    /// still ahead of the event.
+    Unresolved,
+    /// The instance exists but is not a class that fires this event.
+    NotAnEmitter,
+    /// An event name rustudio does not model.
+    UnknownEvent,
+}
+
+impl FxRefusal {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            FxRefusal::Unresolved => "id unresolved",
+            FxRefusal::NotAnEmitter => "not an emitter",
+            FxRefusal::UnknownEvent => "event name not modelled",
+        }
+    }
+}
+
+/// `Emit(n)`'s count. The engine's default is 16 (`ParticleEmitter:Emit`'s
+/// `numParticles` in api-dump.json, and `Emit()` in Studio bursts 16), so a
+/// missing or unreadable argument is 16: it used to read as one particle,
+/// which is invisible — a received burst then looked exactly like a burst
+/// that never crossed the wire.
+fn fx_count(action: &Value) -> u32 {
+    let n = action
+        .get("arguments")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().find_map(fx_number))
+        .unwrap_or(16.0);
+    n.clamp(0.0, 100_000.0) as u32
+}
+
+/// A number as rove's decoder writes one, or boxed by a schema that carries
+/// its scalar type (`$number` / `$int` / `value`). Both shapes appear in the
+/// action stream; reading one and defaulting on the other turned a real
+/// count into `Emit()`'s.
+fn fx_number(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.get("$number").and_then(Value::as_f64))
+        .or_else(|| v.get("$int").and_then(Value::as_f64))
+        .or_else(|| v.get("value").and_then(Value::as_f64))
 }
 
 pub(crate) fn server_fx_request(
     action: &Value,
     live: &rustudio_live::live::Live,
     doc: &rustudio_core::doc::Document,
-) -> Option<(Ref, FxReq)> {
-    let id = action.get("id").and_then(Value::as_str)?;
-    let r = live.referent(id).filter(|r| doc.exists(*r))?;
-    if doc.class_of(r).as_deref() != Some("ParticleEmitter") {
-        return None;
+) -> Result<(Ref, FxReq), FxRefusal> {
+    let name = action.get("name").and_then(Value::as_str).ok_or(FxRefusal::UnknownEvent)?;
+    let emit = match name {
+        "OnEmitRequested" | "Emit" => true,
+        "OnClearRequested" | "Clear" => false,
+        _ => return Err(FxRefusal::UnknownEvent),
+    };
+    let id = action.get("id").and_then(Value::as_str).ok_or(FxRefusal::Unresolved)?;
+    let r = live.referent(id).filter(|r| doc.exists(*r)).ok_or(FxRefusal::Unresolved)?;
+    let class = doc.class_of(r).unwrap_or_default();
+    // `Trail:Clear()` is the other replicated effect event; `Trail` has no
+    // Emit (api-dump.json: Trail declares `Clear` only).
+    let ours = if emit {
+        class == "ParticleEmitter"
+    } else {
+        class == "ParticleEmitter" || class == "Trail"
+    };
+    if !ours {
+        return Err(FxRefusal::NotAnEmitter);
     }
-    match action.get("name").and_then(Value::as_str)? {
-        "OnEmitRequested" | "Emit" => {
-            let n = action
-                .get("arguments")
-                .and_then(Value::as_array)
-                .and_then(|a| a.iter().find_map(Value::as_f64))
-                .unwrap_or(1.0)
-                .clamp(0.0, 100_000.0) as u32;
-            Some((r, FxReq::Emit(n)))
-        }
-        "OnClearRequested" | "Clear" => Some((r, FxReq::Clear)),
-        _ => None,
-    }
+    Ok((r, if emit { FxReq::Emit(fx_count(action)) } else { FxReq::Clear }))
 }
 
+/// Apply each interval through a remote event before dispatching it. `changes`
+/// also carries unsignalled changes from earlier batches in the same frame;
+/// the caller replays any remaining changes after the final batch.
 pub(crate) fn apply_ordered(
     game: &mut crate::game::Game,
     live: &mut rustudio_live::live::Live,
@@ -427,18 +488,37 @@ pub(crate) fn apply_ordered(
             }
         } else if emit_event {
             rustudio_core::bench::add("fx_emit_seen", 1.0, 1);
-            if let Some((r, req)) = server_fx_request(action, live, &game.doc) {
-                rustudio_core::bench::add("fx_emit_applied", 1.0, 1);
-                match req {
-                    FxReq::Emit(n) => rustudio_render::effects::emit(game.doc.id, r, n),
-                    FxReq::Clear => rustudio_render::effects::clear(game.doc.id, r),
+            match server_fx_request(action, live, &game.doc) {
+                Ok((r, req)) => {
+                    rustudio_core::bench::add("fx_emit_applied", 1.0, 1);
+                    match req {
+                        FxReq::Emit(n) => rustudio_render::effects::emit(game.doc.id, r, n),
+                        FxReq::Clear => rustudio_render::effects::clear(game.doc.id, r),
+                    }
                 }
-            } else {
-                rustudio_core::bench::add("fx_emit_dropped", 1.0, 1);
-                static FX_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                let n = FX_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if n <= 16 || n.is_power_of_two() {
-                    log::warn!("join: fx emit not applied name={} ({n} so far)", name.unwrap_or("?"));
+                Err(why) => {
+                    rustudio_core::bench::add("fx_emit_dropped", 1.0, 1);
+                    rustudio_core::bench::add(
+                        match why {
+                            FxRefusal::Unresolved => "fx_emit_unresolved",
+                            FxRefusal::NotAnEmitter => "fx_emit_not_emitter",
+                            FxRefusal::UnknownEvent => "fx_emit_unknown_name",
+                        },
+                        1.0,
+                        1,
+                    );
+                    static FX_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    let n = FX_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_power_of_two() {
+                        let class = action.get("id").and_then(Value::as_str)
+                            .and_then(|id| live.referent(id))
+                            .and_then(|r| game.doc.class_of(r))
+                            .unwrap_or_else(|| "unresolved".to_owned());
+                        log::warn!(
+                            "join: fx emit not applied name={} class={class} reason={} ({n} so far)",
+                            name.unwrap_or("?"), why.as_str()
+                        );
+                    }
                 }
             }
         } else if invoke_result {
@@ -1361,6 +1441,65 @@ mod tests {
             "Emit and Clear queue for the emitter; the Part's event does not"
         );
         assert_eq!(pending.refused, 0);
+    }
+
+    /// The engine's own names and classes for replicated effect events
+    /// (RCCService 2020 `v8datamodel`: `CustomParticleEmitter::requestBurst`
+    /// → `OnEmitRequested`, `requestClear` → `OnClearRequested`,
+    /// `Trail::requestClear` → `OnClearRequested`), the count it carries,
+    /// and a refusal that says which of the three ways it failed.
+    #[test]
+    fn received_effect_events_read_the_engine_shape_and_name_their_refusal() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(
+            &mut game.doc,
+            &[
+                json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"Part","properties":{}}}),
+                json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"ParticleEmitter","parent":"1:1","properties":{}}}),
+                json!({"kind":"create","id":"1:3","node":{"id":"1:3","class_name":"Trail","parent":"1:1","properties":{}}}),
+            ],
+            &mut converter,
+        );
+        // `Emit()` with no argument is the engine's 16, not one particle.
+        let (r, req) = server_fx_request(
+            &json!({"kind":"event","id":"1:2","name":"OnEmitRequested","arguments":[]}),
+            &live, &game.doc,
+        ).unwrap();
+        assert_eq!(r, live.referent("1:2").unwrap());
+        assert!(matches!(req, FxReq::Emit(16)), "no argument reads as Emit(), 16");
+        // A boxed number is still the count.
+        let (_, req) = server_fx_request(
+            &json!({"kind":"event","id":"1:2","name":"OnEmitRequested","arguments":[{"$number":7.0}]}),
+            &live, &game.doc,
+        ).unwrap();
+        assert!(matches!(req, FxReq::Emit(7)));
+        // `Trail:Clear()` replicates the same `OnClearRequested` as an emitter's.
+        let before = rustudio_render::effects::queued_len(game.doc.id);
+        apply_ordered(
+            &mut game, &mut live, &mut converter, &mut Pending::default(), &mut Vec::new(),
+            &[json!({"kind":"event","id":"1:3","name":"OnClearRequested","arguments":[]})],
+        );
+        assert_eq!(rustudio_render::effects::queued_len(game.doc.id), before + 1, "Trail:Clear queues");
+        // A Part is not an emitter; an id this client never received is not an
+        // instance. Each says which, instead of vanishing.
+        assert_eq!(
+            server_fx_request(
+                &json!({"kind":"event","id":"1:1","name":"OnEmitRequested","arguments":[3]}),
+                &live, &game.doc,
+            ).unwrap_err(),
+            FxRefusal::NotAnEmitter
+        );
+        assert_eq!(
+            server_fx_request(
+                &json!({"kind":"event","id":"9:9","name":"OnEmitRequested","arguments":[3]}),
+                &live, &game.doc,
+            ).unwrap_err(),
+            FxRefusal::Unresolved
+        );
     }
 
     #[test]

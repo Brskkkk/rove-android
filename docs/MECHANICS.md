@@ -1447,7 +1447,10 @@ name, not by sampler.
 - **Spawning.** Rate × TimeScale per second, plus `:Emit(n)` (default 16;
   it emits even while the emitter is disabled). `:Clear()` drops the live
   particles. Both go through `__rs_particles` to a queue keyed by
-  document id. Lifetime, Speed, Rotation, RotSpeed and FlipbookFramerate
+  document id; the server's copy of a burst arrives as the schema event
+  `OnEmitRequested` and joins the same queue, on the client's document
+  (`live_remote.rs`), and repeated emits for one emitter fold into one
+  burst there. Lifetime, Speed, Rotation, RotSpeed and FlipbookFramerate
   are each drawn uniformly from their NumberRange. Each particle also draws
   one envelope offset (−1..1) per sequence (Size, Transparency, Squash).
 - **Shape** (in the host part's frame; an Attachment host is a point):
@@ -1537,8 +1540,12 @@ interleaved, at load 12–19: `fx` costs 0.34–0.41 ms a frame and
   rustudio shows one.
 - Soft particles (the `_Soft` vertex shaders).
 - Local lights, the light grid and shadows on effects.
-- Server-side `:Emit` doesn't reach the client's view (the queue is per
-  DataModel).
+- Server-side `:Emit` reaches the viewport through the queue's server map
+  (Play: `RepMap::s2c`) and, in a live session, through
+  `OnEmitRequested` (`live_remote.rs`), which queues on the client's own
+  document. Which of the five ways a received burst can still be lost
+  happened is a counter each: see "Round 27" below and
+  LIVE-SERVER-REPLICATION-INVESTIGATION.md.
 - Trail colour: Studio's white → green trail turns green sooner than
   rustudio's.
 - Particles behind glass are drawn over it, not tinted by it: the pass
@@ -2977,6 +2984,37 @@ Open: 2022 materials are unverified (this Studio draws the pre-2022 table even
 with `Use2022MaterialsXml` true in the file); Studio lowers water vertices by
 half a voxel (not applied); the TerrainVirtualTexture path; Rock / Cobblestone
 bumps a little stronger than Studio's (sun vs ambient balance).
+
+### The server's copy of a burst (replication)
+
+A `ParticleEmitter:Emit(n)` on a server is two things at once in the engine
+(RCCService 2020, `Client/App/v8datamodel/CustomParticleEmitter.cpp`):
+`requestBurst` fires the local signal — the server's own emitter shows it —
+and then `RemoteEventDesc<…>::replicateEvent(…, OnlyTarget)` for the hidden
+event descriptor `"OnEmitRequested"`, whose one parameter is the count
+(`BoundFuncDesc<…, void ()(int), 1>` is the script's `Emit`, default
+`numParticles` 16 in api-dump.json). `requestClear` does the same for
+`"OnClearRequested"` (no parameters), and `Trail::requestClear` replicates
+that same name for a Trail. Nothing else replicates a burst: `Emit` is not
+a property and not a `RemoteEvent`.
+
+The client therefore plays the burst from the schema event, not from the
+instance's state (`live_remote.rs`, `server_fx_request`): the event's
+`id` resolves through the session's id map, the instance must be a
+`ParticleEmitter` (a `Trail` for Clear) in this client's document, and the
+count joins the same request queue the client's own scripts use, keyed by
+the document the viewport draws.
+
+Five points between the wire and a visible particle, each with a counter
+(overlay SECTIONS; the first four also have a bounded log line):
+
+| Stage | Counter | Cause when it moves |
+|---|---|---|
+| event arrived | `fx_emit_seen` | 0 with a burst on screen in Studio: the event is not in the action stream at all |
+| id resolved, class ours | `fx_emit_applied` | `fx_emit_unresolved`: the server emitted on an instance this client never received (or its create was later in the wire order). `fx_emit_not_emitter`: the id names another class (a `Part` cannot emit) |
+| queue | `fx_request_dropped` | this document already had 4,096 requests waiting. Repeated `Emit`s for one emitter now fold into one burst, so a 1,024-event emote costs one entry |
+| the frame after | `fx_emit_lost` | no emitter claimed it: the instance left the document before the frame (a burst's model destroyed in the same batch), or its host has no transform, or it is past `FX_MAX_DIST` |
+| the draw | `fx` / `fx_pdraw` | particles simulated but not drawn: the texture is set and has not loaded (`texture_id` → `None`), or the particle budget is spent |
 
 ## Round 27: the Humanoid as a dynamic assembly (the only character path)
 

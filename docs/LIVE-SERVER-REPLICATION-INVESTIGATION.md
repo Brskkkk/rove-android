@@ -173,12 +173,29 @@ not backoff).
 - Instances, `Enabled` property sets (10 ParticleEmitters + Beam
   Transparency at 21:46:41), SFX and asset loads all arrive. The
   `effect property` log now prints the scalar value, so the next log shows
-  whether `Enabled` is true or false. No emit item exists on the wire
-  (docs item table + MAC client `ParticleEmitter.c` grep); `Emit` is
-  local-only (`__rs_particles`). Remaining invisibility paths: texture
-  draws skipped while textures are missing, `CLASSES` lacking Fire/Smoke/
-  Explosion, one-shot emitters with `Rate = 0` waiting for an Emit that
-  never comes.
+  whether `Enabled` is true or false.
+
+**Corrected (2026-12-13, RCCService 2020 decompile): a burst does exist on
+the wire.** The earlier note here — "no emit item exists; `Emit` is
+local-only" — was wrong. `Client/App/v8datamodel/CustomParticleEmitter.cpp`
+registers the hidden event descriptors `OnEmitRequested` (`void(int)`) and
+`OnClearRequested` (`void()`), and `requestBurst` / `requestClear` fire the
+local signal and then `RemoteEventDesc::replicateEvent(…, OnlyTarget)` for
+them; `Trail.cpp` registers `OnClearRequested` too. They travel as item
+type 7 (Event Invocation), which is why the action stream already showed
+`class=ParticleEmitter name=OnEmitRequested`: it is not a `RemoteEvent`
+and not a property, so no property table or `ParticleEmitter.c` grep would
+show it.
+
+What that leaves as invisibility paths, each now a counter
+(`live_remote.rs` / `effects.rs`, listed in MECHANICS.md "The server's copy
+of a burst"): `fx_emit_unresolved` (the id is not an instance in this
+client's document — the server emitted on something that never replicated
+here), `fx_emit_not_emitter`, `fx_request_dropped`, `fx_emit_lost` (the
+emitter left the document, has no host transform, or is past
+`FX_MAX_DIST` before the frame), and the draw skipping an unresolved
+texture. `CLASSES` still lacks Fire/Smoke/Explosion, and a one-shot
+emitter with `Rate = 0` can only show a burst that arrives.
 
 ### R6 misplacement — narrowed to accessories/head, instrumented
 

@@ -20,6 +20,20 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   `live_remote_presentation.rs` applies its `now − 100 ms` sample to the
   whole rig as a rigid transform. The separate position-only tween is removed.
   Fixes a turning remote player sliding sideways and the per-packet pose snaps.
+* **Server-driven bursts (`ParticleEmitter:Emit` / `:Clear`), re-derived
+  from the RCCService 2020 decompile.** The event really does exist on the
+  wire (`CustomParticleEmitter::requestBurst` / `requestClear` replicate
+  `OnEmitRequested` / `OnClearRequested`; `Trail::requestClear` the latter),
+  which the earlier note here denied. The receive path now reads the
+  event's count the way the engine sends it (16 when the argument is
+  missing — it read as one particle, which is invisible), plays
+  `Trail:Clear`, folds repeated emits for one emitter into one burst
+  instead of overflowing the 4,096-entry queue, and puts a counter on each
+  of the five places a burst can be lost (`fx_emit_seen`,
+  `fx_emit_applied`, `fx_emit_unresolved` / `fx_emit_not_emitter`,
+  `fx_emit_lost`, `fx_request_dropped`) with a bounded log line naming the
+  reason. `effects.rs` gained an end-to-end test: a request queued for a
+  document is simulated by the frame that draws that document.
 * **Welds on the client's own character.** `refresh_live_character_rig` claims
   newly attached parts out of the loose simulation (and releases parts that
   leave), so a part welded on after spawn rides the body instead of being
