@@ -1603,12 +1603,64 @@ impl Rig {
             world.insert(j.part1, xf);
             out.push((j.part1, xf));
         }
-        for a in &self.attached {
-            if let Some(p) = world.get(&a.part) {
-                out.push((a.handle, cf_mul(p, &a.offset)));
+        // A welded part hangs from a body part, and a welded part can be what
+        // another accessory's weld hangs from (a face mask welded to a hat the
+        // hat weld carried). Placing every `attached` entry in one pass left
+        // anything past the first link where it arrived, while the Motor6D
+        // joints followed — the shape of "all the other welds are broken".
+        // Place what the pose already has and repeat while that adds anything.
+        let mut placed = vec![false; self.attached.len()];
+        loop {
+            let mut grew = false;
+            for (i, a) in self.attached.iter().enumerate() {
+                if placed[i] {
+                    continue;
+                }
+                let Some(p) = world.get(&a.part).copied() else { continue };
+                let xf = cf_mul(&p, &a.offset);
+                world.insert(a.handle, xf);
+                out.push((a.handle, xf));
+                placed[i] = true;
+                grew = true;
+            }
+            if !grew {
+                break;
             }
         }
         out
+    }
+
+    /// The `attached` entries no solve can place: the part they hang from is
+    /// neither the root nor a part of the joint chain, so nothing in the rig
+    /// says where they go and they keep the CFrame they arrived with. A live
+    /// session's status line counts them (`attached=3 frozen=0`), which tells a
+    /// welded part that never follows from one placed in the wrong spot.
+    pub fn frozen_attached(&self) -> usize {
+        if self.attached.is_empty() {
+            return 0;
+        }
+        let mut seen: std::collections::HashSet<Ref> =
+            std::collections::HashSet::with_capacity(self.joints.len() + self.attached.len() + 1);
+        seen.insert(self.root);
+        for j in &self.joints {
+            seen.insert(j.part1);
+        }
+        let mut placed = vec![false; self.attached.len()];
+        loop {
+            let mut grew = false;
+            for (i, a) in self.attached.iter().enumerate() {
+                if placed[i] || !seen.contains(&a.part) {
+                    continue;
+                }
+                seen.insert(a.handle);
+                placed[i] = true;
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+        placed.iter().filter(|p| !**p).count()
     }
 }
 
@@ -2052,6 +2104,46 @@ mod tests {
         let on_head = cf_inv(&pose[&head]).apply(pose[&handle].pos);
         assert!((on_head - Vec3::new(0.0, 0.1, -0.7)).length() < 1e-4,
             "the solved pose put the face at {on_head:?}");
+    }
+
+    /// A face accessory welded to a part that is itself only welded to the
+    /// body: the rig says the face hangs from the hat, and the hat is carried
+    /// by the head. Accessories are read before the carry walk, so the face's
+    /// base is not a joint part and one pass over `attached` left the face
+    /// where it arrived while the head it sits on moved — the "Motor6D is
+    /// fine, the Welds and WeldConstraints are broken" report.
+    #[test]
+    fn an_accessory_welded_to_a_carried_part_follows_the_body_as_well() {
+        let (mut d, m) = spawn(RigType::R6);
+        let head = d.find_named(m, "Head").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        // A hat with no joint and no attachment: the carry walk has it, one
+        // stud above the head.
+        let hat = d.dom.insert(m, InstanceBuilder::new("Part").with_name("HatPart"));
+        d.dom.insert(head, InstanceBuilder::new("Weld").with_name("HatWeld")
+            .with_property("Part0", Variant::Ref(head))
+            .with_property("Part1", Variant::Ref(hat))
+            .with_property("C0", at(0.0, 1.0, 0.0))
+            .with_property("C1", at(0.0, 0.0, 0.0)));
+        // A face whose weld names the hat, on the hat's front.
+        let acc = d.dom.insert(m, InstanceBuilder::new("Accessory").with_name("Face"));
+        let handle = d.dom.insert(acc, InstanceBuilder::new("Handle"));
+        d.dom.insert(handle, InstanceBuilder::new("Attachment").with_name("NoseAttachment"));
+        d.dom.insert(handle, InstanceBuilder::new("Weld").with_name("AccessoryWeld")
+            .with_property("Part0", Variant::Ref(hat))
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property("C0", at(0.0, 0.4, -0.6))
+            .with_property("C1", at(0.0, 0.0, 0.0)));
+        let rig = Rig::read(&d, m);
+        assert_eq!(rig.attached.len(), 2, "the face and the hat ride the rig: {:?}", rig.attached);
+        assert_eq!(rig.frozen_attached(), 0, "both have a base the rig can reach: {:?}", rig.attached);
+        let root = Xform { pos: Vec3::new(10.0, 0.0, 0.0), rot: Mat3::IDENTITY };
+        let pose: HashMap<Ref, Xform> = rig.solve(root, &HashMap::new()).into_iter().collect();
+        let Some(on_head) = pose.get(&handle).map(|h| cf_inv(&pose[&head]).apply(h.pos)) else {
+            panic!("the face never reached the pose: {:?}", rig.attached);
+        };
+        assert!((on_head - Vec3::new(0.0, 1.4, -0.6)).length() < 1e-3,
+            "the face did not stay 0.4 above and 0.6 in front of the hat on the head: {on_head:?}");
     }
 }
 

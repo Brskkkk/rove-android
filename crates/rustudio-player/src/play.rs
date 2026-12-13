@@ -639,7 +639,7 @@ pub struct Character {
     /// Membership at the last live rig read, including removed/reparented
     /// descendants that can no longer be found by walking the current tree.
     live_rig_members: HashSet<Ref>,
-    live_rig_diagnostic: Option<(Ref, bool, bool, usize, usize, usize, usize, usize)>,
+    live_rig_diagnostic: Option<(Ref, bool, bool, usize, usize, usize, usize, usize, usize, usize)>,
     pub rig_type: RigType,
     pub body: CharBody,
     /// HumanoidRootPart centre above the capsule centre.
@@ -3462,16 +3462,39 @@ impl Game {
                 }
             }
         }
-        let (joints_n, attached_n) = self
+        // What the rig makes of those parts, and whether the pose write reached
+        // them: `frozen` counts attached parts no solve can place (their base is
+        // not in the joint chain), `off_pose` counts attached parts whose
+        // document CFrame is not where the rig puts them. Zero `off_pose` with
+        // `attached` non-zero means the pose is written and something downstream
+        // draws it wrong; non-zero means the write is being overridden.
+        let (joints_n, attached_n, frozen_n, off_pose) = self
             .play
             .as_ref()
             .and_then(|s| s.character.as_ref())
-            .map(|c| (c.rig.joints.len(), c.rig.attached.len()))
-            .unwrap_or((0, 0));
-        let diagnostic = (root, pose, owned, welds, weld_open, acc, joints_n, attached_n);
+            .map(|c| {
+                let solved = live_character_root_pose(&self.doc, model)
+                    .map(|xf| c.rig.solve(xf, &c.dynamic.transforms))
+                    .unwrap_or_default();
+                let handles: std::collections::HashSet<Ref> =
+                    c.rig.attached.iter().map(|a| a.handle).collect();
+                let off = solved
+                    .iter()
+                    .filter(|(r, xf)| {
+                        handles.contains(r)
+                            && rustudio_render::scene::xform_of(&self.doc, *r)
+                                .is_some_and(|now| (now.pos - xf.pos).length() > 1e-3)
+                    })
+                    .count();
+                (c.rig.joints.len(), c.rig.attached.len(), c.rig.frozen_attached(), off)
+            })
+            .unwrap_or((0, 0, 0, 0));
+        let diagnostic = (
+            root, pose, owned, welds, weld_open, acc, joints_n, attached_n, frozen_n, off_pose,
+        );
         if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
             if ch.live_rig_diagnostic != Some(diagnostic) {
-                log::info!("Live: character rig status: root={root:?} received_pose={pose} locally_owned={owned} joints={joints_n} welds={welds} open={weld_open} acc={acc} attached={attached_n}");
+                log::info!("Live: character rig status: root={root:?} received_pose={pose} locally_owned={owned} joints={joints_n} welds={welds} open={weld_open} acc={acc} attached={attached_n} frozen={frozen_n} off_pose={off_pose}");
                 ch.live_rig_diagnostic = Some(diagnostic);
             }
         }

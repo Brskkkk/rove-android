@@ -9,6 +9,19 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
 
 ## Done on this branch (2026-12-13)
 
+* **A welded part hanging from another welded part now follows the body.**
+  `Rig::solve` placed every `attached` entry in one pass, so a face mask
+  welded to a hat that is itself welded to the head stayed where it arrived
+  while the Motor6D chain moved on — the shape of the "Motor6D is fine, the
+  Welds and WeldConstraints are broken" report. The attached list is now
+  settled to a fixpoint, one link per pass. The live status line gained
+  `frozen=` (attached parts no solve can place, because the part they hang
+  from is not in the joint chain) and `off_pose=` (attached parts whose
+  document CFrame is not where the rig puts them): the first separates a weld
+  that was never placed from one placed in the wrong spot, the second a pose
+  write that is overridden downstream from one that lands and is drawn wrong.
+  `rig.rs` has the chained case as a test (`an_accessory_welded_to_a_carried
+  _part_follows_the_body_as_well`).
 * **The stale duplicate of the engine under `src/` is gone** (220 files, 7.7 MB:
   `src/rig.rs`, `src/runtime.rs`, `src/render.rs`, `src/play.rs`, all of
   `src/domains/`, `src/solver/`, the old shaders and Luau copies, plus five
