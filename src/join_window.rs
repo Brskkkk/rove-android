@@ -756,7 +756,7 @@ impl Editor {
                 // arrived, applied = it reached the effects queue, dropped =
                 // `server_fx_request` refused it (id/class), each with a
                 // bounded log line saying why.
-                "weld_entered_writes", "fx_emit_seen", "fx_emit_applied", "fx_emit_dropped",
+                "weld_entered_writes", "weld_snaps_activated", "fx_emit_seen", "fx_emit_applied", "fx_emit_dropped",
             ];
             let timing = &mut self.join_win.live_frame_timing;
             if timing.sections.is_none() {

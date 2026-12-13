@@ -44,8 +44,24 @@ end
 local function argerr(n, fn, want, got)
     error(string.format("invalid argument #%d to '%s' (%s expected, got %s)", n, fn, want, typeof(got)), 0)
 end
+-- A live Players service, held across frames: `svc("Players")` runs a
+-- `GetService` `find_child` over the DataModel, whose `child_lookups` index
+-- contends with the other threads reading the document — sixteen to
+-- twenty-one milliseconds a frame. The service itself is stable while it
+-- stays parented to this `game`; `LocalPlayer` is read live off the cached
+-- service, so a replaced player (rejoin) is picked up next frame.
+local cached_players
 local function local_player()
-    local ok, p = pcall(function() return svc("Players").LocalPlayer end)
+    if cached_players then
+        local ok, parent = pcall(function() return cached_players.Parent end)
+        if not (ok and parent == game) then cached_players = nil end
+    end
+    if not cached_players then
+        local ok, service = pcall(svc, "Players")
+        if ok and service then cached_players = service end
+    end
+    if not cached_players then return nil end
+    local ok, p = pcall(function() return cached_players.LocalPlayer end)
     return ok and p or nil
 end
 local KEY_NONE

@@ -9992,6 +9992,24 @@ impl Runtime {
         if descendants.is_empty() {
             return;
         }
+        // `weld_snaps`, as `set_parent_opts` runs when a parent enters the
+        // Workspace: a weld with a stored offset keeps it; a template weld —
+        // the wire replicates neither `State` nor the hidden `CFrame0` —
+        // derives its offset from the parts' current frames (the activation
+        // the real client performs) and the snap moves the arrived side around
+        // the outside anchor (an item gripping the character's existing hand).
+        let (snaps, activated) = weld_snaps(w.d(), &descendants);
+        if !activated.is_empty() {
+            rustudio_core::bench::add("weld_snaps_activated", activated.len() as f64, 1);
+        }
+        for (weld, rel) in &activated {
+            set_weld_offset(w.dm(), *weld, Some(*rel));
+        }
+        for (part, xf) in &snaps {
+            if let Err(e) = store_prop(&self.lua, *part, "CFrame", Variant::CFrame(xf.to_cframe())) {
+                report(&self.lua, &e);
+            }
+        }
         let moves = domains::world::part::entering_joint_moves(
             w.d(),
             &descendants,
