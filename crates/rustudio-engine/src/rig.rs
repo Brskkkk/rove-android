@@ -1188,6 +1188,59 @@ fn cf_prop(doc: &Document, r: Ref, name: &str) -> Xform {
     }
 }
 
+/// Rigid joints under `root`, as `(Part0, Part1, Part0⁻¹ · Part1 when the
+/// joint says)`. `seen` keeps a joint from being read twice when two parts of
+/// the same assembly both hang it.
+fn rigid_edges_under(
+    doc: &Document,
+    root: Ref,
+    motors: &std::collections::HashSet<Ref>,
+    seen: &mut std::collections::HashSet<Ref>,
+    out: &mut Vec<(Ref, Ref, Option<Xform>)>,
+) {
+    for i in doc.dom.descendants_of(root) {
+        // (AnimationConstraint is the rig's own; the rest hold parts
+        // rigidly. Parts are read alias-aware: a live Team Create place
+        // keeps a WeldConstraint's as Part0Internal / Part1Internal.)
+        let j = i.referent();
+        if !seen.insert(j) {
+            continue;
+        }
+        let rigid = i.class != "AnimationConstraint" && rustudio_core::body::is_rigid_joint(&i.class);
+        if !rigid || motors.contains(&j) || !rustudio_core::body::joint_enabled(doc, j) {
+            continue;
+        }
+        let Some((a, b)) = rustudio_core::body::joint_parts(doc, j) else {
+            continue;
+        };
+        let held = match i.class.as_str() {
+            "WeldConstraint" => crate::runtime::weld_offset(doc, j),
+            "RigidConstraint" => {
+                let att = |k: &str| match doc.prop(j, k) {
+                    Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
+                    _ => None,
+                };
+                att("Attachment0").zip(att("Attachment1")).map(|(a0, a1)| cf_mul(&a0, &cf_inv(&a1)))
+            }
+            _ => joint_frames(doc, j).map(|(_, _, c0, c1)| cf_mul(&c0, &cf_inv(&c1))),
+        };
+        out.push((a, b, held));
+    }
+}
+
+/// The `Model` a part belongs to: what a game clones, parents and pivots as
+/// one thing. `Ref::none()` when nothing above it is a Model.
+fn holder_of(doc: &Document, r: Ref) -> Ref {
+    let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
+    while let Some(p) = cur.filter(|p| p.is_some()) {
+        if doc.class_of(p).is_some_and(|k| doc::is_a(&k, "Model")) {
+            return p;
+        }
+        cur = doc.dom.get_by_ref(p).map(|i| i.parent());
+    }
+    Ref::none()
+}
+
 impl Rig {
     /// Reads the Motor6Ds of a character, ordered from the root outward,
     /// and attaches accessories by matching attachment names.
@@ -1242,14 +1295,17 @@ impl Rig {
         self.attach_accessories(doc, model);
     }
 
-    /// Accessories, then every other part in the model a game welded to the
-    /// body (WeldConstraint, Snap, Glue, RigidConstraint …: Roblox moves them
-    /// as one assembly with it), carried from the body part they hang from
+    /// Accessories, then every other part a game welded to the body
+    /// (WeldConstraint, Snap, Glue, RigidConstraint …: Roblox moves them as
+    /// one assembly with it), carried from the body part they hang from
     /// at the offset their welds hold (a WeldConstraint's CFrame0, C0 · C1⁻¹,
     /// Attachment0 · Attachment1⁻¹; where they are now only for a weld with
-    /// no offset yet). Returns those parts, which the simulation must leave
-    /// alone (round 19: Place C welds its ship to the HumanoidRootPart; it
-    /// fell away and was destroyed). A game's hunters weld their gowns, masks
+    /// no offset yet). The assembly is not limited to the character model:
+    /// a kernel joint binds two primitives in one world root, so a model the
+    /// game cloned beside the character and jointed to it is carried too.
+    /// Returns those parts, which the simulation must leave alone (round 19:
+    /// Place C welds its ship to the HumanoidRootPart; it fell away and was
+    /// destroyed). A game's hunters weld their gowns, masks
     /// and syringes to the limbs: an NPC posed only its Motor6D parts, so
     /// those stayed where the rig was spawned, below the standing body.
     pub fn refresh_attached(&mut self, doc: &Document, model: Ref) -> Vec<Ref> {
@@ -1265,30 +1321,8 @@ impl Rig {
             self.joints.iter().map(|j| j.motor).collect();
         // (Part0, Part1, Part0⁻¹ · Part1 as the joint holds it, if it says)
         let mut edges: Vec<(Ref, Ref, Option<Xform>)> = Vec::new();
-        for i in doc.dom.descendants_of(model) {
-            // (AnimationConstraint is the rig's own; the rest hold parts
-            // rigidly. Parts are read alias-aware: a live Team Create place
-            // keeps a WeldConstraint's as Part0Internal / Part1Internal.)
-            let j = i.referent();
-            let rigid = i.class != "AnimationConstraint" && rustudio_core::body::is_rigid_joint(&i.class);
-            if !rigid || motors.contains(&j) || !rustudio_core::body::joint_enabled(doc, j) {
-                continue;
-            }
-            if let Some((a, b)) = rustudio_core::body::joint_parts(doc, j) {
-                let held = match i.class.as_str() {
-                    "WeldConstraint" => crate::runtime::weld_offset(doc, j),
-                    "RigidConstraint" => {
-                        let att = |k: &str| match doc.prop(j, k) {
-                            Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
-                            _ => None,
-                        };
-                        att("Attachment0").zip(att("Attachment1")).map(|(a0, a1)| cf_mul(&a0, &cf_inv(&a1)))
-                    }
-                    _ => joint_frames(doc, j).map(|(_, _, c0, c1)| cf_mul(&c0, &cf_inv(&c1))),
-                };
-                edges.push((a, b, held));
-            }
-        }
+        let mut seen_joints: std::collections::HashSet<Ref> = std::collections::HashSet::new();
+        rigid_edges_under(doc, model, &motors, &mut seen_joints, &mut edges);
         // An equipped Tool's parts follow its grip (play_game::tool_pose).
         let in_tool = |r: Ref| {
             let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
@@ -1305,16 +1339,66 @@ impl Rig {
                 && doc.class_of(r).is_some_and(|k| doc::is_a(&k, "BasePart"))
                 && !in_tool(r)
         };
+        // **A rigid joint's scope is the world root, not the model.** The
+        // studio client's `createKernelJoint` (`physics/WeldConstraint.c`)
+        // takes `Part0` and `Part1` whenever both primitives are in the
+        // constraint's own world root and then inserts the joint into that
+        // world, so anything jointed to the body moves with it no matter
+        // which model it is filed under. Carrying only the model's own parts
+        // left a game's saw — cloned into the Workspace and Motor6D'd to the
+        // hand, its parts held together by its own welds — following the hand
+        // with the rest of itself left behind: *it followed, but it was off*.
+        for p in placed.clone() {
+            if in_model(p) {
+                continue;
+            }
+            rigid_edges_under(doc, p, &motors, &mut seen_joints, &mut edges);
+            // A joint is usually a child of one of its parts, but a game may
+            // parent it to the model that holds them.
+            if let Some(m) = doc
+                .dom
+                .get_by_ref(p)
+                .map(|i| i.parent())
+                .filter(|m| m.is_some() && !doc.class_of(*m).is_some_and(|k| doc::is_a(&k, "BasePart")))
+            {
+                rigid_edges_under(doc, m, &motors, &mut seen_joints, &mut edges);
+            }
+        }
+        // Whether a part reached through a joint joins this rig: another
+        // character's limbs are that rig's to place, an equipped Tool's are
+        // its grip's, and nothing outside the Workspace is simulated at all.
+        let carried = |held: Ref, free: Ref| -> bool {
+            if !held.is_some()
+                || in_tool(free)
+                || !doc.class_of(free).is_some_and(|k| doc::is_a(&k, "BasePart"))
+            {
+                return false;
+            }
+            if in_model(free) {
+                return true;
+            }
+            if !doc.workspace().is_some_and(|ws| doc.is_ancestor(ws, free)) {
+                return false;
+            }
+            let holder = holder_of(doc, free);
+            !(holder.is_some() && holder != model && doc.find_named(holder, "Humanoid").is_some())
+        };
         // Which body part each carried part hangs from (through welds), and at what offset.
         let mut from: HashMap<Ref, (Ref, Xform)> = HashMap::new();
         let mut added = Vec::new();
         let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        // Index-based: a part carried in brings its own joints with it (a
+        // saw's welds are children of the saw's parts), and those edges are
+        // appended while this walk is running.
+        let mut next = 0;
         loop {
             let mut grew = false;
-            for (a, b, rel) in &edges {
+            while next < edges.len() {
+                let (a, b, rel) = edges[next];
+                next += 1;
                 // (rel is Part0⁻¹ · Part1: from Part1's side it is inverted)
-                for (held, free, step) in [(*a, *b, rel.map(|x| x)), (*b, *a, rel.map(|x| cf_inv(&x)))] {
-                    if placed.contains(&held) && !placed.contains(&free) && in_model(free) {
+                for (held, free, step) in [(a, b, rel), (b, a, rel.map(|x| cf_inv(&x)))] {
+                    if placed.contains(&held) && !placed.contains(&free) && carried(held, free) {
                         let (body, to_held) = from.get(&held).copied().unwrap_or((held, ident));
                         let offset = match step {
                             Some(step) => cf_mul(&to_held, &step),
@@ -1331,6 +1415,18 @@ impl Rig {
                         from.insert(free, (body, offset));
                         placed.insert(free);
                         added.push(free);
+                        rigid_edges_under(doc, free, &motors, &mut seen_joints, &mut edges);
+                        if let Some(m) = doc
+                            .dom
+                            .get_by_ref(free)
+                            .map(|i| i.parent())
+                            .filter(|m| {
+                                m.is_some()
+                                    && !doc.class_of(*m).is_some_and(|k| doc::is_a(&k, "BasePart"))
+                            })
+                        {
+                            rigid_edges_under(doc, m, &motors, &mut seen_joints, &mut edges);
+                        }
                         grew = true;
                     }
                 }
@@ -1706,6 +1802,140 @@ mod tests {
         // Part1 = Part0 · CFrame0: the arm is 1.15 up and 1.3 back from the barrel.
         assert!(near(local(arm, barrel), Vec3::new(0.0, -1.15, -1.3)), "barrel in the swung hand: {:?}", local(arm, barrel));
         assert!(near(local(arm, tip), Vec3::new(0.0, -2.05, -1.3)), "needle through the barrel: {:?}", local(arm, tip));
+    }
+
+    /// A model the game cloned beside the character and jointed to it — a saw
+    /// on a Motor6D to the hand, the saw's own parts held by its own welds —
+    /// is one assembly with the body in the studio client: a kernel joint's
+    /// scope is the world root (`createKernelJoint` asks only that both
+    /// primitives be in the constraint's own world), not the character model.
+    /// Carrying the model's own parts only followed the hand with the saw's
+    /// root and left the rest of the saw where the server made it.
+    #[test]
+    fn a_model_jointed_onto_the_body_beside_it_is_carried_whole() {
+        let (mut d, m) = spawn(RigType::R6);
+        let arm = d.find_named(m, "Right Arm").unwrap();
+        let ws = d.workspace().unwrap();
+        let at = |x: f32, y: f32, z: f32| {
+            Variant::CFrame(CFrame::new(
+                Vector3::new(x, y, z),
+                rbx_dom_weak::types::Matrix3::identity(),
+            ))
+        };
+        // The saw: its own model in the Workspace, held together by its own
+        // welds (one under the Handle, one under the model, as a game that
+        // hangs joints off the model writes them).
+        let saw = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Saw"));
+        let handle = d.dom.insert(
+            saw,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let blade = d.dom.insert(
+            saw,
+            InstanceBuilder::new("Part")
+                .with_name("Blade")
+                .with_property("CFrame", at(0.0, -1.5, 0.0)),
+        );
+        let teeth = d.dom.insert(
+            saw,
+            InstanceBuilder::new("Part")
+                .with_name("Teeth")
+                .with_property("CFrame", at(0.0, -3.0, 0.0)),
+        );
+        d.dom.insert(
+            handle,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(handle))
+                .with_property("Part1", Variant::Ref(blade))
+                .with_property("State", 3i32)
+                .with_property("CFrame0", at(0.0, -1.5, 0.0)),
+        );
+        d.dom.insert(
+            saw,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(blade))
+                .with_property("Part1", Variant::Ref(teeth))
+                .with_property("State", 3i32)
+                .with_property("CFrame0", at(0.0, -1.5, 0.0)),
+        );
+        // The server's Motor6D into the character (inside the character, as
+        // live replication leaves it): Hand → saw Handle.
+        let grip = d.dom.insert(
+            arm,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Handle")
+                .with_property("Part0", Variant::Ref(arm))
+                .with_property("Part1", Variant::Ref(handle))
+                .with_property("C0", at(0.0, -0.9, 0.0))
+                .with_property("C1", at(0.0, 0.0, 0.0)),
+        );
+        let mut rig = Rig::read(&d, m);
+        assert!(
+            rig.joints.iter().any(|j| j.motor == grip),
+            "the server's Motor6D is the joint into the hand"
+        );
+        let added = rig.refresh_attached(&d, m);
+        assert!(
+            added.contains(&blade) && added.contains(&teeth),
+            "the saw's own parts are carried: {added:?}"
+        );
+        let root = Xform {
+            pos: Vec3::new(5.0, 4.0, 3.0),
+            rot: Mat3::from_rotation_y(0.3),
+        };
+        let shoulder = rig
+            .joints
+            .iter()
+            .find(|j| j.name == "Right Shoulder")
+            .unwrap()
+            .motor;
+        let swing = HashMap::from([(
+            shoulder,
+            Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::from_rotation_x(0.4),
+            },
+        )]);
+        let pose: HashMap<Ref, Xform> = rig.solve(root, &swing).into_iter().collect();
+        let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-4;
+        let local = |part: Ref, p: Ref| cf_inv(&pose[&part]).apply(pose[&p].pos);
+        // Wherever the hand is, the saw keeps the saw's own layout.
+        assert!(
+            near(local(handle, blade), Vec3::new(0.0, -1.5, 0.0)),
+            "blade under the handle: {:?}",
+            local(handle, blade)
+        );
+        assert!(
+            near(local(handle, teeth), Vec3::new(0.0, -3.0, 0.0)),
+            "teeth under the blade: {:?}",
+            local(handle, teeth)
+        );
+        // Another character is another rig's to place: a limb of it welded to
+        // the saw is not carried by this one.
+        let other = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Other"));
+        d.dom.insert(other, InstanceBuilder::new("Humanoid"));
+        let limb = d.dom.insert(
+            other,
+            InstanceBuilder::new("Part")
+                .with_name("OtherArm")
+                .with_property("CFrame", at(40.0, 0.0, 0.0)),
+        );
+        d.dom.insert(
+            limb,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(blade))
+                .with_property("Part1", Variant::Ref(limb))
+                .with_property("State", 3i32)
+                .with_property("CFrame0", at(0.0, 0.0, 0.0)),
+        );
+        let mut rig2 = Rig::read(&d, m);
+        let added2 = rig2.refresh_attached(&d, m);
+        assert!(
+            !added2.contains(&limb),
+            "another character's part stays its own: {added2:?}"
+        );
     }
 
     /// A server-built accessory as a live character gets one: the Handle

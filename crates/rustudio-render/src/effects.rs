@@ -2303,10 +2303,24 @@ impl Effects {
                     t_con += rustudio_core::bench::now() - t0;
                 }
                 Cfg::Emitter(c) => {
-                    let Pose::Host(Some((xf, size)), moving) = pose else { continue };
+                    // Why a server-made emitter can be in the world and draw
+                    // nothing is not visible from the log unless each way out
+                    // is counted: no host, disabled (or Rate 0 and no burst
+                    // asked for), out of range, or live.
+                    rustudio_core::bench::add("fx_emit_list", 1.0, 1);
+                    let Pose::Host(Some((xf, size)), moving) = pose else {
+                        // (the host is a part or an attachment this frame did
+                        // not pose: a parent the renderer does not place)
+                        rustudio_core::bench::add("fx_emit_nohost", 1.0, 1);
+                        continue;
+                    };
+                    if !c.enabled || (c.rate <= 0.0 && !emits.contains_key(&r)) {
+                        rustudio_core::bench::add("fx_emit_off", 1.0, 1);
+                    }
                     let dist = (xf.pos - view.pos).length() - size.length() * 0.5;
                     if dist > mech::FX_MAX_DIST {
                         // (out of range: nothing kept, as if not streamed in)
+                        rustudio_core::bench::add("fx_emit_far", 1.0, 1);
                         if let Some(s) = self.emitters.get_mut(&r) {
                             s.particles.clear();
                             s.last = None;
@@ -2320,6 +2334,8 @@ impl Effects {
                     if !st.particles.is_empty() {
                         live = true;
                         emitters.push((dist, r, xf, size));
+                    } else {
+                        rustudio_core::bench::add("fx_emit_empty", 1.0, 1);
                     }
                 }
                 Cfg::Sparkles(pair) => {

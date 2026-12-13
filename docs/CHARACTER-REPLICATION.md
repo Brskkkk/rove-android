@@ -101,7 +101,12 @@ different design.
   needs the character's `AncestryChanged`/`ChildAdded` to reach the FX
   system before the emitter's first `Enabled` write (the write is dropped
   when the node is not yet in the runtime: see `live_bridge.rs`'s
-  `rt.has` gates).
+  `rt.has` gates). Server-made emitters that draw nothing now say which way
+  out they took, per frame: `fx_emit_list`, `fx_emit_nohost` (the host part
+  or attachment was not posed — the leading suspect), `fx_emit_off`
+  (`Enabled` false, or `Rate` 0 with no burst), `fx_emit_far`,
+  `fx_emit_empty` (stepped, no particles). A burst that never reached an
+  emitter is counted separately as `fx_emit_lost`.
 
 ## Accessories: what the decompiled studio client does, and what the rig did differently
 
@@ -181,3 +186,37 @@ the same ordered chain. What is still worth checking against a capture is the
 6/9 → 19/30 → 6/9 joints/welds inside a second with `open` 1-2), which is
 joints being created and removed inside our own character, not a placement
 rule.
+
+## Assembly scope: the world root, not the model
+
+Also read from `/tmp/rbxstudio` this round (`physics/WeldConstraint.c`,
+`physics/WeldConstraintProp.c`, `physics/Constraints.c`). Rules, not code:
+
+* **Every** state change of a `WeldConstraint` (Enabled, Part0, Part1, a
+  parent/scope change) funnels into one routine, `createKernelJoint`. It first
+  removes the old kernel joint, and then, only when the constraint is
+  `Enabled` and both `Part0` and `Part1` are non-null **and in the same world
+  root as the constraint**, it (a) stores `CFrame0 = Part0.CFrame⁻¹ ·
+  Part1.CFrame` — only when its own dirty bit says the cached one is stale —
+  and (b) hands the two parts' *primitives* to the world's joint list. A
+  joint, therefore, is one edge between two primitives in a world root. Two
+  constraints on the same pair, or a `Weld`/`Motor6D` alongside, do not
+  compose: the last one to initialize owns the edge.
+* **The model is not the assembly.** Nothing in that routine looks at
+  `Model` membership; `World::insertJoint` moves whichever side of the edge
+  the solver needs, across model boundaries.
+* `Rig::refresh_attached` used to carry only the character model's own parts
+  (`in_model`). A game's saw — cloned into the Workspace beside the character,
+  Motor6D'd to the hand, its parts held to each other by its own welds — put
+  its root on the hand and left the rest of itself where the server made it:
+  *it followed, but it was off*. The walk now crosses out of the model once a
+  joint reaches out of it, gathering the joints of each carried part as it
+  goes (a part's own subtree, and the model that holds it), and stops at
+  another character (a holder with a `Humanoid`) and at an equipped `Tool`
+  (its grip places it). `ch.carried` then keeps those parts out of the loose
+  simulation, and a joint that touches a carried part now marks the rig dirty
+  even though it lives outside the character subtree.
+  Test: `rig::tests::a_model_jointed_onto_the_body_beside_it_is_carried_whole`.
+* The weld's own offset is captured the way the client captures it — the
+  first time both parts are in the world (`runtime::weld_snaps`), not from
+  `CFrame0`, which the wire does not carry.

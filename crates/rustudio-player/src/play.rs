@@ -3335,20 +3335,43 @@ impl Game {
         let model = ch.model;
         let dirty = match marks {
             doc::Marks::All => true,
-            doc::Marks::Some(list) => list.into_iter().any(|mark| match mark {
-                doc::Mark::Tree(r) => ch.live_rig_members.contains(&r) || self.doc.is_ancestor(model, r),
-                doc::Mark::Prop(r, name) => {
-                    let key = name.as_str();
-                    matches!(key, "Name" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
-                        | "Attachment0" | "Attachment1" | "Enabled" | "C0" | "C1" | "CFrame0" | "CFrame1" | "CFrame")
-                        && (key == "Name" || self.doc.class_of(r).is_some_and(|class| {
-                            (rustudio_core::body::is_rigid_joint(&class) || class == "AnimationConstraint")
-                                && key != "CFrame"
-                            || class == "Attachment" && key == "CFrame"
-                        }))
-                        && (ch.live_rig_members.contains(&r) || self.doc.is_ancestor(model, r))
-                }
-            }),
+            doc::Marks::Some(list) => {
+                // A joint outside the body that touches a part this rig
+                // carries (a saw's own welds, a gear's) changes the rig too:
+                // `live_rig_members` holds the character's own subtree only.
+                let touch = |r: Ref| -> bool {
+                    if !self.doc.class_of(r).is_some_and(|c| rustudio_core::body::is_rigid_joint(&c)) {
+                        return false;
+                    }
+                    match rustudio_core::body::joint_parts(&self.doc, r) {
+                        Some((a, b)) => [a, b]
+                            .iter()
+                            .any(|p| ch.live_rig_members.contains(p) || ch.carried.contains(p)),
+                        None => false,
+                    }
+                };
+                list.into_iter().any(|mark| match mark {
+                    doc::Mark::Tree(r) => {
+                        ch.live_rig_members.contains(&r)
+                            || self.doc.is_ancestor(model, r)
+                            || touch(r)
+                    }
+                    doc::Mark::Prop(r, name) => {
+                        let key = name.as_str();
+                        (matches!(key, "Name" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
+                            | "Attachment0" | "Attachment1" | "Enabled" | "C0" | "C1" | "CFrame0" | "CFrame1" | "CFrame")
+                            && (key == "Name" || self.doc.class_of(r).is_some_and(|class| {
+                                (rustudio_core::body::is_rigid_joint(&class) || class == "AnimationConstraint")
+                                    && key != "CFrame"
+                                || class == "Attachment" && key == "CFrame"
+                            }))
+                            && (ch.live_rig_members.contains(&r) || self.doc.is_ancestor(model, r)))
+                            || (matches!(key, "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
+                                | "Enabled" | "C0" | "C1" | "CFrame0" | "CFrame1")
+                                && touch(r))
+                    }
+                })
+            }
         };
         // Asked before the mutable borrow below: whether the body is this
         // client's to simulate decides whether a newly welded part is carried.

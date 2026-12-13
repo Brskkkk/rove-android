@@ -65,6 +65,24 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   the name match decides as before), and the legacy hat fallback uses the
   accessory's stored `AttachmentPoint` through `rig::legacy_accessory_frames`,
   shared with `avatar::weld_accessory`. See `docs/CHARACTER-REPLICATION.md`.
+* **A rigid joint's assembly is the world root, not the model — the "saw
+  follows but is off" report.** `physics/WeldConstraint.c` funnels every state
+  change of a `WeldConstraint` into `createKernelJoint`, which stores
+  `CFrame0 = Part0.CFrame⁻¹ · Part1.CFrame` once and hands both *primitives*
+  to the world's joint list; it never looks at `Model` membership. Our
+  `Rig::refresh_attached` carried only parts inside the character model, so a
+  model cloned beside the character and Motor6D'd to the hand (the saw) put
+  its root on the hand and left its own parts where the server made them. The
+  walk now crosses out of the model, gathers each carried part's own joints
+  (its subtree, and the model that holds it), and stops at another character
+  (a holder with a `Humanoid`) or an equipped `Tool`. A joint outside the
+  character subtree that touches a carried part now marks the rig dirty.
+  Test: `a_model_jointed_onto_the_body_beside_it_is_carried_whole`.
+* **Server-made emitters that draw nothing now name the way out**:
+  `fx_emit_list`, `fx_emit_nohost`, `fx_emit_off`, `fx_emit_far`,
+  `fx_emit_empty` per frame, next to the existing `fx_emit_lost` for a burst
+  that never found its emitter. The cause is still open; the counters decide
+  it from the next capture instead of another guess.
 * **The proximity-prompt query no longer runs on frames that cannot change its
   answer** (`140b084`). The 2026-12-14 capture put ~18-19 ms of every 41 ms
   live frame in `dstep_gui_input` → `input_prompts`, in `input_prompt_context`
