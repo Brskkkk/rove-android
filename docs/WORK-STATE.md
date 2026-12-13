@@ -98,6 +98,24 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   local Animate script owns the rig) but are counted now as
   `anim_slot_own_dropped` — a server-side emote on the local character would
   otherwise be invisible with no trace.
+* **`Humanoid:PlayEmote` now follows the engine's order, and works on a
+  streamed rig.** `Humanoid::playEmoteInternal` (0x105ac00a8) checks, in this
+  order: a `Players`-and-DataModel context, then "You can only play emotes on
+  the client" (`isPlayClientLaunchIntent`/non-network-edit launch), then
+  `Players.LocalPlayer == Players:GetPlayerFromCharacter(model)` else "You can
+  only play emotes for the LocalPlayer", then `RigType == R15` else "Playing
+  emotes is only supported for R15 characters"; `playEmoteLua` (0x105ac086e)
+  resolves the name through the Humanoid's `HumanoidDescription` first and
+  raises "No emote exists with name %s". `anim_lib.luau`'s `PlayEmoteAsync`
+  had none of those checks and, worse, raised "Character has no Animate
+  script" when the character carried no `Animate` — which a character
+  streamed from a real server never does here (the real client's comes from
+  its CoreScripts), so every live emote failed there. The checks are in
+  order now, and with no Animate script's `PlayEmote` BindableFunction the
+  track is loaded and played on the Animator itself (priority Action), which
+  is what the engine does. (The earlier note that `PlayEmote` was an
+  `api_stubs` default was wrong: `api_stubs.rs` is the fallback table, and
+  `anim_lib.luau` implements it.)
 * **`PropertyType 8` no longer desyncs a packet when it is the engine's
   compressed `ContentId`.** `docs/rove-docs.md` documents type 8 as
   `ContentId` (compressed: `u8 hdr` = prefix index in `hdr >> 1`, then a

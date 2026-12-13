@@ -782,8 +782,19 @@ end
 -- PlayEmote(name): the emote named in the Humanoid's HumanoidDescription
 -- (else "No emote exists with name …"), handed as its Animation (nil when
 -- the asset can't be had) to the character's Animate script's PlayEmote
--- BindableFunction; true only when that returns true, false with no
--- BindableFunction, "Character has no Animate script" with no Animate.
+-- BindableFunction; true only when that returns true.
+--
+-- The engine's own order first (`Humanoid::playEmoteInternal`, 0x105ac00a8),
+-- which is also why a game's server-side `PlayEmote` does nothing: emotes are
+-- a client-side, LocalPlayer, R15 feature. "You can only play emotes on the
+-- client", then "You can only play emotes for the LocalPlayer", then
+-- "Playing emotes is only supported for R15 characters".
+--
+-- With no Animate script there is nothing to hand the animation to, and a
+-- character streamed from a real server never has one here (the real client's
+-- comes from its CoreScripts). The engine does not need it either: it plays
+-- the track on the Animator itself, so that is the fallback — it used to
+-- raise "Character has no Animate script" for every emote on a live rig.
 function HUM.PlayEmoteAsync(self, name)
     name = tostring(name)
     local desc = self:FindFirstChildOfClass("HumanoidDescription")
@@ -793,10 +804,19 @@ function HUM.PlayEmoteAsync(self, name)
         ids = ok and type(emotes) == "table" and emotes[name] or nil
     end
     if not ids then error("No emote exists with name " .. name, 0) end
-    local animate = self.Parent and self.Parent:FindFirstChild("Animate")
-    if not animate then error("Character has no Animate script", 0) end
-    local bf = animate:FindFirstChild("PlayEmote")
-    if not (bf and bf:IsA("BindableFunction")) then return false end
+    local rs = game:GetService("RunService")
+    if not (rs:IsClient() or rs:IsEdit()) then
+        error("You can only play emotes on the client", 0)
+    end
+    local players = game:GetService("Players")
+    local model = self.Parent
+    local player = model and players:GetPlayerFromCharacter(model)
+    if players.LocalPlayer ~= player then
+        error("You can only play emotes for the LocalPlayer", 0)
+    end
+    if self.RigType ~= Enum.HumanoidRigType.R15 then
+        error("Playing emotes is only supported for R15 characters", 0)
+    end
     local anim
     local id = tonumber(ids[1])
     if id then
@@ -809,6 +829,17 @@ function HUM.PlayEmoteAsync(self, name)
         if ok and model then
             anim = model:IsA("Animation") and model or model:FindFirstChildWhichIsA("Animation", true)
         end
+    end
+    local animate = model and model:FindFirstChild("Animate")
+    local bf = animate and animate:FindFirstChild("PlayEmote")
+    if not (bf and bf:IsA("BindableFunction")) then
+        local animator = self:FindFirstChildOfClass("Animator")
+        if not (animator and anim) then return false end
+        local track = animator:LoadAnimation(anim)
+        track.Priority = Enum.AnimationPriority.Action
+        track.Looped = false
+        track:Play(0.1)
+        return true
     end
     return bf:Invoke(anim) == true
 end
