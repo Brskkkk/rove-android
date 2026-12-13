@@ -79,10 +79,14 @@ with a commit hash were changed; items without one already matched.
    `ID_DATA` item 7, an event invocation on the emitter) and the frame loop counts
    each way an emitter can leave without drawing (`fx_emit_list`, `fx_emit_nohost`,
    `fx_emit_off`, `fx_emit_far`, `fx_emit_empty`, plus `fx_emit_lost` for particles
-   over budget). A capture with those counters says which exit it takes: no host
-   means the parent part is never posed, `nohost`/`off` mean configuration, `far`
-   would be a distance bug. The Studio side adds nothing — its
-   `CustomEmitter::requestEmit(int)` never reads the count.
+   over budget), and now also counts effect entries the mark journal adds and
+   drops (`fx_refresh_added`, `fx_refresh_dropped`) and the list size on a rebuild
+   (`fx_refresh_list`). A capture therefore separates the two halves: a listed
+   emitter that draws nothing leaves through one of `frame`'s exits (no host ⇒
+   the parent part is never posed, `off` ⇒ configuration, `far` ⇒ distance),
+   while an emitter that never reaches the list is a streaming or mark-journal
+   problem (`fx_refresh_list` = 0 for a world that has emitters). The Studio side
+   adds nothing — its `CustomEmitter::requestEmit(int)` never reads the count.
 2. **`ProximityPrompt.MaxIndicatorDistance` is not applied.** Its documented rule
    (0 means "use `MaxActivationDistance`") is not something I could confirm from the
    decompile, so indicators currently use the activation distance. Worth a device

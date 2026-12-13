@@ -68,6 +68,10 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.audit_player_content }}
     name: Live character rig regression
     runs-on: ubuntu-latest
+    env:
+      # A panicking reader names its caller only in the backtrace; the step
+      # pipes the test through `tee`, so it lands in the log.
+      RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

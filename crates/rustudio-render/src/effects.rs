@@ -2118,6 +2118,11 @@ impl Effects {
             if self.doc_id == d.id {
                 let ws = d.workspace();
                 let mut removed = false;
+                // Effect entries that a mark added and that it dropped: an
+                // emitter in the document that never appears in the list is a
+                // streaming/mark problem, while one that is listed and still
+                // draws nothing leaves through `frame`'s own exits.
+                let mut added = 0u64;
                 for m in marks {
                     match m {
                         doc::Mark::Tree(t) => {
@@ -2128,6 +2133,7 @@ impl Effects {
                                 self.cfg.remove(&r);
                                 if keep && self.set.insert(r) {
                                     self.list.push(r);
+                                    added += 1;
                                 } else if !keep && self.set.remove(&r) {
                                     removed = true;
                                 }
@@ -2141,7 +2147,11 @@ impl Effects {
                         }
                     }
                 }
+                if added > 0 {
+                    rustudio_core::bench::add("fx_refresh_added", added as f64, 1);
+                }
                 if removed {
+                    rustudio_core::bench::add("fx_refresh_dropped", 1.0, 1);
                     let set = &self.set;
                     self.kept.retain(|r, _| set.contains(r));
                     self.list.retain(|r| set.contains(r));
@@ -2169,6 +2179,7 @@ impl Effects {
                 .collect(),
             None => Vec::new(),
         };
+        rustudio_core::bench::add("fx_refresh_list", self.list.len() as f64, 1);
         self.set = self.list.iter().copied().collect();
         self.cfg.clear();
         self.poses.clear();
