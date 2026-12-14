@@ -142,9 +142,12 @@ pub enum Reader {
     /// Replicated external rigid constraints presented with characters.
     LiveExternalAttachments = 28,
     Prompts = 29,
+    /// WeldConstraints whose offset must be taken before the physics step
+    /// (crates/rustudio-player/src/play.rs `activate_weld_offsets`).
+    WeldActivation = 30,
 }
 
-const JOURNAL_READERS: usize = Reader::Prompts as usize + 1;
+const JOURNAL_READERS: usize = Reader::WeldActivation as usize + 1;
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {

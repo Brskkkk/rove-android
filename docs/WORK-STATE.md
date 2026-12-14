@@ -9,6 +9,49 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
 
 ## Done on this branch (2026-12-13)
 
+* **The decompiled client was re-cloned and compared against the three things
+  the reports name.** Two differences came out of `v8datamodel/Accoutrement.cpp`
+  and `physics/WeldConstraint.cpp` (RCCService-2020, the client App tree):
+  * A Motor6D between a body part and a part filed **outside** the model (a saw
+    cloned into the Workspace and Motor6D'd to the hand) is a *solver joint of
+    the same world root* in the client (`createKernelJoint` takes both parts
+    whenever they share a world root and inserts the joint into it). It is now a
+    chain joint of the rig (`Rig::refresh_attached_with`), so the blade follows
+    the hand through the pose the animation writes — rotation *and* animation —
+    instead of being a `loose` part placed from its own document CFrame, which is
+    exactly "one part follows my rotation but not the animation". An equipped
+    Tool's handle (its grip poses it), a part no world root simulates and another
+    character's part stay loose; `Rig::joints_outside` puts the posed parts into
+    the simulation's skip set (`play.rs`, `play_npc.rs`) so the solver cannot
+    fight the pose. An adopted joint is dropped with its Motor6D or far part.
+  * `Accoutrement::findFirstMatchingAttachment` **recurses** over the character
+    and the first Attachment of the name wins; `attach_accessories` matched only
+    the model's *direct children*, so an accessory whose name lived on a part one
+    Model deeper (or on a carried part) matched nothing and fell back to the
+    legacy head weld — a face accessory placed by the head instead of by its
+    attachment. The name map is now built from `descendants_of`, first match in
+    walk order, with another accessory's part allowed but never the accessory's
+    own Handle; the head fallback is `find_named` (`getHeadSlow`), not a direct
+    child.
+  * A **WeldConstraint holds what a Weld states**: the relative pose
+    `Part0⁻¹ · Part1` it had when it activated (`C0 = Part0.CFrame:Inverse() *
+    Part1.CFrame`, `C1` identity) — `CFrame0` is that offset and `CFrame1` is
+    not part of the hold, so `body::weld_offset` keeps reading `CFrame0` alone
+    and `body::weld_live_offset` is the frame an activation takes now (the
+    conversion to a `Weld` in one call, tested). `set_weld_offset` writes the
+    identity `CFrame1` beside a re-derived offset so a stray wire frame cannot
+    sit beside it. The player takes missing offsets in the WeldActivation
+    journal reader before Physics::sync (and again immediately before the
+    pre-simulation sync/step): otherwise client-joint frame inspection can
+    cache an independently streamed pose, or a falling pose, before the weld
+    ever holds it. `character_weld_and_fall_tests::weld_constraint_takes_arrival
+    _pose_before_unanchored_parts_move` regresses the one-frame, unanchored
+    case with divergent velocities.
+  `rig.rs` tests: `a_saw_motor6d_d_to_the_hand_follows_the_hand_and_carries_its_
+  welds` (solves the blade off the hand at two root rotations) and
+  `an_accessory_matches_an_attachment_nested_in_the_character` (`via == 2` on a
+  nested part); `body::joint_endpoint_tests::weld_offset_is_the_relative_pose_of
+  _the_two_parts`.
 * **The live rig now prints what it holds, by name.** The 06:44 capture has the
   new counters and they say `frozen=0 off_pose=0` on every line: each part the
   rig carries sits exactly where the rig solved it, so the pose write is not
@@ -36,14 +79,13 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   simulation and the animation carry it — while the parts its WeldConstraints
   hold stayed where they spawned. The live rig reader now keeps the rigid
   joints it meets in its marks that touch the rig but sit outside the model
-  (`Character::live_outside_joints`) and hands them to `Rig::read_with`. The
-  far end of such a Motor6D is not the rig's to pose (`Attached::loose`): its
-  welds are placed from that part's *current* CFrame (`Rig::place_loose`, used
-  by `hum_post` and the NPC post), so the animation keeps owning the saw and
-  the rig owns what hangs off it. A `State` write on a WeldConstraint now
-  re-reads the rig (its activation is what `weld_offset` reads). `rig.rs` has
-  the shape as a test: `a_saw_motor6d_d_to_the_hand_carries_its_own_weld
-  _constraints`.
+  (`Character::live_outside_joints`) and hands them to `Rig::read_with`.
+  (That round placed the far end as a `loose` part; the decompile comparison
+  below made it a chain joint, which is what the client does — the loose path
+  now only carries a grip's Tool handle, another character's part and parts no
+  world root simulates, through `Rig::place_loose`.) A `State` write on a
+  WeldConstraint now re-reads the rig (its activation is what `weld_offset`
+  reads).
 * **A welded part hanging from another welded part now follows the body.**
   `Rig::solve` placed every `attached` entry in one pass, so a face mask
   welded to a hat that is itself welded to the head stayed where it arrived

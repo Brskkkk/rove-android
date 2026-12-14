@@ -3445,6 +3445,45 @@ pub(crate) fn weld_offset(d: &Document, j: Ref) -> Option<Xform> {
     rustudio_core::body::weld_offset(d, j)
 }
 
+/// **Take a WeldConstraint's offset before the solver can move its parts.**
+///
+/// A weld with no stored offset holds the relative pose its parts have at the
+/// moment it becomes active — the `Weld` equivalent `C0 = Part0.CFrame⁻¹ ·
+/// Part1.CFrame` with an identity `C1` (`body::weld_live_offset`). Taken after
+/// the solver has stepped unanchored parts apart, that pose is the *fallen*
+/// one, and the weld then locks the parts together where they fell. So the
+/// offset is taken on the document as the frame settled it, before the physics
+/// step: `pose_streamed_enter` and `set_parent_opts` do it for a subtree that
+/// enters whole, and the live client retries every offset-less weld of its
+/// marks (plus the ones whose other endpoint had not arrived yet) here.
+///
+/// A weld outside the Workspace, or whose parts are not both in it, keeps no
+/// offset; it takes one from the frame that brings the joint and both parts in.
+/// Returns how many were taken.
+pub fn activate_weld_offsets(d: &mut Document, candidates: &[Ref]) -> usize {
+    let mut taken = 0;
+    for &j in candidates {
+        if d.class_of(j).as_deref() != Some("WeldConstraint")
+            || !rustudio_core::body::joint_enabled(d, j)
+            || rustudio_core::body::weld_offset(d, j).is_some()
+        {
+            continue;
+        }
+        let Some((p0, p1)) = rustudio_core::body::joint_parts(d, j) else { continue };
+        let live = |p: Ref| d.workspace().is_some_and(|ws| d.is_ancestor(ws, p));
+        if p0 == p1 || !live(j) || !live(p0) || !live(p1) {
+            continue;
+        }
+        let Some(rel) = rustudio_core::body::weld_live_offset(d, j) else { continue };
+        set_weld_offset(d, j, Some(rel));
+        taken += 1;
+    }
+    if taken > 0 {
+        rustudio_core::bench::add("weld_activated_before_step", taken as f64, 1);
+    }
+    taken
+}
+
 /// Records a WeldConstraint's offset (`Some`: CFrame0 and State bit 2, as
 /// Studio does when the weld becomes active) or forgets it (`None`: the
 /// weld takes a new one when it next becomes active).
@@ -3455,12 +3494,24 @@ fn set_weld_offset(d: &mut Document, j: Ref, rel: Option<Xform>) {
     match rel {
         Some(x) => {
             i.properties.insert(ustr("CFrame0"), Variant::CFrame(x.to_cframe()));
+            // A WeldConstraint's hold is the Weld-equivalent offset Part0⁻¹ ·
+            // Part1, and `CFrame1` is not part of it; a wire may still have
+            // carried one, so a re-derivation writes the canonical identity
+            // half rather than leaving a stray frame beside the new offset.
+            i.properties.insert(ustr("CFrame1"), Variant::CFrame(rbx_dom_weak::types::CFrame::identity()));
             i.properties.insert(ustr("State"), Variant::Int32(bit0 | 2));
         }
         None => {
             i.properties.insert(ustr("State"), Variant::Int32(bit0));
             i.properties.remove(&ustr("CFrame0"));
+            i.properties.remove(&ustr("CFrame1"));
         }
+    }
+    // These writes participate in the document journal, so Physics::sync
+    // (which runs after the pre-step activation pass) observes the saved hold
+    // rather than lazily caching a pose from after the parts have moved.
+    for name in ["CFrame0", "CFrame1", "State"] {
+        d.mark_prop(j, ustr(name));
     }
 }
 
@@ -3484,9 +3535,9 @@ fn weld_rejoined(w: &mut World, j: Ref) {
     };
     // A re-derivation that discards a non-identity offset is the local
     // script case rewriting what the wire delivered; the counter says how
-    // often it happens (wire sets must not reach here at all).
-    if let Some(Variant::CFrame(old)) = d.prop(j, "CFrame0") {
-        let old = Xform::from_cframe(&old);
+    // often it happens (wire sets must not reach here at all). The old
+    // offset is read through `weld_offset`, the same reading the rig uses.
+    if let Some(old) = rustudio_core::body::weld_offset(d, j) {
         let identity = old.pos.length() < 1e-6 && old.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-6);
         let kept = rel.is_some_and(|r| (r.pos - old.pos).length() < 1e-6 && r.rot.abs_diff_eq(old.rot, 1e-6));
         if !identity && !kept {
@@ -13528,6 +13579,38 @@ mod weld_offset_tests {
         "#);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "OFFSETS"), "7.00 9.00 3.00 3.00 15.00", "{out:?}");
+    }
+
+    /// **The offset is taken before the solver can move the parts.** A
+    /// WeldConstraint the wire delivered with no stored offset holds the
+    /// relative pose its parts have when it is completed — `Part0⁻¹ · Part1`,
+    /// the frame the equivalent `Weld` would be given — and once taken it is
+    /// kept: a part the solver would have dropped away does not re-derive it
+    /// into the fallen pose.
+    #[test]
+    fn weld_offset_is_taken_before_the_step_and_kept() {
+        let cf = |x: f32, y: f32| Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+            rbx_dom_weak::types::Vector3::new(x, y, 0.0),
+            rbx_dom_weak::types::Matrix3::identity(),
+        ));
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let a = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf(0.0, 50.0)));
+        let b = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf(4.0, 50.0)));
+        let w = d.dom.insert(ws, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(a))
+            .with_property("Part1", Variant::Ref(b))
+            .with_property("State", Variant::Int32(1)));
+        assert!(rustudio_core::body::weld_offset(&d, w).is_none(), "a template holds nothing");
+        assert_eq!(activate_weld_offsets(&mut d, &[w]), 1, "the offset was not taken");
+        let taken = rustudio_core::body::weld_offset(&d, w).expect("the weld holds its offset");
+        assert!((taken.pos - Vec3::new(4.0, 0.0, 0.0)).length() < 1e-4, "{:?}", taken.pos);
+        // Part1 falls four studs: the weld keeps the pose it was given, it
+        // does not follow the part into the fallen position.
+        d.dom.get_by_ref_mut(b).unwrap().properties.insert(ustr("CFrame"), cf(4.0, 42.0));
+        assert_eq!(activate_weld_offsets(&mut d, &[w]), 0, "an activated weld takes no new offset");
+        let kept = rustudio_core::body::weld_offset(&d, w).expect("still held");
+        assert!((kept.pos - Vec3::new(4.0, 0.0, 0.0)).length() < 1e-4, "{:?}", kept.pos);
     }
 
     /// a game's hunter rigs were built in ReplicatedStorage: their welds are

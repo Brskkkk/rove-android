@@ -7,8 +7,10 @@
 //! alone: server physics and replication own them.
 //!
 //! WeldConstraint and RigidConstraint hold their parts too (one assembly in
-//! Studio): a WeldConstraint keeps the offset its parts had when it is first
-//! seen here, a RigidConstraint Attachment0 · Attachment1⁻¹. Without them a
+//! Studio): a WeldConstraint consumes the offset captured at activation
+//! (before physics can move its parts), a RigidConstraint Attachment0 ·
+//! Attachment1⁻¹. It never derives a WeldConstraint offset on first inspection:
+//! that could bake in a fallen pose. Without them a
 //! Laser Tag view model's Trim pieces, welded to its animated Body, stayed in
 //! the rest pose while the Body swung through Reload.
 
@@ -70,8 +72,6 @@ pub struct ClientJoints {
     /// every 60 frames.
     rigs: Vec<Ref>,
     frame: u64,
-    /// WeldConstraint → (Part0, Part1, Part0⁻¹ · Part1 when first seen).
-    welds: HashMap<Ref, (Ref, Ref, Xform)>,
     /// Each posed rig's model → its joints (descendant order), kept until
     /// a tree change inside the model; and each listed joint → its model.
     /// (Walking 230 NPC models' descendants every frame was ~4 M
@@ -292,9 +292,6 @@ impl ClientJoints {
                     .collect();
             }
         }
-        if self.welds.len() > self.joints.len() * 2 + 64 {
-            self.welds.retain(|j, _| cd.dom.get_by_ref(*j).is_some());
-        }
         if self.joints.is_empty() {
             return;
         }
@@ -405,14 +402,10 @@ impl ClientJoints {
         if let Some(rel) = rustudio_core::body::weld_offset(cd, j) {
             return Some((p0, p1, rel, ident));
         }
-        match self.welds.get(&j) {
-            Some(&(a, b, rel)) if a == p0 && b == p1 => Some((p0, p1, rel, ident)),
-            _ => {
-                let rel = compose(&cframe(cd, p0, ukey!("CFrame"))?.inverse(), &cframe(cd, p1, ukey!("CFrame"))?);
-                self.welds.insert(j, (p0, p1, rel));
-                Some((p0, p1, rel, ident))
-            }
-        }
+        // `activate_weld_offsets` stores the relative pose before Physics::sync.
+        // If no active offset exists, do not infer one from the parts' current
+        // frames here: this may be the first inspection after they fell apart.
+        None
     }
 
     /// Drops the joint lists of rigs a tree change reached: something added

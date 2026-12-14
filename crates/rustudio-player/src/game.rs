@@ -44,6 +44,11 @@ pub struct Game {
     /// Stop without the "■ Stopped" line (a teleport's session change).
     pub(crate) quiet_stop: bool,
     pub(crate) play_input_pose_due: bool,
+    /// WeldConstraints the wire delivered with no stored offset whose parts
+    /// had not both arrived yet: `play.rs::activate_weld_offsets` retries them
+    /// before every physics step until each takes the parts' relative pose
+    /// (the `Weld` equivalent of the constraint).
+    pub(crate) weld_pending: Vec<Ref>,
     /// Fixed frame time for deterministic self-tests.
     pub fixed_dt: Option<f32>,
     /// The rig picker: Some(R15 / R6) is an explicit choice that wins over
@@ -192,6 +197,7 @@ impl Game {
             quiet_stop: false,
             play_origin: None,
             play_input_pose_due: false,
+            weld_pending: Vec::new(),
             fixed_dt: None,
             play_rig: None,
             play_shows_client: true,

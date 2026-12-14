@@ -685,9 +685,16 @@ impl Game {
                 // FallenPartsDestroyHeight while its original stayed hidden).
                 // A part that leaves the character goes back to the loose simulation.
                 if !ch.dead {
-                    // (`loose` bases belong to the animation and the simulation:
-                    // a saw jointed to the hand from the Workspace.)
-                    let now: HashSet<Ref> = ch.rig.attached.iter().filter(|a| !a.loose).map(|a| a.handle).collect();
+                    // (`loose` bases belong to a grip or another rig.)
+                    let posed_outside = ch.rig.joints_outside(&self.doc, ch.model);
+                    let now: HashSet<Ref> = ch
+                        .rig
+                        .attached
+                        .iter()
+                        .filter(|a| !a.loose)
+                        .map(|a| a.handle)
+                        .chain(posed_outside)
+                        .collect();
                     let mut changed: Vec<Ref> = Vec::new();
                     for r in &now {
                         if !s.physics.skip.contains(r) {

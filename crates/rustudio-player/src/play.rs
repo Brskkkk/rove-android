@@ -1666,6 +1666,7 @@ impl Game {
         if self.play.is_some() {
             return;
         }
+        self.weld_pending.clear();
         self.edit_audio.stop_playback();
         {
             let mut sh = rustudio_engine::gui::share();
@@ -3457,16 +3458,24 @@ impl Game {
                     // (play_npc.rs does the same for its own rigs; a body the
                     // server owns is not simulated here at all.)
                     if !ch.dead && locally_owned {
-                        // (A `loose` base — a saw jointed to the hand from the
-                        // Workspace — is the animation's and the simulation's to
-                        // carry; taking it out of the loose simulation here
+                        // (A `loose` base — an equipped Tool's handle, another
+                        // character's part — is that grip's and that rig's to
+                        // carry: taking it out of the loose simulation here
                         // would freeze the very part its welds follow.)
+                        //
+                        // The parts the rig poses as chain joints from outside
+                        // the model ride it too: a saw Motor6D'd to the hand
+                        // from the Workspace is placed by the pose now, so the
+                        // solver must not also write it (it would fight the
+                        // hand and drag the saw's welds with it).
+                        let posed_outside = ch.rig.joints_outside(&self.doc, model);
                         let now: HashSet<Ref> = ch
                             .rig
                             .attached
                             .iter()
                             .filter(|a| !a.loose)
                             .map(|a| a.handle)
+                            .chain(posed_outside)
                             .collect();
                         let mut changed = Vec::new();
                         for r in &now {
@@ -6552,6 +6561,14 @@ impl Game {
         if mode == RunMode::Client {
             self.claim_streamed_parts();
         }
+        // Take arriving / previously-created WeldConstraint offsets before
+        // physics.sync can first inspect (and cache) their frames. If taken
+        // after the solver, the equivalent Weld's C0 would bake in the fallen
+        // pose instead of the pose in which the parts arrived.
+        {
+            let _w = rustudio_core::bench::scope("p1_weld_activation");
+            self.activate_weld_offsets();
+        }
         // 1. Server script changes from last frame reach physics.
         let sc = rustudio_core::bench::scope("p1_physics_sync");
         {
@@ -6669,6 +6686,11 @@ impl Game {
             }
         }
         // Changes from Stepped / PreSimulation reach this frame's solve.
+        // Take new weld offsets before sync can cache their first frames.
+        {
+            let _w = rustudio_core::bench::scope("p2_weld_activation");
+            self.activate_weld_offsets();
+        }
         {
             let _s = rustudio_core::bench::scope("p2_stepped_sync");
             if let Some(s) = self.play.as_mut() {
@@ -6712,6 +6734,13 @@ impl Game {
         drop(sc);
         // Keep the rendered document on the UI thread while the solver works
         // on its owned world. Commit and replicate at the next frame boundary.
+        // **A WeldConstraint's offset is taken before the solver can move its
+        // parts** (see `activate_weld_offsets`): derived after the step, a
+        // weld would lock its parts together where the solver let them fall.
+        {
+            let _w = rustudio_core::bench::scope("p3_weld_activation");
+            self.activate_weld_offsets();
+        }
         let sc = rustudio_core::bench::scope("p3_physics_step");
         {
             let _t = rustudio_core::bench::scope("p3_touch_interest");
@@ -6745,6 +6774,81 @@ impl Game {
             }
         }
         true
+    }
+
+    /// **A WeldConstraint holds the relative pose its parts had when it became
+    /// active, and that pose is taken before the solver can pull them apart.**
+    /// The `Weld` equivalent is `C0 = Part0.CFrame:Inverse() * Part1.CFrame`
+    /// with an identity `C1`; computed after a step, it is the pose the solver
+    /// already fell into, and the weld locks the parts there. So every
+    /// offset-less WeldConstraint this client meets — from the wire, or a
+    /// script's — is completed here, on the settled document of the frame,
+    /// before `physics.step`, and one whose parts arrive in different batches
+    /// waits in `weld_pending` for the frame that brings the other.
+    fn activate_weld_offsets(&mut self) {
+        let marks = self.doc.marks_for(doc::Reader::WeldActivation);
+        let weld = |r: Ref| self.doc.class_of(r).as_deref() == Some("WeldConstraint");
+        let mut found: Vec<Ref> = Vec::new();
+        match marks {
+            doc::Marks::All => {
+                if let Some(ws) = self.doc.workspace() {
+                    let ws = self.doc.dom.descendants_of(ws);
+                    for i in ws {
+                        if i.class == "WeldConstraint" {
+                            found.push(i.referent());
+                        }
+                    }
+                }
+            }
+            doc::Marks::Some(list) => {
+                for mark in list.iter() {
+                    match mark {
+                        doc::Mark::Tree(r) => {
+                            if weld(*r) {
+                                found.push(*r);
+                            }
+                            for i in self.doc.dom.descendants_of(*r) {
+                                if i.class == "WeldConstraint" {
+                                    found.push(i.referent());
+                                }
+                            }
+                        }
+                        doc::Mark::Prop(r, name) => {
+                            if matches!(name.as_str(), "Part0" | "Part1" | "Part0Internal"
+                                | "Part1Internal" | "Enabled" | "State" | "CFrame0")
+                                && weld(*r)
+                            {
+                                found.push(*r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for r in found {
+            let d = &self.doc;
+            if self.weld_pending.len() >= 4096 || self.weld_pending.contains(&r) {
+                continue;
+            }
+            if rustudio_core::body::weld_offset(d, r).is_none()
+                && rustudio_core::body::joint_enabled(d, r)
+            {
+                self.weld_pending.push(r);
+            }
+        }
+        if self.weld_pending.is_empty() {
+            return;
+        }
+        let taken = rustudio_engine::runtime::activate_weld_offsets(&mut self.doc, &self.weld_pending);
+        if taken > 0 {
+            log::info!("Live: took {taken} weld offset(s) before the step");
+        }
+        let d = &self.doc;
+        self.weld_pending.retain(|w| {
+            d.exists(*w)
+                && d.class_of(*w).as_deref() == Some("WeldConstraint")
+                && rustudio_core::body::weld_offset(d, *w).is_none()
+        });
     }
 
     fn finish_play_tick(&mut self, host: &mut dyn GameHost, input: PlayFrameInput, result: StepResult, display_keys: &mut PlayKeys) {
@@ -8813,6 +8917,53 @@ mod character_weld_and_fall_tests {
             .with_property("Size", rbx_dom_weak::types::Vector3::new(200.0, 2.0, 200.0))
             .with_property("CFrame", rbx_dom_weak::types::CFrame::new(rbx_dom_weak::types::Vector3::new(0.0, -1.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
         game
+    }
+
+    /// Two unanchored parts receive a WeldConstraint with no stored offset.
+    /// The different velocities would pull them apart in the first solver
+    /// frame; the pre-step activation must take the arrival offset first, so
+    /// the pair stays at the relative pose it had when received.
+    #[test]
+    fn weld_constraint_takes_arrival_pose_before_unanchored_parts_move() {
+        use glam::Vec3;
+        use rbx_dom_weak::types::{CFrame, Matrix3, Variant, Vector3};
+        use rustudio_core::math::Xform;
+
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let frame = |x: f32| CFrame::new(Vector3::new(x, 100.0, 0.0), Matrix3::identity());
+        let p0 = game.doc.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Anchored", false)
+            .with_property("CanCollide", false)
+            .with_property("CFrame", frame(0.0))
+            .with_property("AssemblyLinearVelocity", Vector3::new(0.0, 0.0, 0.0)));
+        let p1 = game.doc.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Anchored", false)
+            .with_property("CanCollide", false)
+            .with_property("CFrame", frame(4.0))
+            .with_property("AssemblyLinearVelocity", Vector3::new(120.0, 0.0, 0.0)));
+        let weld = game.doc.dom.insert(ws, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(p0))
+            .with_property("Part1", Variant::Ref(p1))
+            .with_property("State", Variant::Int32(1)));
+        for r in [p0, p1, weld] {
+            game.doc.mark_tree(r);
+        }
+        tick(&mut game, 1);
+
+        let pose = |r| match game.doc.prop(r, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("missing CFrame for {r:?}: {other:?}"),
+        };
+        let a = pose(p0);
+        let b = pose(p1);
+        let delta = a.inverse().apply(b.pos);
+        assert!((delta - Vec3::new(4.0, 0.0, 0.0)).length() < 0.05,
+            "the WeldConstraint must keep the arrival offset, got {delta:?}");
+        let saved = rustudio_core::body::weld_offset(&game.doc, weld).expect("pre-step offset stored");
+        assert!((saved.pos - Vec3::new(4.0, 0.0, 0.0)).length() < 1e-4,
+            "the offset must come from arrival, not the fallen pose: {saved:?}");
     }
 
     /// A part a server script welds onto the character after it spawned

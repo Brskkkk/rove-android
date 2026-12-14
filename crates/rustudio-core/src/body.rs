@@ -75,6 +75,16 @@ pub fn joint_enabled(doc: &Document, j: Ref) -> bool {
 /// A WeldConstraint's saved Part0-relative offset, only when the stored
 /// value is known to represent an activated weld. An identity CFrame0 with
 /// State 1 can instead be an unactivated template; do not guess from it.
+///
+/// A WeldConstraint holds two parts in the relative pose they had when it
+/// became active — the same hold a `Weld` states with `C0 = Part0.CFrame⁻¹ ·
+/// Part1.CFrame` and an identity `C1` — and that pose is what `CFrame0`
+/// carries once the weld has activated (files save State 3 with it, the live
+/// wire carries the parts' own frames and the offset derived from them).
+/// A weld with no stored offset takes one from the parts' *current* frames at
+/// the moment it activates (`runtime::weld_snaps`), exactly as converting it
+/// to a `Weld` with `C0 = Part0.CFrame:Inverse() * Part1.CFrame` would, so
+/// the reading here stays `CFrame0` alone: `CFrame1` is not part of the hold.
 pub fn weld_offset(doc: &Document, joint: Ref) -> Option<Xform> {
     let i = doc.dom.get_by_ref(joint)?;
     let stored = match i.properties.get(&crate::ukey!("CFrame0")) {
@@ -89,6 +99,26 @@ pub fn weld_offset(doc: &Document, joint: Ref) -> Option<Xform> {
         Some(x) if !(x.pos.length() < 1e-6 && x.rot.abs_diff_eq(ident.rot, 1e-6)) => Some(x),
         _ => None,
     }
+}
+
+/// The offset a WeldConstraint with no stored one takes now: `Part0⁻¹ · Part1`
+/// from where its parts are, the frame the equivalent `Weld` would be given
+/// (`C0 = Part0.CFrame:Inverse() * Part1.CFrame`). `None` unless both parts
+/// are live parts with a CFrame and the weld is enabled.
+pub fn weld_live_offset(doc: &Document, joint: Ref) -> Option<Xform> {
+    if !joint_enabled(doc, joint) {
+        return None;
+    }
+    let (p0, p1) = joint_parts(doc, joint)?;
+    if p0 == p1 {
+        return None;
+    }
+    let cf = |p: Ref| match doc.prop(p, "CFrame") {
+        Some(Variant::CFrame(c)) => Some(Xform::from_cframe(&c)),
+        _ => None,
+    };
+    let (a, b) = (cf(p0)?, cf(p1)?);
+    Some(crate::attachment::compose(a.inverse(), b))
 }
 
 /// The part an attachment belongs to (its nearest BasePart ancestor).
@@ -257,5 +287,45 @@ mod joint_endpoint_tests {
         let frames = joint_frames(&doc, weld).expect("aliased endpoints resolve");
         assert_eq!((frames.0, frames.1), (a, b));
         assert_eq!(frames.2.pos, Vec3::new(1.0, 2.0, 0.0));
+    }
+
+    /// A WeldConstraint holds the relative pose `Part0⁻¹ · Part1`, and a
+    /// `CFrame1` written beside it is not part of that hold: the offset is
+    /// `CFrame0` alone, and a weld that has none takes the parts' live pose.
+    #[test]
+    fn weld_offset_is_the_relative_pose_of_the_two_parts() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let a = doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let b = doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let cf = |pos: Vec3| Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+            rbx_dom_weak::types::Vector3::new(pos.x, pos.y, pos.z),
+            rbx_dom_weak::types::Matrix3::identity(),
+        ));
+        doc.dom.get_by_ref_mut(a).unwrap().properties.insert(ustr("CFrame"), cf(Vec3::new(10.0, 5.0, 0.0)));
+        doc.dom.get_by_ref_mut(b).unwrap().properties.insert(ustr("CFrame"), cf(Vec3::new(10.0, 7.0, 0.0)));
+        let w = doc.dom.insert(ws, InstanceBuilder::new("WeldConstraint"));
+        let j = doc.dom.get_by_ref_mut(w).unwrap();
+        j.properties.insert(ustr("Part0"), Variant::Ref(a));
+        j.properties.insert(ustr("Part1"), Variant::Ref(b));
+        j.properties.insert(ustr("State"), Variant::Int32(3));
+        // A template: no offset stored yet, nothing to read.
+        assert!(weld_offset(&doc, w).is_none(), "an identity CFrame0 holds nothing");
+        // What the activation stores: Part0⁻¹ · Part1, two studs up.
+        let live = weld_live_offset(&doc, w).expect("both parts are live");
+        assert!((live.pos - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-5, "{:?}", live.pos);
+        doc.dom.get_by_ref_mut(w).unwrap().properties.insert(ustr("CFrame0"), Variant::CFrame(live.to_cframe()));
+        let stored = weld_offset(&doc, w).expect("an activated weld holds its offset");
+        assert!((stored.pos - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-5, "{:?}", stored.pos);
+        // A `CFrame1` beside it is not part of the hold (the wire may carry
+        // one for the other side; the client's hold is the Weld-equivalent).
+        doc.dom.get_by_ref_mut(w).unwrap().properties.insert(ustr("CFrame1"), Variant::CFrame(
+            rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(-3.0, 0.0, 1.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            )));
+        let again = weld_offset(&doc, w).expect("the offset is still there");
+        assert!((again.pos - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-5, "{:?}", again.pos);
     }
 }
