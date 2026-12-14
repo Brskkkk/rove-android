@@ -76,6 +76,13 @@ struct Published {
 #[derive(Default)]
 struct Mirrored {
     slots: HashMap<(Ref, usize), (Value, Snap)>,
+    /// The slots mirrored while the animator was **not** the LocalPlayer's: the
+    /// server's track for somebody else's character. A join's Player arrives
+    /// after its rig, so a slot mirrored before that belongs to our own
+    /// character now and has to stop (`sync_live`); a track mirrored on our own
+    /// rig is the server's `LoadAnimation(...):Play()` on our character and
+    /// keeps playing (`anim_slot_own_applied`).
+    remote: std::collections::HashSet<(Ref, usize)>,
     helper: Option<Function>,
 }
 
@@ -467,6 +474,16 @@ fn apply_snap(lua: &Lua, helper: &Function, animator: Ref, slot: usize, snap: Sn
             }
             let t = call("load", &Value::Nil, &snap, time)?;
             anim_tracks::mark_mirrored(lua, &t);
+            // Which side of the join this mirror started on decides whether a
+            // local identity arriving later stops it.
+            let remote = !is_local_character(lua, animator);
+            if let Some(mut m) = lua.app_data_mut::<Mirrored>() {
+                if remote {
+                    m.remote.insert((animator, slot));
+                } else {
+                    m.remote.remove(&(animator, slot));
+                }
+            }
             (t, None)
         }
     };
@@ -911,6 +928,46 @@ pub fn sync_live(lua: &Lua, dirty: impl IntoIterator<Item = (Ref, usize)>) {
         }
     };
     forget_live(lua, &dead);
+    // A mirror started before the join's Player arrived belongs to somebody
+    // else's character then and to ours now: stop it here, without waiting for
+    // another slot write — a join's Player is later than its rig and nothing
+    // may change afterwards (`live_remote::tests::
+    // live_animation_wire_reaches_runtime_and_poses_remote_rig`). Only those: a
+    // server track mirrored on our own rig is the server asking our character
+    // to play it and must keep playing.
+    let remote_animators: Vec<Ref> = lua
+        .app_data_ref::<Mirrored>()
+        .map(|m| m.remote.iter().map(|(a, _)| *a).collect())
+        .unwrap_or_default();
+    if !remote_animators.is_empty() {
+        // (one look at the world for the whole sweep: the local character, then
+        // a parent walk per mirrored animator — this runs with the packets, not
+        // once per animator)
+        let ours: std::collections::HashSet<Ref> = {
+            let mut ours = std::collections::HashSet::new();
+            if let Ok(w) = crate::runtime::world(lua) {
+                let d = w.d();
+                let local = d
+                    .find_child(d.dom.root_ref(), "Players")
+                    .and_then(|p| match d.prop(p, "LocalPlayer") { Some(Variant::Ref(r)) => Some(r), _ => None })
+                    .and_then(|p| match d.prop(p, "Character") { Some(Variant::Ref(r)) if d.exists(r) => Some(r), _ => None });
+                if let Some(model) = local {
+                    for a in remote_animators {
+                        if a == model || d.is_ancestor(model, a) {
+                            ours.insert(a);
+                        }
+                    }
+                }
+            }
+            ours
+        };
+        if !ours.is_empty() {
+            if let Some(mut m) = lua.app_data_mut::<Mirrored>() {
+                m.remote.retain(|(a, _)| !ours.contains(a));
+            }
+            forget_live(lua, &ours);
+        }
+    }
     if lua.app_data_ref::<LivePending>().is_none() { lua.set_app_data(LivePending::default()); }
     {
         let mut pending = lua.app_data_mut::<LivePending>().expect("live animation pending");
@@ -1061,6 +1118,7 @@ pub fn forget_live(lua: &Lua, animators: &std::collections::HashSet<Ref>) {
     }
     let (helper, removed) = if let Some(mut mirrored) = lua.app_data_mut::<Mirrored>() {
         let keys: Vec<_> = mirrored.slots.keys().copied().filter(|(a, _)| animators.contains(a)).collect();
+        mirrored.remote.retain(|(a, _)| !animators.contains(a));
         let removed = keys.into_iter().filter_map(|key| mirrored.slots.remove(&key)).collect::<Vec<_>>();
         (mirrored.helper.clone(), removed)
     } else { return };

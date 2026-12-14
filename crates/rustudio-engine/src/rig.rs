@@ -2223,14 +2223,15 @@ mod tests {
         let (mut d, m) = spawn(RigType::R6);
         let head = d.find_named(m, "Head").unwrap();
         let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
-        // A hat with no joint and no attachment: the carry walk has it, one
-        // stud above the head.
+        // A hat with no motor and no attachment: the carry walk has it, one
+        // stud above the head (a `Weld` would be read as a motor of the rig and
+        // become a joint, which is the case this test is not about).
         let hat = d.dom.insert(m, InstanceBuilder::new("Part").with_name("HatPart"));
-        d.dom.insert(head, InstanceBuilder::new("Weld").with_name("HatWeld")
+        d.dom.insert(head, InstanceBuilder::new("WeldConstraint").with_name("HatWeld")
             .with_property("Part0", Variant::Ref(head))
             .with_property("Part1", Variant::Ref(hat))
-            .with_property("C0", at(0.0, 1.0, 0.0))
-            .with_property("C1", at(0.0, 0.0, 0.0)));
+            .with_property("CFrame0", at(0.0, 1.0, 0.0))
+            .with_property("State", Variant::Int32(3)));
         // A face whose weld names the hat, on the hat's front.
         let acc = d.dom.insert(m, InstanceBuilder::new("Accessory").with_name("Face"));
         let handle = d.dom.insert(acc, InstanceBuilder::new("Handle"));

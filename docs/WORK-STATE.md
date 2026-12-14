@@ -9,6 +9,16 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
 
 ## Done on this branch (2026-12-13)
 
+* **A live mirror started before the join's Player stops when the identity
+  arrives.** `live_remote::tests::live_animation_wire_reaches_runtime_and_poses_
+  remote_rig` failed on the last assertion ("late local character must not keep
+  a server mirror"): a slot mirrored while the Animator was somebody else's
+  stayed mirrored after `Players.LocalPlayer.Character` named that model, because
+  `sync_live` only acts on slots written and the identity changed no slot.
+  `Mirrored` now records which slots were mirrored while the Animator was *not*
+  the local character (`remote`), and `sync_live` stops exactly those on the
+  first call after the identity arrives — a track the server started on our own
+  rig (`anim_slot_own_applied`) is still mirrored, as its comment says.
 * **A saw Motor6D'd to the hand from the Workspace now carries its own welds.**
   `Rig::read` scans under the character model, so a joint filed under the saw
   (the saw's own Motor6D to the arm) was invisible: the blade moved — the
