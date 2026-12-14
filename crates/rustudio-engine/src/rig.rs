@@ -2451,10 +2451,14 @@ mod tests {
         let mount_weld = d.find_named(external_mount, "ArmTag").unwrap();
         d.dom.insert(saw, InstanceBuilder::new("WeldConstraint").with_name("BladeToHandle")
             .with_property("Part0", Variant::Ref(blade))
-            .with_property("Part1", Variant::Ref(handle)));
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", cf(0.0, 0.0, -1.0)));
         d.dom.insert(saw, InstanceBuilder::new("WeldConstraint").with_name("HandleToConnector")
             .with_property("Part0", Variant::Ref(handle))
-            .with_property("Part1", Variant::Ref(connector)));
+            .with_property("Part1", Variant::Ref(connector))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", cf(0.0, 0.0, -1.0)));
         // Without the joint from the reader's marks the rig knows nothing of it.
         assert!(Rig::read(&d, m).attached.iter().all(|a| a.handle != handle),
             "the saw joined a rig that never met its joint");
