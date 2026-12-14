@@ -1080,6 +1080,34 @@ impl Game {
         ch.dynamic.transforms = transforms;
     }
 
+    /// The client Animator runs in the later client-script phase. In Studio,
+    /// Motor6D.Transform is consumed by the joint stage after that Animator
+    /// update; our physics preparation above has already happened by then.
+    /// Re-solve the locally owned live character for presentation here so the
+    /// current frame's transform is not deferred to the next physics tick.
+    /// Server-owned bodies remain strictly replication-driven.
+    pub(super) fn hum_late_pose(&mut self) {
+        if !self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client)
+            || !self.live_character_owned()
+        {
+            return;
+        }
+        let Some((model, rig_snapshot)) = self.play.as_ref()
+            .and_then(|s| s.character.as_ref().map(|ch| (ch.model, ch.rig.clone())))
+        else { return };
+        let Some(root) = rustudio_render::scene::xform_of(&self.doc, rig_snapshot.root) else { return };
+        let transforms = self.joint_transforms();
+        let mut pose = rig_snapshot.solve(root, &transforms);
+        rig_snapshot.place_loose(&self.doc, &mut pose);
+        pose.extend(self.tool_pose(&pose));
+        rig::write_pose(&mut self.doc, &pose, None);
+        if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+            if ch.model == model {
+                ch.dynamic.transforms = transforms;
+            }
+        }
+    }
+
     /// After the world steps: the body's pose written to both DataModels,
     /// FloorMaterial, the Running / Climbing / Swimming speed events.
     pub(super) fn hum_post(&mut self, out: &mut HumFrameOut) {

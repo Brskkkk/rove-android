@@ -100,8 +100,20 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   the rig pose. `refresh_attached_with` now removes only that `via=4` loose
   placeholder when the external joint becomes eligible, then adopts it as a
   posed chain joint. `streamed_outside_motor_promotes_a_stale_loose_part_to_the
-  _rig_pose` regresses the stale-placeholder transition. This is a code-level
-  root-cause candidate supported by the symptom shape, not yet device-verified.
+  _rig_pose` regresses the stale-placeholder transition. The next capture still
+  reports `unknown commit`, so it cannot verify this fix; its Noli rig itself is
+  fully connected (`open=0`, `frozen=0`, `off_pose=0`) while the character's
+  standard animation assets repeatedly fail to load. Comparing frame order with
+  `Motor6DJoint::setPoseCFrameLua` in the 2026 Studio decompile exposed another
+  concrete mismatch: the app prepared the local rig before physics, then stepped
+  the Animator later in the client-script phase and excluded the owned character
+  from the later generic joint pass. The new `hum_late_pose` applies the just-
+  written Transform to a locally owned live rig in that post-Animator phase;
+  `live_owned_character_uses_animator_transform_in_the_same_render_phase`
+  covers it and keeps server-owned rigs replication-driven. This corrects a
+  one-frame stale pose, but cannot make a failed/missing animation clip move.
+  The animation download failures and GPU loss remain separate from the
+  WeldConstraint offset behavior.
 * **A welded part hanging from another welded part now follows the body.**
   `Rig::solve` placed every `attached` entry in one pass, so a face mask
   welded to a hat that is itself welded to the head stayed where it arrived

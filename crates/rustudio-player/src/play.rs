@@ -7913,6 +7913,13 @@ impl Game {
                     s.client_joints.solve(cd, &s.map.c2s);
                 }
             }
+            // Animator.Transform was written in this client phase. The owner's
+            // rig was intentionally excluded from the generic live-rig pass;
+            // apply that fresh pose once now, as Studio's Motor6D joint stage
+            // does after Animator, rather than displaying last tick's sample.
+            if live {
+                self.hum_late_pose();
+            }
             drop(_cj);
             let _cp = rustudio_core::bench::scope("p6e_client_physics");
             // (a live client steps no second document below, so nothing there
@@ -8966,6 +8973,65 @@ mod character_weld_and_fall_tests {
             .with_property("Size", rbx_dom_weak::types::Vector3::new(200.0, 2.0, 200.0))
             .with_property("CFrame", rbx_dom_weak::types::CFrame::new(rbx_dom_weak::types::Vector3::new(0.0, -1.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
         game
+    }
+
+    #[test]
+    fn live_owned_character_uses_animator_transform_in_the_same_render_phase() {
+        use glam::{Mat3, Vec3};
+        use rbx_dom_weak::types::{CFrame, Matrix3, Variant, Vector3};
+        use rustudio_core::math::Xform;
+
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root_frame = Xform { pos: Vec3::new(3.0, 8.0, -2.0), rot: Mat3::IDENTITY };
+        let root = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart")
+            .with_property("CFrame", root_frame.to_cframe())
+            .with_property("NetworkOwnerV3", Variant::Int64(42)));
+        let torso = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Torso"));
+        let arm = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Right Arm"));
+        game.doc.dom.insert(model, InstanceBuilder::new("Humanoid").with_property("RootPart", Variant::Ref(root)));
+        let ident = CFrame::identity();
+        game.doc.dom.insert(model, InstanceBuilder::new("Motor6D").with_name("RootJoint")
+            .with_property("Part0", Variant::Ref(root)).with_property("Part1", Variant::Ref(torso))
+            .with_property("C0", ident).with_property("C1", ident));
+        let shoulder_c0 = CFrame::new(Vector3::new(0.0, 1.0, 0.0), Matrix3::identity());
+        let shoulder = game.doc.dom.insert(model, InstanceBuilder::new("Motor6D").with_name("Right Shoulder")
+            .with_property("Part0", Variant::Ref(torso)).with_property("Part1", Variant::Ref(arm))
+            .with_property("C0", shoulder_c0).with_property("C1", ident));
+        game.doc.self_peer = Some(42);
+        game.doc.replicated_peer.insert(root, 1);
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(model));
+        game.play.as_mut().unwrap().player = player;
+        game.bind_live_character();
+        assert!(game.live_character_owned(), "the test character must have a confirmed local owner");
+
+        // Stand in for this frame's Animator, which runs after physics in the
+        // live-client loop: the late joint stage must consume this new Transform.
+        let swing = Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(0.65) };
+        game.doc.set_prop_live(shoulder, ustr("Transform"), Variant::CFrame(swing.to_cframe()));
+        game.hum_late_pose();
+        let expected = game.play.as_ref().unwrap().character.as_ref().unwrap()
+            .rig.solve(root_frame, &std::collections::HashMap::from([(shoulder, swing)]))
+            .into_iter().collect::<std::collections::HashMap<_, _>>();
+        let actual = rustudio_render::scene::xform_of(&game.doc, arm).unwrap();
+        assert!((actual.pos - expected[&arm].pos).length() < 1e-4,
+            "late Animator pose not presented: actual={actual:?} expected={:?}", expected[&arm]);
+        assert!(actual.rot.abs_diff_eq(expected[&arm].rot, 1e-4),
+            "late Animator rotation not presented: actual={actual:?} expected={:?}", expected[&arm]);
+
+        let before = actual;
+        game.doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(7));
+        game.doc.set_prop_live(shoulder, ustr("Transform"), Variant::CFrame(Xform {
+            pos: Vec3::ZERO, rot: Mat3::from_rotation_x(-0.8),
+        }.to_cframe()));
+        game.hum_late_pose();
+        assert_eq!(rustudio_render::scene::xform_of(&game.doc, arm).unwrap(), before,
+            "a server-owned character must stay replication-driven");
     }
 
     #[test]
