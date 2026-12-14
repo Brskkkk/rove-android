@@ -1533,9 +1533,20 @@ impl Rig {
         // Index-based: a part carried in brings its own joints with it (a
         // saw's welds are children of the saw's parts), and those edges are
         // appended while this walk is running.
-        let mut next = 0;
+        //
+        // Every pass starts from the first edge again. The edges come in the
+        // document's walk order, which says nothing about which one reaches the
+        // body first: a game that parents `Root → Hand` and `Root → Bar` ahead
+        // of `Right Arm → Root` has them read while `Root` is not carried yet.
+        // A cursor that only moves forward never came back to them, so `Root`
+        // followed the arm and `Hand` and `Bar` stayed where the server left
+        // them ("some don't even follow me if I walk"). An edge whose far end
+        // is already placed does nothing on a later pass, so the re-reads cost
+        // one more scan, not more work.
+        let mut next;
         loop {
             let mut grew = false;
+            next = 0;
             while next < edges.len() {
                 let (a, b, rel) = edges[next];
                 next += 1;
@@ -2104,6 +2115,52 @@ mod tests {
         // Part1 = Part0 · CFrame0: the arm is 1.15 up and 1.3 back from the barrel.
         assert!(near(local(arm, barrel), Vec3::new(0.0, -1.15, -1.3)), "barrel in the swung hand: {:?}", local(arm, barrel));
         assert!(near(local(arm, tip), Vec3::new(0.0, -2.05, -1.3)), "needle through the barrel: {:?}", local(arm, tip));
+    }
+
+    /// The welds are read in the order the document lists them, and that order
+    /// can put a weld ahead of the one that carries its base: `Root → Hand` and
+    /// `Root → Bar` listed before `Right Arm → Root`. `Root` followed the arm
+    /// while `Hand` and `Bar` were never carried, so they stayed where the server
+    /// left them whether the character walked or the arm swung.
+    #[test]
+    fn welds_listed_before_the_weld_that_carries_their_base_still_follow_the_limb() {
+        let (mut d, m) = spawn(RigType::R6);
+        let arm = d.find_named(m, "Right Arm").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let root_part = d.dom.insert(m, InstanceBuilder::new("Part").with_name("Root").with_property("CFrame", at(5.0, 5.0, 5.0)));
+        let hand = d.dom.insert(m, InstanceBuilder::new("Part").with_name("Hand").with_property("CFrame", at(8.0, 8.0, 8.0)));
+        let bar = d.dom.insert(m, InstanceBuilder::new("Part").with_name("Bar").with_property("CFrame", at(-8.0, 8.0, 8.0)));
+        // Listed first: Root → Hand (under Hand), Root → Bar (under Bar).
+        d.dom.insert(hand, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(root_part))
+            .with_property("Part1", Variant::Ref(hand))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, -0.5, 0.0)));
+        d.dom.insert(bar, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(root_part))
+            .with_property("Part1", Variant::Ref(bar))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, 0.0, 1.0)));
+        // Listed last: the weld that puts Root on the arm.
+        d.dom.insert(m, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(arm))
+            .with_property("Part1", Variant::Ref(root_part))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, -1.0, 0.0)));
+        let rig = Rig::read(&d, m);
+        for (name, part) in [("Root", root_part), ("Hand", hand), ("Bar", bar)] {
+            assert!(rig.attached.iter().any(|a| a.handle == part), "{name} was never carried: {:?}", rig.attached);
+        }
+        let root = Xform { pos: Vec3::new(10.0, 20.0, 30.0), rot: Mat3::from_rotation_y(0.7) };
+        let shoulder = rig.joints.iter().find(|j| j.name == "Right Shoulder").unwrap().motor;
+        let swing = HashMap::from([(shoulder, Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(0.6) })]);
+        let pose: HashMap<Ref, Xform> = rig.solve(root, &swing).into_iter().collect();
+        let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-4;
+        let local = |part: Ref, p: Ref| cf_inv(&pose[&part]).apply(pose[&p].pos);
+        // Part1 = Part0 · CFrame0, so through the arm: Root 1 down, Hand 0.5 further, Bar 1 back.
+        assert!(near(local(arm, root_part), Vec3::new(0.0, -1.0, 0.0)), "root on the arm: {:?}", local(arm, root_part));
+        assert!(near(local(arm, hand), Vec3::new(0.0, -1.5, 0.0)), "hand through the root: {:?}", local(arm, hand));
+        assert!(near(local(arm, bar), Vec3::new(0.0, -1.0, 1.0)), "bar through the root: {:?}", local(arm, bar));
     }
 
     /// A model the game cloned beside the character and jointed to it — a saw
