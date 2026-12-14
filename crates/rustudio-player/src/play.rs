@@ -8947,8 +8947,7 @@ mod client_start_order_tests {
 #[cfg(test)]
 mod character_weld_and_fall_tests {
     use crate::game::Game;
-    use glam::Vec3;
-    use rbx_dom_weak::InstanceBuilder;
+    use rbx_dom_weak::{ustr, InstanceBuilder};
     use rustudio_core::doc;
     use rustudio_engine::runtime::{RunMode, Side};
 
