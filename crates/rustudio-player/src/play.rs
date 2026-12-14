@@ -3555,6 +3555,76 @@ impl Game {
         if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
             if ch.live_rig_diagnostic != Some(diagnostic) {
                 log::info!("Live: character rig status: root={root:?} received_pose={pose} locally_owned={owned} joints={joints_n} welds={welds} open={weld_open} acc={acc} attached={attached_n} frozen={frozen_n} off_pose={off_pose}");
+                // What the rig holds, by name. A welded part that does not
+                // follow is one of three things, and the numbers above cannot
+                // tell them apart: a joint whose far end the rig never read
+                // (`none`), a joint the rig read but could not carry
+                // (`open`/`off`), or a part it carried at the wrong offset
+                // (`via`). Printed when the counts change, not per frame.
+                let doc = &self.doc;
+                let name = |r: Ref| {
+                    doc.dom
+                        .get_by_ref(r)
+                        .map(|i| i.name.chars().take(24).collect::<String>())
+                        .unwrap_or_else(|| "-".to_string())
+                };
+                let mut lines = 0;
+                for i in doc.dom.descendants_of(model) {
+                    if lines >= 24 {
+                        break;
+                    }
+                    if !matches!(
+                        i.class.as_str(),
+                        "Weld"
+                            | "WeldConstraint"
+                            | "ManualWeld"
+                            | "Snap"
+                            | "Glue"
+                            | "ManualGlue"
+                            | "Motor6D"
+                            | "AnimationConstraint"
+                            | "RigidConstraint"
+                    ) {
+                        continue;
+                    }
+                    let j = i.referent();
+                    let (a, b) = rustudio_core::body::joint_parts(doc, j).unwrap_or((Ref::none(), Ref::none()));
+                    let on = match doc.prop(j, "Enabled") {
+                        Some(Variant::Bool(false)) => "off",
+                        _ => "on",
+                    };
+                    let open = [a, b].iter().filter(|r| !r.is_some() || !doc.exists(**r)).count();
+                    let held = if ch.rig.joints.iter().any(|x| x.motor == j) {
+                        "joint"
+                    } else if ch.rig.attached.iter().any(|x| x.handle == b) {
+                        "carried"
+                    } else if ch.rig.attached.iter().any(|x| x.handle == a) {
+                        "carried0"
+                    } else {
+                        "none"
+                    };
+                    lines += 1;
+                    log::info!(
+                        "Live: rig joint {} {}: {} -> {} {on} open={open} {held}",
+                        i.class,
+                        name(j),
+                        name(a),
+                        name(b)
+                    );
+                }
+                for a in ch.rig.attached.iter().take(12) {
+                    lines += 1;
+                    log::info!(
+                        "Live: rig carried {} on {} via={} offset=({:.2},{:.2},{:.2}) loose={}",
+                        name(a.handle),
+                        name(a.part),
+                        a.via,
+                        a.offset.pos.x,
+                        a.offset.pos.y,
+                        a.offset.pos.z,
+                        a.loose
+                    );
+                }
                 ch.live_rig_diagnostic = Some(diagnostic);
             }
         }

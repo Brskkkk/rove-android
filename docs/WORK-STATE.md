@@ -9,6 +9,17 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
 
 ## Done on this branch (2026-12-13)
 
+* **The live rig now prints what it holds, by name.** The 06:44 capture has the
+  new counters and they say `frozen=0 off_pose=0` on every line: each part the
+  rig carries sits exactly where the rig solved it, so the pose write is not
+  being lost — the parts that do not follow are parts it never carried. The
+  status block therefore also logs `Live: rig joint <class> <name>: <part0> ->
+  <part1> [off] open=<n> [joint|carried|carried0|none]` for up to 24 joints
+  around the character and `Live: rig carried <part> on <base> via=<n>
+  offset=(…) loose=<b>` for up to 12 carried parts, once per change of the
+  counts. `Attached::via` (0 joint, 1 accessory joint, 2 accessory attachment
+  name, 3 legacy head, 4 loose base) is what makes a misplaced face accessory
+  visible instead of a guess.
 * **A live mirror started before the join's Player stops when the identity
   arrives.** `live_remote::tests::live_animation_wire_reaches_runtime_and_poses_
   remote_rig` failed on the last assertion ("late local character must not keep

@@ -1148,6 +1148,11 @@ pub struct Attached {
     pub handle: Ref,
     pub part: Ref,
     pub offset: Xform,
+    /// How the offset was decided: 0 the joint the part arrived with, 1 an
+    /// accessory joint, 2 an accessory attachment matched by name, 3 the legacy
+    /// "a hat sits on the head", 4 a base the simulation carries. Only the
+    /// live rig map reads it; a wrong face accessory is a `via` question.
+    pub via: u8,
     /// A base the rig does not pose: the part it hangs from is driven from
     /// outside the model (a saw Motor6D'd to the hand from the Workspace, whose
     /// animation and simulation carry it). `solve` leaves these to
@@ -1373,6 +1378,7 @@ impl Rig {
                 handle: far,
                 part: far,
                 offset: Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                via: 4,
                 loose: true,
             });
         }
@@ -1486,6 +1492,7 @@ impl Rig {
                             handle: free,
                             part: body,
                             offset,
+                            via: 0,
                             loose: false,
                         });
                         from.insert(free, (body, offset));
@@ -1601,7 +1608,7 @@ impl Rig {
                 }
                 // Part1 = Part0 · rel: from the body's side the offset is rel
                 // when the Handle is Part1 and its inverse when it is Part0.
-                Some((body, if p1 == handle { rel } else { cf_inv(&rel) }))
+                Some((body, if p1 == handle { rel } else { cf_inv(&rel) }, 1u8))
             });
             let atts: Vec<Ref> = doc
                 .dom
@@ -1618,7 +1625,7 @@ impl Rig {
                 atts.iter().find_map(|a| {
                     let name = doc.dom.get_by_ref(*a)?.name.clone();
                     let (part, body_cf) = body_atts.get(&name)?;
-                    Some((*part, cf_mul(body_cf, &cf_inv(&cf_prop(doc, *a, "CFrame")))))
+                    Some((*part, cf_mul(body_cf, &cf_inv(&cf_prop(doc, *a, "CFrame"))), 2u8))
                 })
             });
             // Hats with no joint and no matching attachment sit on the head
@@ -1633,13 +1640,14 @@ impl Rig {
                     .copied()
                     .find(|p| doc.dom.get_by_ref(*p).is_some_and(|i| i.name == "Head"))?;
                 let (c0, c1) = legacy_accessory_frames(&doc.dom, head, acc);
-                Some((head, cf_mul(&c1, &cf_inv(&c0))))
+                Some((head, cf_mul(&c1, &cf_inv(&c0)), 3u8))
             });
-            if let Some((part, offset)) = found {
+            if let Some((part, offset, via)) = found {
                 self.attached.push(Attached {
                     handle,
                     part,
                     offset,
+                    via,
                     loose: false,
                 });
             }
