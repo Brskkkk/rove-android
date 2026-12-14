@@ -79,7 +79,13 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   simulation and the animation carry it — while the parts its WeldConstraints
   hold stayed where they spawned. The live rig reader now keeps the rigid
   joints it meets in its marks that touch the rig but sit outside the model
-  (`Character::live_outside_joints`) and hands them to `Rig::read_with`.
+  (`Character::live_outside_joints`) and hands them to `Rig::read_with`. A Tree
+  mark is often the streamed container rather than the joint itself, so the
+  marked subtree is searched and its connected WeldConstraint chain is kept;
+  those external edges are added directly even when the joint lives under an
+  unrelated Model rather than either endpoint Part. The regression also swings
+  the shoulder Transform to prove both the Motor6D chain and the external
+  WeldConstraint stay attached through animation.
   (That round placed the far end as a `loose` part; the decompile comparison
   below made it a chain joint, which is what the client does — the loose path
   now only carries a grip's Tool handle, another character's part and parts no

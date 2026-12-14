@@ -3342,55 +3342,95 @@ impl Game {
         let Some(ch) = self.play.as_ref().and_then(|s| s.character.as_ref()) else { return };
         let model = ch.model;
         // Joints that name one of this rig's parts but are filed outside the
-        // model. `Rig::read` scans under the model, so a saw Motor6D'd to the
-        // hand from the Workspace is only ever seen here, in the marks: keep
-        // the ones that touch the rig and hand them to the read below, or the
-        // saw's own WeldConstraints have no base to hang from and the rest of
-        // the saw stays where it spawned while the blade follows the hand.
-        let mut outside_new: Vec<Ref> = Vec::new();
-        if let doc::Marks::Some(list) = &marks {
-            for mark in list.iter() {
-                let r = match mark {
-                    doc::Mark::Tree(r) => *r,
-                    doc::Mark::Prop(r, _) => *r,
-                };
-                if !r.is_some()
-                    || ch.live_outside_joints.contains(&r)
+        // model. A Tree mark can name the *container* that streamed in, not
+        // each Motor6D/WeldConstraint underneath it; inspect that marked
+        // subtree so the first arriving joint is not missed until some later
+        // property write. On a reader rebuild, scan Workspace once to recover
+        // external joints after journal overflow too.
+        let mut marked_joints: HashSet<Ref> = HashSet::new();
+        match &marks {
+            doc::Marks::All => {
+                if let Some(ws) = self.doc.workspace() {
+                    for i in self.doc.dom.descendants_of(ws) {
+                        if rustudio_core::body::is_rigid_joint(i.class.as_str()) {
+                            marked_joints.insert(i.referent());
+                        }
+                    }
+                }
+            }
+            doc::Marks::Some(list) => for mark in list {
+                match mark {
+                    doc::Mark::Tree(r) if self.doc.exists(*r) => {
+                        if self.doc.class_of(*r).is_some_and(|k| rustudio_core::body::is_rigid_joint(&k)) {
+                            marked_joints.insert(*r);
+                        }
+                        for i in self.doc.dom.descendants_of(*r) {
+                            if rustudio_core::body::is_rigid_joint(i.class.as_str()) {
+                                marked_joints.insert(i.referent());
+                            }
+                        }
+                    }
+                    doc::Mark::Prop(r, name) if matches!(name.as_str(),
+                        "Name" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
+                        | "Attachment0" | "Attachment1" | "Enabled" | "State"
+                        | "C0" | "C1" | "CFrame0" | "CFrame1") => {
+                            if self.doc.class_of(*r).is_some_and(|k| rustudio_core::body::is_rigid_joint(&k)) {
+                                marked_joints.insert(*r);
+                            }
+                        },
+                    _ => {}
+                }
+            }
+        }
+        let touch = |r: Ref| -> bool {
+            if !self.doc.class_of(r).is_some_and(|c| rustudio_core::body::is_rigid_joint(&c)) {
+                return false;
+            }
+            // A changed endpoint can stop naming the rig; retain its previously
+            // adopted identity as evidence that this property mark is relevant.
+            ch.live_outside_joints.contains(&r)
+                || rustudio_core::body::joint_parts(&self.doc, r).is_some_and(|(a, b)| {
+                    [a, b].iter().any(|p| ch.live_rig_members.contains(p) || ch.carried.contains(p))
+                })
+        };
+        // A streamed model can contain a chain of outside constraints: only
+        // its first edge touches a current rig part, but every downstream edge
+        // is needed to carry the rest of the object. Keep the connected closure
+        // of the joints in the changed subtree, not just that first edge.
+        let mut reachable = ch.live_rig_members.clone();
+        reachable.extend(ch.carried.iter().copied());
+        let mut outside_new = Vec::new();
+        loop {
+            let mut grew = false;
+            for &r in &marked_joints {
+                if !r.is_some() || ch.live_outside_joints.contains(&r) || outside_new.contains(&r)
                     || self.doc.is_ancestor(model, r)
-                    || !self.doc.class_of(r).is_some_and(|k| rustudio_core::body::is_rigid_joint(&k))
                 {
                     continue;
                 }
                 let Some((a, b)) = rustudio_core::body::joint_parts(&self.doc, r) else { continue };
-                if [a, b].iter().any(|p| ch.live_rig_members.contains(p) || ch.carried.contains(p))
-                    && !outside_new.contains(&r)
-                {
+                if reachable.contains(&a) || reachable.contains(&b) {
                     outside_new.push(r);
+                    reachable.insert(a);
+                    reachable.insert(b);
+                    grew = true;
                 }
             }
+            if !grew { break; }
         }
+        let marked_joint_touch = marked_joints.iter().copied().any(touch);
+        let lost_outside_joint = ch.live_outside_joints.iter().any(|r| !self.doc.exists(*r));
         let dirty = match marks {
             doc::Marks::All => true,
             doc::Marks::Some(list) => {
                 // A joint outside the body that touches a part this rig
                 // carries (a saw's own welds, a gear's) changes the rig too:
                 // `live_rig_members` holds the character's own subtree only.
-                let touch = |r: Ref| -> bool {
-                    if !self.doc.class_of(r).is_some_and(|c| rustudio_core::body::is_rigid_joint(&c)) {
-                        return false;
-                    }
-                    match rustudio_core::body::joint_parts(&self.doc, r) {
-                        Some((a, b)) => [a, b]
-                            .iter()
-                            .any(|p| ch.live_rig_members.contains(p) || ch.carried.contains(p)),
-                        None => false,
-                    }
-                };
                 list.into_iter().any(|mark| match mark {
                     doc::Mark::Tree(r) => {
                         ch.live_rig_members.contains(&r)
                             || self.doc.is_ancestor(model, r)
-                            || touch(r)
+                            || ch.carried.contains(&r)
                     }
                     doc::Mark::Prop(r, name) => {
                         let key = name.as_str();
@@ -3406,7 +3446,7 @@ impl Game {
                                 | "Enabled" | "State" | "C0" | "C1" | "CFrame0" | "CFrame1")
                                 && touch(r))
                     }
-                })
+                }) || marked_joint_touch || !outside_new.is_empty() || lost_outside_joint
             }
         };
         // Asked before the mutable borrow below: whether the body is this
@@ -3414,6 +3454,7 @@ impl Game {
         let locally_owned = self.live_character_owned();
         if !outside_new.is_empty() {
             if let Some(c) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+                c.live_outside_joints.retain(|r| self.doc.exists(*r));
                 for r in outside_new {
                     if c.live_outside_joints.len() < 256 && !c.live_outside_joints.contains(&r) {
                         c.live_outside_joints.push(r);
@@ -3435,6 +3476,7 @@ impl Game {
             let shape = hum_shape(&self.doc, model, lift);
             if let Some(s) = self.play.as_mut() {
                 if let Some(ch) = s.character.as_mut() {
+                    ch.live_outside_joints.retain(|r| self.doc.exists(*r));
                     if ch.rig.root != rig.root {
                         // A body made for the old root cannot be reused for a
                         // replacement. Its next owned step builds from the new pose.
@@ -8925,6 +8967,50 @@ mod character_weld_and_fall_tests {
             .with_property("Size", rbx_dom_weak::types::Vector3::new(200.0, 2.0, 200.0))
             .with_property("CFrame", rbx_dom_weak::types::CFrame::new(rbx_dom_weak::types::Vector3::new(0.0, -1.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
         game
+    }
+
+    #[test]
+    fn live_rig_finds_weldconstraints_inside_a_streamed_container() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Variant, Vector3};
+
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        game.doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let arm = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Right Arm"));
+        game.doc.dom.insert(model, InstanceBuilder::new("Motor6D").with_name("RootJoint")
+            .with_property("Part0", Variant::Ref(root))
+            .with_property("Part1", Variant::Ref(arm))
+            .with_property("C0", CFrame::identity())
+            .with_property("C1", CFrame::identity()));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(model));
+        game.play.as_mut().unwrap().player = player;
+        game.bind_live_character();
+        game.refresh_live_character_rig(); // establish the reader before arrival
+
+        // The server streams a container with a joint to the character under
+        // that container, rather than parenting the WeldConstraint beneath an
+        // endpoint Part. The marked Tree is the container, not the joint.
+        let equipment = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Equipment"));
+        let part = game.doc.dom.insert(equipment, InstanceBuilder::new("Part").with_name("Plate"));
+        let offset = CFrame::new(Vector3::new(0.0, 0.0, -2.0), Matrix3::identity());
+        let weld = game.doc.dom.insert(equipment, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(arm))
+            .with_property("Part1", Variant::Ref(part))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", offset));
+        game.doc.mark_tree(equipment);
+        game.refresh_live_character_rig();
+
+        let ch = game.play.as_ref().unwrap().character.as_ref().unwrap();
+        assert!(ch.live_outside_joints.contains(&weld), "streamed container joint was not indexed");
+        assert!(ch.rig.attached.iter().any(|a| a.handle == part && a.part == arm && !a.loose),
+            "the external WeldConstraint was not included in the rig pose: {:?}", ch.rig.attached);
     }
 
     #[test]

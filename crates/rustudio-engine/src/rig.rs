@@ -1202,6 +1202,32 @@ fn cf_prop(doc: &Document, r: Ref, name: &str) -> Xform {
 /// Rigid joints under `root`, as `(Part0, Part1, Part0⁻¹ · Part1 when the
 /// joint says)`. `seen` keeps a joint from being read twice when two parts of
 /// the same assembly both hang it.
+fn rigid_edge(doc: &Document, j: Ref) -> Option<(Ref, Ref, Option<Xform>)> {
+    let class = doc.class_of(j)?;
+    if !rustudio_core::body::is_rigid_joint(&class) || !rustudio_core::body::joint_enabled(doc, j) {
+        return None;
+    }
+    let (a, b) = rustudio_core::body::joint_parts(doc, j)?;
+    let held = match class.as_str() {
+        // An offset-less WeldConstraint is not allowed to invent a pose from
+        // frames observed after physics. The pre-step activation pass stores
+        // the Weld-equivalent offset before it becomes a rig edge.
+        "WeldConstraint" => Some(crate::runtime::weld_offset(doc, j)?),
+        "RigidConstraint" => {
+            let att = |k: &str| match doc.prop(j, k) {
+                Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
+                _ => None,
+            };
+            Some(cf_mul(&att("Attachment0")?, &cf_inv(&att("Attachment1")?)))
+        }
+        _ => {
+            let (_, _, c0, c1) = joint_frames(doc, j)?;
+            Some(cf_mul(&c0, &cf_inv(&c1)))
+        }
+    };
+    Some((a, b, held))
+}
+
 fn rigid_edges_under(
     doc: &Document,
     root: Ref,
@@ -1216,32 +1242,13 @@ fn rigid_edges_under(
         return;
     }
     for i in doc.dom.descendants_of(root) {
-        // (AnimationConstraint is the rig's own; the rest hold parts
-        // rigidly. Parts are read alias-aware: a live Team Create place
-        // keeps a WeldConstraint's as Part0Internal / Part1Internal.)
         let j = i.referent();
-        if !seen.insert(j) {
+        if !seen.insert(j) || motors.contains(&j) || i.class == "AnimationConstraint" {
             continue;
         }
-        let rigid = i.class != "AnimationConstraint" && rustudio_core::body::is_rigid_joint(&i.class);
-        if !rigid || motors.contains(&j) || !rustudio_core::body::joint_enabled(doc, j) {
-            continue;
+        if let Some(edge) = rigid_edge(doc, j) {
+            out.push(edge);
         }
-        let Some((a, b)) = rustudio_core::body::joint_parts(doc, j) else {
-            continue;
-        };
-        let held = match i.class.as_str() {
-            "WeldConstraint" => crate::runtime::weld_offset(doc, j),
-            "RigidConstraint" => {
-                let att = |k: &str| match doc.prop(j, k) {
-                    Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
-                    _ => None,
-                };
-                att("Attachment0").zip(att("Attachment1")).map(|(a0, a1)| cf_mul(&a0, &cf_inv(&a1)))
-            }
-            _ => joint_frames(doc, j).map(|(_, _, c0, c1)| cf_mul(&c0, &cf_inv(&c1))),
-        };
-        out.push((a, b, held));
     }
 }
 
@@ -1433,6 +1440,21 @@ impl Rig {
         // (Part0, Part1, Part0⁻¹ · Part1 as the joint holds it, if it says)
         let mut edges: Vec<(Ref, Ref, Option<Xform>)> = Vec::new();
         let mut seen_joints: std::collections::HashSet<Ref> = std::collections::HashSet::new();
+        // The external joint itself may live under an unrelated Model rather
+        // than either endpoint part, so the descendant walk below cannot find
+        // it. Feed the joints collected from this rig's streamed journal into
+        // the same connected-edge solver explicitly.
+        for &j in outside {
+            if !doc.exists(j) || motors.contains(&j) || !seen_joints.insert(j) {
+                continue;
+            }
+            if matches!(doc.class_of(j).as_deref(), Some("Motor6D" | "AnimationConstraint")) {
+                continue;
+            }
+            if let Some(edge) = rigid_edge(doc, j) {
+                edges.push(edge);
+            }
+        }
         rigid_edges_under(doc, model, &motors, &mut seen_joints, &mut edges);
         let in_model = |r: Ref| {
             doc.is_ancestor(model, r)
@@ -2367,12 +2389,20 @@ mod tests {
         let blade = d.dom.insert(saw, InstanceBuilder::new("Part").with_name("Blade"));
         let handle = d.dom.insert(saw, InstanceBuilder::new("Part").with_name("Handle"));
         let connector = d.dom.insert(saw, InstanceBuilder::new("Part").with_name("HandleConnector"));
+        let external_mount = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("ExternalMount"));
+        let tag = d.dom.insert(external_mount, InstanceBuilder::new("Part").with_name("Tag"));
+        d.dom.insert(external_mount, InstanceBuilder::new("WeldConstraint").with_name("ArmTag")
+            .with_property("Part0", Variant::Ref(arm))
+            .with_property("Part1", Variant::Ref(tag))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", cf(0.0, 0.0, -3.0)));
         d.dom.get_by_ref_mut(handle).unwrap().properties.insert(ustr("CFrame"), cf(0.0, 0.0, -1.0));
         d.dom.get_by_ref_mut(connector).unwrap().properties.insert(ustr("CFrame"), cf(0.0, 0.0, -2.0));
         // The joint that carries the saw lives in the saw, not in the character.
         let motor = d.dom.insert(saw, InstanceBuilder::new("Motor6D").with_name("HandToSaw")
             .with_property("Part0", Variant::Ref(arm))
             .with_property("Part1", Variant::Ref(blade)));
+        let mount_weld = d.find_named(external_mount, "ArmTag").unwrap();
         d.dom.insert(saw, InstanceBuilder::new("WeldConstraint").with_name("BladeToHandle")
             .with_property("Part0", Variant::Ref(blade))
             .with_property("Part1", Variant::Ref(handle)));
@@ -2382,7 +2412,7 @@ mod tests {
         // Without the joint from the reader's marks the rig knows nothing of it.
         assert!(Rig::read(&d, m).attached.iter().all(|a| a.handle != handle),
             "the saw joined a rig that never met its joint");
-        let rig = Rig::read_with(&d, m, &[motor]);
+        let rig = Rig::read_with(&d, m, &[motor, mount_weld]);
         assert!(rig.joints.iter().any(|j| j.motor == motor && j.part1 == blade),
             "the saw's Motor6D is not a chain joint of the rig: {:?}",
             rig.joints.iter().map(|j| j.name.clone()).collect::<Vec<_>>());
@@ -2393,6 +2423,8 @@ mod tests {
             "the handle never joined the saw: {:?}", rig.attached);
         assert!(entry(connector).is_some_and(|a| !a.loose),
             "the connector never joined the saw: {:?}", rig.attached);
+        assert!(entry(tag).is_some_and(|a| !a.loose && a.part == arm),
+            "an external WeldConstraint nested under another Model was missed: {:?}", rig.attached);
         assert_eq!(rig.frozen_attached(), 0, "nothing about the saw is frozen: {:?}", rig.attached);
         // The hand poses the blade (identity C0/C1: it sits on the arm) and
         // the blade's own welds carry the rest — at the rest pose and under a
@@ -2400,7 +2432,12 @@ mod tests {
         // animation" failed at.
         for ang in [0.0f32, 1.2] {
             let root = Xform { pos: Vec3::new(0.0, 3.0, 0.0), rot: Mat3::from_rotation_y(ang) };
-            let pose = rig.solve(root, &HashMap::new());
+            let shoulder = rig.joints.iter().find(|j| j.name == "Right Shoulder").unwrap().motor;
+            let transforms = HashMap::from([(shoulder, Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::from_rotation_x(0.65),
+            })]);
+            let pose = rig.solve(root, &transforms);
             let at = |r: Ref| pose.iter().find(|(x, _)| *x == r).map(|(_, xf)| *xf);
             let arm_at = at(arm).expect("the arm was never placed");
             let blade_at = at(blade).expect("the blade did not follow the hand");
@@ -2412,6 +2449,9 @@ mod tests {
             let on_handle = cf_inv(&at(handle).unwrap()).apply(at(connector).unwrap().pos);
             assert!((on_handle - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-3,
                 "the connector did not stay on the handle at {ang} rad: {on_handle:?}");
+            let on_arm = cf_inv(&arm_at).apply(at(tag).expect("the external WeldConstraint was not posed").pos);
+            assert!((on_arm - Vec3::new(0.0, 0.0, -3.0)).length() < 1e-3,
+                "the nested WeldConstraint did not follow the animated arm at {ang} rad: {on_arm:?}");
         }
     }
 }
