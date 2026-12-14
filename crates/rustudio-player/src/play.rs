@@ -6804,6 +6804,12 @@ impl Game {
                 for mark in list.iter() {
                     match mark {
                         doc::Mark::Tree(r) => {
+                            // Removal leaves a Tree mark for a referent that is
+                            // no longer in the DOM. Never pass that stale ref
+                            // to descendants_of (which asserts membership).
+                            if !self.doc.exists(*r) {
+                                continue;
+                            }
                             if weld(*r) {
                                 found.push(*r);
                             }
@@ -8899,7 +8905,9 @@ mod client_start_order_tests {
 #[cfg(test)]
 mod character_weld_and_fall_tests {
     use crate::game::Game;
+    use glam::Vec3;
     use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc;
     use rustudio_engine::runtime::{RunMode, Side};
 
     fn tick(game: &mut Game, n: usize) {
@@ -8917,6 +8925,21 @@ mod character_weld_and_fall_tests {
             .with_property("Size", rbx_dom_weak::types::Vector3::new(200.0, 2.0, 200.0))
             .with_property("CFrame", rbx_dom_weak::types::CFrame::new(rbx_dom_weak::types::Vector3::new(0.0, -1.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
         game
+    }
+
+    #[test]
+    fn weld_activation_skips_tree_marks_for_destroyed_instances() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        let gone = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        game.doc.dom.insert(gone, InstanceBuilder::new("WeldConstraint"));
+        // Initialize this reader before queuing the removal mark; subsequent
+        // journal reads receive the stale Tree ref, as on a live stream-out.
+        let _ = game.doc.marks_for(doc::Reader::WeldActivation);
+        game.doc.dom.destroy(gone);
+        game.doc.mark_tree(gone);
+        game.activate_weld_offsets();
+        assert!(game.weld_pending.is_empty());
     }
 
     /// Two unanchored parts receive a WeldConstraint with no stored offset.
