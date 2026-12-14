@@ -1402,11 +1402,6 @@ impl Rig {
             } else {
                 continue;
             };
-            if self.attached.iter().any(|x| x.handle == far)
-                || self.joints.iter().any(|x| x.part1 == far)
-            {
-                continue;
-            }
             // The chain runs from the body outward, so the body is Part0.
             if !in_model(p0) {
                 std::mem::swap(&mut p0, &mut p1);
@@ -1417,7 +1412,24 @@ impl Rig {
             let other_rig =
                 holder.is_some() && holder != model && doc.find_named(holder, "Humanoid").is_some();
             if live && !other_rig && !in_tool(far) {
+                // A streamed joint can be discovered while its far part is
+                // outside Workspace (or temporarily belongs to another rig),
+                // leaving a loose placeholder. Once the part becomes eligible
+                // for the Motor6D solver, promote it: retaining that placeholder
+                // would make `placed` treat the part as already handled and
+                // leave the now-valid Motor6D out of the animation pose.
+                self.attached.retain(|x| !(x.handle == far && x.loose && x.via == 4));
+                if self.joints.iter().any(|x| x.part1 == far)
+                    || self.attached.iter().any(|x| x.handle == far)
+                {
+                    continue;
+                }
                 self.joints.push(Joint { motor: *j, name: i.name.clone(), part0: p0, part1: p1, c0, c1 });
+                continue;
+            }
+            if self.joints.iter().any(|x| x.part1 == far)
+                || self.attached.iter().any(|x| x.handle == far)
+            {
                 continue;
             }
             self.attached.push(Attached {
@@ -2367,6 +2379,40 @@ mod tests {
         assert_eq!(found.via, 2, "the name match did not decide: {:?}", found);
         assert!((found.offset.pos - Vec3::new(0.0, 0.3, -0.5)).length() < 1e-3,
             "the face did not take the attachment frame: {:?}", found.offset.pos);
+    }
+
+    #[test]
+    fn streamed_outside_motor_promotes_a_stale_loose_part_to_the_rig_pose() {
+        let (mut d, m) = spawn(RigType::R6);
+        let arm = d.find_named(m, "Right Arm").unwrap();
+        let ws = d.workspace().unwrap();
+        let saw = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Saw"));
+        let blade = d.dom.insert(saw, InstanceBuilder::new("Part").with_name("Blade"));
+        let motor = d.dom.insert(saw, InstanceBuilder::new("Motor6D").with_name("HandToSaw")
+            .with_property("Part0", Variant::Ref(arm))
+            .with_property("Part1", Variant::Ref(blade)));
+
+        // The far endpoint was previously encountered while streamed outside
+        // Workspace and recorded as a loose base. It is now in Workspace and
+        // this refresh sees the completed external Motor6D.
+        let mut rig = Rig::read(&d, m);
+        rig.attached.push(Attached {
+            handle: blade,
+            part: blade,
+            offset: Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            via: 4,
+            loose: true,
+        });
+        rig.refresh_attached_with(&d, m, &[motor]);
+        assert!(rig.joints.iter().any(|j| j.motor == motor && j.part1 == blade),
+            "the completed Motor6D was not adopted: {:?}", rig.joints.iter().map(|j| j.name.as_str()).collect::<Vec<_>>());
+        assert!(!rig.attached.iter().any(|a| a.handle == blade && a.loose),
+            "the stale loose placeholder still suppresses animated placement: {:?}", rig.attached);
+
+        let shoulder = rig.joints.iter().find(|j| j.name == "Right Shoulder").unwrap().motor;
+        let swing = HashMap::from([(shoulder, Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(0.5) })]);
+        let pose: HashMap<Ref, Xform> = rig.solve(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }, &swing).into_iter().collect();
+        assert!(pose.contains_key(&blade), "the saw blade is absent from the solved pose");
     }
 
     /// A game clones its saw into the Workspace and Motor6Ds it to the hand.

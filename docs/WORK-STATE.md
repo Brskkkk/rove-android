@@ -91,7 +91,17 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   now only carries a grip's Tool handle, another character's part and parts no
   world root simulates, through `Rig::place_loose`.) A `State` write on a
   WeldConstraint now re-reads the rig (its activation is what `weld_offset`
-  reads).
+  reads). The 08:19 device log still identifies itself as `0.5.2 (unknown
+  commit)`, so it cannot verify this fix; however, its recurring
+  `BuzzSaw`/`LeftHandleMain` `loose=true` zero-offset entries alongside
+  intermittent Motor6Ds with missing endpoints exposed a promotion bug: an
+  outside Motor6D first seen while its far part was ineligible could leave a
+  loose placeholder that prevented the later completed joint from entering
+  the rig pose. `refresh_attached_with` now removes only that `via=4` loose
+  placeholder when the external joint becomes eligible, then adopts it as a
+  posed chain joint. `streamed_outside_motor_promotes_a_stale_loose_part_to_the
+  _rig_pose` regresses the stale-placeholder transition. This is a code-level
+  root-cause candidate supported by the symptom shape, not yet device-verified.
 * **A welded part hanging from another welded part now follows the body.**
   `Rig::solve` placed every `attached` entry in one pass, so a face mask
   welded to a hat that is itself welded to the head stayed where it arrived
