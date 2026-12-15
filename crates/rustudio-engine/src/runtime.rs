@@ -14054,7 +14054,7 @@ mod weld_offset_tests {
         let out = run(|d| {
             let ws = d.workspace().unwrap();
             let a = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("A").with_property("Anchored", true).with_property("CFrame", cf(2.0)));
-            let b = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("B").with_property("Anchored", true).with_property("CFrame", cf(9.0)));
+            let b = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("B").with_property("Anchored", false).with_property("CFrame", cf(9.0)));
             d.dom.insert(
                 ws,
                 InstanceBuilder::new("WeldConstraint")
