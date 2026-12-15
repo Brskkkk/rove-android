@@ -3227,6 +3227,7 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
         let snaps = if enters_ws {
             let (snaps, activated) = weld_snaps(w.d(), &descendants);
             for (weld, rel) in activated {
+                log_weld_offset(w.d(), weld, "weld_snaps (entered Workspace)", &rel);
                 set_weld_offset(w.dm(), weld, Some(rel));
             }
             snaps
@@ -3475,6 +3476,7 @@ pub fn activate_weld_offsets(d: &mut Document, candidates: &[Ref]) -> usize {
             continue;
         }
         let Some(rel) = rustudio_core::body::weld_live_offset(d, j) else { continue };
+        log_weld_offset(d, j, "activate_weld_offsets", &rel);
         set_weld_offset(d, j, Some(rel));
         taken += 1;
     }
@@ -3482,6 +3484,28 @@ pub fn activate_weld_offsets(d: &mut Document, candidates: &[Ref]) -> usize {
         rustudio_core::bench::add("weld_activated_before_step", taken as f64, 1);
     }
     taken
+}
+
+/// Diagnostic: says which path took a WeldConstraint's offset, between which
+/// parts, and how far it is from identity. A weld whose parts were placed by a
+/// script on one frame and posed by an animation on another takes an offset
+/// that is not the one the script meant; the line shows the path, the parts and
+/// the rotation baked in so a run can tell the paths apart. Capped, because a
+/// big place activates thousands of welds as it streams in.
+fn log_weld_offset(d: &Document, j: Ref, source: &str, rel: &Xform) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) >= 400 {
+        return;
+    }
+    let name = |r: Ref| d.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
+    let (a, b) = rustudio_core::body::joint_parts(d, j).unwrap_or((Ref::none(), Ref::none()));
+    let trace = rel.rot.x_axis.x + rel.rot.y_axis.y + rel.rot.z_axis.z;
+    let angle = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees();
+    log::info!(
+        "Live: weld offset taken by {source}: {} -> {} offset=({:.3},{:.3},{:.3}) rot={:.1}deg",
+        name(a), name(b), rel.pos.x, rel.pos.y, rel.pos.z, angle
+    );
 }
 
 /// Records a WeldConstraint's offset (`Some`: CFrame0 and State bit 2, as
@@ -3543,6 +3567,9 @@ fn weld_rejoined(w: &mut World, j: Ref) {
         if !identity && !kept {
             rustudio_core::bench::add("weld_rejoin_clobber", 1.0, 1);
         }
+    }
+    if let Some(r) = &rel {
+        log_weld_offset(w.d(), j, "weld_rejoined (script set Part0/Part1/Enabled)", r);
     }
     set_weld_offset(w.dm(), j, rel);
 }
@@ -10054,6 +10081,7 @@ impl Runtime {
             rustudio_core::bench::add("weld_snaps_activated", activated.len() as f64, 1);
         }
         for (weld, rel) in &activated {
+            log_weld_offset(w.d(), *weld, "weld_snaps (streamed enter)", rel);
             set_weld_offset(w.dm(), *weld, Some(*rel));
         }
         for (part, xf) in &snaps {
