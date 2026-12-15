@@ -57,41 +57,63 @@ pub fn is_rigid_joint(class: &str) -> bool {
 }
 
 /// Whether a joint or constraint is on. WeldConstraint never saves or
-/// replicates `Enabled`: a file and the Team Create wire carry `State`
-/// (Studio saves 3 for an enabled weld and 0 for a disabled one; the live
-/// wire sends 1), so bit 0 is Enabled. A script's write lands in `Enabled`.
+/// replicates `Enabled`: files and the live wire carry `State`, where bit 0 is
+/// Enabled and bit 1 is initialized (`State` defaults to 3 in Studio's
+/// constructor: enabled and initialized). Because `State` is the canonical
+/// replicated field, it takes precedence over a stale script-written `Enabled`
+/// when both exist on a WeldConstraint.
 pub fn joint_enabled(doc: &Document, j: Ref) -> bool {
     let Some(i) = doc.dom.get_by_ref(j) else { return false };
-    match i.properties.get(&crate::ukey!("Enabled")) {
-        Some(Variant::Bool(b)) => return *b,
-        _ => {}
+    if i.class == "WeldConstraint" {
+        if let Some(Variant::Int32(s)) = i.properties.get(&crate::ukey!("State")) {
+            return s & 1 != 0;
+        }
+        if let Some(Variant::Bool(b)) = i.properties.get(&crate::ukey!("Enabled")) {
+            return *b;
+        }
+        return true;
     }
-    match i.properties.get(&crate::ukey!("State")) {
-        Some(Variant::Int32(s)) if i.class == "WeldConstraint" => s & 1 != 0,
+    match i.properties.get(&crate::ukey!("Enabled")) {
+        Some(Variant::Bool(b)) => *b,
         _ => !matches!(doc.prop(j, "Enabled"), Some(Variant::Bool(false))),
     }
 }
 
-/// A WeldConstraint's saved Part0-relative offset, only when the stored
-/// value is known to represent an activated weld. An identity CFrame0 with
-/// State 1 can instead be an unactivated template; do not guess from it.
+/// A WeldConstraint's saved Part0-relative offset (`Part0⁻¹ · Part1`), or
+/// `None` when the weld has not been initialized yet and must take its offset
+/// from the parts' current frames on activation.
 ///
-/// A WeldConstraint holds two parts in the relative pose they had when it
-/// became active — the same hold a `Weld` states with `C0 = Part0.CFrame⁻¹ ·
-/// Part1.CFrame` and an identity `C1` — and that pose is what `CFrame0`
-/// carries once the weld has activated (files save State 3 with it, the live
-/// wire carries the parts' own frames and the offset derived from them).
-/// A weld with no stored offset takes one from the parts' *current* frames at
-/// the moment it activates (`runtime::weld_snaps`), exactly as converting it
-/// to a `Weld` with `C0 = Part0.CFrame:Inverse() * Part1.CFrame` would, so
-/// the reading here stays `CFrame0` alone: `CFrame1` is not part of the hold.
+/// In Roblox Studio's `WeldConstraint`, the constructor defaults to `State = 3`
+/// (`Enabled = true`, `initialized = true`) and `CFrame0 = Identity`, and the
+/// wire serializer (`NewObjectItem` / `Replicator::canSkipPropertyDefault`)
+/// omits properties equal to their constructor defaults. As a result:
+/// - An active replicated weld welded at Identity arrives with
+///   `Part0Internal` / `Part1Internal` and *neither* `State` nor `CFrame0`
+///   present; its wire setters clear the recompute bit while preserving the
+///   default `State = 3`, so its offset is `Identity` (it must NOT be
+///   re-derived from locally animated part CFrames).
+/// - An unactivated replicated template has `State = 1` (or `0` if disabled),
+///   which differs from the default `3` and is therefore transmitted explicitly.
+/// - A weld authored with script-facing `Part0` / `Part1` and no `State` has
+///   not been initialized yet (`Part0` / `Part1` setters call `reinitialize`).
+///
+/// The hold is `CFrame0` alone (`CFrame1` is `CFrame0⁻¹` for normalized welds
+/// and is not multiplied in).
 pub fn weld_offset(doc: &Document, joint: Ref) -> Option<Xform> {
     let i = doc.dom.get_by_ref(joint)?;
+    if i.class != "WeldConstraint" {
+        return None;
+    }
     let stored = match i.properties.get(&crate::ukey!("CFrame0")) {
         Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
         _ => None,
     };
-    let active = matches!(i.properties.get(&crate::ukey!("State")), Some(Variant::Int32(s)) if s & 2 != 0);
+    let has_internal_ends = i.properties.contains_key(&crate::ukey!("Part0Internal"))
+        || i.properties.contains_key(&crate::ukey!("Part1Internal"));
+    let active = match i.properties.get(&crate::ukey!("State")) {
+        Some(Variant::Int32(s)) => s & 2 != 0,
+        _ => has_internal_ends,
+    };
     let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
     match stored {
         Some(x) if active => Some(x),
@@ -270,11 +292,21 @@ mod joint_endpoint_tests {
         joint.properties.insert(ustr("Part0Internal"), Variant::Ref(a));
         joint.properties.insert(ustr("Part1Internal"), Variant::Ref(b));
         assert_eq!(joint_parts(&doc, weld), Some((a, b)));
-        // A weld that never activated (no State bit 2, identity CFrame0 —
-        // what a Studio save writes for a template) holds nothing: the
-        // pose walk must not get a frame pair to snap parts through.
-        assert!(joint_frames(&doc, weld).is_none(), "a template weld holds nothing");
-        // Activated, the aliased endpoints resolve with the stored offset.
+        // On the live wire, Roblox elides constructor defaults (State = 3,
+        // CFrame0 = Identity). A replicated WeldConstraint with
+        // Part0Internal/Part1Internal and omitted State/CFrame0 is an active
+        // identity weld, NOT an unactivated template.
+        let ident_frames = joint_frames(&doc, weld).expect("wire default State=3 holds identity");
+        assert_eq!((ident_frames.0, ident_frames.1), (a, b));
+        assert!(ident_frames.2.pos.length() < 1e-6);
+        assert!(ident_frames.2.rot.abs_diff_eq(Mat3::IDENTITY, 1e-6));
+        // An unactivated template explicitly carries State = 1 (not default 3):
+        // it holds nothing until activation.
+        let joint = doc.dom.get_by_ref_mut(weld).unwrap();
+        joint.properties.insert(ustr("State"), Variant::Int32(1));
+        assert!(joint_frames(&doc, weld).is_none(), "a State=1 template weld holds nothing");
+        // Activated with a non-identity offset, the aliased endpoints resolve
+        // with the stored CFrame0.
         let joint = doc.dom.get_by_ref_mut(weld).unwrap();
         joint.properties.insert(ustr("State"), Variant::Int32(3));
         joint.properties.insert(
@@ -287,6 +319,47 @@ mod joint_endpoint_tests {
         let frames = joint_frames(&doc, weld).expect("aliased endpoints resolve");
         assert_eq!((frames.0, frames.1), (a, b));
         assert_eq!(frames.2.pos, Vec3::new(1.0, 2.0, 0.0));
+    }
+
+    #[test]
+    fn weld_constraint_state_precedence_and_defaults() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let a = doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let b = doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let w = doc.dom.insert(ws, InstanceBuilder::new("WeldConstraint"));
+        {
+            let j = doc.dom.get_by_ref_mut(w).unwrap();
+            j.properties.insert(ustr("Part0Internal"), Variant::Ref(a));
+            j.properties.insert(ustr("Part1Internal"), Variant::Ref(b));
+        }
+        // Constructor/wire defaults: State = 3 (enabled + initialized), CFrame0 = Identity.
+        assert!(joint_enabled(&doc, w));
+        let off = weld_offset(&doc, w).expect("wire identity weld holds Identity");
+        assert!(off.pos.length() < 1e-6 && off.rot.abs_diff_eq(Mat3::IDENTITY, 1e-6));
+
+        // State = 2 (disabled, initialized at Identity) overrides a stale Enabled = true.
+        {
+            let j = doc.dom.get_by_ref_mut(w).unwrap();
+            j.properties.insert(ustr("Enabled"), Variant::Bool(true));
+            j.properties.insert(ustr("State"), Variant::Int32(2));
+        }
+        assert!(!joint_enabled(&doc, w), "State bit 0 overrides stale Enabled");
+        assert!(weld_offset(&doc, w).is_some(), "State = 2 preserves saved Identity offset");
+
+        // State = 0 (disabled, uninitialized) holds no offset and is disabled.
+        doc.dom.get_by_ref_mut(w).unwrap().properties.insert(ustr("State"), Variant::Int32(0));
+        assert!(!joint_enabled(&doc, w));
+        assert!(weld_offset(&doc, w).is_none());
+
+        // Wire re-enables with State = 3 even if a stale Enabled = false was stored.
+        {
+            let j = doc.dom.get_by_ref_mut(w).unwrap();
+            j.properties.insert(ustr("Enabled"), Variant::Bool(false));
+            j.properties.insert(ustr("State"), Variant::Int32(3));
+        }
+        assert!(joint_enabled(&doc, w), "State = 3 overrides stale Enabled = false");
+        assert!(weld_offset(&doc, w).is_some());
     }
 
     /// A WeldConstraint holds the relative pose `Part0⁻¹ · Part1`, and a
@@ -309,13 +382,17 @@ mod joint_endpoint_tests {
         let j = doc.dom.get_by_ref_mut(w).unwrap();
         j.properties.insert(ustr("Part0"), Variant::Ref(a));
         j.properties.insert(ustr("Part1"), Variant::Ref(b));
-        j.properties.insert(ustr("State"), Variant::Int32(3));
-        // A template: no offset stored yet, nothing to read.
-        assert!(weld_offset(&doc, w).is_none(), "an identity CFrame0 holds nothing");
-        // What the activation stores: Part0⁻¹ · Part1, two studs up.
+        j.properties.insert(ustr("State"), Variant::Int32(1));
+        // A template (State = 1): no offset stored yet, nothing to read.
+        assert!(weld_offset(&doc, w).is_none(), "a State=1 template holds nothing");
+        // What the activation stores: Part0⁻¹ · Part1, two studs up, State = 3.
         let live = weld_live_offset(&doc, w).expect("both parts are live");
         assert!((live.pos - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-5, "{:?}", live.pos);
-        doc.dom.get_by_ref_mut(w).unwrap().properties.insert(ustr("CFrame0"), Variant::CFrame(live.to_cframe()));
+        {
+            let j = doc.dom.get_by_ref_mut(w).unwrap();
+            j.properties.insert(ustr("State"), Variant::Int32(3));
+            j.properties.insert(ustr("CFrame0"), Variant::CFrame(live.to_cframe()));
+        }
         let stored = weld_offset(&doc, w).expect("an activated weld holds its offset");
         assert!((stored.pos - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-5, "{:?}", stored.pos);
         // A `CFrame1` beside it is not part of the hold (the wire may carry

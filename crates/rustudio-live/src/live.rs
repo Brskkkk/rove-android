@@ -802,6 +802,7 @@ impl Live {
                         _ => None,
                     };
                     if let Some(instance) = doc.dom.get_by_ref_mut(r) {
+                        clear_weld_script_shadow(instance, property);
                         instance.properties.insert(key, v);
                         stats.properties += 1;
                         if changed {
@@ -831,6 +832,7 @@ impl Live {
                         let key = ustr(property);
                         let changed = !physics && doc.prop(r, property) != Some(Variant::Ref(target_ref));
                         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
+                            clear_weld_script_shadow(instance, property);
                             instance.properties.insert(key, Variant::Ref(target_ref));
                             stats.properties += 1;
                             if changed && !physics {
@@ -858,6 +860,7 @@ impl Live {
                         let key = ustr(property);
                         let changed = !physics && doc.prop(r, property) != Some(Variant::Ref(Ref::none()));
                         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
+                            clear_weld_script_shadow(instance, property);
                             instance.properties.insert(key, Variant::Ref(Ref::none()));
                             if changed && !physics {
                                 stats.changes.push(LiveChange::Property { instance: r, name: key });
@@ -1234,6 +1237,7 @@ impl Live {
             };
             if doc.dom.get_by_ref(owner_ref).is_some() {
                 if let Some(instance) = doc.dom.get_by_ref_mut(owner_ref) {
+                    clear_weld_script_shadow(instance, &property);
                     instance.properties.insert(ustr(&property), Variant::Ref(target_ref));
                 }
                 doc.mark_prop(owner_ref, ustr(&property));
@@ -2606,4 +2610,73 @@ mod tests {
         assert_eq!(stats.unknown_ids, 1);
         assert_eq!(stats.properties, 0);
     }
+
+    #[test]
+    fn live_weld_constraint_defaults_and_wire_overrides() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(
+            &mut doc,
+            &[
+                action(serde_json::json!({"sequence": 1, "kind": "create", "id": "3:1",
+                    "node": {"id": "3:1", "class_name": "Part", "properties": {}}})),
+                action(serde_json::json!({"sequence": 2, "kind": "create", "id": "3:2",
+                    "node": {"id": "3:2", "class_name": "Part", "properties": {}}})),
+                action(serde_json::json!({"sequence": 3, "kind": "create", "id": "3:3",
+                    "node": {"id": "3:3", "class_name": "Part", "properties": {}}})),
+                // Server omits State (= 3 default) and CFrame0 (= Identity default)
+                // for an active identity weld, sending only Part0Internal/Part1Internal.
+                action(serde_json::json!({"sequence": 4, "kind": "create", "id": "3:4",
+                    "node": {"id": "3:4", "class_name": "WeldConstraint", "properties": {
+                        "Part0Internal": {"$ref": "3:1"},
+                        "Part1Internal": {"$ref": "3:2"},
+                    }}})),
+            ],
+            &mut conv,
+        );
+        let p1 = live.referent("3:1").unwrap();
+        let p2 = live.referent("3:2").unwrap();
+        let p3 = live.referent("3:3").unwrap();
+        let w = live.referent("3:4").unwrap();
+        assert_eq!(rustudio_core::body::joint_parts(&doc, w), Some((p1, p2)));
+        assert!(rustudio_core::body::joint_enabled(&doc, w));
+        let off = rustudio_core::body::weld_offset(&doc, w).expect("active identity wire weld holds Identity");
+        assert!(off.pos.length() < 1e-6);
+        assert_eq!(off.to_cframe(), rbx_dom_weak::types::CFrame::identity());
+
+        // Simulate a LocalScript writing script-facing Part1 / Enabled, then
+        // a server wire update overriding Part1Internal / State.
+        {
+            let inst = doc.dom.get_by_ref_mut(w).unwrap();
+            inst.properties.insert(ustr("Part1"), Variant::Ref(p3));
+            inst.properties.insert(ustr("Enabled"), Variant::Bool(true));
+        }
+        live.apply(
+            &mut doc,
+            &[action(serde_json::json!({"sequence": 5, "kind": "set", "id": "3:4",
+                "fields": {"Part1Internal": {"$ref": "3:2"}, "State": 2}}))],
+            &mut conv,
+        );
+        assert_eq!(rustudio_core::body::joint_parts(&doc, w), Some((p1, p2)));
+        assert!(!rustudio_core::body::joint_enabled(&doc, w));
+        assert!(doc.dom.get_by_ref(w).unwrap().properties.get(&ustr("Part1")).is_none());
+        assert!(doc.dom.get_by_ref(w).unwrap().properties.get(&ustr("Enabled")).is_none());
+    }
+}
+
+/// A live wire update to `WeldConstraint`'s replicated properties (`State`,
+/// `Part0Internal`, `Part1Internal`) clears any script-written shadow property
+/// (`Enabled`, `Part0`, `Part1`) so `Document::prop` and `body::joint_enabled`
+/// observe the server's authoritative state.
+fn clear_weld_script_shadow(instance: &mut rbx_dom_weak::Instance, property: &str) {
+    if instance.class != "WeldConstraint" {
+        return;
+    }
+    let shadow = match property {
+        "State" => "Enabled",
+        "Part0Internal" => "Part0",
+        "Part1Internal" => "Part1",
+        _ => return,
+    };
+    instance.properties.remove(&ustr(shadow));
 }

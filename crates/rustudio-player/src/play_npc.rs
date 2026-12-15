@@ -637,7 +637,7 @@ impl Game {
                                 // this can safely pose newly connected replicated parts.
                                 if s.mode != RunMode::Client && !mine_dirty
                                     && matches!(key, "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
-                                        | "Attachment0" | "Attachment1" | "Enabled" | "C0" | "C1"
+                                        | "Attachment0" | "Attachment1" | "Enabled" | "State" | "C0" | "C1"
                                         | "CFrame0" | "CFrame1" | "CFrame" | "Name")
                                     && self.doc.class_of(r).is_some_and(|class| {
                                         (rustudio_core::body::is_rigid_joint(&class) && key != "CFrame" && key != "Name")

@@ -3523,11 +3523,11 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
     (out, activated)
 }
 
-/// A WeldConstraint's offset (Part0⁻¹ · Part1) if it has one: once a weld
-/// has been active Studio keeps the offset in CFrame0 and sets State bit 2
-/// (saved: 3 enabled, 0 disabled; a weld that was never in the Workspace
-/// saves State 1 and an identity CFrame0, which holds nothing). A stored
-/// CFrame0 that isn't identity counts too (the live wire carries State 1).
+/// A WeldConstraint's offset (`Part0⁻¹ · Part1`) if it has one: see
+/// `rustudio_core::body::weld_offset` for Roblox's `State` / `CFrame0` and
+/// wire default-elision rules (`State = 3` and `CFrame0 = Identity` are
+/// constructor defaults omitted on the live wire; unactivated templates carry
+/// `State = 1`).
 pub(crate) fn weld_offset(d: &Document, j: Ref) -> Option<Xform> {
     rustudio_core::body::weld_offset(d, j)
 }
@@ -4069,12 +4069,68 @@ fn store_prop_in_world(
             }
         }
     }
-    let changed = {
+    let weld_old_enabled = (name == "Enabled" && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint"))
+        .then(|| rustudio_core::body::joint_enabled(w.d(), r));
+    let weld_old_end = (matches!(name, "Part0" | "Part1") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint"))
+        .then(|| w.d().prop(r, name));
+    let (changed, cleared_ref_key) = {
         let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
             return Err(rt_err("the Instance no longer exists"));
         };
-        let old = inst.properties.insert(key, v.clone());
-        let unset = old.is_none();
+        let mut cleared_ref_key: Option<rbx_dom_weak::Ustr> = None;
+        let (old, unset) = if inst.class == "WeldConstraint"
+            && matches!(name, "Part0" | "Part1")
+            && weld_old_end.as_ref().is_some_and(|was| was.as_ref() == Some(&v))
+        {
+            // Studio's Part0/Part1 setters return immediately when assigned
+            // the same part (`if (result != a2)`): do not shadow or strip
+            // Part0Internal/Part1Internal on a no-op write.
+            (Some(v.clone()), false)
+        } else {
+            let old = inst.properties.insert(key, v.clone());
+            let unset = old.is_none();
+            if inst.class == "WeldConstraint" {
+                match (name, &v) {
+                    ("Enabled", Variant::Bool(b)) => {
+                        // Keep State bit 0 in step with Enabled so `joint_enabled`
+                        // (which gives canonical State precedence) sees the write
+                        // immediately in `weld_rejoined` and Play Solo replication.
+                        if let Some(Variant::Int32(s)) = inst.properties.get_mut(&ustr("State")) {
+                            *s = (*s & !1) | i32::from(*b);
+                        }
+                    }
+                    ("State", _) => {
+                        inst.properties.remove(&ustr("Enabled"));
+                    }
+                    ("Part0", _) => {
+                        let k = ustr("Part0Internal");
+                        if inst.properties.remove(&k).is_some() {
+                            cleared_ref_key = Some(k);
+                        }
+                    }
+                    ("Part1", _) => {
+                        let k = ustr("Part1Internal");
+                        if inst.properties.remove(&k).is_some() {
+                            cleared_ref_key = Some(k);
+                        }
+                    }
+                    ("Part0Internal", _) => {
+                        let k = ustr("Part0");
+                        if inst.properties.remove(&k).is_some() {
+                            cleared_ref_key = Some(k);
+                        }
+                    }
+                    ("Part1Internal", _) => {
+                        let k = ustr("Part1");
+                        if inst.properties.remove(&k).is_some() {
+                            cleared_ref_key = Some(k);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (old, unset)
+        };
         if let Some((twin, tv)) = doc::screen_insets_twin(inst.class.as_str(), name, &v) {
             inst.properties.insert(ustr(twin), tv);
         }
@@ -4096,13 +4152,23 @@ fn store_prop_in_world(
                 inst.properties.remove(&ustr(legacy));
             }
         }
-        (old.as_ref() != Some(&v), unset)
+        let changed = if let (Some(was), Variant::Bool(now)) = (weld_old_enabled, &v) {
+            (was != *now, false)
+        } else if let Some(was) = weld_old_end {
+            (was.as_ref() != Some(&v), was.is_none())
+        } else {
+            (old.as_ref() != Some(&v), unset)
+        };
+        (changed, cleared_ref_key)
     };
     let target = match &v {
         Variant::Ref(target) if target.is_some() => Some(*target),
         _ => None,
     };
     set_prop_ref_edge(&mut w, r, key, target);
+    if let Some(cleared) = cleared_ref_key {
+        set_prop_ref_edge(&mut w, r, cleared, None);
+    }
     // A property never set reads its default: writing that same value
     // changes nothing and fires nothing (Studio: Anchored = false on a new
     // Part fires no Changed, captures/misc2.txt).
@@ -10161,36 +10227,41 @@ impl Runtime {
     /// `old` is where it came from: only entering Workspace from outside it
     /// poses, as `set_parent_opts` does.
     pub fn pose_streamed_enter(&self, r: Ref, old: Ref) {
-        let Ok(mut w) = world(&self.lua) else { return };
-        let in_ws = |d: &Document, p: Ref| {
-            p.is_some() && d.workspace().is_some_and(|ws| p == ws || d.is_ancestor(ws, p))
+        let (descendants, snaps) = {
+            let Ok(mut w) = world(&self.lua) else { return };
+            let in_ws = |d: &Document, p: Ref| {
+                p.is_some() && d.workspace().is_some_and(|ws| p == ws || d.is_ancestor(ws, p))
+            };
+            if in_ws(w.d(), old) || !in_ws(w.d(), r) {
+                return;
+            }
+            let descendants: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
+            if descendants.is_empty() {
+                return;
+            }
+            // `weld_snaps`, as `set_parent_opts` runs when a parent enters the
+            // Workspace: a weld with a stored or wire-default (`State = 3`,
+            // `CFrame0 = Identity`) offset keeps it; an unactivated template
+            // weld (`State = 1`) derives its offset from the parts' current
+            // frames (the activation the real client performs) and the snap
+            // moves the arrived side around the outside anchor (an item
+            // gripping the character's existing hand).
+            let (snaps, activated) = weld_snaps(w.d(), &descendants);
+            if !activated.is_empty() {
+                rustudio_core::bench::add("weld_snaps_activated", activated.len() as f64, 1);
+            }
+            for (weld, rel) in &activated {
+                log_weld_offset(w.d(), *weld, "weld_snaps (streamed enter)", rel);
+                set_weld_offset(w.dm(), *weld, Some(*rel));
+            }
+            (descendants, snaps)
         };
-        if in_ws(w.d(), old) || !in_ws(w.d(), r) {
-            return;
-        }
-        let descendants: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
-        if descendants.is_empty() {
-            return;
-        }
-        // `weld_snaps`, as `set_parent_opts` runs when a parent enters the
-        // Workspace: a weld with a stored offset keeps it; a template weld —
-        // the wire replicates neither `State` nor the hidden `CFrame0` —
-        // derives its offset from the parts' current frames (the activation
-        // the real client performs) and the snap moves the arrived side around
-        // the outside anchor (an item gripping the character's existing hand).
-        let (snaps, activated) = weld_snaps(w.d(), &descendants);
-        if !activated.is_empty() {
-            rustudio_core::bench::add("weld_snaps_activated", activated.len() as f64, 1);
-        }
-        for (weld, rel) in &activated {
-            log_weld_offset(w.d(), *weld, "weld_snaps (streamed enter)", rel);
-            set_weld_offset(w.dm(), *weld, Some(*rel));
-        }
         for (part, xf) in &snaps {
             if let Err(e) = store_prop(&self.lua, *part, "CFrame", Variant::CFrame(xf.to_cframe())) {
                 report(&self.lua, &e);
             }
         }
+        let Ok(mut w) = world(&self.lua) else { return };
         let moves = domains::world::part::entering_joint_moves(
             w.d(),
             &descendants,
@@ -13860,6 +13931,148 @@ mod weld_offset_tests {
         };
         assert_eq!(pos(b), (10.0, 501.0, 0.0), "held part re-posed from the received CFrame0");
         assert_eq!(pos(a), (0.0, 500.0, 0.0), "the anchored Part0 stays put");
+    }
+
+    /// Reproduces the live tool-equip bug: an active WeldConstraint welded at
+    /// Identity (`Right Arm -> Root`) arrives on the wire with only
+    /// `Part0Internal` / `Part1Internal` (`State = 3` and `CFrame0 = Identity`
+    /// elided as constructor defaults), while the local character's arm is
+    /// already rotated by an equip animation relative to the server's lagged
+    /// `Root` CFrame. `pose_streamed_enter` and `activate_weld_offsets` must
+    /// honor the elided Identity offset instead of snapping the arm's animated
+    /// angle into `CFrame0`.
+    #[test]
+    fn streamed_active_identity_weld_keeps_identity_not_animated_hand_pose() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let arm_rot = glam::Mat3::from_rotation_x(23.2f32.to_radians());
+        let arm_xf = Xform { pos: Vec3::new(0.0, 500.0, 0.0), rot: arm_rot };
+        let arm = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Right Arm")
+                .with_property("Anchored", true)
+                .with_property("CFrame", Variant::CFrame(arm_xf.to_cframe())),
+        );
+        let saw = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Saw"));
+        // Server's lagged Root CFrame differs from the locally animated arm by
+        // 23.2° and ~0.72 studs.
+        let lagged_root_xf = Xform { pos: Vec3::new(-0.08, 499.95, -0.72), rot: glam::Mat3::IDENTITY };
+        let root = d.dom.insert(
+            saw,
+            InstanceBuilder::new("Part")
+                .with_name("Root")
+                .with_property("CFrame", Variant::CFrame(lagged_root_xf.to_cframe())),
+        );
+        let bar_off = Xform { pos: Vec3::new(0.0, -0.35, -1.8), rot: glam::Mat3::IDENTITY };
+        let bar = d.dom.insert(
+            saw,
+            InstanceBuilder::new("Part")
+                .with_name("Bar")
+                .with_property("CFrame", Variant::CFrame(compose(&lagged_root_xf, &bar_off).to_cframe())),
+        );
+        // Active identity weld on the wire: Part0Internal + Part1Internal ONLY.
+        let w_arm = d.dom.insert(
+            root,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0Internal", Variant::Ref(arm))
+                .with_property("Part1Internal", Variant::Ref(root)),
+        );
+        // Sibling active non-identity weld on the wire: CFrame0 sent, State elided.
+        let _w_bar = d.dom.insert(
+            bar,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0Internal", Variant::Ref(root))
+                .with_property("Part1Internal", Variant::Ref(bar))
+                .with_property("CFrame0", Variant::CFrame(bar_off.to_cframe())),
+        );
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Client));
+        rt.pose_streamed_enter(saw, Ref::none());
+        let mut world = rt.leave();
+
+        // Pre-step activation must not re-derive an already-active identity weld.
+        assert_eq!(activate_weld_offsets(world.dm(), &[w_arm]), 0);
+        let off = rustudio_core::body::weld_offset(world.d(), w_arm).expect("active identity weld");
+        assert!(off.pos.length() < 1e-5, "unexpected offset pos {:?}", off.pos);
+        assert!(off.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-5), "unexpected offset rot {:?}", off.rot);
+
+        // Root must sit squarely on the animated Right Arm, and Bar at Right Arm * bar_off.
+        let read_xf = |r: Ref| match world.d().prop(r, "CFrame") {
+            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
+            other => panic!("missing CFrame on {r:?}: {other:?}"),
+        };
+        let got_root = read_xf(root);
+        let got_bar = read_xf(bar);
+        let want_bar = compose(&arm_xf, &bar_off);
+        assert!((got_root.pos - arm_xf.pos).length() < 1e-4, "root pos {:?} vs {:?}", got_root.pos, arm_xf.pos);
+        assert!(got_root.rot.abs_diff_eq(arm_xf.rot, 1e-4), "root rot diverged from arm");
+        assert!((got_bar.pos - want_bar.pos).length() < 1e-4, "bar pos {:?} vs {:?}", got_bar.pos, want_bar.pos);
+        assert!(got_bar.rot.abs_diff_eq(want_bar.rot, 1e-4), "bar rot diverged from arm");
+    }
+
+    /// A replicated template WeldConstraint carries explicit `State = 1`
+    /// (differing from constructor default 3) and must still take its live
+    /// relative pose when activated.
+    #[test]
+    fn streamed_template_weld_with_explicit_state_1_still_activates() {
+        let cf = |x: f32| {
+            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(x, 50.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            ))
+        };
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let a = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf(1.0)));
+        let b = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf(6.0)));
+        let w = d.dom.insert(
+            ws,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0Internal", Variant::Ref(a))
+                .with_property("Part1Internal", Variant::Ref(b))
+                .with_property("State", Variant::Int32(1)),
+        );
+        assert!(rustudio_core::body::weld_offset(&d, w).is_none());
+        assert_eq!(activate_weld_offsets(&mut d, &[w]), 1);
+        let taken = rustudio_core::body::weld_offset(&d, w).expect("template activated");
+        assert!((taken.pos - Vec3::new(5.0, 0.0, 0.0)).length() < 1e-4, "{:?}", taken.pos);
+    }
+
+    /// Enabling a wire-disabled WeldConstraint (`State = 0`, no stored
+    /// `Enabled` property) from Lua must detect the state change, update
+    /// `State` bit 0, and capture the parts' current relative offset.
+    #[test]
+    fn script_enabling_wire_disabled_weld_recomputes_offset() {
+        let cf = |x: f32| {
+            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(x, 50.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            ))
+        };
+        let out = run(|d| {
+            let ws = d.workspace().unwrap();
+            let a = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("A").with_property("Anchored", true).with_property("CFrame", cf(2.0)));
+            let b = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("B").with_property("Anchored", true).with_property("CFrame", cf(9.0)));
+            d.dom.insert(
+                ws,
+                InstanceBuilder::new("WeldConstraint")
+                    .with_name("W")
+                    .with_property("Part0Internal", Variant::Ref(a))
+                    .with_property("Part1Internal", Variant::Ref(b))
+                    .with_property("State", Variant::Int32(0)),
+            );
+        }, r#"
+            local w = workspace.W
+            assert(w.Enabled == false, "wire State=0 must read Enabled == false")
+            w.Enabled = true
+            assert(w.Enabled == true, "Enabled write must stick")
+            workspace.A.CFrame = CFrame.new(10, 50, 0)
+            print("POS", string.format("%.1f", workspace.B.CFrame.Position.X))
+        "#);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "POS"), "17.0", "{out:?}");
     }
 
     #[test]
