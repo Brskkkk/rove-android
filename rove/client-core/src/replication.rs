@@ -436,7 +436,22 @@ impl ReplicationDecoder {
         Ok(())
     }
 
+    /// Decode the globals packet (129). Servers have shipped two layouts: the
+    /// original one (`kind, 7 flags, scope, count, entries`) and a newer one
+    /// that carries a 32-bit field between the scope and the count
+    /// (`kind, 7 flags, scope, u32, count, entries`). A packet is read as the
+    /// original layout first; only when that does not account for every byte
+    /// is it read as the newer one, and the original layout's error is the one
+    /// reported if neither fits. Both parses must consume the packet exactly,
+    /// so a packet cannot be taken for the wrong layout by accident.
     pub fn globals(&self, payload: &[u8]) -> Result<Globals, WireError> {
+        match self.globals_layout(payload, false) {
+            Ok(globals) => Ok(globals),
+            Err(original) => self.globals_layout(payload, true).map_err(|_| original),
+        }
+    }
+
+    fn globals_layout(&self, payload: &[u8], extra_u32: bool) -> Result<Globals, WireError> {
         if payload.len() > MAX_PACKET {
             return Err(WireError::new("Globals packet exceeds limit"));
         }
@@ -453,6 +468,9 @@ impl ReplicationDecoder {
         if scope == 0 {
             return Err(WireError::new("Invalid client scope"));
         }
+        // The newer layout's extra field (966 in the first capture). Nothing
+        // here reads it yet; it is consumed so the count and entries line up.
+        let _extra_field = if extra_u32 { Some(r.u32()?) } else { None };
         let count = r.count(1000)?;
         let mut ids = HashSet::with_capacity(count);
         let mut saw_null_datamodel = false;
@@ -3847,6 +3865,42 @@ mod tests {
             .globals(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1])
             .unwrap_err();
         assert!(error.to_string().contains("class Part"), "{error}");
+    }
+
+    #[test]
+    fn globals_accept_the_layout_with_a_32_bit_field_before_the_count() {
+        let mut wire_schema = schema(false);
+        wire_schema.classes[0].name = "DataModel".into();
+        wire_schema.classes.push(ClassDesc {
+            id: 1,
+            name: "Workspace".into(),
+            properties: vec![],
+            events: vec![],
+            isr_properties: vec![],
+            unknown_u16: 0,
+        });
+        let mut decoder = ReplicationDecoder::new(wire_schema);
+        // The shape a live server sent: flags [f,t,f,f,f,f,t], scope 5, a
+        // little-endian u32 (966), then count 2 and two keyed entries
+        // (scope 1, id 3 / 4; class u16; two booleans).
+        let wire = [
+            129, 0, 1, 0, 0, 0, 0, 1, 5, 0xc6, 0x03, 0, 0, 2,
+            1, 3, 0, 0, 0, 1, 0, 0, 1,
+            1, 4, 0, 0, 0, 0, 0, 1, 1,
+        ];
+        let tx = decoder.globals(&wire).unwrap();
+        let actions = tx.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["id"], "1:3");
+        assert_eq!(actions[0]["node"]["class_name"], "Workspace");
+        assert_eq!(actions[1]["id"], "1:4");
+        assert_eq!(actions[1]["node"]["class_name"], "DataModel");
+        decoder.commit_globals(&tx).unwrap();
+        assert_eq!(decoder.client_scope(), Some(5));
+        assert_eq!(
+            decoder.global_flags(),
+            Some(&[false, true, false, false, false, false, true][..])
+        );
     }
 
     #[test]
