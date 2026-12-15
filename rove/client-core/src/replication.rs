@@ -458,7 +458,7 @@ impl ReplicationDecoder {
         let mut saw_null_datamodel = false;
         let mut actions = Vec::with_capacity(count);
         // Parsing is all local until the trailing-byte and duplicate checks pass.
-        for _ in 0..count {
+        for index in 0..count {
             let key = read_key(&mut r)?;
             let class_id = usize::from(r.u16()?);
             let first = r.u8()?;
@@ -467,7 +467,18 @@ impl ReplicationDecoder {
                 .schema
                 .classes
                 .get(class_id)
-                .ok_or_else(|| WireError::new("Invalid top container class"))?;
+                .ok_or_else(|| {
+                    // Where the packet stopped making sense (structure only:
+                    // flags, scope, count, ids), so a server whose globals layout
+                    // changed shows up as an entry index and class id that cannot
+                    // be right instead of a bare "invalid class".
+                    let head: String = payload.iter().take(24).map(|b| format!("{b:02x}")).collect();
+                    WireError::new(format!(
+                        "Invalid top container class {class_id} (entry {index} of {count}, schema has {} classes, scope {scope}, flags {flags:?}, {} bytes, head {head})",
+                        self.schema.classes.len(),
+                        payload.len()
+                    ))
+                })?;
             if first > 1 || second > 1 {
                 return Err(WireError::new("Invalid top container flags"));
             }
