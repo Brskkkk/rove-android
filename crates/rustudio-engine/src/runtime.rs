@@ -3333,6 +3333,62 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
 }
 
 
+/// **The offset a template WeldConstraint takes when a Motor6D already says
+/// where its Part1 sits.** A game's saw arrives as one model: a Motor6D from the
+/// hand to its blade, and a WeldConstraint from the hand to the saw's Root that
+/// the wire cannot tell from a never-activated template (the wire replicates
+/// neither `State` nor an identity `CFrame0`). Taking `Part0⁻¹ · Part1` from the
+/// frames of the moment compares the *locally animated* hand with a Root the
+/// server placed against the hand it had then, so the saw is baked in rotated
+/// by however far the arm has swung since (measured, 2026-12-15 logs:
+/// `Right Arm -> Root offset=(-0.268,-1.081,-1.513) rot=57.1deg`, where the
+/// game's own `SetPrimaryPartCFrame(Right_Arm.CFrame)` makes it identity).
+///
+/// The Motor6D is authored and does not depend on the pose of the moment:
+/// `Part1 = Part0 · C0 · Transform · C1⁻¹`. When Part0 of the weld is also an
+/// end of a Motor6D whose other end arrives in the same subtree as the weld's
+/// Part1, the two joints hold one rigid cluster, so the weld's offset is the
+/// motor's rest relation followed by the cluster's own layout, which came in
+/// from the server in one piece: `(C0 · Transform · C1⁻¹) · (Q⁻¹ · Part1)`.
+/// `None` when there is no such motor, and the caller takes the live frames.
+fn motor_closed_weld_offset(d: &Document, p0: Ref, p1: Ref, subtree: &[Ref]) -> Option<Xform> {
+    let inside: HashSet<Ref> = subtree.iter().copied().collect();
+    if !inside.contains(&p1) {
+        return None;
+    }
+    let cf = |x: Ref| match d.prop(x, "CFrame") {
+        Some(Variant::CFrame(c)) => Some(Xform::from_cframe(&c)),
+        _ => None,
+    };
+    let p1_at = cf(p1)?;
+    for m in subtree {
+        let Some(i) = d.dom.get_by_ref(*m) else { continue };
+        if i.class != "Motor6D" || !rustudio_core::body::joint_enabled(d, *m) {
+            continue;
+        }
+        let Some((m0, m1, c0, c1)) = rustudio_core::body::joint_frames(d, *m) else { continue };
+        let t = match d.prop(*m, "Transform") {
+            Some(Variant::CFrame(t)) => Xform::from_cframe(&t),
+            _ => Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+        };
+        // Part0 → Part1 as the motor holds it; from Part1's side it is inverted.
+        let rest = compose(&c0, &compose(&t, &c1.inverse()));
+        let (q, p0_to_q) = if m0 == p0 {
+            (m1, rest)
+        } else if m1 == p0 {
+            (m0, rest.inverse())
+        } else {
+            continue;
+        };
+        if q == p0 || q == p1 || !inside.contains(&q) {
+            continue;
+        }
+        let Some(q_at) = cf(q) else { continue };
+        return Some(compose(&p0_to_q, &compose(&q_at.inverse(), &p1_at)));
+    }
+    None
+}
+
 /// Parts of `r`'s tree that its saved WeldConstraints place as it enters the
 /// Workspace, and the welds of the tree that take their offset now. A
 /// WeldConstraint keeps its offset (the hidden CFrame0 = Part0⁻¹ · Part1,
@@ -3378,7 +3434,10 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
                 Some(off) => welds.push((p0, p1, off)),
                 None => {
                     let (Some(a), Some(b)) = (cf(p0), cf(p1)) else { continue };
-                    let rel = compose(&a.inverse(), &b);
+                    // A Motor6D from Part0 into this subtree decides first:
+                    // the live frames would bake in the hand's pose of the moment.
+                    let rel = motor_closed_weld_offset(d, p0, p1, subtree)
+                        .unwrap_or_else(|| compose(&a.inverse(), &b));
                     activated.push((*x, rel));
                     welds.push((p0, p1, rel));
                 }
@@ -13671,6 +13730,29 @@ mod weld_offset_tests {
         "#);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "SAVED"), "0.45 2.00", "{out:?}");
+    }
+
+    /// A game's saw: a Motor6D from the hand to its blade and a WeldConstraint
+    /// from the hand to its Root, cloned in with the hand already swung away from
+    /// where the server placed the saw. The weld takes the offset the Motor6D
+    /// states (identity here: the Root was made to sit on the hand), not the
+    /// rotation between the swung hand and the Root.
+    #[test]
+    fn template_weld_beside_a_motor_takes_the_motors_offset() {
+        let out = run(|_| {}, r#"
+            local arm = Instance.new("Part") arm.Name = "Arm" arm.Anchored = true
+            arm.CFrame = CFrame.new(0, 500, 0) * CFrame.Angles(math.rad(40), 0, 0) arm.Parent = workspace
+            local saw = Instance.new("Model") saw.Name = "Saw"
+            local root = Instance.new("Part") root.Name = "Root" root.Anchored = true root.CFrame = CFrame.new(0, 500, 0) root.Parent = saw
+            local blade = Instance.new("Part") blade.Name = "Blade" blade.Anchored = true blade.CFrame = root.CFrame * CFrame.new(0, -1.5, 0) blade.Parent = saw
+            local m = Instance.new("Motor6D") m.Name = "BuzzSaw" m.Part0 = arm m.Part1 = blade m.C0 = CFrame.new(0, -1.5, 0) m.C1 = CFrame.new() m.Parent = saw
+            local w = Instance.new("WeldConstraint") w.Part0 = arm w.Part1 = root w.Parent = root
+            saw.Parent = workspace
+            local rx = arm.CFrame:ToObjectSpace(root.CFrame):ToEulerAnglesXYZ()
+            print("REL", string.format("%.1f", math.abs(math.deg(rx))))
+        "#);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "REL"), "0.0", "{out:?}");
     }
 
     /// A replicated WeldConstraint's hidden properties re-poses its parts:
