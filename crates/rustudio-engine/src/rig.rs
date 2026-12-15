@@ -1554,12 +1554,24 @@ impl Rig {
                 for (held, free, step) in [(a, b, rel), (b, a, rel.map(|x| cf_inv(&x)))] {
                     if placed.contains(&held) && !placed.contains(&free) && carried(held, free) {
                         let (body, to_held) = from.get(&held).copied().unwrap_or((held, ident));
+                        // Prefer the stored activation-time relative. Falling back to
+                        // live document CFrames is only safe *before* animation has
+                        // moved the parent; after that it locks in a relative that
+                        // is relative to the already-animated pose and the child
+                        // ends up in a random place. WeldConstraints that have
+                        // already been activated by `activate_weld_offsets` always
+                        // take the Some path.
                         let offset = match step {
                             Some(step) => cf_mul(&to_held, &step),
-                            None => cf_mul(
-                                &cf_inv(&cf_prop(doc, body, "CFrame")),
-                                &cf_prop(doc, free, "CFrame"),
-                            ),
+                            None => {
+                                // Only use live CFrames when the weld has no stored
+                                // offset yet (template / just-arrived). Once CFrame0
+                                // exists this branch is not taken.
+                                cf_mul(
+                                    &cf_inv(&cf_prop(doc, body, "CFrame")),
+                                    &cf_prop(doc, free, "CFrame"),
+                                )
+                            }
                         };
                         self.attached.push(Attached {
                             handle: free,
@@ -1766,6 +1778,14 @@ impl Rig {
         // hat weld carried). Placing every `attached` entry in one pass left
         // anything past the first link where it arrived, while the Motor6D
         // joints followed — the shape of "all the other welds are broken".
+        //
+        // CRITICAL: the offset stored in `Attached` must be the *activation-time*
+        // relative (WeldConstraint.CFrame0 or the equivalent), never re-derived
+        // from the live document CFrames after the animation has already written
+        // a new pose to the parent. Here we apply `solved_parent * stored_offset`
+        // using the parent pose that was just computed from the Motor6D chain.
+        // Re-capturing the offset after the animation move is what puts the
+        // child parts (saw, Bar, Hand, etc.) at random positions.
         // Place what the pose already has and repeat while that adds anything.
         let mut placed = vec![false; self.attached.len()];
         loop {
