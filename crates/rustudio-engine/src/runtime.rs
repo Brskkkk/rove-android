@@ -3345,46 +3345,73 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
 /// game's own `SetPrimaryPartCFrame(Right_Arm.CFrame)` makes it identity).
 ///
 /// The Motor6D is authored and does not depend on the pose of the moment:
-/// `Part1 = Part0 · C0 · Transform · C1⁻¹`. When Part0 of the weld is also an
-/// end of a Motor6D whose other end arrives in the same subtree as the weld's
-/// Part1, the two joints hold one rigid cluster, so the weld's offset is the
-/// motor's rest relation followed by the cluster's own layout, which came in
-/// from the server in one piece: `(C0 · Transform · C1⁻¹) · (Q⁻¹ · Part1)`.
-/// `None` when there is no such motor, and the caller takes the live frames.
+/// `Part1 = Part0 · C0 · Transform · C1⁻¹`. The weld and the motor hold one
+/// rigid cluster, so the weld's offset is the motor's rest relation followed by
+/// the cluster's own layout, which came in from the server in one piece:
+/// `(C0 · Transform · C1⁻¹) · (Q⁻¹ · Part1)`.
+///
+/// The motor's `Part0` / `Part1` often arrive a packet *after* the weld enters
+/// (the log shows `Motor6D BuzzSaw: - -> -` while the weld takes its offset), so
+/// an unresolved motor is read by its frames alone: if some part that arrived
+/// with the weld sits against Part1 exactly where the motor's rest frame puts
+/// its Part1 against its Part0, that part is the blade and the hand is Part1:
+/// the offset is identity. `None` when no motor says anything, and the caller
+/// takes the live frames.
 fn motor_closed_weld_offset(d: &Document, p0: Ref, p1: Ref, subtree: &[Ref]) -> Option<Xform> {
     let inside: HashSet<Ref> = subtree.iter().copied().collect();
     if !inside.contains(&p1) {
         return None;
     }
-    let cf = |x: Ref| match d.prop(x, "CFrame") {
+    let ident = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+    let cf_of = |x: Ref, k: &str| match d.prop(x, k) {
         Some(Variant::CFrame(c)) => Some(Xform::from_cframe(&c)),
         _ => None,
     };
-    let p1_at = cf(p1)?;
+    let end = |m: Ref, k: &str| match d.prop(m, k) {
+        Some(Variant::Ref(r)) if r.is_some() && d.exists(r) => Some(r),
+        _ => None,
+    };
+    let p1_at = cf_of(p1, "CFrame")?;
     for m in subtree {
         let Some(i) = d.dom.get_by_ref(*m) else { continue };
         if i.class != "Motor6D" || !rustudio_core::body::joint_enabled(d, *m) {
             continue;
         }
-        let Some((m0, m1, c0, c1)) = rustudio_core::body::joint_frames(d, *m) else { continue };
-        let t = match d.prop(*m, "Transform") {
-            Some(Variant::CFrame(t)) => Xform::from_cframe(&t),
-            _ => Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
-        };
+        let c0 = cf_of(*m, "C0").unwrap_or(ident);
+        let c1 = cf_of(*m, "C1").unwrap_or(ident);
+        let t = cf_of(*m, "Transform").unwrap_or(ident);
         // Part0 → Part1 as the motor holds it; from Part1's side it is inverted.
         let rest = compose(&c0, &compose(&t, &c1.inverse()));
-        let (q, p0_to_q) = if m0 == p0 {
-            (m1, rest)
-        } else if m1 == p0 {
-            (m0, rest.inverse())
-        } else {
-            continue;
+        // (the motor's rest from the weld's Part0 to the far end, and the far end if it is set)
+        let (p0_to_q, far) = match (end(*m, "Part0"), end(*m, "Part1")) {
+            (Some(a), Some(b)) if a == p0 => (rest, Some(b)),
+            (Some(a), Some(b)) if b == p0 => (rest.inverse(), Some(a)),
+            (Some(_), Some(_)) => continue,
+            (Some(a), None) if a == p0 => (rest, None),
+            (Some(_), None) => continue,
+            (None, far) => (rest, far),
         };
-        if q == p0 || q == p1 || !inside.contains(&q) {
-            continue;
+        match far {
+            Some(q) => {
+                if q == p0 || q == p1 || !inside.contains(&q) {
+                    continue;
+                }
+                let Some(q_at) = cf_of(q, "CFrame") else { continue };
+                return Some(compose(&p0_to_q, &compose(&q_at.inverse(), &p1_at)));
+            }
+            None => {
+                for q in subtree {
+                    if *q == p0 || *q == p1 || !d.class_of(*q).is_some_and(|c| doc::is_a(&c, "BasePart")) {
+                        continue;
+                    }
+                    let Some(q_at) = cf_of(*q, "CFrame") else { continue };
+                    let off = compose(&p0_to_q, &compose(&q_at.inverse(), &p1_at));
+                    if off.pos.length() < 5e-3 && off.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-3) {
+                        return Some(ident);
+                    }
+                }
+            }
         }
-        let Some(q_at) = cf(q) else { continue };
-        return Some(compose(&p0_to_q, &compose(&q_at.inverse(), &p1_at)));
     }
     None
 }
@@ -3561,8 +3588,24 @@ fn log_weld_offset(d: &Document, j: Ref, source: &str, rel: &Xform) {
     let (a, b) = rustudio_core::body::joint_parts(d, j).unwrap_or((Ref::none(), Ref::none()));
     let trace = rel.rot.x_axis.x + rel.rot.y_axis.y + rel.rot.z_axis.z;
     let angle = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees();
+    // What the weld arrived with: Studio's client builds a weld holding State 3
+    // and an identity CFrame0, so an absent State and an absent CFrame0 would be
+    // an active weld at identity, and only State 1 asks for a new offset.
+    let (state, cf0) = d
+        .dom
+        .get_by_ref(j)
+        .map(|i| {
+            let state = match i.properties.get(&ustr("State")) {
+                Some(Variant::Int32(s)) => s.to_string(),
+                Some(_) => "other".to_string(),
+                None => "absent".to_string(),
+            };
+            let cf0 = if i.properties.contains_key(&ustr("CFrame0")) { "present" } else { "absent" };
+            (state, cf0)
+        })
+        .unwrap_or_else(|| ("?".to_string(), "?"));
     log::info!(
-        "Live: weld offset taken by {source}: {} -> {} offset=({:.3},{:.3},{:.3}) rot={:.1}deg",
+        "Live: weld offset taken by {source}: {} -> {} offset=({:.3},{:.3},{:.3}) rot={:.1}deg state={state} cframe0={cf0}",
         name(a), name(b), rel.pos.x, rel.pos.y, rel.pos.z, angle
     );
 }
@@ -13748,6 +13791,28 @@ mod weld_offset_tests {
             local m = Instance.new("Motor6D") m.Name = "BuzzSaw" m.Part0 = arm m.Part1 = blade m.C0 = CFrame.new(0, -1.5, 0) m.C1 = CFrame.new() m.Parent = saw
             local w = Instance.new("WeldConstraint") w.Part0 = arm w.Part1 = root w.Parent = root
             saw.Parent = workspace
+            local rx = arm.CFrame:ToObjectSpace(root.CFrame):ToEulerAnglesXYZ()
+            print("REL", string.format("%.1f", math.abs(math.deg(rx))))
+        "#);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "REL"), "0.0", "{out:?}");
+    }
+
+    /// The same saw when the Motor6D's `Part0` / `Part1` arrive after the weld
+    /// has entered (the live wire sends them a packet later): the motor's
+    /// frames alone say the hand sits on the Root.
+    #[test]
+    fn template_weld_beside_an_unresolved_motor_takes_identity() {
+        let out = run(|_| {}, r#"
+            local arm = Instance.new("Part") arm.Name = "Arm" arm.Anchored = true
+            arm.CFrame = CFrame.new(0, 500, 0) * CFrame.Angles(math.rad(40), 0, 0) arm.Parent = workspace
+            local saw = Instance.new("Model") saw.Name = "Saw"
+            local root = Instance.new("Part") root.Name = "Root" root.Anchored = true root.CFrame = CFrame.new(0, 500, 0) root.Parent = saw
+            local blade = Instance.new("Part") blade.Name = "Blade" blade.Anchored = true blade.CFrame = root.CFrame * CFrame.new(0, -1.5, 0) blade.Parent = saw
+            local m = Instance.new("Motor6D") m.Name = "BuzzSaw" m.C0 = CFrame.new(0, -1.5, 0) m.C1 = CFrame.new() m.Parent = saw
+            local w = Instance.new("WeldConstraint") w.Part0 = arm w.Part1 = root w.Parent = root
+            saw.Parent = workspace
+            m.Part0 = arm m.Part1 = blade
             local rx = arm.CFrame:ToObjectSpace(root.CFrame):ToEulerAnglesXYZ()
             print("REL", string.format("%.1f", math.abs(math.deg(rx))))
         "#);
