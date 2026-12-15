@@ -437,17 +437,21 @@ impl ReplicationDecoder {
     }
 
     /// Decode the globals packet (129). Servers have shipped two layouts: the
-    /// original one (`kind, 7 flags, scope, count, entries`) and a newer one
-    /// that carries a 32-bit field between the scope and the count
-    /// (`kind, 7 flags, scope, u32, count, entries`). A packet is read as the
-    /// original layout first; only when that does not account for every byte
-    /// is it read as the newer one, and the original layout's error is the one
-    /// reported if neither fits. Both parses must consume the packet exactly,
-    /// so a packet cannot be taken for the wrong layout by accident.
+    /// newer one carries a 32-bit field between the scope and the count
+    /// (`kind, 7 flags, scope, u32, count, entries`), the original one does not
+    /// (`kind, 7 flags, scope, count, entries`). The newer layout is the
+    /// default and is tried first; the original layout is the fallback. Both
+    /// parses must consume the packet exactly (trailing bytes are an error), so
+    /// a packet is not taken for the wrong layout unless it fits that layout
+    /// byte for byte. If neither fits, the error names both attempts.
     pub fn globals(&self, payload: &[u8]) -> Result<Globals, WireError> {
-        match self.globals_layout(payload, false) {
+        match self.globals_layout(payload, true) {
             Ok(globals) => Ok(globals),
-            Err(original) => self.globals_layout(payload, true).map_err(|_| original),
+            Err(newer) => self.globals_layout(payload, false).map_err(|original| {
+                WireError::new(format!(
+                    "{original} (also tried as the layout with a 32-bit field before the count: {newer})"
+                ))
+            }),
         }
     }
 
