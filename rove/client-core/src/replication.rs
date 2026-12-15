@@ -455,10 +455,11 @@ impl ReplicationDecoder {
         }
         let count = r.count(1000)?;
         let mut ids = HashSet::with_capacity(count);
+        let mut saw_null_datamodel = false;
         let mut actions = Vec::with_capacity(count);
         // Parsing is all local until the trailing-byte and duplicate checks pass.
         for _ in 0..count {
-            let key = read_key(&mut r)?.ok_or_else(|| WireError::new("Null top-container reference"))?;
+            let key = read_key(&mut r)?;
             let class_id = usize::from(r.u16()?);
             let first = r.u8()?;
             let second = r.u8()?;
@@ -467,7 +468,29 @@ impl ReplicationDecoder {
                 .classes
                 .get(class_id)
                 .ok_or_else(|| WireError::new("Invalid top container class"))?;
-            if !ids.insert(key) || first > 1 || second > 1 {
+            if first > 1 || second > 1 {
+                return Err(WireError::new("Invalid top container flags"));
+            }
+            let Some(key) = key else {
+                // Some live servers list the DataModel as a top container with
+                // the protocol's null key: it is the implicit root, not an
+                // instance to create in the client's world. Consume and validate
+                // its record, then keep processing the keyed service roots.
+                // A null key for any other class is still malformed; naming the
+                // class here makes a future wire-format mismatch diagnosable.
+                if class.name == "DataModel" && !saw_null_datamodel {
+                    saw_null_datamodel = true;
+                    continue;
+                }
+                if class.name == "DataModel" {
+                    return Err(WireError::new("Duplicate null DataModel top container"));
+                }
+                return Err(WireError::new(format!(
+                    "Null top-container reference for class {}",
+                    class.name
+                )));
+            };
+            if !ids.insert(key) {
                 return Err(WireError::new("Invalid or duplicate top container"));
             }
             let id = format_key_string(key.0, key.1);
@@ -3775,6 +3798,44 @@ mod tests {
         assert_eq!(decoder.sequence(), 0);
         assert_eq!(decoder.client_scope(), Some(1));
         assert_eq!(decoder.global_flags(), Some(&[false; 7][..]));
+    }
+
+    #[test]
+    fn globals_skip_the_implicit_null_key_datamodel_and_keep_services() {
+        let mut wire_schema = schema(false);
+        wire_schema.classes[0].name = "DataModel".into();
+        wire_schema.classes.push(ClassDesc {
+            id: 1,
+            name: "Workspace".into(),
+            properties: vec![],
+            events: vec![],
+            isr_properties: vec![],
+            unknown_u16: 0,
+        });
+        let mut decoder = ReplicationDecoder::new(wire_schema);
+        // Flags, client scope 1, count 2. The first entry is the implicit
+        // DataModel root (null ref); the next is keyed Workspace 1:3.
+        let wire = [
+            129, 0, 0, 0, 0, 0, 0, 0, 1, 2,
+            0, 0, 0, 1, 1,
+            1, 3, 0, 0, 0, 1, 0, 1, 1,
+        ];
+        let tx = decoder.globals(&wire).unwrap();
+        let actions = tx.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1, "the implicit root is not recreated");
+        assert_eq!(actions[0]["id"], "1:3");
+        assert_eq!(actions[0]["node"]["class_name"], "Workspace");
+        decoder.commit_globals(&tx).unwrap();
+        assert_eq!(decoder.client_scope(), Some(1));
+    }
+
+    #[test]
+    fn globals_still_reject_a_null_key_for_non_datamodel_classes() {
+        let mut decoder = ReplicationDecoder::new(schema(false));
+        let error = decoder
+            .globals(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1])
+            .unwrap_err();
+        assert!(error.to_string().contains("class Part"), "{error}");
     }
 
     #[test]
