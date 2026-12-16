@@ -175,10 +175,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // rove's `native_verification_nonce_vectors_match_existing_codec` test.
     // These bytes must change when that build constant changes.
     for (nonce, expected) in [
-        (0u32, "929ee1f38416"),
-        (1, "929ce1f38436"),
-        (0x8000_0000, "92e19e8cfbf9ffffffff01"),
-        (u32::MAX, "929fe1f38416"),
+        (0u32, "92849ff7ee0a"),
+        (1, "92869ff7ee2a"),
+        (0x8000_0000, "92fbe08891e5ffffffff01"),
+        (u32::MAX, "92859ff7ee0a"),
     ] {
         checks.set(checks.get() + 1);
         let mine = port::verification_with_nonce_for_check(nonce);
