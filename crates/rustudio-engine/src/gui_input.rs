@@ -67,6 +67,30 @@ pub(super) struct RootCache {
     lhits: Vec<walk::LocalHit>,
 }
 
+impl RootCache {
+    pub(super) fn collect_texture_ids(&self, out: &mut HashSet<egui::TextureId>) {
+        fn visit(shape: &Shape, out: &mut HashSet<egui::TextureId>) {
+            match shape {
+                Shape::Mesh(m) => {
+                    out.insert(m.texture_id);
+                }
+                Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for s in &self.shapes {
+            visit(s, out);
+        }
+        for (_, m) in &self.citems {
+            out.insert(m.texture_id);
+        }
+    }
+}
+
 /// A previously projected edit billboard. If the camera returns to this
 /// exact canvas size, update its projection without revisiting the GUI tree.
 struct BillboardCanvas {
@@ -80,6 +104,14 @@ struct BillboardCanvas {
 pub(super) struct BillboardArchive {
     canvases: Vec<BillboardCanvas>,
     reads: rustc_hash::FxHashSet<Ref>,
+}
+
+impl BillboardArchive {
+    pub(super) fn collect_texture_ids(&self, out: &mut HashSet<egui::TextureId>) {
+        for c in &self.canvases {
+            c.output.collect_texture_ids(out);
+        }
+    }
 }
 
 /// The state outside the document that cached GUIs were drawn with.
@@ -852,7 +884,13 @@ impl Gui {
         self.vf_live.clear();
         self.hits.clear();
         self.world_batches.clear();
+        if inp.roots == Roots::View {
+            self.image_frame = self.image_frame.wrapping_add(1);
+        }
         self.poll_images(ctx);
+        if inp.roots == Roots::View && self.image_frame % 30 == 0 && self.evict_unused_images() {
+            self.memo.clear();
+        }
         self.cache_check(ctx, inp.doc, inp.render_state);
         let verify = debug_env(DebugEnv::Verify);
         self.text_fit.begin_frame(ctx, !verify && !inp.fixed_step);

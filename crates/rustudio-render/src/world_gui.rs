@@ -1137,7 +1137,10 @@ const MIP_RETRY_FRAMES: u64 = 1800;
 pub fn mip_budget() -> u64 {
     static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let default_mb: u64 = if cfg!(target_os = "android") { 64 } else { 512 };
+        // 24 MB on Android prevents duplicating egui's 32 MB font atlas into a
+        // 42 MB mipmapped copy (sampling it unmipped instead) while keeping
+        // mipmaps for normal world GUI and particle textures.
+        let default_mb: u64 = if cfg!(target_os = "android") { 24 } else { 512 };
         std::env::var("RUSTUDIO_GUI_MIP_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default_mb) << 20
     })
 }

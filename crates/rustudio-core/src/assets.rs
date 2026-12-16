@@ -475,6 +475,15 @@ pub enum Fetch {
     Unavailable(String),
 }
 
+/// In-RAM cap for raw downloaded asset bytes (all entries are already backed
+/// by the on-disk asset cache or local store, so evicted entries reload from
+/// disk without another network round trip).
+const ASSET_MEMORY_CAP: usize = if cfg!(target_os = "android") {
+    64 << 20
+} else {
+    256 << 20
+};
+
 /// Downloads cloud assets in the background into the disk cache.
 pub struct AssetStore {
     client: Option<SharedClient>,
@@ -482,7 +491,10 @@ pub struct AssetStore {
     pub scripts_running: bool,
     pending: HashSet<AssetRef>,
     failed: HashMap<AssetRef, String>,
-    memory: HashMap<AssetRef, Arc<Vec<u8>>>,
+    memory: HashMap<AssetRef, (Arc<Vec<u8>>, u64)>,
+    memory_order: std::collections::VecDeque<(AssetRef, u64)>,
+    memory_bytes: usize,
+    memory_seq: u64,
     /// Finished jobs: the bytes (downloaded or read from the disk cache on
     /// a worker), straight into `memory`, so the frame never reads files.
     tx: Sender<(AssetRef, Result<Arc<Vec<u8>>, String>)>,
@@ -523,6 +535,9 @@ impl Default for AssetStore {
             pending: HashSet::new(),
             failed: HashMap::new(),
             memory: HashMap::new(),
+            memory_order: std::collections::VecDeque::new(),
+            memory_bytes: 0,
+            memory_seq: 0,
             tx,
             rx,
             messages: Vec::new(),
@@ -530,6 +545,40 @@ impl Default for AssetStore {
             deferred: Vec::new(),
             early: Vec::new(),
             burst: Burst::default(),
+        }
+    }
+}
+
+impl AssetStore {
+    fn remember(&mut self, a: AssetRef, bytes: Arc<Vec<u8>>) {
+        let len = bytes.len();
+        self.memory_seq = self.memory_seq.wrapping_add(1);
+        let seq = self.memory_seq;
+        if let Some((old, _)) = self.memory.insert(a, (bytes, seq)) {
+            self.memory_bytes = self.memory_bytes.saturating_sub(old.len());
+        }
+        self.memory_bytes += len;
+        self.memory_order.push_back((a, seq));
+        while self.memory_bytes > ASSET_MEMORY_CAP {
+            let Some((old_ref, old_seq)) = self.memory_order.pop_front() else {
+                self.memory_bytes = self.memory.values().map(|(b, _)| b.len()).sum();
+                break;
+            };
+            // Keep the just-inserted entry even if it alone exceeds the cap.
+            if old_ref == a && old_seq == seq {
+                self.memory_order.push_back((old_ref, old_seq));
+                break;
+            }
+            if self.memory.get(&old_ref).is_some_and(|(_, cur)| *cur == old_seq) {
+                if let Some((evicted, _)) = self.memory.remove(&old_ref) {
+                    self.memory_bytes = self.memory_bytes.saturating_sub(evicted.len());
+                }
+            }
+        }
+        // Compact stale queue entries if repeated hits caused the deque to grow.
+        if self.memory_order.len() > self.memory.len().saturating_mul(4).max(256) {
+            self.memory_order
+                .retain(|(r, s)| self.memory.get(r).is_some_and(|(_, cur)| *cur == *s));
         }
     }
 }
@@ -1626,8 +1675,16 @@ impl AssetStore {
         result
     }
     fn fetch_inner(&mut self, a: AssetRef) -> Fetch {
-        if let Some(b) = self.memory.get(&a) {
-            return Fetch::Ready(b.clone());
+        if let Some((b, seq)) = self.memory.get_mut(&a) {
+            let b = b.clone();
+            self.memory_seq = self.memory_seq.wrapping_add(1);
+            *seq = self.memory_seq;
+            self.memory_order.push_back((a, *seq));
+            if self.memory_order.len() > self.memory.len().saturating_mul(4).max(256) {
+                self.memory_order
+                    .retain(|(r, s)| self.memory.get(r).is_some_and(|(_, cur)| *cur == *s));
+            }
+            return Fetch::Ready(b);
         }
         // Downloading: its bytes reach the disk cache only when it's done.
         // (Asked first: every part waiting on it asks again each time any
@@ -1642,7 +1699,7 @@ impl AssetStore {
         if sync_disk {
             if let Some(b) = crate::asset_cache::read(a) {
                 let b = Arc::new(b);
-                self.memory.insert(a, b.clone());
+                self.remember(a, b.clone());
                 return Fetch::Ready(b);
             }
         }
@@ -1650,7 +1707,7 @@ impl AssetStore {
         // Roblox's copy failed (`poll`, `local_store_path`).
         if let Some(b) = ledger_path(a.id).and_then(|p| std::fs::read(p).ok()) {
             let b = Arc::new(b);
-            self.memory.insert(a, b.clone());
+            self.remember(a, b.clone());
             return Fetch::Ready(b);
         }
         if let Some(why) = self.failed.get(&a) {
@@ -1662,7 +1719,7 @@ impl AssetStore {
             if a.version.is_none() {
                 if let Some(bytes) = local_store_path(a.id).and_then(|p| std::fs::read(p).ok()) {
                     let b = Arc::new(bytes);
-                    self.memory.insert(a, b.clone());
+                    self.remember(a, b.clone());
                     return Fetch::Ready(b);
                 }
             }
@@ -1752,7 +1809,7 @@ impl AssetStore {
                 Ok(bytes) => {
                     self.burst.loaded += 1;
                     self.burst.last_activity = Some(Instant::now());
-                    self.memory.insert(a, bytes);
+                    self.remember(a, bytes);
                     done.push(a);
                 }
                 Err(e) => {
@@ -1762,7 +1819,7 @@ impl AssetStore {
                         .then(|| local_store_path(a.id).and_then(|p| std::fs::read(p).ok()))
                         .flatten()
                     {
-                        self.memory.insert(a, Arc::new(b));
+                        self.remember(a, Arc::new(b));
                         done.push(a);
                         continue;
                     }

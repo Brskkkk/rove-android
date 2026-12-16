@@ -45,31 +45,49 @@ pub struct LightShadows {
     face_bg: wgpu::BindGroup,
     /// What the atlas holds: static scene generation + the lights; redrawn when it changes.
     key: Option<u64>,
+    allocated: bool,
 }
 
 impl LightShadows {
+    fn make_tex(
+        device: &wgpu::Device,
+        label: &str,
+        side: u32,
+        format: wgpu::TextureFormat,
+        usage: wgpu::TextureUsages,
+    ) -> wgpu::TextureView {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    }
+
+    /// Starts with 1×1 dummy textures so scenes without local shadowed lights
+    /// (and quality levels without shadows) do not pay ~48 MB of idle VRAM;
+    /// call [`Self::ensure_allocated`] before the first shadowed local light.
     fn new(device: &wgpu::Device) -> Self {
-        let side = rustudio_core::mech::LSHADOW_ATLAS;
-        let tex = |label: &str, format, usage| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let moments_view = tex(
-            "light shadow moments",
+        let moments_view = Self::make_tex(
+            device,
+            "light shadow moments (dummy)",
+            1,
             LSHADOW_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
-        let depth_view = tex("light shadow depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let depth_view = Self::make_tex(
+            device,
+            "light shadow depth (dummy)",
+            1,
+            DEPTH_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("light shadow"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -114,7 +132,31 @@ impl LightShadows {
                 }),
             }],
         });
-        Self { moments_view, depth_view, sampler, slots_buf, face_buf, face_layout, face_bg, key: None }
+        Self { moments_view, depth_view, sampler, slots_buf, face_buf, face_layout, face_bg, key: None, allocated: false }
+    }
+
+    fn ensure_allocated(&mut self, device: &wgpu::Device) -> bool {
+        if self.allocated {
+            return false;
+        }
+        let side = rustudio_core::mech::LSHADOW_ATLAS;
+        self.moments_view = Self::make_tex(
+            device,
+            "light shadow moments",
+            side,
+            LSHADOW_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        self.depth_view = Self::make_tex(
+            device,
+            "light shadow depth",
+            side,
+            DEPTH_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        self.key = None;
+        self.allocated = true;
+        true
     }
 
     /// The six face view-projections of a light: 93° frusta (Studio's
@@ -2185,12 +2227,24 @@ impl SeeThrough {
                 cache: crate::pipeline_cache::current(),
             })
         };
+        // On Android tile-based GPUs (especially Turnip with `noubwc` on Adreno
+        // 6xx), encoded see-through blending adds 3-6 full-screen uncompressed
+        // Rgba16Float LoadOp::Load passes per frame and an extra full-res HDR
+        // render target. Default to linear blending on Android (opt back in via
+        // RUSTUDIO_ENCODED_BLEND=1).
+        let linear = if std::env::var_os("RUSTUDIO_LINEAR_BLEND").is_some() {
+            true
+        } else if std::env::var_os("RUSTUDIO_ENCODED_BLEND").is_some() {
+            false
+        } else {
+            cfg!(target_os = "android")
+        };
         SeeThrough {
             encode: pipe("see-through encode", "fs_see_encode", false),
             // (in the pass that also draws the editor's lines: with depth)
             decode: pipe("see-through decode", "fs_see_decode", true),
             layout,
-            linear: std::env::var_os("RUSTUDIO_LINEAR_BLEND").is_some(),
+            linear,
         }
     }
 
@@ -2858,9 +2912,17 @@ impl ViewportPipelines {
 /// ViewportFrame targets drawn with them) are built for. The 4x shader
 /// variant reads the MSAA scene with textureSamples (GL 4.5, or
 /// ARB_shader_texture_image_samples, which pre-Skylake Intel drivers lack),
-/// and an OpenGL device draws one sample anyway (gpu_caps::sampled_msaa).
+/// an OpenGL device draws one sample anyway (gpu_caps::sampled_msaa), and
+/// Android mobile GPUs start at 1x so we do not compile unused 4x MSAA
+/// pipelines or allocate 4x MSAA probe targets at startup.
 fn startup_samples(caps: &crate::gpu_caps::GpuCaps) -> u32 {
-    if caps.sampled_msaa() { SAMPLES } else { 1 }
+    if cfg!(target_os = "android") {
+        1
+    } else if caps.sampled_msaa() {
+        SAMPLES
+    } else {
+        1
+    }
 }
 
 fn sample_slot(samples: u32) -> usize {
@@ -3017,6 +3079,10 @@ pub struct Renderer {
     pub sky_size: u32,
     /// 1×1 black: the emissive mask of textures without one.
     black_view: wgpu::TextureView,
+    /// 1×1 flat normal/roughness/metalness shared by all part textures without
+    /// a SurfaceAppearance (avoids creating a separate Vulkan texture per part
+    /// texture).
+    flat_surface_view: wgpu::TextureView,
     meshes: Vec<Mesh>,
     /// The slabs loaded meshes are placed in.
     pool: MeshPool,
@@ -3286,11 +3352,14 @@ impl Renderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Start with a 1×1 dummy sun shadow depth texture (paired with
+        // SunShadows' dummy atlas) so unshadowed quality levels (1–3) do not
+        // pay 16 MB + 82 MB of idle shadow VRAM at boot.
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sun shadow map"),
+            label: Some("sun shadow map (dummy)"),
             size: wgpu::Extent3d {
-                width: SHADOW_SIZE,
-                height: SHADOW_SIZE,
+                width: 1,
+                height: 1,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -3506,6 +3575,27 @@ impl Renderer {
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 &[0, 0, 0, 255],
+            )
+            .create_view(&Default::default());
+        let flat_surface_view = device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("flat surface appearance"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[128, 128, 255, 0],
             )
             .create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -3873,6 +3963,7 @@ impl Renderer {
             texture_used_scratch: Default::default(),
             pending_upload_bytes: 0,
             black_view,
+            flat_surface_view,
             instance_buf: Self::make_buf(
                 device,
                 "instances",
@@ -4105,20 +4196,51 @@ impl Renderer {
         width: u32, height: u32, rgba: &[u8],
         mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
     ) -> u32 {
-        let (sw, sh, sp) = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
-        let surface_mips = if sp.len() == (sw * sh * 4) as usize {
-            std::borrow::Cow::Owned(data_mip_chain(sw, sh, sp))
-        } else {
-            std::borrow::Cow::Borrowed(sp)
-        };
-        let surface_view = device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
-            label: Some("SurfaceAppearance normal roughness metalness"),
-            size: wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
-            mip_level_count: mip_levels(sw, sh), sample_count: 1,
-            dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-        }, wgpu::util::TextureDataOrder::LayerMajor, &surface_mips)
-            .create_view(&Default::default());
+        // On Android, slice precomputed mip chains down to <= 512px (zero-copy)
+        // to cut part/SurfaceAppearance texture VRAM ~4x and shrink staging peaks.
+        const ANDROID_MAX_TEX: u32 = 512;
+        fn cap_mip_chain<'a>(w: u32, h: u32, levels: u32, data: &'a [u8]) -> (u32, u32, u32, &'a [u8]) {
+            if !cfg!(target_os = "android") || levels <= 1 || w.max(h) <= ANDROID_MAX_TEX {
+                return (w, h, levels, data);
+            }
+            let mut offset = 0usize;
+            let mut cw = w;
+            let mut ch = h;
+            let mut skip = 0u32;
+            while skip + 1 < levels && cw.max(ch) > ANDROID_MAX_TEX {
+                offset += (cw * ch * 4) as usize;
+                cw = (cw >> 1).max(1);
+                ch = (ch >> 1).max(1);
+                skip += 1;
+            }
+            if offset < data.len() {
+                (cw, ch, levels - skip, &data[offset..])
+            } else {
+                (w, h, levels, data)
+            }
+        }
+
+        let mut surface_uploaded = 0usize;
+        let custom_surface_view = surface.map(|(sw, sh, sp)| {
+            let (sw, sh) = (sw.max(1), sh.max(1));
+            let s_full = mip_levels(sw, sh);
+            let surface_mips = if sp.len() == (sw * sh * 4) as usize {
+                std::borrow::Cow::Owned(data_mip_chain(sw, sh, sp))
+            } else {
+                std::borrow::Cow::Borrowed(sp)
+            };
+            let s_levels = if surface_mips.len() > (sw * sh * 4) as usize { s_full } else { 1 };
+            let (sw, sh, s_levels, s_slice) = cap_mip_chain(sw, sh, s_levels, &surface_mips);
+            surface_uploaded = s_slice.len();
+            device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
+                label: Some("SurfaceAppearance normal roughness metalness"),
+                size: wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
+                mip_level_count: s_levels, sample_count: 1,
+                dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+            }, wgpu::util::TextureDataOrder::LayerMajor, s_slice)
+                .create_view(&Default::default())
+        });
         let mask_view = mask.map(|(w, h, px)| {
             device
                 .create_texture_with_data(
@@ -4155,16 +4277,17 @@ impl Renderer {
             let levels = if rgba.len() == full_size { full_levels } else { 1 };
             (std::borrow::Cow::Borrowed(rgba), levels)
         };
+        let (tw, th, t_levels, t_slice) = cap_mip_chain(w, h, levels, &mips);
         let tex = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
                 label: Some("part texture"),
                 size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
+                    width: tw,
+                    height: th,
                     depth_or_array_layers: 1,
                 },
-                mip_level_count: levels,
+                mip_level_count: t_levels,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -4172,11 +4295,12 @@ impl Renderer {
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
-            &mips,
+            t_slice,
         );
-        let uploaded = mips.len() + surface_mips.len() + mask.map_or(0, |(_, _, px)| px.len());
+        let uploaded = t_slice.len() + surface_uploaded + mask.map_or(0, |(_, _, px)| px.len());
         self.pending_upload_bytes += uploaded;
-        if self.pending_upload_bytes >= 32 * 1024 * 1024 && crate::gpu_health::lost().is_none() {
+        let flush_threshold = if cfg!(target_os = "android") { 8 * 1024 * 1024 } else { 32 * 1024 * 1024 };
+        if self.pending_upload_bytes >= flush_threshold && crate::gpu_health::lost().is_none() {
             queue.submit(std::iter::empty());
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             self.pending_upload_bytes = 0;
@@ -4200,7 +4324,12 @@ impl Renderer {
                         mask_view.as_ref().unwrap_or(&self.black_view),
                     ),
                 },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&surface_view) },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        custom_surface_view.as_ref().unwrap_or(&self.flat_surface_view),
+                    ),
+                },
             ],
         });
         // An EditableImage texture re-uploaded: into its old slot (the old
@@ -4724,7 +4853,12 @@ impl Renderer {
         self.materials.cpu.push(maps.clone());
         self.materials.layers.insert(maps.pack, layer);
         if layer >= self.materials.capacity || self.materials.size != crate::matpack::LAYER_SIZE {
-            let cap = (layer + 1).next_power_of_two().max(4);
+            // Grow in fixed steps (4 layers on Android, 8 on desktop) instead
+            // of doubling via next_power_of_two(), which wasted ~15 unused
+            // 1024^2 PBR layers (~200 MB VRAM) as soon as a scene crossed 16
+            // materials.
+            let step: u32 = if cfg!(target_os = "android") { 4 } else { 8 };
+            let cap = (layer + 1).div_ceil(step).max(1) * step;
             let params = std::mem::take(&mut self.materials.params);
             let mut grown = MaterialArrays::with_params(device, crate::matpack::LAYER_SIZE, cap, params);
             grown.layers = std::mem::take(&mut self.materials.layers);
@@ -5059,8 +5193,25 @@ impl Renderer {
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
                 .create_view(&Default::default())
         };
-        let see_view = tex("viewport-see-through", HDR_FORMAT, samples,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+        let see_view = if viewport.see.linear {
+            // Linear blending never renders into or samples `target.see`: keep
+            // a 1x1 dummy so we save a full-res Rgba16Float target (~12-32 MB).
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("viewport-see-through (unused)"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        } else {
+            tex("viewport-see-through", HDR_FORMAT, samples,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default())
+        };
         let see_encode_bg = viewport.see.bind(device, &msaa_view);
         let see_decode_bg = viewport.see.bind(device, &see_view);
         let depth = tex(
@@ -5395,6 +5546,44 @@ impl Renderer {
         self.flush_static_writes(queue);
         let dirty = std::mem::take(&mut self.st.caster_dirty);
         self.sun_cache.invalidate(&dirty);
+
+        // Lazily allocate the sun shadow depth map + EVSM atlas (~98 MB) and
+        // local-light shadow atlas (~48 MB) only on the first frame that
+        // actually draws shadows, keeping low-quality / unshadowed sessions
+        // free of ~146 MB of idle shadow VRAM.
+        let mut globals_dirty = false;
+        if frame.shadows && !self.sun.is_allocated() {
+            let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sun shadow map"),
+                size: wgpu::Extent3d {
+                    width: SHADOW_SIZE,
+                    height: SHADOW_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            self.shadow_view = shadow_tex.create_view(&Default::default());
+            self.sun.ensure_allocated(device, &self.shadow_view);
+            globals_dirty = true;
+        }
+        let n_lights_check = frame.lights.len().min(rustudio_core::mech::MAX_LIGHTS);
+        let has_local_shadows = !self.reduced
+            && frame.lights[..n_lights_check].iter().any(|l| {
+                l.extra[3] >= 0.0
+                    && (l.extra[3] as usize) < rustudio_core::mech::LSHADOW_MAX_LIGHTS
+            });
+        if has_local_shadows && !self.lshadow.allocated {
+            self.lshadow.ensure_allocated(device);
+            globals_dirty = true;
+        }
+        if globals_dirty {
+            self.rebind_globals(device);
+        }
 
         let cam = Vec3::new(
             frame.globals.cam_pos[0],

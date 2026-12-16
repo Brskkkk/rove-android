@@ -2751,7 +2751,10 @@ impl Game {
             };
             imgs.push(img);
         }
-        let size = imgs.iter().map(|i| i.width.min(i.height)).min().unwrap_or(1).clamp(1, 2048);
+        // Cap skybox/indoor cube faces to 512px on Android (cuts sky VRAM from
+        // ~40 MB per cube to ~5 MB while keeping full 2048px on desktop).
+        let max_face: u32 = if cfg!(target_os = "android") { 512 } else { 2048 };
+        let size = imgs.iter().map(|i| i.width.min(i.height)).min().unwrap_or(1).clamp(1, max_face);
         let fit = |img: &rustudio_core::texture::Rgba| -> Vec<u8> {
             if img.width == size && img.height == size {
                 return img.pixels.clone();
@@ -3558,13 +3561,15 @@ fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<SkyFaces> {
     for b in bytes {
         imgs.push(rustudio_core::texture::decode(b).ok()?);
     }
-        // All faces square at the smallest face's size.
+        // All faces square at the smallest face's size (capped to 512px on
+        // Android: cuts sky cubemap VRAM ~8x from ~40 MB to ~5 MB).
+        let max_face: u32 = if cfg!(target_os = "android") { 512 } else { 2048 };
         let size = imgs
             .iter()
             .map(|i| i.width.min(i.height))
             .min()
             .unwrap_or(1)
-            .clamp(1, 2048);
+            .clamp(1, max_face);
         let fit = |img: &rustudio_core::texture::Rgba| -> Vec<u8> {
             if img.width == size && img.height == size {
                 return img.pixels.clone();

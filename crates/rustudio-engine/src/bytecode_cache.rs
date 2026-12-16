@@ -20,7 +20,9 @@ const MIN_MEMORY: usize = 1024;
 /// disk too (a few MB, one file a script, in the app's cache directory).
 const MIN_DISK: usize = if cfg!(target_os = "android") { 4 * 1024 } else { 256 * 1024 };
 /// Bytecode held in memory at most (later sources compile as before).
-const MEMORY_CAP: usize = if cfg!(target_os = "android") { 128 * 1024 * 1024 } else { 768 * 1024 * 1024 };
+/// On Android every script >= 4 KB is already mirrored to the disk cache,
+/// so a smaller RAM cap saves up to 96 MB without extra recompilation.
+const MEMORY_CAP: usize = if cfg!(target_os = "android") { 32 * 1024 * 1024 } else { 768 * 1024 * 1024 };
 
 /// Luau's optimization level for every script: Studio's 1 (no inlining,
 /// so Output stacks keep every frame: runtime.rs Runtime::new). Roblox's

@@ -4993,7 +4993,7 @@ impl Physics {
         dt: f32,
         own: &std::collections::HashSet<Ref>,
     ) -> HumMove {
-        let n = ((dt * mech::STUDIO_PHYSICS_HZ).ceil() as usize).clamp(1, 12);
+        let n = ((dt * mech::STUDIO_PHYSICS_HZ).ceil() as usize).clamp(1, mech::MAX_PHYSICS_STEPS);
         let h = dt / n as f32;
         let mid = (sh.box_hi + sh.box_lo) * 0.5;
         let shape = hum_body_shape(sh);

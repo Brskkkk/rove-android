@@ -431,6 +431,108 @@ pub const POSE_STALE_MS: u64 = 250;
 /// (see `dropped()`), so a wedged editor is still visible as a number.
 pub const BATCH_BACKLOG: usize = 4096;
 
+/// Continuous spatial/kinematic properties where an earlier `"set"` is
+/// completely superseded by a newer `"set"` for the same `(id, field)` when no
+/// causal barrier (`"event"`, `"create"`, `"remove"`, `initial_world_tag`)
+/// intervenes. Coalescing these under backlog prevents sustained physics
+/// replication from piling up millions of duplicate `serde_json::Map`s and
+/// triggering Android Scudo OOM (observed 5.35 GB / 931k 288-byte blocks).
+const CONTINUOUS_SPATIAL_FIELDS: &[&str] = &[
+    "CFrame",
+    "AssemblyLinearVelocity",
+    "AssemblyAngularVelocity",
+    "Velocity",
+    "RotVelocity",
+    "Transform",
+    "Position",
+    "Orientation",
+];
+
+/// Backlog size at which `publish_with_initial_tag` starts coalescing
+/// superseded continuous spatial `"set"` updates.
+const COALESCE_BACKLOG_THRESHOLD: usize = 16;
+
+fn is_continuous_spatial_field(key: &str) -> bool {
+    CONTINUOUS_SPATIAL_FIELDS.contains(&key)
+}
+
+/// Drops superseded continuous spatial `"set"` fields across queued batches
+/// while strictly preserving causal ordering across `"event"`, `"create"`,
+/// `"remove"`, `initial_world_tag`, and non-spatial edge-triggered fields
+/// (such as `Playing` or `AnimTrackPlayState*`).
+fn coalesce_spatial_sets(queue: &mut std::collections::VecDeque<QueuedBatch>) {
+    use std::collections::HashSet;
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut removed_any_batch = false;
+
+    for batch in queue.iter_mut().rev() {
+        if batch.initial_world_tag {
+            seen.clear();
+        }
+        let mut keep = vec![true; batch.actions.len()];
+        let mut any_dropped = false;
+        for (idx, action) in batch.actions.iter_mut().enumerate().rev() {
+            let Some(obj) = action.as_object_mut() else {
+                continue;
+            };
+            let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "event" => {
+                    // Remote/server events can observe world state before them.
+                    seen.clear();
+                }
+                "create" | "remove" => {
+                    if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                        seen.retain(|(seen_id, _)| seen_id != id);
+                    } else {
+                        seen.clear();
+                    }
+                }
+                "set" => {
+                    let Some(id) = obj.get("id").and_then(|v| v.as_str()).map(str::to_owned) else {
+                        continue;
+                    };
+                    let has_extra_keys = obj.keys().any(|k| !matches!(k.as_str(), "kind" | "id" | "fields"));
+                    let Some(fields) = obj.get_mut("fields").and_then(|v| v.as_object_mut()) else {
+                        continue;
+                    };
+                    fields.retain(|k, _| {
+                        if !is_continuous_spatial_field(k) {
+                            return true;
+                        }
+                        seen.insert((id.clone(), k.to_string()))
+                    });
+                    if fields.is_empty() && !has_extra_keys {
+                        keep[idx] = false;
+                        any_dropped = true;
+                    }
+                }
+                _ => {
+                    seen.clear();
+                }
+            }
+        }
+        if any_dropped {
+            let mut i = 0usize;
+            batch.actions.retain(|_| {
+                let k = keep[i];
+                i += 1;
+                k
+            });
+            if batch.actions.is_empty() && !batch.initial_world_tag {
+                removed_any_batch = true;
+            }
+        }
+        if batch.initial_world_tag {
+            seen.clear();
+        }
+    }
+
+    if removed_any_batch {
+        queue.retain(|b| !b.actions.is_empty() || b.initial_world_tag);
+    }
+}
+
 impl LiveWorld {
     pub fn new() -> Self {
         Self::default()
@@ -473,7 +575,18 @@ impl LiveWorld {
             return;
         }
         if let Ok(mut queue) = self.inner.pending.lock() {
-            if queue.len() >= BATCH_BACKLOG {
+            queue.push_back(QueuedBatch {
+                actions: actions.into(),
+                counters: counters.clone(),
+                initial_world_tag,
+                published_at: std::time::Instant::now(),
+            });
+            if queue.len() >= COALESCE_BACKLOG_THRESHOLD
+                && (queue.len() % 8 == 0 || queue.len() > BATCH_BACKLOG)
+            {
+                coalesce_spatial_sets(&mut queue);
+            }
+            while queue.len() > BATCH_BACKLOG {
                 // Drop the *oldest*, not the newest: the newest is the state a
                 // person is looking at, and the next `create` for anything
                 // dropped is not coming. Counted, because this is a real loss
@@ -482,12 +595,6 @@ impl LiveWorld {
                 queue.pop_front();
                 self.inner.dropped_batches.fetch_add(1, Ordering::Relaxed);
             }
-            queue.push_back(QueuedBatch {
-                actions: actions.into(),
-                counters: counters.clone(),
-                initial_world_tag,
-                published_at: std::time::Instant::now(),
-            });
         }
         self.set_counters(counters);
     }
@@ -508,12 +615,16 @@ impl LiveWorld {
             Ok(queue) => queue,
             Err(poisoned) => poisoned.into_inner(),
         };
-        queue.drain(..).map(|batch| Batch {
+        let out = queue.drain(..).map(|batch| Batch {
             actions: batch.actions.into(),
             counters: batch.counters,
             initial_world_tag: batch.initial_world_tag,
             published_at: Some(batch.published_at),
-        }).collect()
+        }).collect();
+        if queue.capacity() > 64 {
+            queue.shrink_to(64);
+        }
+        out
     }
 
     /// Take at most one action. Leave the unconsumed tail in the bounded FIFO
@@ -537,6 +648,9 @@ impl LiveWorld {
         } else {
             None
         };
+        if queue.is_empty() && queue.capacity() > 64 {
+            queue.shrink_to(64);
+        }
         Some(ReplicationStep { action, published_at, completed })
     }
 
@@ -553,6 +667,9 @@ impl LiveWorld {
         let completed = if batch.actions.is_empty() {
             queue.pop_front().map(|batch| (batch.counters, batch.initial_world_tag))
         } else { None };
+        if queue.is_empty() && queue.capacity() > 64 {
+            queue.shrink_to(64);
+        }
         Some(ReplicationChunk { actions, published_at, completed })
     }
 
@@ -1134,5 +1251,64 @@ mod tests {
         assert!(stalled.stalled());
         assert!(stalled.line().contains("1353"), "{}", stalled.line());
         assert!(!counters(1).stalled(), "a world with instances is not stalled");
+    }
+
+    #[test]
+    fn coalesces_superseded_spatial_sets_under_backlog_without_crossing_barriers() {
+        let live = LiveWorld::new();
+        // Publish 24 batches of continuous spatial updates with an event barrier
+        // and an edge-triggered non-spatial property (`Playing`) in the middle.
+        for i in 0..10u32 {
+            live.publish(
+                vec![serde_json::json!({
+                    "kind": "set",
+                    "id": "1:5",
+                    "fields": {"CFrame": i, "AssemblyLinearVelocity": [i, 0, 0]}
+                })],
+                counters(i as usize),
+            );
+        }
+        // Edge-triggered sound toggle must never be dropped.
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:9", "fields": {"Playing": false}})],
+            counters(10),
+        );
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:9", "fields": {"Playing": true}})],
+            counters(11),
+        );
+        // Causal event barrier: spatial state before the event must stay intact.
+        live.publish(
+            vec![serde_json::json!({"kind": "event", "id": "1:2", "name": "Fire", "arguments": []})],
+            counters(12),
+        );
+        for i in 13..32u32 {
+            live.publish(
+                vec![serde_json::json!({
+                    "kind": "set",
+                    "id": "1:5",
+                    "fields": {"CFrame": i, "AssemblyLinearVelocity": [i, 0, 0]}
+                })],
+                counters(i as usize),
+            );
+        }
+        // Coalescing triggered at >= 16 batches: dropped older CFrame duplicates,
+        // kept the pre-event CFrame (9), both Playing toggles, the event, and
+        // the latest post-event CFrame (31).
+        assert_eq!(live.dropped(), 0, "coalescing must not count as dropped batches");
+        let actions: Vec<J> = live.take().into_iter().flat_map(|b| b.actions).collect();
+        let cframes: Vec<u64> = actions
+            .iter()
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        assert_eq!(cframes.first().copied(), Some(9), "pre-event latest CFrame preserved: {cframes:?}");
+        assert_eq!(cframes.last().copied(), Some(31), "post-event latest CFrame preserved: {cframes:?}");
+        assert!(cframes.len() <= 8, "duplicate spatial updates should be collapsed: {cframes:?}");
+        let playings: Vec<bool> = actions
+            .iter()
+            .filter_map(|a| a.get("fields")?.get("Playing")?.as_bool())
+            .collect();
+        assert_eq!(playings, vec![false, true], "edge-triggered Playing writes must never coalesce");
+        assert!(actions.iter().any(|a| a["kind"] == "event"), "event barrier preserved");
     }
 }

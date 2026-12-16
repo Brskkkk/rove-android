@@ -59,6 +59,11 @@ pub const PART_BASE_MATERIAL_4K: bool = true;
 /// TEXCOORD0 = studs / 8); the pre-2022 table's are per material (`consts`).
 pub const STUDS_PER_TILE: f32 = 8.0;
 /// Every map is resized to this square layer size for the texture arrays.
+/// On Android 512×512 cuts MaterialArrays VRAM 4× (433 MB → ~108 MB) and
+/// reduces texture bandwidth on mobile GPUs without disabling PBR materials.
+#[cfg(target_os = "android")]
+pub const LAYER_SIZE: u32 = 512;
+#[cfg(not(target_os = "android"))]
 pub const LAYER_SIZE: u32 = 1024;
 
 pub static PRE_2022: [Entry; 43] = [
@@ -1259,8 +1264,11 @@ fn build_surface_appearance_acr(pack: u64) -> Result<([bool; 5], Pixels), String
         }
         ktx2_levels(&bytes)
     }).collect::<Result<Vec<_>, _>>()?;
-    let size = reps.iter().filter_map(|levels| levels.first().map(|level| level.0))
+    let mut size = reps.iter().filter_map(|levels| levels.first().map(|level| level.0))
         .max().ok_or("SurfaceAppearance pack has no texture levels")?;
+    if cfg!(target_os = "android") {
+        size = size.min(LAYER_SIZE);
+    }
     let mut albedo = Vec::new();
     let mut surface = Vec::new();
     for shift in 0..size.ilog2() + 1 {
