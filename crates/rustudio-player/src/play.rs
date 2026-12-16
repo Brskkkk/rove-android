@@ -658,7 +658,7 @@ pub struct Character {
     last_speed: f32,
     /// Where the controller last put the HumanoidRootPart (a script moving
     /// it elsewhere teleports the character).
-    last_root: Option<Xform>,
+    pub(crate) last_root: Option<Xform>,
     /// The Seat / VehicleSeat it sits in (server ref).
     pub seat: Option<Ref>,
     /// The client copy's Humanoid.Sit last frame (the client owns its
