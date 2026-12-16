@@ -582,8 +582,13 @@ impl Session {
     /// A session over an empty place. The document is a bare DataModel, which
     /// is what a join's globals packet fills with the place's roots.
     pub fn new() -> Self {
-        // Match rove's experimental opt-in semantics: presence enables it.
-        Self::with_focus_enabled(true)
+        // StreamReplicationFocusItem (0x1a / 26) is server-to-client only in
+        // Roblox's streaming protocol (`Player.ReplicationFocus` and
+        // `AddReplicationFocus` are server-side only). Sending `[131, 26]` from
+        // client to server on stream 4/1 causes Roblox's ServerReplicator to
+        // close stream 4/1 and silently stop replicating until QUIC times out.
+        // Match upstream rove's opt-in semantics: `ROVE_SEND_FOCUS` enables it.
+        Self::with_focus_enabled(std::env::var_os("ROVE_SEND_FOCUS").is_some())
     }
 
     /// Construct a session with an explicit focus policy. Useful for controlled
@@ -2650,7 +2655,11 @@ pub async fn run(
                         // A real server opens its streams at once, so this is
                         // either the connection ending or a server that never
                         // opened one; the first packet path can still work.
-                        log::warn!("session: no further reliable stream: {error}");
+                        log::warn!(
+                            "session: no further reliable stream: {error} (close={:?}, driver_notes={:?})",
+                            rove_client_core::transport::current_close_metadata(&connection),
+                            rove_client_core::transport::take_driver_notes(),
+                        );
                         // Still read what is already queued: a server that
                         // opened its streams and then closed the connection
                         // leaves its packets behind.
@@ -2686,7 +2695,12 @@ pub async fn run(
                                     break;
                                 }
                             }
-                            Ok(None) => break,
+                            Ok(None) => {
+                                log::warn!(
+                                    "session: stream {application}/{channel} closed cleanly by peer (EOF)"
+                                );
+                                break;
+                            }
                             Err(error) => {
                                 log::warn!(
                                     "session: stream {application}/{channel} read failed: {error}"
@@ -2893,7 +2907,11 @@ pub async fn run(
                 }
             }
             _ = &mut connection_closed => {
-                log::warn!("session: the connection ended");
+                log::warn!(
+                    "session: the connection ended (close={:?}, driver_notes={:?})",
+                    rove_client_core::transport::current_close_metadata(&connection),
+                    rove_client_core::transport::take_driver_notes(),
+                );
                 end = Some("the connection ended");
                 break;
             }

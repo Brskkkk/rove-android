@@ -1,4 +1,5 @@
-//! Focus is enabled by default, but only sessions with a received region queue it.
+//! Focus is opt-in via `ROVE_SEND_FOCUS` (matching upstream `rove`), and even
+//! when opted in, only sessions with a received region queue it.
 //! These tests use explicit policies rather than racing on process environment.
 
 use rustudio_join::session::{Outbound, Session, FOCUS_RADIUS_STUDS, FOCUS_TIMEOUT_MS, REPLICATION_APPLICATION, REPLICATION_CHANNEL};
@@ -36,20 +37,42 @@ fn assert_focus_packet(payload: &[u8], expected_id: u32, cell: [i32; 3]) {
 }
 
 #[test]
-fn focus_is_enabled_by_default_without_environment() {
+fn focus_is_disabled_by_default_without_environment() {
     // Isolate the environment from the rest of the parallel test process.
     const CHILD: &str = "ROVE_FOCUS_DEFAULT_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
         assert!(std::env::var_os("ROVE_SEND_FOCUS").is_none());
         let mut session = Session::new();
         session.note_regions_for_test(&[serde_json::json!({"coordinate": [0, 0, 0]})]);
+        assert!(session.streamer_seen);
+        assert_eq!(session.regions, 1);
+        assert_eq!(session.focus_sent, 0);
+        assert!(session.outbound.is_empty());
+    } else {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "focus_is_disabled_by_default_without_environment"])
+            .env(CHILD, "1")
+            .env_remove("ROVE_SEND_FOCUS")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
+#[test]
+fn focus_can_be_opted_in_via_environment() {
+    const CHILD: &str = "ROVE_FOCUS_OPT_IN_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        assert!(std::env::var_os("ROVE_SEND_FOCUS").is_some());
+        let mut session = Session::new();
+        session.note_regions_for_test(&[serde_json::json!({"coordinate": [0, 0, 0]})]);
         assert_eq!(session.focus_sent, 1);
         assert_eq!(session.outbound.len(), 1);
     } else {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "focus_is_enabled_by_default_without_environment"])
+            .args(["--exact", "focus_can_be_opted_in_via_environment"])
             .env(CHILD, "1")
-            .env_remove("ROVE_SEND_FOCUS")
+            .env("ROVE_SEND_FOCUS", "1")
             .status()
             .unwrap();
         assert!(status.success());

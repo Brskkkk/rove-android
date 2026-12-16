@@ -1279,15 +1279,22 @@ impl Rig {
     pub fn read_with(doc: &Document, model: Ref, outside: &[Ref]) -> Rig {
         let root = doc
             .find_named(model, "HumanoidRootPart")
+            .or_else(|| doc.find_named(model, "Torso"))
             .unwrap_or_else(Ref::none);
         let mut motors: Vec<Joint> = doc
             .dom
             .descendants_of(model)
             .filter(|i| {
-                matches!(i.class.as_str(), "Motor6D" | "Weld" | "ManualWeld" | "AnimationConstraint")
+                matches!(
+                    i.class.as_str(),
+                    "Motor6D" | "Motor" | "Weld" | "ManualWeld" | "AnimationConstraint"
+                )
             })
             .filter_map(|i| {
                 let r = i.referent();
+                if !rustudio_core::body::joint_enabled(doc, r) {
+                    return None;
+                }
                 let (part0, part1, c0, c1) = joint_frames(doc, r)?;
                 Some(Joint { motor: r, name: i.name.clone(), part0, part1, c0, c1 })
             })

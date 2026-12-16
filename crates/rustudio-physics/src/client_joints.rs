@@ -132,6 +132,69 @@ fn cframe_for(i: &Instance, k: Ustr) -> Option<Xform> {
     }
 }
 
+/// Motor / Motor6D local motion between C0 and C1: `Rz(CurrentAngle) · Transform`.
+/// Matches Studio's `Motor6D` kinematics so classic R6 `DesiredAngle` / `CurrentAngle`
+/// scripts animate alongside `Animator`-driven `Transform` writes.
+fn joint_motion(joint: &Instance, ident: Xform) -> Xform {
+    let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+    if matches!(joint.class.as_str(), "Motor" | "Motor6D") {
+        let angle = match joint.properties.get(&ukey!("CurrentAngle")) {
+            Some(Variant::Float32(a)) => *a,
+            Some(Variant::Float64(a)) => *a as f32,
+            _ => 0.0,
+        };
+        if angle.is_finite() && angle.abs() > 1e-7 {
+            let rz = Xform {
+                pos: glam::Vec3::ZERO,
+                rot: glam::Mat3::from_rotation_z(angle),
+            };
+            return compose(&rz, &t);
+        }
+    }
+    t
+}
+
+/// True when `r` sits under a `WorldModel` (for example inside a `ViewportFrame`).
+fn in_world_model(cd: &Document, r: Ref) -> bool {
+    let mut cur = r;
+    while let Some(i) = cd.dom.get_by_ref(cur) {
+        if i.class == "WorldModel" {
+            return true;
+        }
+        cur = i.parent();
+    }
+    false
+}
+
+/// True when `(root, model)` is a replicated remote rig in Workspace whose
+/// assembly root is not owned by this client. Live servers send `ReplicationPV`
+/// only for assembly roots, never for internal limbs or welded accessories, so
+/// remote rigs (especially R6 characters without active mirrored Animator tracks)
+/// must still be posed from their replicated root via internal frame-defined joints.
+fn is_remote_workspace_rig(cd: &Document, root: Ref, model: Ref, local_model: Option<Ref>) -> bool {
+    if Some(model) == local_model || !cd.replicated_peer.contains_key(&root) {
+        return false;
+    }
+    let Some(ws) = cd.workspace() else {
+        return false;
+    };
+    if !cd.is_ancestor(ws, root) {
+        return false;
+    }
+    if let Some(owner) = cd.owner() {
+        let assembly_root = match cd.prop(root, "AssemblyRootPart") {
+            Some(Variant::Ref(r)) if cd.exists(r) => r,
+            _ => root,
+        };
+        if owner.local_character_root == Some(assembly_root)
+            || owner.owns(cd, root, assembly_root)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn part_ref(d: &Document, j: Ref, k: Ustr) -> Option<Ref> {
     match d.dom.get_by_ref(j)?.properties.get(&k) {
         Some(Variant::Ref(r)) if r.is_some() && d.dom.get_by_ref(*r).is_some() => Some(*r),
@@ -152,7 +215,7 @@ impl ClientJoints {
         let marks = cd.marks_for(doc::Reader::ClientJoints);
         self.note_rig_trees(cd, &marks);
         self.rig_marks(cd, &marks);
-        self.pose_rigs_with(cd, |_doc, root, _model| c2s.contains_key(&root), false);
+        self.pose_rigs_with(cd, |doc, root, _model| c2s.contains_key(&root) || in_world_model(doc, root), false);
         self.solve_rest(cd, |_, r| c2s.contains_key(&r), marks);
         // What this solve wrote is its own output, not news to it: only the
         // CFrames of the parts it placed (no tree changes), all already in
@@ -169,26 +232,44 @@ impl ClientJoints {
         self.solve_live_animated(doc, &Default::default());
     }
 
-    /// Additionally present only rigs with active live-mirrored Animator
-    /// tracks. This is a client-side pose, not ownership of the assembly and
-    /// not an outbound physics update. Frame-defined joints internal to the
-    /// chosen rig carry welded accessories too; roots, anchored parts and other
-    /// models remain fixed.
+    /// Additionally present rigs with active live-mirrored Animator tracks (and
+    /// any `WorldModel` rig inside a `ViewportFrame`). This is a client-side
+    /// pose, not ownership of the assembly and not an outbound physics update.
+    /// Frame-defined joints internal to the chosen Workspace rig carry welded
+    /// accessories too; roots, anchored parts and other models remain fixed.
     pub fn solve_live_animated(&mut self, doc: &mut Document, models: &rustc_hash::FxHashSet<Ref>) {
         let marks = doc.marks_for(doc::Reader::ClientJoints);
-        if models.is_empty() {
-            // Marks discarded while idle cannot be used to retain rig caches.
-            self.controllers_dirty = true;
-            self.rig_joints.clear();
-            self.joint_rig.clear();
-            self.posed.clear();
-            self.read_by.clear();
-            self.reads_of.clear();
-        } else {
-            self.note_rig_trees(doc, &marks);
-            self.rig_marks(doc, &marks);
-            self.pose_rigs_with(doc, |_doc, _root, model| models.contains(&model), true);
-        }
+        self.note_rig_trees(doc, &marks);
+        self.rig_marks(doc, &marks);
+        self.pose_rigs_with(doc, |d, root, model| models.contains(&model) || in_world_model(d, root), true);
+        self.solve_rest(doc, |d, r| d.replicated_peer.contains_key(&r), marks);
+        doc.discard_marks_for(doc::Reader::ClientJoints);
+    }
+
+    /// Live-play client joint presentation: poses rigs with active mirrored
+    /// Animator tracks, all `WorldModel` (`ViewportFrame`) rigs, and all
+    /// replicated remote rigs in Workspace whose assembly root is not locally
+    /// owned (so remote R6/R15 characters whose server `ReplicationPV` only
+    /// updates the assembly root still carry their limbs, accessories, and
+    /// `CurrentAngle` / `Transform` poses).
+    pub fn solve_live(
+        &mut self,
+        doc: &mut Document,
+        animated_models: &rustc_hash::FxHashSet<Ref>,
+        local_model: Option<Ref>,
+    ) {
+        let marks = doc.marks_for(doc::Reader::ClientJoints);
+        self.note_rig_trees(doc, &marks);
+        self.rig_marks(doc, &marks);
+        self.pose_rigs_with(
+            doc,
+            |d, root, model| {
+                in_world_model(d, root)
+                    || animated_models.contains(&model)
+                    || is_remote_workspace_rig(d, root, model, local_model)
+            },
+            true,
+        );
         self.solve_rest(doc, |d, r| d.replicated_peer.contains_key(&r), marks);
         doc.discard_marks_for(doc::Reader::ClientJoints);
     }
@@ -226,7 +307,11 @@ impl ClientJoints {
                 for m in list {
                     if let doc::Mark::Tree(t) = *m {
                         // (A removed subtree is read from limbo.)
-                        if cd.subtree(t).into_iter().any(|r| cd.class_any(r).is_some_and(|c| is_rig_controller(c.as_str()))) {
+                        if cd.subtree(t).into_iter().any(|r| {
+                            cd.class_any(r).is_some_and(|c| {
+                                is_rig_controller(c.as_str()) || c == "WorldModel"
+                            })
+                        }) {
                             self.controllers_dirty = true;
                             return;
                         }
@@ -314,7 +399,7 @@ impl ClientJoints {
                 continue;
             }
             let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
-            let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+            let t = joint_motion(joint, ident);
             let i = edges.len();
             edges.push((p0, p1, compose(&c0, &t), c1));
             by_part.entry(p0).or_default().push(i);
@@ -565,6 +650,7 @@ impl ClientJoints {
             if track {
                 reads.push(root);
             }
+            let restrict = live_internal_only && !in_world_model(cd, root);
             for &j in &scratch.joints {
                 if track {
                     reads.push(j);
@@ -574,7 +660,7 @@ impl ClientJoints {
                 // its live presentation. WeldConstraint is usable when an
                 // activated saved offset arrived; never infer one from two
                 // independently streamed poses. The server owns the physics.
-                if live_internal_only {
+                if restrict {
                     let supported = matches!(joint.class.as_str(),
                         "Motor6D" | "Motor" | "AnimationConstraint" | "Weld" | "ManualWeld" | "Snap" | "Glue" | "RigidConstraint")
                         || (joint.class == "WeldConstraint" && rustudio_core::body::weld_offset(cd, j).is_some());
@@ -592,13 +678,13 @@ impl ClientJoints {
                 let Some((p0, p1, c0, c1)) = self.frames(cd, joint) else {
                     continue;
                 };
-                if live_internal_only && (!cd.is_ancestor(model, p0) || !cd.is_ancestor(model, p1)) {
+                if restrict && (!cd.is_ancestor(model, p0) || !cd.is_ancestor(model, p1)) {
                     continue;
                 }
                 if track {
                     reads.extend([p0, p1]);
                 }
-                let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+                let t = joint_motion(joint, ident);
                 scratch.edges.push(RigEdge {
                     parts: [p0, p1],
                     frames: [compose(&c0, &t), c1],
@@ -687,25 +773,50 @@ fn is_rig_controller(class: &str) -> bool {
     class == "Humanoid" || class == "AnimationController"
 }
 
-/// The Humanoids and AnimationControllers under Workspace, in document order.
+/// The Humanoids and AnimationControllers under Workspace, plus those under
+/// any WorldModel elsewhere in the DataModel (ViewportFrame previews), in
+/// document order.
 fn rig_controllers(cd: &Document) -> Vec<Ref> {
-    let Some(ws) = cd.find_child(cd.dom.root_ref(), "Workspace") else {
-        return Vec::new();
-    };
-    cd.dom.descendants_of(ws).filter(|i| is_rig_controller(i.class.as_str())).map(|i| i.referent()).collect()
+    let root = cd.dom.root_ref();
+    let ws = cd.find_child(root, "Workspace");
+    let mut out = Vec::new();
+    if let Some(ws) = ws {
+        out.extend(
+            cd.dom
+                .descendants_of(ws)
+                .filter(|i| is_rig_controller(i.class.as_str()))
+                .map(|i| i.referent()),
+        );
+    }
+    if let Some(root_inst) = cd.dom.get_by_ref(root) {
+        for &service in root_inst.children() {
+            if Some(service) == ws {
+                continue;
+            }
+            for i in cd.dom.descendants_of(service) {
+                if is_rig_controller(i.class.as_str()) && in_world_model(cd, i.referent()) {
+                    out.push(i.referent());
+                }
+            }
+        }
+    }
+    out
 }
 
-/// Each controller's rig root (its model's HumanoidRootPart child, else the
-/// model's PrimaryPart), once each, in the controllers' order.
+/// Each controller's rig root (its model's HumanoidRootPart child, else its
+/// PrimaryPart, else its R6 Torso child), once each, in the controllers' order.
 fn rig_roots(cd: &Document, controllers: &[Ref]) -> Vec<Ref> {
     let mut out = Vec::new();
     for &c in controllers {
         let Some(i) = cd.dom.get_by_ref(c) else { continue };
         let model = i.parent();
-        let root = cd.find_named(model, "HumanoidRootPart").filter(|r| {
-            cd.dom.get_by_ref(*r).is_some_and(|p| p.parent() == model)
-        });
-        let root = root.or_else(|| part_ref(cd, model, ukey!("PrimaryPart")));
+        let direct_child = |name: &str| {
+            cd.find_named(model, name)
+                .filter(|r| cd.dom.get_by_ref(*r).is_some_and(|p| p.parent() == model))
+        };
+        let root = direct_child("HumanoidRootPart")
+            .or_else(|| part_ref(cd, model, ukey!("PrimaryPart")))
+            .or_else(|| direct_child("Torso"));
         if let Some(r) = root {
             if !out.contains(&r) {
                 out.push(r);
@@ -1050,5 +1161,151 @@ mod tests {
         assert!((pos(torso) - Vec3::new(10.0, 4.0, 9000.0)).length() < 1e-4);
         assert!((pos(arm) - Vec3::new(11.5, 3.5, 9000.0)).length() < 1e-4);
         assert!((pos(hrp) - Vec3::new(10.0, 3.0, 9000.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn live_remote_r6_rig_follows_replicated_root_without_mirrored_tracks() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("RemoteR6"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let hrp = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("CFrame", at(20.0, 5.0, -3.0)),
+        );
+        let torso = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Torso")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let arm = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Right Arm")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let root_joint = d.dom.insert(
+            hrp,
+            InstanceBuilder::new("Motor6D")
+                .with_name("RootJoint")
+                .with_property("Part0", hrp)
+                .with_property("Part1", torso),
+        );
+        let shoulder = d.dom.insert(
+            torso,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Right Shoulder")
+                .with_property("Part0", torso)
+                .with_property("Part1", arm)
+                .with_property("C0", at(1.0, 0.5, 0.0))
+                .with_property("C1", at(-0.5, 0.5, 0.0)),
+        );
+        for r in [model, hrp, torso, arm, root_joint, shoulder] {
+            d.replicated_peer.insert(r, 1);
+        }
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        // Empty mirrored set: remote R6 player still moves with its replicated root.
+        cj.solve_live(&mut d, &Default::default(), None);
+        let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
+        assert!((pos(&d, torso) - Vec3::new(20.0, 5.0, -3.0)).length() < 1e-4);
+        assert!((pos(&d, arm) - Vec3::new(21.5, 5.0, -3.0)).length() < 1e-4);
+        // Classic R6 CurrentAngle rotates the arm around the joint's local Z axis.
+        d.set_prop_live(shoulder, ustr("CurrentAngle"), Variant::Float32(std::f32::consts::FRAC_PI_2));
+        cj.solve_live(&mut d, &Default::default(), None);
+        // C0 = (1, 0.5, 0), Rz(+90 deg) * (-C1 = (0.5, -0.5, 0)) = (0.5, 0.5, 0) => (1.5, 1.0, 0) relative to torso.
+        assert!((pos(&d, arm) - Vec3::new(21.5, 6.0, -3.0)).length() < 1e-3);
+        // Subsequent ReplicationPV on HumanoidRootPart carries Torso and Right Arm along.
+        d.set_prop_live(hrp, ustr("CFrame"), Variant::CFrame(at(40.0, 5.0, -3.0)));
+        cj.solve_live(&mut d, &Default::default(), None);
+        assert!((pos(&d, torso) - Vec3::new(40.0, 5.0, -3.0)).length() < 1e-4);
+        assert!((pos(&d, arm) - Vec3::new(41.5, 6.0, -3.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn viewport_frame_world_model_unanchored_rig_animates_in_live_and_solo() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let gui = d.dom.insert(root, InstanceBuilder::new("ScreenGui"));
+        let vf = d.dom.insert(gui, InstanceBuilder::new("ViewportFrame"));
+        let wm = d.dom.insert(vf, InstanceBuilder::new("WorldModel"));
+        let rig = d.dom.insert(wm, InstanceBuilder::new("Model").with_name("EmotePreview"));
+        d.dom.insert(rig, InstanceBuilder::new("Humanoid"));
+        // Cloned avatars inside a WorldModel are frequently unanchored.
+        let hrp = d.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Anchored", false)
+                .with_property("CFrame", at(0.0, 3.0, 0.0)),
+        );
+        let limb = d.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("UpperTorso")
+                .with_property("Anchored", false)
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let motor = d.dom.insert(
+            hrp,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", hrp)
+                .with_property("Part1", limb)
+                .with_property("Transform", at(0.0, 1.5, 0.0)),
+        );
+        d.mark_all();
+        let mut live_cj = ClientJoints::default();
+        live_cj.solve_live(&mut d, &Default::default(), None);
+        let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
+        assert!((pos(&d, limb) - Vec3::new(0.0, 4.5, 0.0)).length() < 1e-4);
+        // Animator updates Transform on the next frame.
+        d.set_prop_live(motor, ustr("Transform"), Variant::CFrame(at(1.0, 2.0, 0.0)));
+        live_cj.solve_live(&mut d, &Default::default(), None);
+        assert!((pos(&d, limb) - Vec3::new(1.0, 5.0, 0.0)).length() < 1e-4);
+        // Play Solo solves unanchored WorldModel rigs too.
+        d.set_prop_live(motor, ustr("Transform"), Variant::CFrame(at(-1.0, 2.5, 0.0)));
+        d.mark_all();
+        let mut solo_cj = ClientJoints::default();
+        solo_cj.solve(&mut d, &Default::default());
+        assert!((pos(&d, limb) - Vec3::new(-1.0, 5.5, 0.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn r6_torso_fallback_without_humanoid_root_part() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("LegacyR6"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let torso = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Torso")
+                .with_property("CFrame", at(5.0, 4.0, 0.0)),
+        );
+        let head = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let neck = d.dom.insert(
+            torso,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Neck")
+                .with_property("Part0", torso)
+                .with_property("Part1", head)
+                .with_property("C0", at(0.0, 1.5, 0.0)),
+        );
+        for r in [model, torso, head, neck] {
+            d.replicated_peer.insert(r, 1);
+        }
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        cj.solve_live(&mut d, &Default::default(), None);
+        let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
+        assert!((pos(&d, head) - Vec3::new(5.0, 5.5, 0.0)).length() < 1e-4);
     }
 }

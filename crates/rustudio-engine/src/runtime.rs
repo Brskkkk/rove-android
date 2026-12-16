@@ -3557,7 +3557,16 @@ pub fn activate_weld_offsets(d: &mut Document, candidates: &[Ref]) -> usize {
             continue;
         }
         let Some((p0, p1)) = rustudio_core::body::joint_parts(d, j) else { continue };
-        let live = |p: Ref| d.workspace().is_some_and(|ws| d.is_ancestor(ws, p));
+        let live = |p: Ref| {
+            let mut cur = p;
+            while let Some(i) = d.dom.get_by_ref(cur) {
+                if matches!(i.class.as_str(), "Workspace" | "WorldModel") {
+                    return true;
+                }
+                cur = i.parent();
+            }
+            false
+        };
         if p0 == p1 || !live(j) || !live(p0) || !live(p1) {
             continue;
         }

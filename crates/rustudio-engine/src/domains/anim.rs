@@ -421,7 +421,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
 
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
     match class {
-        "IKControl" | "Motor" => {
+        "IKControl" | "Motor" | "Motor6D" => {
             state(lua).dirty = true;
             Ok(false)
         }
@@ -436,7 +436,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(class: &str, key: &str) -> bool {
     matches!(
         (class, key),
-        ("Motor", "DesiredAngle" | "MaxVelocity")
+        ("Motor" | "Motor6D", "DesiredAngle" | "MaxVelocity")
             | ("IKControl", _)
             | ("Motor6D", "Transform")
     )
@@ -556,12 +556,12 @@ fn rescan(lua: &Lua) -> mlua::Result<()> {
     let (motors, iks, version) = {
         let mut w = world(lua)?;
         let d = w.dm();
-        index.update(d, |c| c == "Motor" || c == "IKControl");
+        index.update(d, |c| c == "Motor" || c == "Motor6D" || c == "IKControl");
         let mut motors = Vec::new();
         let mut iks = Vec::new();
         for r in index.list() {
             match d.dom.get_by_ref(*r).map(|i| i.class.as_str()) {
-                Some("Motor") => motors.push(*r),
+                Some("Motor" | "Motor6D") => motors.push(*r),
                 Some("IKControl") => iks.push(*r),
                 _ => {}
             }
@@ -604,9 +604,11 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     step_motors(lua, dt as f32)
 }
 
-/// Motor: CurrentAngle moves to DesiredAngle at MaxVelocity per 1/60 s
-/// (Studio 0.746: 0.025 per 1/240 s step at MaxVelocity 0.1), and Part1
-/// follows Part0 · C0 · Rz(CurrentAngle) · C1⁻¹. Motor6D doesn't step.
+/// Motor / Motor6D: CurrentAngle moves to DesiredAngle at MaxVelocity per 1/60 s
+/// (Studio 0.746: 0.025 per 1/240 s step at MaxVelocity 0.1). Plain `Motor` on
+/// the server places Part1 directly (`Part0 · C0 · Rz(CurrentAngle) · C1⁻¹`);
+/// `Motor6D` and client-side motors advance `CurrentAngle` and let the rig /
+/// joint solver apply `C0 · Rz(CurrentAngle) · Transform · C1⁻¹`.
 fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
     let motors = state(lua).motors.clone();
     if motors.is_empty() {
@@ -615,39 +617,53 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
     let mut writes: Vec<(Ref, f32, Option<(Ref, rustudio_core::math::Xform)>)> = Vec::new();
     {
         let w = world(lua)?;
-        if w.side != Side::Server {
-            return Ok(());
-        }
+        let is_server = w.side == Side::Server;
+        let is_live_client = w.mode == RunMode::Client;
         let d = w.d();
+        let k_cur = rbx_dom_weak::ustr("CurrentAngle");
+        let k_want = rbx_dom_weak::ustr("DesiredAngle");
         let f = |r: Ref, k: &str| rustudio_render::scene::f32_of(d.prop(r, k)).unwrap_or(0.0);
         for m in motors {
-            if !d.exists(m) {
+            let Some(inst) = d.dom.get_by_ref(m) else {
+                continue;
+            };
+            let is_motor6d = inst.class == "Motor6D";
+            if !is_server && !is_live_client && !is_motor6d {
+                continue;
+            }
+            // Fast path: untouched motors with neither CurrentAngle nor
+            // DesiredAngle set stay at 0.0.
+            if !inst.properties.contains_key(&k_cur) && !inst.properties.contains_key(&k_want) {
                 continue;
             }
             let (cur, want, vel) = (f(m, "CurrentAngle"), f(m, "DesiredAngle"), f(m, "MaxVelocity").abs());
-            if (want - cur).abs() < 1e-7 {
+            if vel <= 0.0 || (want - cur).abs() < 1e-7 {
                 continue;
             }
             let stepv = vel * 60.0 * dt;
             let new = cur + (want - cur).clamp(-stepv, stepv);
-            let part = |k: &str| match d.prop(m, k) {
-                Some(Variant::Ref(p)) if p.is_some() && d.exists(p) => Some(p),
-                _ => None,
-            };
-            let place = match (part("Part0"), part("Part1")) {
-                (Some(p0), Some(p1)) if !matches!(d.prop(p1, "Anchored"), Some(Variant::Bool(true))) => {
-                    let cf = |r: Ref, k: &str| match d.prop(r, k) {
-                        Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(&c),
-                        _ => anim_ik::ident(),
-                    };
-                    let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(new) };
-                    let xf = anim_ik::mul(
-                        &anim_ik::mul(&anim_ik::mul(&cf(p0, "CFrame"), &cf(m, "C0")), &rz),
-                        &cf(m, "C1").inverse(),
-                    );
-                    Some((p1, xf))
+            let place = if is_server && !is_motor6d {
+                let part = |k: &str| match d.prop(m, k) {
+                    Some(Variant::Ref(p)) if p.is_some() && d.exists(p) => Some(p),
+                    _ => None,
+                };
+                match (part("Part0"), part("Part1")) {
+                    (Some(p0), Some(p1)) if !matches!(d.prop(p1, "Anchored"), Some(Variant::Bool(true))) => {
+                        let cf = |r: Ref, k: &str| match d.prop(r, k) {
+                            Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(&c),
+                            _ => anim_ik::ident(),
+                        };
+                        let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(new) };
+                        let xf = anim_ik::mul(
+                            &anim_ik::mul(&anim_ik::mul(&cf(p0, "CFrame"), &cf(m, "C0")), &rz),
+                            &cf(m, "C1").inverse(),
+                        );
+                        Some((p1, xf))
+                    }
+                    _ => None,
                 }
-                _ => None,
+            } else {
+                None
             };
             writes.push((m, new, place));
         }

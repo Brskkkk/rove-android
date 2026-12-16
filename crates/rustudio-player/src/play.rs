@@ -777,8 +777,15 @@ impl PlaySession {
     /// question (it reads `NetworkOwnerV3` from the replicated world, which this
     /// struct does not hold) and the pose is a *solver* question.
     pub(super) fn owned_root_pose(&self) -> Option<OwnedRoot> {
+        let Some(physics) = self.physics.0.as_deref() else {
+            return self
+                .pending_frame
+                .as_ref()
+                .and_then(|pending| pending.owned_root)
+                .or_else(|| self.presentation.as_ref().and_then(|view| view.owned_root));
+        };
         let ch = self.character.as_ref().filter(|c| !c.dead)?;
-        let (root_xf, velocity, _) = self.physics.humanoid_root(ch.model)?;
+        let (root_xf, velocity, _) = physics.humanoid_root(ch.model)?;
         Some(OwnedRoot {
             root: ch.rig.root,
             model: ch.model,
@@ -875,6 +882,7 @@ struct PendingPlayFrame {
     ready: Option<PhysicsFrame>,
     deferred_dt: f32,
     skip: rustc_hash::FxHashSet<Ref>,
+    owned_root: Option<OwnedRoot>,
 }
 
 /// What the server half of a finished Play tick hands its client half
@@ -1475,6 +1483,9 @@ impl Game {
         let s = self.play.as_ref()?;
         if s.mode != RunMode::Client {
             return None;
+        }
+        if let Some(view) = s.presentation.as_ref() {
+            return view.owned_root;
         }
         let ch = s.character.as_ref()?;
         if ch.dead || !self.live_character_owned() {
@@ -5945,19 +5956,35 @@ impl Game {
         };
         for j in &ch.rig.joints {
             let client = s.other_doc.as_ref().zip(s.map.s2c.get(&j.motor).copied());
-            let v = match client {
-                Some((cd, m)) => cd
-                    .dom
-                    .get_by_ref(m)
-                    .and_then(|i| i.properties.get(&ustr("Transform")).cloned()),
-                None => self
-                    .doc
-                    .dom
-                    .get_by_ref(j.motor)
-                    .and_then(|i| i.properties.get(&ustr("Transform")).cloned()),
+            let inst = match client {
+                Some((cd, m)) => cd.dom.get_by_ref(m),
+                None => self.doc.dom.get_by_ref(j.motor),
             };
-            if let Some(Variant::CFrame(cf)) = v {
-                out.insert(j.motor, Xform::from_cframe(&cf));
+            let Some(inst) = inst else { continue };
+            let transform = match inst.properties.get(&ustr("Transform")) {
+                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(cf)),
+                _ => None,
+            };
+            let angle = if matches!(inst.class.as_str(), "Motor" | "Motor6D") {
+                match inst.properties.get(&ustr("CurrentAngle")) {
+                    Some(Variant::Float32(a)) if a.is_finite() && a.abs() > 1e-7 => Some(*a),
+                    Some(Variant::Float64(a)) if a.is_finite() && a.abs() > 1e-7 => Some(*a as f32),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let motion = match (angle, transform) {
+                (Some(a), Some(t)) => {
+                    let rz = Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(a) };
+                    Some(Xform { pos: rz.apply(t.pos), rot: rz.rot * t.rot })
+                }
+                (Some(a), None) => Some(Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(a) }),
+                (None, Some(t)) => Some(t),
+                (None, None) => None,
+            };
+            if let Some(m) = motion {
+                out.insert(j.motor, m);
             }
         }
         out
@@ -6792,6 +6819,7 @@ impl Game {
             mode, dt, realtime, humanoid: hum_out, local_input_edge: self.play_input_pose_due,
         };
         let s = self.play.as_mut().expect("playing");
+        let owned_root = s.owned_root_pose();
         let mut physics = s.physics.0.take().expect("physics is ready");
         physics.set_realtime(realtime);
         let queued = if realtime {
@@ -6803,7 +6831,7 @@ impl Game {
         match queued {
             Ok((job, skip)) => {
                 s.pending_frame = Some(PendingPlayFrame {
-                    input, job: Some(job), ready: None, deferred_dt: 0.0, skip,
+                    input, job: Some(job), ready: None, deferred_dt: 0.0, skip, owned_root,
                 });
                 self.shown_front();
             }
@@ -6838,6 +6866,24 @@ impl Game {
                     for i in ws {
                         if i.class == "WeldConstraint" {
                             found.push(i.referent());
+                        }
+                    }
+                }
+                let root = self.doc.dom.root_ref();
+                let ws = self.doc.workspace();
+                if let Some(root_inst) = self.doc.dom.get_by_ref(root) {
+                    for &service in root_inst.children() {
+                        if Some(service) == ws {
+                            continue;
+                        }
+                        for i in self.doc.dom.descendants_of(service) {
+                            if i.class == "WorldModel" {
+                                for desc in self.doc.dom.descendants_of(i.referent()) {
+                                    if desc.class == "WeldConstraint" {
+                                        found.push(desc.referent());
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -7907,8 +7953,11 @@ impl Game {
             } else { Default::default() };
             if let Some(s) = self.play.as_mut() {
                 if live {
-                    if let Some(character) = &s.character { animated.remove(&character.model); }
-                    s.client_joints.solve_live_animated(&mut self.doc, &animated);
+                    let local_model = s.character.as_ref().map(|c| c.model);
+                    if let Some(model) = local_model {
+                        animated.remove(&model);
+                    }
+                    s.client_joints.solve_live(&mut self.doc, &animated, local_model);
                 } else if let Some(cd) = s.other_doc.as_mut() {
                     s.client_joints.solve(cd, &s.map.c2s);
                 }
