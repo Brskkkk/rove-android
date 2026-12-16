@@ -10,6 +10,7 @@ pub mod keys;
 pub mod luau_eval;
 mod live_remote_presentation;
 mod live_physics_presentation;
+mod live_prediction;
 mod live_external_attachments;
 pub mod offscreen;
 pub mod play;

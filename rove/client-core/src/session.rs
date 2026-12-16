@@ -481,6 +481,10 @@ impl SessionCore {
     pub fn instance_state_legacy_pv_confirmed(&self) -> bool {
         self.instance_state.legacy_pv_confirmed()
     }
+    /// Most recent server ISR step timestamp observed by `ingest_instance_state`.
+    pub fn last_remote_step(&self) -> Option<u32> {
+        self.instance_state.last_remote_step()
+    }
 
     /// Unreliable movement shares the ordinary world's transaction sequence.
     /// Malformed or stale datagrams are counted without ending the connection.

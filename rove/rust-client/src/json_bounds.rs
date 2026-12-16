@@ -21,10 +21,14 @@ pub(crate) fn encoded_within(value: &Value, limit: usize) -> bool {
 
 /// The exact length of serde_json's compact encoding, counted without building it.
 pub(crate) fn encoded_len(value: &Value) -> usize {
+    serialized_len(value).expect("JSON values serialize to a byte counter")
+}
+
+pub(crate) fn serialized_len(value: &impl serde::Serialize) -> serde_json::Result<usize> {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
+            self.0 = self.0.saturating_add(bytes.len());
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -32,9 +36,8 @@ pub(crate) fn encoded_len(value: &Value) -> usize {
         }
     }
     let mut count = Count(0);
-    // Writing a `Value` to a counter cannot fail.
-    let _ = serde_json::to_writer(&mut count, value);
-    count.0
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
 }
 
 fn exact_within(value: &Value, limit: usize) -> bool {

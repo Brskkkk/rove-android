@@ -104,6 +104,8 @@ pub(super) struct HumFrameOut {
     pub limbs_off: bool,
     /// This batch advances a local movement or jump request.
     pub active_input: bool,
+    /// Live-client prediction rewind input snapshot `(StepInput, dt)` captured in `hum_pre`.
+    pub pred_input: Option<(crate::live_prediction::StepInput, f32)>,
 }
 
 impl Default for HumFrameOut {
@@ -118,6 +120,7 @@ impl Default for HumFrameOut {
             floor_changed: None,
             limbs_off: false,
             active_input: false,
+            pred_input: None,
         }
     }
 }
@@ -359,13 +362,23 @@ impl Game {
     /// adds the limbs): read on the server, there were none, the full hip
     /// came out 2 studs short and the character sank to its torso.
     fn owned_r6_legs(&self, model: Ref) -> f32 {
+        let live = self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client);
         let legs = |d: &Document, m: Ref| {
-            ["Left Leg", "Right Leg"]
-                .iter()
-                .filter_map(|n| d.find_named(m, n))
-                .filter_map(|r| rustudio_render::scene::vec3_of(d.prop(r, "Size")))
-                .map(|s| s.y)
-                .fold(0.0f32, f32::max)
+            let mut found = false;
+            let mut max_y = 0.0f32;
+            for n in ["Left Leg", "Right Leg"] {
+                if let Some(r) = d.find_named(m, n) {
+                    found = true;
+                    // On live Roblox servers, default R6 leg size (1, 2, 1)
+                    // may be omitted from replication; treat an unsized R6 leg
+                    // as 2 studs tall rather than 0 so the character never sinks.
+                    let y = rustudio_render::scene::vec3_of(d.prop(r, "Size"))
+                        .map(|s| s.y)
+                        .unwrap_or(if live { 2.0 } else { 0.0 });
+                    max_y = max_y.max(y);
+                }
+            }
+            if found { max_y } else if live { 2.0 } else { 0.0 }
         };
         let client = self
             .play
@@ -713,6 +726,18 @@ impl Game {
             torso_up: Some(root_xf.rot.y_axis),
         };
         out.active_input = !anchored && health > 0.0 && (mag > 0.0 || jump_req);
+        if s.mode == RunMode::Client {
+            out.pred_input = Some((
+                crate::live_prediction::StepInput {
+                    move_dir: if anchored || health <= 0.0 { Vec3::ZERO } else { dir },
+                    walk_speed: speed,
+                    jump: !anchored && health > 0.0 && jump_req,
+                    jump_velocity,
+                    gravity,
+                },
+                dt,
+            ));
+        }
         let controller = rustudio_core::bench::scope("hum_controller");
         // A forced state (ChangeState) replaces this frame's transition.
         let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
@@ -930,6 +955,7 @@ impl Game {
 
     /// The colliders follow each part's CanCollide (the owning client's copy).
     fn hum_sync_collide(&mut self, model: Ref) {
+        if !self.doc.exists(model) { return; }
         let Some(s) = self.play.as_mut() else { return };
         let mut collide: HashMap<Ref, bool> = HashMap::new();
         for i in self.doc.dom.descendants_of(model) {
@@ -959,6 +985,7 @@ impl Game {
 
     /// Builds the character's body when it has none (spawn, a rebuilt world).
     fn ensure_hum_body(&mut self, model: Ref, root: Ref) {
+        if !self.doc.exists(model) { return; }
         let mut parts: Vec<(Ref, Xform)> = self
             .doc
             .dom
@@ -1146,6 +1173,8 @@ impl Game {
         ch.yaw = rustudio_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
         ch.velocity = s.physics.humanoid_com_velocity(model).unwrap_or(v);
         ch.body.grounded = ch.dynamic.had_floor;
+        let pred_vel = ch.velocity;
+        let pred_grounded = ch.body.grounded;
         let state = ch.state;
         // Humanoid.FloorMaterial: the floor's material in the floor states,
         // else Air (Seated, PlatformStanding, FallingDown…).
@@ -1214,6 +1243,18 @@ impl Game {
         // so it is asked in one place.
         if !live_client || self.live_character_owned() {
             rig::write_pose(&mut self.doc, server_pose.as_ref().unwrap_or(&pose), None);
+            if live_client {
+                if let Some((step_input, step_dt)) = out.pred_input {
+                    self.live_prediction.record_local_frame(
+                        model,
+                        root_xf,
+                        pred_vel,
+                        pred_grounded,
+                        step_input,
+                        step_dt,
+                    );
+                }
+            }
         } else {
             // Limbs come from the server, but held tools must still follow the
             // replicated hand rather than staying at their spawn frame.

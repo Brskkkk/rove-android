@@ -335,6 +335,11 @@ pub const METHODS: &[(&str, &str)] = &[
 /// (`touch_buttons_ui`, run by gui_input.luau).
 const LUAU_TOUCH_BUTTONS: &str = include_str!("context_action_touch.luau");
 
+/// Built-in default ProximityPrompt BillboardGui renderer (`prompt_ui`, run by
+/// gui_input.luau) used whenever Studio's `CoreScripts/ProximityPrompt.lua` is
+/// unavailable or as a guard fallback when CoreScripts' prompt UI did not render.
+const LUAU_PROMPT_UI: &str = include_str!("proximity_prompt_ui.luau");
+
 /// Yielding methods, written in gui_input.luau (put in `__rs_lua_methods`).
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GenerateTextAsync", "TextGenerator"),
@@ -822,10 +827,15 @@ struct PromptGrid {
     dependents: rustc_hash::FxHashMap<Ref, PromptRefs>,
     cells: rustc_hash::FxHashMap<PromptCell, PromptRefs>,
     fallback: PromptRefs,
-    /// The cell the candidates were last taken in. A frame that changed no
-    /// prompt and left the character in the same cell can reuse them instead
-    /// of rebuilding the answer the Lua side already holds.
+    /// The cell the candidates were last taken in.
     last_cell: Option<PromptCell>,
+    /// Cached candidates for `last_cell`. When `!changed && last_cell == cell`:
+    /// - if empty, there are genuinely zero nearby prompts in this 3×3×3 cell
+    ///   neighborhood and the Lua selection can skip entirely;
+    /// - if non-empty, we return these cached candidates without re-walking the
+    ///   grid so the Lua side still re-evaluates exact distance, viewport
+    ///   visibility, and line-of-sight as the player moves inside the 32-stud cell.
+    last_candidates: Vec<Ref>,
 }
 
 impl PromptGrid {
@@ -1358,33 +1368,55 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     let prompt_grid = std::cell::RefCell::new(PromptGrid::default());
     g.set(
+        "prompt_origin_and_view",
+        lua.create_function(|lua, (root, camera): (Value, Value)| -> mlua::Result<(LVector3, LCFrame)> {
+            // Read root.Position and camera.CFrame straight from the Document
+            // without going through Luau `__index` so `input_prompt_select` does
+            // not prematurely trigger `signal_timing::flush_immediate` (which
+            // misattributed 20 ms of unrelated guest signal flushes into prompt
+            // selection).
+            let r = opt_inst(&root).ok_or_else(|| rt_err("prompt_origin_and_view: root Instance expected"))?;
+            let c = opt_inst(&camera).ok_or_else(|| rt_err("prompt_origin_and_view: camera Instance expected"))?;
+            let w = world(lua)?;
+            let d = w.d();
+            let origin = rustudio_core::attachment::local(d, r, false).pos;
+            let view = rustudio_core::attachment::local(d, c, false);
+            Ok((LVector3(origin), LCFrame(view)))
+        })?,
+    )?;
+    g.set(
         "prompt_candidates",
-        lua.create_function(move |lua, (workspace, origin): (Value, LVector3)| -> mlua::Result<Value> {
-            // `nil` when the answer cannot differ from the previous call's: no
-            // prompt-relevant mark touched a prompt since then and the
-            // character is still in the same cell, so the candidates are the
-            // ones the Lua side still holds. A live frame gave this query
-            // 19 ms (`input_prompt_select` over forty tracked prompts, none in
-            // range) while the world moved around it; the caller keeping its
-            // last set makes such a frame cost nothing here.
+        lua.create_function(move |lua, (workspace, origin): (Value, LVector3)| -> mlua::Result<(Value, bool)> {
+            // Only return `nil` (allowing the caller to skip distance/LOS checks
+            // entirely) when no prompt changed, the character is in the same
+            // 32-stud cell, AND that cell neighborhood has zero prompts. When
+            // candidates exist in the cell, return the cached list without
+            // re-walking the spatial grid so walking closer to a prompt within
+            // the same 32-stud cell always triggers PromptShown.
             let finite = origin.0.is_finite();
             let cell = finite.then(|| PromptGrid::cell(origin.0));
-            let found = {
+            let (found, changed) = {
                 let mut w = world(lua)?;
                 let mut grid = prompt_grid.borrow_mut();
                 let changed = grid.sync(w.dm(), opt_inst(&workspace));
                 if !changed && cell.is_some() && grid.last_cell == cell {
                     rustudio_core::bench::add("prompt_grid_skips", 1.0, 1);
-                    return Ok(Value::Nil);
+                    if grid.last_candidates.is_empty() {
+                        return Ok((Value::Nil, false));
+                    }
+                    (grid.last_candidates.clone(), false)
+                } else {
+                    grid.last_cell = cell;
+                    let near = grid.nearby(origin.0);
+                    grid.last_candidates = near.clone();
+                    (near, true)
                 }
-                grid.last_cell = cell;
-                grid.nearby(origin.0)
             };
             let out = lua.create_table_with_capacity(found.len(), 0)?;
             for (i, r) in found.into_iter().enumerate() {
                 out.raw_set(i + 1, inst_value(lua, r)?)?;
             }
-            Ok(Value::Table(out))
+            Ok((Value::Table(out), changed))
         })?,
     )?;
     // In the idle path, preserve GetService("Players")'s lazy creation if
@@ -1790,44 +1822,72 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "prompt_uses_touch",
         lua.create_function(|_, ()| Ok(crate::touch_input::game_touch()))?,
     )?;
-    // Studio's own proximity prompt UI (CoreScripts/ProximityPrompt.lua from
-    // the Studio install), with its two CoreGui-only requires shimmed.
+    // Default proximity prompt UI:
+    // 1. If CoreScripts already installed `CoreScripts/ProximityPrompt`, run
+    //    our built-in UI in guard mode (`guard_mode = true`) so it avoids
+    //    duplicating CoreScripts' BillboardGui while still guaranteeing a
+    //    visible, tappable prompt if CoreScripts' script failed on mobile.
+    // 2. Otherwise try Studio's `CoreScripts/ProximityPrompt.lua` with its
+    //    CoreGui shims, falling back directly to our built-in Luau prompt UI
+    //    (`guard_mode = false`) whenever Studio's source is absent or fails
+    //    shim matching.
     g.set(
         "prompt_ui",
-        lua.create_function(|lua, ()| {
-            let Some(dir) = rustudio_core::default_scripts::studio_dir() else {
-                log::info!("Live prompt UI: Studio source root unavailable; no fallback UI loaded");
-                return Ok(Value::Nil)
-            };
-            let path = dir.join("ExtraContent/scripts/CoreScripts/CoreScripts/ProximityPrompt.lua");
-            let Ok(mut src) = std::fs::read_to_string(&path) else {
-                log::info!("Live prompt UI: Studio prompt source unavailable; no fallback UI loaded");
-                return Ok(Value::Nil)
-            };
-            let shims: [(&str, &str); 6] = [
-                ("local CoreGui = game:GetService(\"CoreGui\")\n", ""),
-                ("local CorePackages = game:GetService(\"CorePackages\")\n", ""),
-                ("local RobloxGui = CoreGui.RobloxGui\n", ""),
-                (
-                    "local CoreUtility = require(RobloxGui.Modules.CoreUtility)",
-                    "local CoreUtility = { waitForChildOfClass = function(p, c) local x = p:FindFirstChildOfClass(c) while not x do p.ChildAdded:Wait() x = p:FindFirstChildOfClass(c) end return x end }",
-                ),
-                (
-                    "local AppFonts = require(CorePackages.Workspace.Packages.Style).AppFonts",
-                    "local AppFonts = { default = { getMedium = function() return Enum.Font.BuilderSansMedium end } }",
-                ),
-                ("UserInputService:GetPlatform() == Enum.Platform.OSX", "false"),
-            ];
-            for (from, to) in shims {
-                if !src.contains(from) {
-                    log::info!("Live prompt UI: Studio source does not match fallback shims; no fallback UI loaded");
-                    return Ok(Value::Nil);
-                }
-                src = src.replacen(from, to, 1);
+        lua.create_function(|lua, ()| -> mlua::Result<(Value, bool)> {
+            let core_has_prompt = world(lua).is_ok_and(|w| {
+                w.core_scripts.scripts.contains_key("CoreScripts/ProximityPrompt")
+            });
+            if core_has_prompt {
+                log::info!("Live prompt UI: CoreScripts/ProximityPrompt installed; loading built-in guard fallback");
+                let f = lua
+                    .load(LUAU_PROMPT_UI)
+                    .set_name("=rustudio.proximity_prompt_ui")
+                    .into_function()?;
+                return Ok((Value::Function(f), true));
             }
-            log::info!("Live prompt UI: Studio fallback source loaded");
-            let f = lua.load(src).set_name("=CoreGui.RobloxGui.CoreScripts/ProximityPrompt").set_environment(crate::globals_parity::new_privileged_env(lua, None)?).into_function()?;
-            Ok(Value::Function(f))
+            if let Some(dir) = rustudio_core::default_scripts::studio_dir() {
+                let path = dir.join("ExtraContent/scripts/CoreScripts/CoreScripts/ProximityPrompt.lua");
+                if let Ok(mut src) = std::fs::read_to_string(&path) {
+                    let shims: [(&str, &str); 6] = [
+                        ("local CoreGui = game:GetService(\"CoreGui\")\n", ""),
+                        ("local CorePackages = game:GetService(\"CorePackages\")\n", ""),
+                        ("local RobloxGui = CoreGui.RobloxGui\n", ""),
+                        (
+                            "local CoreUtility = require(RobloxGui.Modules.CoreUtility)",
+                            "local CoreUtility = { waitForChildOfClass = function(p, c) local x = p:FindFirstChildOfClass(c) while not x do p.ChildAdded:Wait() x = p:FindFirstChildOfClass(c) end return x end }",
+                        ),
+                        (
+                            "local AppFonts = require(CorePackages.Workspace.Packages.Style).AppFonts",
+                            "local AppFonts = { default = { getMedium = function() return Enum.Font.BuilderSansMedium end } }",
+                        ),
+                        ("UserInputService:GetPlatform() == Enum.Platform.OSX", "false"),
+                    ];
+                    let mut matched = true;
+                    for (from, to) in shims {
+                        if !src.contains(from) {
+                            matched = false;
+                            break;
+                        }
+                        src = src.replacen(from, to, 1);
+                    }
+                    if matched {
+                        log::info!("Live prompt UI: Studio fallback source loaded");
+                        let f = lua
+                            .load(src)
+                            .set_name("=CoreGui.RobloxGui.CoreScripts/ProximityPrompt")
+                            .set_environment(crate::globals_parity::new_privileged_env(lua, None)?)
+                            .into_function()?;
+                        return Ok((Value::Function(f), false));
+                    }
+                    log::info!("Live prompt UI: Studio source shims did not match; using built-in fallback UI");
+                }
+            }
+            log::info!("Live prompt UI: built-in fallback UI loaded");
+            let f = lua
+                .load(LUAU_PROMPT_UI)
+                .set_name("=rustudio.proximity_prompt_ui")
+                .into_function()?;
+            Ok((Value::Function(f), false))
         })?,
     )?;
     // ContextActionService's touch buttons without Roblox's CoreScripts

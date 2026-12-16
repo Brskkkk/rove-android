@@ -1120,10 +1120,32 @@ pub fn root_height(doc: &Document, model: Ref) -> f32 {
         .and_then(|r| vec3_of(doc.prop(r, "Size")))
         .map(|s| s.y * 0.5)
         .unwrap_or(1.0);
-    let r6 = humanoid.is_some_and(|h| rustudio_render::scene::enum_u32(doc.prop(h, "RigType")) == Some(0));
-    // R6 characters stand on 2-stud legs below a 2-stud torso.
+    let rig_enum = humanoid.and_then(|h| rustudio_render::scene::enum_u32(doc.prop(h, "RigType")));
+    // On live Roblox servers, Humanoid.RigType defaults to R6 (0) and default
+    // property values are frequently omitted from the wire. Treat an omitted
+    // RigType on a model without UpperTorso/LowerTorso as R6 so its hip height
+    // never collapses to 0 and sinks the character into the floor.
+    let r6 = match rig_enum {
+        Some(0) => true,
+        Some(_) => false,
+        None => {
+            doc.find_named(model, "UpperTorso").is_none()
+                && doc.find_named(model, "LowerTorso").is_none()
+                && (doc.find_named(model, "Torso").is_some()
+                    || doc.find_named(model, "Left Leg").is_some()
+                    || doc.find_named(model, "Right Leg").is_some())
+        }
+    };
+    // R6 characters stand on 2-stud legs below a 2-stud torso (plus HipHeight).
     if r6 {
-        half + 2.0
+        let leg = ["Left Leg", "Right Leg"]
+            .iter()
+            .filter_map(|n| doc.find_named(model, n))
+            .filter_map(|r| vec3_of(doc.prop(r, "Size")))
+            .map(|s| s.y)
+            .fold(0.0f32, f32::max);
+        let leg = if leg > 1e-3 { leg } else { 2.0 };
+        half + leg + hip
     } else {
         hip + half
     }

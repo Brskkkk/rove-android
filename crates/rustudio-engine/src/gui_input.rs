@@ -979,14 +979,25 @@ impl Gui {
                             abs_offset,
                         });
                         // BillboardGuis / SurfaceGuis kept in a ScreenGui (the
-                        // proximity prompts' ProximityPrompts gui) draw at
-                        // their Adornee.
-                        for c in children(d, g) {
-                            if matches!(d.class_of(c).as_deref(), Some("BillboardGui" | "SurfaceGui"))
-                                && boolp(d, c, "Enabled", true)
-                                && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
-                            {
-                                layered.push(c);
+                        // proximity prompts' ProximityPrompts gui) or nested
+                        // inside a Folder under it draw at their Adornee.
+                        let mut sub: Vec<Ref> = children(d, g);
+                        sub.reverse();
+                        while let Some(c) = sub.pop() {
+                            match d.class_of(c).as_deref() {
+                                Some("BillboardGui" | "SurfaceGui") => {
+                                    if boolp(d, c, "Enabled", true)
+                                        && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
+                                    {
+                                        layered.push(c);
+                                    }
+                                }
+                                Some("Folder") => {
+                                    let mut k = children(d, c);
+                                    k.reverse();
+                                    sub.extend(k);
+                                }
+                                _ => {}
                             }
                         }
                     }

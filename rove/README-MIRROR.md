@@ -18,11 +18,17 @@ upstream **`1137731f6736d4240c2301aa9a0f7516174c056c`** (branch
 `large→typed` overflow preservation & `small_lacks`, `ColdBytes`/`read_uncached`,
 `legacy_pv_confirmed`, `contact_state_batch`, raised outgoing RPC limits,
 explicit TLS 1.3, and additional revision-tracked physical/material properties),
-retaining all Android adaptations and redacting raw unknown-capsule bytes from
-diagnostics. The reference login, client_version, ping, and login vector files
-were also updated. This is not a full upstream copy: its headless host and
-other excluded components remain out of scope. CI and device validation are
-required before claiming compatibility.
+and further reviewed & synchronized through upstream
+**`7deb44e2dfccb86d5fbd355da0adaf8e1ab506e8`** (`da90746..7deb44e`: compact
+shared part/joint records, assembly mass/point-velocity/socket refresh fixes,
+`json_bounds.rs`, and `rust-client` reference tests; `client-core/` had zero
+upstream changes across `1137731..7deb44e`, while `rust-client/src/rust_host/`
+remains excluded per the mirror rules below). In addition, `IsrSender` /
+`IsrClock` (`app=4, ch=5, wire=10`) with QUIC `DatagramDelivery` acks and
+Rove's live-server prediction rewind model have been ported into
+`rustudio-join` and `rustudio-player`. All Android adaptations and unknown-capsule
+byte redactions are retained. CI and device validation are required before
+claiming compatibility.
 
 Upstream's license at this revision is reproduced in
 `LICENSE-rove-upstream-9394ab9`; earlier material's MIT notice is retained in

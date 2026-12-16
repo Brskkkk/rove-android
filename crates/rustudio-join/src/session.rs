@@ -36,11 +36,15 @@ use crate::login;
 #[cfg(feature = "transport")]
 use rove_client_core::timing::{SessionWireClock, TimeSyncProbe};
 #[cfg(feature = "transport")]
+use rove_client_core::transport::delivery::{self, DatagramDelivery, Delivery};
+#[cfg(feature = "transport")]
 use rove_client_core::transport::session::{
     receive_unreliable, ReliableReceiver, ReliableSender,
 };
 #[cfg(feature = "transport")]
-use rove_client_core::transport::{connect_webtransport, Connection, IssuedAllocation};
+use rove_client_core::transport::{
+    connect_webtransport_with_delivery, Connection, IssuedAllocation,
+};
 
 /// The application and channel a join's login packets and replication stream
 /// travel on. Verified against rove's own live session (`live_session.rs`):
@@ -576,6 +580,9 @@ pub struct Session {
     /// that is the number that says why the two disagree.
     pub physics_frames_sent: u64,
     pub physics_frames_failed: u64,
+    /// Outgoing ISR (`161`) owned-part packets written/failed on `(4, 5)` wire 10.
+    pub isr_packets_sent: u64,
+    pub isr_packets_failed: u64,
 }
 
 impl Session {
@@ -695,6 +702,8 @@ impl Session {
             ping_prepare_failures: 0,
             physics_frames_sent: 0,
             physics_frames_failed: 0,
+            isr_packets_sent: 0,
+            isr_packets_failed: 0,
         }
     }
 
@@ -2277,7 +2286,7 @@ impl Session {
             .join(" ");
         log::warn!(
             "session: quiet for {} ms after {} s — {} pkt ({} rep, {} refused, {} rows), \
-             held {}, frames {} (acks {} out, {} pending), physics {}/{} ({} skipped), focus {} ({} ready), \
+             held {}, frames {} (acks {} out, {} pending), physics {}/{} ({} skipped), isr {}/{}, focus {} ({} ready), \
              datagrams {}/{}, remote events {}, writes {} stalled {} refused, {} tick(s) served since the last \
              line, top arrivals: {}",
             silent_for.as_millis(),
@@ -2293,6 +2302,8 @@ impl Session {
             self.physics_frames_sent,
             self.physics_frames_failed,
             self.physics_skipped,
+            self.isr_packets_sent,
+            self.isr_packets_failed,
             self.focus_sent,
             self.streaming_ready_sent,
             self.datagrams_fed,
@@ -2457,9 +2468,10 @@ pub async fn run(
         session.game_id = issued.game_id.clone();
     }
     session.stage = Stage::Allocated;
+    let delivery = std::sync::Arc::new(DatagramDelivery::default());
     let (endpoint, connection, _socket) = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        connect_webtransport(&allocation),
+        connect_webtransport_with_delivery(&allocation, Some(delivery.clone())),
     )
     .await
     .map_err(|_| "connect timed out")?
@@ -2546,6 +2558,7 @@ pub async fn run(
         announced: false,
         sequence: 0,
     };
+    let mut isr = IsrWriter::default();
     let mut sync = TimeSyncProbe::default();
     sync.start(&clock).map_err(|_| "the time-sync probe could not be started")?;
     log::info!("session: wire clock initialized, clock channels 6/1, 6/2, 6/3 announced; streaming focus enabled={}", session.focus_enabled);
@@ -2840,6 +2853,7 @@ pub async fn run(
                 // stands still for everyone but itself.
                 if let Some(now_ms) = physics_now_ms {
                     physics.tick(&mut session, &sender, &connection, now_ms).await;
+                    isr.tick(&mut session, &sender, &connection, &delivery, now_ms).await;
                 }
                 // **The counters, every second, whatever else moved.** The
                 // handover's numbers were only refreshed by `drain` (a packet
@@ -3703,6 +3717,147 @@ impl PhysicsWriter {
             Err(error) => {
                 session.physics_frames_failed += 1;
                 log::debug!("session: a physics frame was not written: {error}");
+                false
+            }
+        }
+    }
+}
+
+/// **The ISR owned-part physics uplink** (`(4, 5)` on wire id 10, packet 161).
+///
+/// Ported from `rove`'s `live_session.rs` + `isr_sender.rs` + `isr_clock.rs`:
+/// tracks QUIC datagram acknowledgments via `DatagramDelivery` alongside the
+/// latest received remote ISR step (`SessionCore::last_remote_step`) so the
+/// server receives real `IsrClock`-estimated offsets and `ReplicationPV`
+/// (`type_id = 57`) poses for our owned character root.
+#[cfg(feature = "transport")]
+#[derive(Default)]
+struct IsrWriter {
+    announced: bool,
+    sequence: u64,
+    last_step: u32,
+    clock: crate::isr_clock::IsrClock,
+    record_buf: Vec<u8>,
+    packet_buf: Vec<u8>,
+}
+
+#[cfg(feature = "transport")]
+impl IsrWriter {
+    async fn tick(
+        &mut self,
+        session: &mut Session,
+        sender: &ReliableSender,
+        connection: &Connection,
+        delivery: &DatagramDelivery,
+        now_ms: u64,
+    ) -> bool {
+        for outcome in delivery.drain() {
+            match outcome {
+                Delivery::Acknowledged(step) => self.clock.acknowledged(step),
+                Delivery::Lost(_) => self.clock.lost(),
+            }
+        }
+        if let Some(remote_step) = session.core.last_remote_step() {
+            self.clock.observe_remote(remote_step);
+        }
+        let target_step = ((now_ms.saturating_mul(240)) / 1000) as u32;
+        let step = if self.sequence == 0 {
+            target_step
+        } else if (target_step.wrapping_sub(self.last_step) as i32) > 0 {
+            target_step
+        } else {
+            self.last_step.wrapping_add(1)
+        };
+        let offset = match self.clock.update(step) {
+            Ok(off) => off,
+            Err(_) => self.clock.offset,
+        };
+        // Only send legacy ReplicationPV records when the connection's received
+        // ISR traffic has not ruled out legacy PV compatibility.
+        if !session.core.instance_state_legacy_pv_sendable() {
+            return false;
+        }
+        let Some(pose) = session
+            .handover
+            .as_ref()
+            .and_then(|live| live.character_pose())
+        else {
+            return false;
+        };
+        let (Some(schema), Some(view)) = (session.core.schema(), session.core.world_view()) else {
+            return false;
+        };
+        let frame = crate::isr_sender::IsrPartFrame {
+            id: pose.root,
+            position: pose.position.map(f64::from),
+            rotation: pose.rotation,
+            linear: pose.velocity,
+            angular: [0.0; 3],
+        };
+        if let Err(error) =
+            crate::isr_sender::record_into(&mut self.record_buf, schema, &view, &frame)
+        {
+            log::debug!("session: ISR owned-part record skipped: {error}");
+            return false;
+        }
+        if let Err(error) = crate::isr_sender::packet_with_offset_into(
+            &mut self.packet_buf,
+            step,
+            std::slice::from_ref(&self.record_buf),
+            offset,
+        ) {
+            log::debug!("session: ISR packet batch skipped: {error}");
+            return false;
+        }
+        if !self.announced {
+            let Ok(announcement) = rove_client_core::channels::control_open(
+                crate::isr_sender::APPLICATION,
+                crate::isr_sender::CHANNEL,
+                crate::isr_sender::WIRE_ID,
+            ) else {
+                return false;
+            };
+            if send_bounded(
+                session,
+                sender,
+                crate::isr_sender::APPLICATION,
+                rove_client_core::channels::CONTROL_CHANNEL,
+                &announcement,
+            )
+            .await
+            .is_err()
+            {
+                return false;
+            }
+            self.announced = true;
+        }
+        let Some(next) = self.sequence.checked_add(1) else {
+            return false;
+        };
+        self.sequence = next;
+        self.last_step = step;
+        trace_early_outbound(
+            session,
+            "datagram",
+            crate::isr_sender::APPLICATION,
+            u32::from(crate::isr_sender::CHANNEL),
+            &self.packet_buf,
+        );
+        match delivery::send_tracked(
+            connection,
+            delivery,
+            crate::isr_sender::WIRE_ID,
+            self.sequence,
+            &self.packet_buf,
+            step,
+        ) {
+            Ok(()) => {
+                session.isr_packets_sent += 1;
+                true
+            }
+            Err(error) => {
+                session.isr_packets_failed += 1;
+                log::debug!("session: an ISR physics packet was not written: {error}");
                 false
             }
         }

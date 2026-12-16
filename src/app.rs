@@ -2950,25 +2950,38 @@ impl RustudioApp {
         } else {
             self.play_cap.reset();
         }
-        self.watchdog.stage("Play tick", "plugins");
-        if ctx.input(|i| i.viewport().visible() != Some(false)) {
-            if !std::mem::take(&mut self.plugins_ticked_between_frames) {
-                Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
-                ed.edit_audio_tick();
+        // In live player client mode (joining a Roblox server), Studio editor
+        // subsystems — plugin VMs, Rojo/file-sync watchers, template previews,
+        // Toolbox, Asset Manager, edit-mode audio — have no UI and only waste
+        // frame time and battery on mobile. Skip them completely while playing live.
+        let is_live_client = ed
+            .game
+            .play
+            .as_ref()
+            .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client);
+        if !is_live_client {
+            self.watchdog.stage("Play tick", "plugins");
+            if ctx.input(|i| i.viewport().visible() != Some(false)) {
+                if !std::mem::take(&mut self.plugins_ticked_between_frames) {
+                    Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
+                    ed.edit_audio_tick();
+                }
+                Self::schedule_plugin_repaint(ed, &ctx);
             }
-            Self::schedule_plugin_repaint(ed, &ctx);
-        }
-        self.watchdog.stage("plugins", "project and scene synchronization");
-        ed.project_tick();
-        ed.file_sync_tick();
-        ed.template_preview_tick();
-        ed.plugins_tick();
-        if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
-            ed.toolbox_tick(&ctx);
-        }
-        ed.asset_manager_tick(&ctx);
-        if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
-            ed.toolbox_harness_tick();
+            self.watchdog.stage("plugins", "project and scene synchronization");
+            ed.project_tick();
+            ed.file_sync_tick();
+            ed.template_preview_tick();
+            ed.plugins_tick();
+            if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
+                ed.toolbox_tick(&ctx);
+            }
+            ed.asset_manager_tick(&ctx);
+            if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
+                ed.toolbox_harness_tick();
+            }
+        } else {
+            self.watchdog.stage("Play tick", "live client frame");
         }
         if self.ed.harness.run.no_ui {
             self.no_ui_frame(ui, &ctx, frame_start, dt);

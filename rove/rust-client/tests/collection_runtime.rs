@@ -33,6 +33,21 @@ fn fixture() -> Runtime {
     Runtime::new(json!({"version":1,"sequence":0,"services":{"Workspace":"ws","CollectionService":"cs"},
         "script_sources":{"reader":{"source":r#"
             local cs=game:GetService('CollectionService'); local events={}
+            local changes={}
+            script.Parent:BindToMessage('watchMass',function()
+                local heavy=cs:CreateCollection("Part[AssemblyMass>10]",workspace)
+                function heavy.OnAdded(p) table.insert(changes,"+"..p.Name) end
+                function heavy.OnRemoved(p) table.insert(changes,"-"..p.Name) end
+                workspace.Joint:GetPropertyChangedSignal("Enabled"):Connect(function()
+                    script:SetAttribute("AtDisable",#changes)
+                end)
+                script:SetAttribute("Ready",true)
+            end)
+            script.Parent:BindToMessage('readMass',function()
+                local sorted=table.clone(changes)
+                table.sort(sorted)
+                script:SetAttribute("MassEvents",table.concat(sorted,","))
+            end)
             local function record(prefix,item)
                 table.insert(events,prefix..item.Name); script:SetAttribute('Events',table.concat(events,','))
             end
@@ -62,6 +77,34 @@ fn watch(vm: &mut Runtime) {
     );
     poll(vm);
 }
+#[test]
+fn actor_live_mass_membership_tracks_weld_changes_without_polling_the_collection() {
+    let mut vm = fixture();
+    poll(&mut vm);
+    execute(&mut vm, r#"
+        p=Instance.new("Part",workspace)
+        q=Instance.new("Part",workspace)
+        for _,body in {p,q} do
+            body.Size=Vector3.one*2
+            body.CustomPhysicalProperties=PhysicalProperties.new(1,.3,.5)
+        end
+        p.Name="A"; q.Name="B"
+        joint=Instance.new("WeldConstraint",workspace)
+        joint.Name="Joint"
+        joint.Part0=p
+        workspace.Worker:SendMessage("watchMass")
+    "#);
+    poll(&mut vm);
+    assert_eq!(execute(&mut vm,"return workspace.Worker.Reader:GetAttribute('Ready')"),json!([true]));
+    execute(&mut vm,"joint.Part1=q");
+    poll(&mut vm);
+    execute(&mut vm,"joint.Enabled=false");
+    poll(&mut vm);
+    execute(&mut vm,"workspace.Worker:SendMessage('readMass')");
+    poll(&mut vm);
+    assert_eq!(execute(&mut vm,"return workspace.Worker.Reader:GetAttribute('AtDisable'),workspace.Worker.Reader:GetAttribute('MassEvents')"),json!([4.,"+A,+B,-A,-B"]));
+}
+
 #[test]
 fn received_tagged_subtree_enters_and_leaves_both_root_and_actor_vms() {
     let mut vm = fixture();

@@ -3175,9 +3175,9 @@ impl Game {
         );
     }
 
-    /// Process only subtrees newly entering Workspace. An existing part or any
-    /// ancestor of one may have left or moved, so those marks deliberately
-    /// use the full reconciliation path instead.
+    /// Process only subtrees newly entering Workspace and prune vanished refs
+    /// incrementally instead of triggering a full Workspace traversal whenever
+    /// any child under Workspace or an existing container is added or removed.
     fn claim_streamed_additions(
         &mut self,
         ws: Ref,
@@ -3189,48 +3189,71 @@ impl Game {
         // the dedupe below walks the document and the walk after it needs
         // `self.play` mutable, and holding both is what made the borrow checker
         // want a clone of a 4,887-entry set every frame.
-        let mut roots = {
+        let (mut roots, need_prune) = {
             let Some(s) = self.play.as_ref() else { return false };
             if !s.live_claimed_tree.is_some_and(|(id, old_ws, _)| id == self.doc.id && old_ws == ws) {
                 return false;
             }
             let Some(marks) = self.doc.marks_since(s.live_claimed_journal) else { return false };
             let mut roots = Vec::new();
+            let mut need_prune = false;
             for mark in marks {
                 let doc::Mark::Tree(r) = *mark else { continue };
-                if s.live_claimed_ancestors.contains(&r) {
-                    return false;
+                if r == ws {
+                    // Adding/removing a direct child of Workspace marks each
+                    // child individually; never force a full Workspace rescan
+                    // just because Workspace itself was touched.
+                    continue;
                 }
+                if !self.doc.exists(r) {
+                    if s.live_claimed.contains(&r) || s.live_claimed_ancestors.contains(&r) {
+                        need_prune = true;
+                    }
+                    continue;
+                }
+                let mut in_ws = false;
                 let mut at = r;
                 while let Some(i) = self.doc.dom.get_by_ref(at) {
                     if at == ws {
-                        roots.push(r);
+                        in_ws = true;
                         break;
                     }
                     at = i.parent();
                 }
+                if !in_ws {
+                    if s.live_claimed.contains(&r) || s.live_claimed_ancestors.contains(&r) {
+                        need_prune = true;
+                    }
+                    continue;
+                }
+                // An already-claimed BasePart (e.g. renamed or reparented within
+                // Workspace) does not need a fresh subtree claim walk unless it
+                // has unclaimed children; containers that already held claimed
+                // parts have their new children marked individually.
+                if s.live_claimed_ancestors.contains(&r) {
+                    continue;
+                }
+                roots.push(r);
             }
-            roots
+            (roots, need_prune)
         };
-        // **How far a streaming step's roots are spread.** A step that claims
-        // parts from a handful of trees is cheap whatever its count; one that
-        // claims them from hundreds of separate subtrees walks a subtree per
-        // part, and the step's cost is in the walk, not the parts. This is the
-        // number that says which kind of step is arriving while a person moves
-        // through the map, so the claim path can be fixed where it is hot
-        // instead of guessed at.
-        // Count in the amount slot, the convention the report reads
-        // (`section_total(name).0`); `calls` is the third argument and is a
-        // `u64`, which is what the compiler caught here.
+        if need_prune {
+            if let Some(s) = self.play.as_mut() {
+                let doc = &self.doc;
+                s.live_claimed.retain(|r| doc.exists(*r) && doc.is_ancestor(ws, *r));
+                s.live_claimed_ancestors
+                    .retain(|r| doc.exists(*r) && (*r == ws || doc.is_ancestor(ws, *r)));
+            }
+        }
+        if roots.is_empty() {
+            if let Some(s) = self.play.as_mut() {
+                s.live_claimed_tree = Some(tree);
+                s.live_claimed_journal = journal_end;
+            }
+            return true;
+        }
         rustudio_core::bench::add("p1_streamed_roots", roots.len() as f64, roots.len() as u64);
         let scan = rustudio_core::bench::scope("p1_streamed_incremental");
-        // **One walk per tree, and only the outermost.** The marks are per
-        // instance, so a burst that names a model and its parts gives a root
-        // per instance, and `descendants_of` on each then walks the same
-        // subtree once per part: a 7-part model cost 7 walks of 7 instances.
-        // Sorted by depth first, keeping a root only when it is not already
-        // inside a kept one, leaves exactly the trees this step has to look at.
-        // (`seen` below made the *result* correct; this makes the walk cheap.)
         if roots.len() > 1 {
             let depth = |r: Ref| {
                 let mut n = 0u32;
@@ -3260,6 +3283,9 @@ impl Game {
         let mut fresh = Vec::new();
         let mut ancestors = HashSet::new();
         for root in roots {
+            if !self.doc.exists(root) {
+                continue;
+            }
             for i in self.doc.dom.descendants_of(root) {
                 if !doc::is_a(&i.class, "BasePart") || i.class == "Terrain" {
                     continue;
@@ -4140,11 +4166,25 @@ impl Game {
             }
             return;
         }
+        let player = player_ref.expect("successful bind has a Player");
+        // If the replicated join snapshot already set `Player.Character` before
+        // `PlayerScripts` start, scripts like `RbxCharacterSounds` immediately
+        // bind `player.Character` on startup; firing `CharacterAdded` again on
+        // the very next `bind_live_character()` call double-binds the same root
+        // and hits `AtomicBinding:114: assertion failed!`. Record the already-
+        // present character as notified and start its own scripts directly.
+        let initial_char = match self.doc.prop(player, "Character") {
+            Some(Variant::Ref(c)) if self.doc.exists(c) => Some(c),
+            _ => None,
+        };
         if let Some(s) = self.play.as_mut() {
             // In a real join this is the replicated client-side Player, not a
             // Play Solo server-side player. Character binding and the live
             // signal bridge both use this ref.
-            s.player = player_ref.expect("successful bind has a Player");
+            s.player = player;
+            if initial_char.is_some() {
+                s.live_notified_character = initial_char;
+            }
             if live_templates.is_some() || s.live_templates.is_none() {
                 s.live_templates = live_templates;
             }
@@ -4156,6 +4196,10 @@ impl Game {
         self.with_side(Side::Client, |rt, _, _| {
             for r in local {
                 rt.start_collected(r);
+            }
+            if let Some(character) = initial_char {
+                rt.spawn_global("__rs_character_appearance_loaded", vec![rt.inst(player), rt.inst(character)]);
+                rt.start_scripts_in(character);
             }
             rt.dispatch();
         });

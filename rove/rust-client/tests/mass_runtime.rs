@@ -203,6 +203,77 @@ fn received_primitives_derive_mass_and_follow_received_size_and_density() {
     }
 }
 #[test]
+fn mesh_centroid_offsets_shift_welded_inertia_and_impulses() {
+    for shared in [false, true] {
+        let mut mesh = part("q", 4.);
+        mesh["class_name"] = json!("MeshPart");
+        mesh["properties"]["InitialSize"] = json!({"$vector3":[2,2,2]});
+        mesh["properties"]["UnscaledVolume"] = json!(8.);
+        mesh["properties"]["UnscaledCofm"] = json!({"$vector3":[0.5,0,0]});
+        let mut p = part("p", 0.);
+        p["properties"]["RootPriority"] = json!(10);
+        let mut h = Harness::new(shared, vec![
+            p, mesh,
+            json!({"id":"j","class_name":"WeldConstraint","name":"j","parent":"ws","properties":{"Enabled":true,"Part0":{"$ref":"p"},"Part1":{"$ref":"q"}}}),
+        ]);
+        assert_eq!(h.run(r#"
+            local p=workspace.p
+            assert(math.abs(p.AssemblyCenterOfMass.X-2.25)<.001)
+            local torque=p:AngularAccelerationToTorque(Vector3.yAxis)
+            -- Each cube contributes 16/3 about its own center and 8*2.25^2 about the weld.
+            local expected=32/3+81
+            assert(math.abs(torque.Y-expected)<.001,tostring(torque))
+            p:ApplyAngularImpulse(Vector3.yAxis*expected)
+            return math.round(p.AssemblyAngularVelocity.Y*100)
+        "#), json!([100.]));
+    }
+}
+
+#[test]
+fn welded_mass_only_needs_root_ranking_when_every_part_is_massless() {
+    for shared in [false, true] {
+        let mut p = part("p", 0.);
+        let mut q = part("q", 6.);
+        for node in [&mut p, &mut q] {
+            node["properties"].as_object_mut().unwrap().remove("RootPriority");
+        }
+        q["properties"]["Size"] = json!({"$vector3":[4,2,2]});
+        let nodes = vec![
+            p, q,
+            json!({"id":"j","class_name":"WeldConstraint","name":"j","parent":"ws","properties":{"Enabled":true,"Part0":{"$ref":"p"},"Part1":{"$ref":"q"}}}),
+        ];
+        let mut h = Harness::new(shared, nodes.clone());
+        let sample = "return workspace.p.AssemblyMass,workspace.q.AssemblyCenterOfMass.X";
+        let torque = r#"
+            local p,q=workspace.p,workspace.q
+            local t=q:AngularAccelerationToTorque(Vector3.yAxis)
+            assert((p:TorqueToAngularAcceleration(t)-Vector3.yAxis).Magnitude<.001)
+            return math.round(t.Y*3)
+        "#;
+        assert_eq!(h.run(sample), json!([24., 4.]));
+        assert_eq!(h.run(torque), json!([672.]));
+        h.update("q", json!({"Massless":true}));
+        assert_eq!(h.run(sample), json!([8., 0.]));
+        assert_eq!(h.run(torque), json!([16.]));
+        h.update("p", json!({"Massless":true}));
+        assert_eq!(h.run("local ok=pcall(function() return workspace.p.AssemblyMass end);return ok"), json!([false]));
+        h.update("q", json!({"Anchored":true}));
+        assert_eq!(h.run("return workspace.p.AssemblyMass==math.huge,workspace.p.AssemblyCenterOfMass.X"), json!([true, 6.]));
+        h.update("q", json!({"Anchored":false,"RootPriority":10}));
+        h.update("p", json!({"RootPriority":0}));
+        assert_eq!(h.run(sample), json!([16., 6.]));
+        assert_eq!(h.run(torque), json!([80.]));
+
+        let mut motion = Harness::new(shared, nodes);
+        motion.update("q", json!({"Massless":true}));
+        assert_eq!(motion.run(r#"
+            workspace.q:ApplyAngularImpulse(Vector3.yAxis*(16/3))
+            return math.round(workspace.p.AssemblyAngularVelocity.Y*100)
+        "#), json!([100.]));
+    }
+}
+
+#[test]
 fn received_assemblies_derive_mass_center_and_point_velocity() {
     for shared in [false, true] {
         let mut p = part("p", 0.);
@@ -237,7 +308,7 @@ fn known_mass_observations_are_usable_without_primitive_geometry() {
     assert_eq!(h.run("local p=workspace.p;return p.Mass,p:GetMass(),p.CenterOfMass.Y,p.AssemblyMass,p.AssemblyCenterOfMass.Z"),json!([12.,12.,1.,24.,3.]));
 }
 #[test]
-fn missing_density_or_unknown_mesh_geometry_does_not_become_a_box_mass() {
+fn missing_density_is_unknown_but_a_mesh_without_volume_uses_box_physics() {
     for shared in [false, true] {
         let mut p = part("p", 0.);
         p["properties"]
@@ -248,7 +319,7 @@ fn missing_density_or_unknown_mesh_geometry_does_not_become_a_box_mass() {
         let mut mesh = part("mesh", 0.);
         mesh["class_name"] = json!("MeshPart");
         let mut h = Harness::new(shared, vec![p, mesh]);
-        assert_eq!(h.run("local a=pcall(function() return workspace.p:GetMass() end);local b=pcall(function() return workspace.mesh:GetMass() end);return a,b"),json!([false,false]));
+        assert_eq!(h.run("local a=pcall(function() return workspace.p:GetMass() end);return a,workspace.mesh:GetMass()"),json!([false,8.]));
         h.update(
             "p",
             json!({"CurrentPhysicalProperties":{"$physical_properties":[3,0.3,0.5,1,1]}}),
@@ -327,8 +398,9 @@ fn primitive_mass_and_centers_use_shape_geometry() {
         let mut h = Harness::new(false, vec![p]);
         let values=h.run("local p=workspace.p;return p.Mass,p:GetMass(),p.CenterOfMass.X,p.CenterOfMass.Y,p.CenterOfMass.Z");
         for n in 0..2 {
+            // Roblox (checked) reports masses as float32.
             assert!(
-                (values[n].as_f64().unwrap() - expected).abs() < 1e-6,
+                (values[n].as_f64().unwrap() - expected as f32 as f64).abs() < 1e-9,
                 "{class}: {values}"
             );
         }
@@ -345,9 +417,15 @@ fn received_negative_center_is_valid_during_assembly_recalculation() {
 }
 #[test]
 fn invalid_inputs_and_destroyed_parts_do_not_produce_mass() {
+    // Like geometry queries, mass uses a minimum dimension of 0.001 studs.
+    for x in [0, -2] {
+        let mut p = part("p", 0.);
+        p["properties"]["Size"] = json!({"$vector3":[x,2,2]});
+        let mut h = Harness::new(false, vec![p]);
+        assert_eq!(h.run("return math.abs(workspace.p:GetMass() - 0.004) < 1e-8"), json!([true]));
+    }
     for (key, value) in [
-        ("Size", json!({"$vector3":[0,2,2]})),
-        ("Size", json!({"$vector3":[-2,2,2]})),
+        ("Size", json!({"$vector3":[2,2]})),
         ("Shape", json!({"$enum":{"type":"PartType","value":99}})),
         ("Shape", json!({"$enum":{"type":"Material","value":1}})),
         (
@@ -633,7 +711,8 @@ fn current_physical_properties_follow_local_custom_values_and_are_read_only() {
         return p.CurrentPhysicalProperties.Density,p.CurrentPhysicalProperties.AcousticAbsorption
     "#
         ),
-        json!([2., 0.])
+        // Roblox: the 3-value constructor's AcousticAbsorption is 1.
+        json!([2., 1.])
     );
 }
 
@@ -675,7 +754,9 @@ fn material_constructor_and_local_effective_properties_agree() {
             assert(math.abs(p:GetMass()-defaults.Density*p.Size.X*p.Size.Y*p.Size.Z)<.001)
         end
         assert(not pcall(function() PhysicalProperties.new(Enum.PartType.Block) end))
-        assert(not pcall(function() PhysicalProperties.new('Plastic') end))
+        -- Roblox (checked): one argument that isn't an EnumItem gives the
+        -- empty default value instead of an error.
+        assert(pcall(function() PhysicalProperties.new('Plastic') end))
         return true
     "#),json!([true]));
 }
@@ -826,15 +907,16 @@ fn material_override_methods_preserve_names_and_validate_arguments() {
         h.run(
             r#"
         local s=game:GetService('MaterialService')
-        assert(s:GetBaseMaterialOverride(Enum.Material.Wood)=='')
+        assert(s:GetBaseMaterialOverride(Enum.Material.Wood)=='Wood')
         assert(select('#',s:SetBaseMaterialOverride(Enum.Material.Wood,'MissingVariant'))==0)
         assert(s:GetBaseMaterialOverride(Enum.Material.Wood)=='MissingVariant')
         assert(s:GetMaterialVariant(Enum.Material.Wood,'MissingVariant')==nil)
-        for _,v in {'Wood',512,Enum.PartType.Block,{}} do
+        for _,v in {'MissingMaterial',-999,Enum.PartType.Block,{}} do
             assert(not pcall(function() s:SetBaseMaterialOverride(v,'bad') end))
         end
-        assert(not pcall(function() s:SetBaseMaterialOverride(Enum.Material.Wood,{}) end))
         assert(s:GetBaseMaterialOverride(Enum.Material.Wood)=='MissingVariant')
+        s:SetBaseMaterialOverride('Wood',{})
+        assert(s:GetBaseMaterialOverride(512)=='{}')
         s:SetBaseMaterialOverride(Enum.Material.Wood,'')
         return s:GetBaseMaterialOverride(Enum.Material.Wood)
     "#
@@ -1050,7 +1132,7 @@ fn received_catalog_density_drives_physical_reads_mass_and_signals() {
 }
 
 #[test]
-fn received_catalog_requires_known_part_inputs_and_override_configuration() {
+fn received_catalog_requires_known_part_inputs_but_defaults_absent_override_names() {
     for shared in [false, true] {
         for missing in ["CustomPhysicalProperties", "MaterialVariant", "Material"] {
             let mut nodes = received_material_nodes(false);
@@ -1061,6 +1143,7 @@ fn received_catalog_requires_known_part_inputs_and_override_configuration() {
             let mut h = Harness::new(shared, nodes);
             assert_eq!(h.run("return (pcall(function() return workspace.p.CurrentPhysicalProperties end)),(pcall(function() return workspace.p.Mass end))"),json!([false,false]),"{missing}");
         }
+        // A missing <Material>Name is Roblox's default, no override (27d5d88f).
         let mut nodes = received_material_nodes(false);
         nodes[1]["properties"]
             .as_object_mut()
@@ -1068,8 +1151,8 @@ fn received_catalog_requires_known_part_inputs_and_override_configuration() {
             .remove("WoodName");
         let mut h = Harness::new(shared, nodes);
         assert_eq!(
-            h.run("return (pcall(function() return workspace.p.CurrentPhysicalProperties end))"),
-            json!([false])
+            h.run("return workspace.p.CurrentPhysicalProperties==PhysicalProperties.new(Enum.Material.Wood)"),
+            json!([true])
         );
         h.update("p", json!({"MaterialVariant":"Dense"}));
         assert_eq!(
@@ -1172,12 +1255,12 @@ fn completed_received_catalog_follows_variant_removal_and_restoration() {
 }
 
 #[test]
-fn received_parts_do_not_infer_server_defaults_from_a_synthesized_service() {
+fn synthesized_service_uses_builtin_material_until_an_override_arrives() {
     for shared in [false, true] {
         let mut nodes = received_material_nodes(false);
         nodes.truncate(1);
         let mut h = Harness::with_completion(shared, nodes, true);
-        assert_eq!(h.run("game:GetService('MaterialService');return (pcall(function() return workspace.p.Mass end))"),json!([false]));
+        assert_eq!(h.run("local s=game:GetService('MaterialService');return s:GetBaseMaterialOverride(Enum.Material.Wood),math.abs(workspace.p.Mass-8*PhysicalProperties.new(Enum.Material.Wood).Density)<1e-5"),json!(["Wood",true]));
         h.run("game:GetService('MaterialService'):SetBaseMaterialOverride(Enum.Material.Wood,'')");
         assert_eq!(h.run("return workspace.p.CurrentPhysicalProperties==PhysicalProperties.new(Enum.Material.Wood)"),json!([true]));
     }
@@ -1267,9 +1350,10 @@ fn unrelated_materials_and_explicit_named_variants_keep_mass_reports() {
             "separate",
             json!({"CustomPhysicalProperties":{"$physical_properties":[5,0.5,0.2,1,1,0]}}),
         );
+        // Only the named variant's report expires when its density changes.
         assert_eq!(
-            h.run("return workspace.mesh.Mass,(pcall(function() return workspace.named.Mass end))"),
-            json!([123., false])
+            h.run("return workspace.mesh.Mass,workspace.named.Mass"),
+            json!([123., 40.])
         );
     }
 }
@@ -1507,10 +1591,12 @@ fn received_local_centers_expire_with_geometry_but_not_with_density() {
         );
         h.run("workspace.mesh.CustomPhysicalProperties=PhysicalProperties.new(2,.3,.5)");
         assert_eq!(h.run("return workspace.mesh.CenterOfMass.Y"), json!([2.]));
+        // The received centre expires with the size; without mesh data the
+        // MeshPart's box centre is its origin (27d5d88f).
         h.update("mesh", json!({"Size":{"$vector3":[4,4,4]}}));
         assert_eq!(
-            h.run("return (pcall(function() return workspace.mesh.CenterOfMass end))"),
-            json!([false])
+            h.run("return workspace.mesh.CenterOfMass==Vector3.zero"),
+            json!([true])
         );
     }
 }
@@ -1568,7 +1654,8 @@ fn derived_mass_and_center_properties_reject_script_assignment() {
             for _,key in {'Mass','CenterOfMass','AssemblyMass','AssemblyCenterOfMass'} do
                 local before=p[key]
                 local ok,message=pcall(function() p[key]=if string.find(key,'Center') then Vector3.new(1,2,3) else 123 end)
-                assert(not ok and string.find(message,'read%-only'))
+                -- Roblox (checked): "Unable to assign property Mass. Property is read only".
+                assert(not ok and string.find(message,'Property is read only',1,true))
                 assert(p[key]==before)
             end
             return true
@@ -1611,6 +1698,115 @@ fn topology_nodes(actor: bool, chain: bool) -> Vec<Value> {
     }
     nodes
 }
+#[test]
+fn late_socket_creation_expires_only_the_joined_parts_reports() {
+    for shared in [false, true] {
+        for class in ["Attachment", "Bone"] {
+            let mut nodes = topology_nodes(false, false);
+            for node in &mut nodes {
+                match node["id"].as_str().unwrap() {
+                    "p" => {
+                        node["properties"]["AssemblyMass"] = json!(16);
+                        node["properties"]["AssemblyCenterOfMass"] = json!({"$vector3":[0,0,0]});
+                    }
+                    "q" => node["properties"]["AssemblyMass"] = json!(8),
+                    "r" => node["properties"]["AssemblyMass"] = json!(91),
+                    "joint" => {
+                        node["class_name"] = json!("RigidConstraint");
+                        node["properties"] = json!({"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Enabled":true});
+                    }
+                    _ => {}
+                }
+            }
+            nodes.push(json!({"id":"a","name":"a","class_name":"Attachment","parent":"p",
+                "properties":{"CFrame":frame(0.)}}));
+            let mut h = Harness::new(shared, nodes);
+            let sample = "return workspace.p.AssemblyMass,workspace.q.AssemblyMass,workspace.r.AssemblyMass,workspace.p.AssemblyCenterOfMass.X,workspace.p:GetVelocityAtPosition(Vector3.zero).Y";
+            assert_eq!(h.run(sample), json!([16.,8.,91.,0.,0.]));
+            let socket = json!({"id":"b","name":"b","class_name":class,"parent":"q",
+                "properties":{"CFrame":frame(-6.),"Transform":frame(0.)}});
+            h.apply(json!({"version":1,"delta":true,"sequence":1,"actions":[
+                {"kind":"create","sequence":1,"node":socket}]}));
+            assert_eq!(h.run(sample), json!([24.,24.,91.,2.,-4.]), "{class} shared={shared}");
+            h.update("p", json!({"AssemblyMass":75}));
+            assert_eq!(h.run("return workspace.p.AssemblyMass"), json!([75.]));
+            h.apply(json!({"version":1,"delta":true,"sequence":3,"actions":[
+                {"kind":"remove","sequence":3,"id":"b"}]}));
+            assert_eq!(h.run(sample), json!([16.,8.,91.,0.,0.]));
+        }
+    }
+}
+
+#[test]
+fn moving_a_received_socket_releases_its_old_part() {
+    for shared in [false, true] {
+        let mut nodes = topology_nodes(false, false);
+        let joint = nodes.iter_mut().find(|n| n["id"] == "joint").unwrap();
+        joint["class_name"] = json!("RigidConstraint");
+        joint["properties"] = json!({"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Enabled":true});
+        for (socket, parent, offset) in [("a","p",0.), ("b","q",-6.)] {
+            nodes.push(json!({"id":socket,"name":socket,"class_name":"Attachment","parent":parent,
+                "properties":{"CFrame":frame(offset)}}));
+        }
+        let mut removed = Harness::new(shared, nodes.clone());
+        let mut h = Harness::new(shared, nodes);
+        let sample = "return workspace.p.AssemblyMass,workspace.q.AssemblyMass,workspace.r.AssemblyMass,workspace.q.AssemblyCenterOfMass.X";
+        removed.run("workspace.q.b:Destroy()");
+        assert_eq!(removed.run(sample), json!([16.,8.,8.,6.]), "destroy shared={shared}");
+        assert_eq!(h.run(sample), json!([24.,24.,8.,2.]));
+        h.run("workspace.q.b.Parent=workspace.r");
+        assert_eq!(h.run(sample), json!([24.,8.,24.,6.]), "shared={shared}");
+        h.update("b", json!({"Parent":{"$ref":"r"}}));
+        assert_eq!(h.run(sample), json!([24.,8.,24.,6.]), "confirmed shared={shared}");
+        h.update("q", json!({"AssemblyMass":72}));
+        assert_eq!(h.run("return workspace.q.AssemblyMass"), json!([72.]));
+    }
+}
+
+#[test]
+fn socket_reports_follow_endpoint_and_kinematic_changes() {
+    for shared in [false, true] {
+        for class in ["RigidConstraint", "AnimationConstraint"] {
+            for local in [false, true] {
+                let mut nodes = topology_nodes(false, false);
+                let joint = nodes.iter_mut().find(|n| n["id"] == "joint").unwrap();
+                joint["class_name"] = json!(class);
+                joint["properties"] = json!({"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                    "IsKinematic":true,"Enabled":true});
+                for (socket, parent, offset) in [("a","p",0.), ("b","q",-6.), ("c","r",-12.)] {
+                    nodes.push(json!({"id":socket,"name":socket,"class_name":"Attachment","parent":parent,
+                        "properties":{"CFrame":frame(offset)}}));
+                }
+                let mut h = Harness::new(shared, nodes);
+                let sample = "return workspace.p.AssemblyMass,workspace.q.AssemblyMass,workspace.r.AssemblyMass,workspace.p.AssemblyCenterOfMass.X,workspace.p:GetVelocityAtPosition(Vector3.zero).Y";
+                assert_eq!(h.run(sample), json!([24.,24.,8.,2.,-4.]));
+                if local {
+                    h.run("workspace.Joint.Attachment1=workspace.r.c");
+                } else {
+                    h.update("joint", json!({"Attachment1":{"$ref":"c"}}));
+                }
+                assert_eq!(h.run(sample), json!([24.,8.,24.,4.,-8.]), "{class} local={local} shared={shared}");
+                let key = if class == "AnimationConstraint" { "IsKinematic" } else { "Enabled" };
+                if local {
+                    h.run(&format!("workspace.Joint.{key}=false"));
+                } else {
+                    h.update("joint", json!({(key):false}));
+                }
+                assert_eq!(h.run(sample), json!([16.,8.,8.,0.,0.]));
+                if !local {
+                    h.update("p", json!({"AssemblyMass":91}));
+                    assert_eq!(h.run("return workspace.p.AssemblyMass"), json!([91.]));
+                    h.update("joint", json!({(key):true}));
+                    assert_eq!(h.run(sample), json!([24.,8.,24.,4.,-8.]));
+                    h.update("r", json!({"AssemblyMass":63}));
+                    h.update("c", json!({"Parent":{"$ref":"q"},"CFrame":frame(-6.)}));
+                    assert_eq!(h.run(sample), json!([24.,24.,8.,2.,-4.]));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn received_joint_retarget_refreshes_both_former_and_current_assemblies() {
     for shared in [false, true] {
@@ -1690,8 +1886,8 @@ fn redundant_joint_removal_preserves_reports_when_membership_is_unchanged() {
         let mut h = Harness::new(shared, nodes);
         h.apply(json!({"version":1,"delta":true,"sequence":1,"actions":[{"kind":"remove","id":"joint","sequence":1}]}));
         assert_eq!(
-            h.run("return workspace.p.AssemblyMass,#workspace.p:GetConnectedParts(true)"),
-            json!([99., 2.])
+            h.run("local p=workspace.p;local parts=p:GetConnectedParts(true);return p.AssemblyMass,#parts,parts[1]==p"),
+            json!([99., 3., true])
         );
     }
 }
@@ -1759,8 +1955,8 @@ fn failed_received_joint_deletion_rolls_back_history_and_confirmation() {
         ]}})).unwrap();
         assert!(successful(&response).is_err());
         assert_eq!(
-            h.run("return workspace.p.AssemblyMass,#workspace.p:GetConnectedParts(true)"),
-            json!([24., 1.])
+            h.run("local p=workspace.p;local parts=p:GetConnectedParts(true);return p.AssemblyMass,#parts,parts[1]==p"),
+            json!([24., 2., true])
         );
         h.update("p", json!({"AssemblyMass":89}));
         assert_eq!(h.run("return workspace.p.AssemblyMass"), json!([89.]));
@@ -1897,15 +2093,13 @@ fn angular_conversion_immovable_unknown_and_invalid_inputs() {
             local f=p.AngularAccelerationToTorque;p:Destroy()
             local dead=pcall(function() f(p,Vector3.one) end);return bad1,bad2,bad3,bad4,dead
         "#),json!([false,false,false,false,false]));
+        // A MeshPart without mesh data has box physics (27d5d88f, as on Roblox).
         let mut unknown = part("p", 0.);
         unknown["class_name"] = json!("MeshPart");
         let mut h = Harness::new(shared, vec![unknown]);
-        assert_eq!(
-            h.run(
-                "return pcall(function() workspace.p:AngularAccelerationToTorque(Vector3.one) end)"
-            )[0],
-            false
-        );
+        // This mesh has no replicated volume. Its fallback is a 2x2x2
+        // block of mass 8, with inertia 8*(2^2+2^2)/12 about each axis.
+        assert_eq!(h.run("local t=workspace.p:AngularAccelerationToTorque(Vector3.one);return (t-Vector3.one*(16/3)).Magnitude<1e-5"),json!([true]));
     }
 }
 #[test]

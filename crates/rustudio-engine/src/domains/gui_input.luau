@@ -3353,10 +3353,22 @@ local function start_prompt_uis()
         -- Avoid retrying filesystem reads every frame, but don't permanently
         -- suppress the default UI after a transient missing source or error.
         prompt_ui_retry_at = now + 5
-        local ok, f = pcall(G.prompt_ui)
+        local ok, f, guard_mode = pcall(G.prompt_ui)
         if ok and f then
             prompt_ui_started = true
-            task.spawn(f)
+            task.spawn(function()
+                f(guard_mode)
+                -- Replay PromptShown for any prompts already marked shown
+                -- before the prompt UI finished waiting on PlayerGui and
+                -- connecting its listener (fixes frame-1 PromptShown race).
+                local pps = svc("ProximityPromptService")
+                if pps and next(shown_prompts) ~= nil then
+                    local input_type = if G.prompt_uses_touch() then Enum.ProximityPromptInputType.Touch else Enum.ProximityPromptInputType.Keyboard
+                    for p in shown_prompts do
+                        fire(pps, "PromptShown", p, input_type)
+                    end
+                end
+            end)
         elseif not prompt_ui_warned then
             prompt_ui_warned = true
             log("warn", if ok then "ProximityPrompt UI unavailable; will retry" else "ProximityPrompt UI: " .. tostring(f) .. "; will retry")
@@ -3403,24 +3415,45 @@ end
 -- it, so handing the same table back is safe.
 local select_prompts
 do
-local last_want, last_eligible
+local last_want, last_eligible, last_origin, last_cam_pos, last_cam_look
 -- Returned while there is no character or camera: nothing can be eligible, so
 -- a prompt's indicator has to be taken away rather than left standing.
 local no_candidates = {}
 select_prompts = function(char, root, camera, baseline)
     local want = {}
     if root and camera then
-        local origin = root.Position
-        local view = camera.CFrame
+        local origin, view = G.prompt_origin_and_view(root, camera)
         local best_key, best_all = {}, nil
         -- Every prompt that passed range, on-screen and line-of-sight, in the
         -- order the selection compares them: publication needs the ones that
         -- were eligible but not selected (their indicator), so they are kept.
         local eligible = {}
-        local candidates = if baseline then tracked.ProximityPrompt else profile_step(35, G.prompt_candidates, workspace, origin)
-        if candidates == nil then
-            return last_want or want, last_eligible
+        local candidates, grid_changed
+        if baseline then
+            candidates, grid_changed = tracked.ProximityPrompt, true
+        else
+            candidates, grid_changed = profile_step(35, G.prompt_candidates, workspace, origin)
         end
+        if candidates == nil then
+            -- Truly zero prompts in the 3x3x3 cell neighborhood: clear any
+            -- stale cached selection and return empty immediately.
+            last_want = want
+            last_eligible = no_candidates
+            last_origin = origin
+            last_cam_pos = view.Position
+            last_cam_look = view.LookVector
+            return want, no_candidates
+        end
+        if not baseline and not grid_changed and last_want ~= nil and last_origin ~= nil
+            and (origin - last_origin).Magnitude < 0.05
+            and (view.Position - last_cam_pos).Magnitude < 0.05
+            and view.LookVector:Dot(last_cam_look) > 0.9999
+        then
+            return last_want, last_eligible or no_candidates
+        end
+        last_origin = origin
+        last_cam_pos = view.Position
+        last_cam_look = view.LookVector
         for k, v in candidates do
             local p = if baseline then k else v
             local order = if baseline then v else tracked.ProximityPrompt[p]
@@ -3458,6 +3491,12 @@ select_prompts = function(char, root, camera, baseline)
         if best_all then want[best_all.p] = true end
         last_want = want
         last_eligible = eligible
+    else
+        last_want = nil
+        last_eligible = nil
+        last_origin = nil
+        last_cam_pos = nil
+        last_cam_look = nil
     end
     if not (root and camera) then return want, no_candidates end
     return want, last_eligible or no_candidates

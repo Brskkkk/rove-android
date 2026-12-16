@@ -2617,7 +2617,7 @@ impl Game {
         } else {
             self.gui.events.clear();
         }
-
+        self.restore_remote_camera();
     }
 }
 

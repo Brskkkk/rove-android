@@ -1473,6 +1473,12 @@ impl Receiver {
         self.legacy_pv_sendable() && self.pv_evidence.legacy_only > 0
     }
 
+    /// Most recent remote ISR packet step observed from the server, used by
+    /// `IsrClock` to estimate remote-to-local step offset.
+    pub fn last_remote_step(&self) -> Option<u32> {
+        self.last_timestamp
+    }
+
     pub fn report(&self) -> Value {
         json!({"packets_received":self.received,"packets_decoded":self.decoded,"packets_rejected":self.rejected,
             "packets_before_world":self.unavailable,"records_applied":self.applied,"unresolved_records":self.unresolved,
