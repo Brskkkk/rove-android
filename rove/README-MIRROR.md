@@ -11,11 +11,18 @@ defaults). This remains a selective mirror, not a complete copy: the removals
 below and workspace-specific adaptations are deliberate.
 
 `client-core/src` and its vendored wtransport were three-way merged with
-upstream **`9394ab9b042d332e93b75ca0a2f88f33a1847d03`**, retaining Android
-adaptations and redacting raw unknown-capsule bytes from diagnostics. The
-reference login and ping files were also updated. This is not a full upstream
-copy: its headless host and other excluded components remain out of scope.
-CI and device validation are required before claiming compatibility.
+upstream **`1137731f6736d4240c2301aa9a0f7516174c056c`** (branch
+`integration/rove-engine-1216`, Roblox **0.751.0.7511587** `BuildKeys`,
+`Roblox/Darwin` `MacPlayer` HTTP/login identity, `NetworkOwnerChanged` →
+`NetworkOwnerV3` updates, `Globals.timestamp`, `packed_properties`
+`large→typed` overflow preservation & `small_lacks`, `ColdBytes`/`read_uncached`,
+`legacy_pv_confirmed`, `contact_state_batch`, raised outgoing RPC limits,
+explicit TLS 1.3, and additional revision-tracked physical/material properties),
+retaining all Android adaptations and redacting raw unknown-capsule bytes from
+diagnostics. The reference login, client_version, ping, and login vector files
+were also updated. This is not a full upstream copy: its headless host and
+other excluded components remain out of scope. CI and device validation are
+required before claiming compatibility.
 
 Upstream's license at this revision is reproduced in
 `LICENSE-rove-upstream-9394ab9`; earlier material's MIT notice is retained in

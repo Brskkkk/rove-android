@@ -422,13 +422,19 @@ mod tests {
 
     #[test]
     fn native_layout_matches_reference_and_coalesces_versions() {
+        // Item 10 version is zigzag32-encoded (matching ReplicationDecoder::packet
+        // and replication_out::cframe_ack): 128 -> zigzag32 256 -> varuint [0x80, 0x02].
+        let encoded = encode_property_ack((1, 2), 3, 128, 240).unwrap();
         assert_eq!(
-            encode_property_ack((1, 2), 3, 128, 240)
-                .unwrap()
+            encoded
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>(),
             "830a01020000000300018002f000000000"
+        );
+        assert_eq!(
+            encoded,
+            crate::replication_out::cframe_ack((1, 2), 3, Some(128), 240).unwrap()
         );
         let world = world();
         let queue = PropertyAcknowledgments::new();

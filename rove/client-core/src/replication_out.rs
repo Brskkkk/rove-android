@@ -78,6 +78,18 @@ pub fn contact_step_batch(records: &[(Guid, Guid, bool)]) -> Result<Vec<u8>, Wir
     encode_contact_states(&states)
 }
 
+/// One record per pair with an explicit contact state, as a client's periodic
+/// touch report sends them. States (verified against a live server, which
+/// fires the events in this order within one frame):
+/// 0 begin, 3 end, 4 begin+end, 1 end+begin, 2 begin+end+begin,
+/// 5 end+begin+end. A step that would end an absent contact skips that end.
+pub fn contact_state_batch(records: &[(Guid, Guid, u8)]) -> Result<Vec<u8>, WireError> {
+    if records.iter().any(|&(_, _, state)| state > 5) {
+        return Err(WireError::new("Contact state must be 0..=5"));
+    }
+    encode_contact_states(records)
+}
+
 fn encode_contact_states(records: &[(Guid, Guid, u8)]) -> Result<Vec<u8>, WireError> {
     if records.is_empty() || records.len() > MAX_CONTACT_TRANSITIONS {
         return Err(WireError::new(

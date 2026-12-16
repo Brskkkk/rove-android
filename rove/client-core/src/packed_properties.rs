@@ -3554,6 +3554,12 @@ fn small_may_contain(map: &PackedValue, key: &str) -> bool {
     }
 }
 
+/// Whether an uncompressed overflow map certainly lacks `key`, read without
+/// parsing it (a compressed map is left to its decoded-path cache).
+fn small_lacks(map: &PackedValue, key: &str) -> bool {
+    matches!(map.storage, ValueStorage::Raw(_)) && !small_may_contain(map, key)
+}
+
 fn packed_value(value: &PackedValue) -> Value {
     if let ValueStorage::Compressed(bytes) = &value.storage {
         let decoded = DECODED_PATH_CACHE.with(|cache| {
@@ -4151,7 +4157,16 @@ impl PackedProperties {
         }
         ov.small
             .as_ref()
-            .is_some_and(|(pv, _)| select_packed_path(pv, &[key]).is_some())
+            .is_some_and(|(pv, _)| !small_lacks(pv, key) && select_packed_path(pv, &[key]).is_some())
+    }
+
+    pub(crate) fn get_small(&self, key: &str) -> Option<Value> {
+        if let Some(ov) = &self.overflow {
+            if ov.large.iter().any(|(name, v)| name.as_ref() == key && v.expanded >= 256) {
+                return None;
+            }
+        }
+        self.get(key)
     }
 
     pub fn get(&self, key: &str) -> Option<Value> {
@@ -4484,6 +4499,10 @@ impl PackedProperties {
             };
         }
         let (small_pv, _) = ov.small.as_ref()?;
+        // A key the map's text cannot hold is answered without parsing the map.
+        if small_lacks(small_pv, key) {
+            return None;
+        }
         if rest.is_empty() {
             select_packed_path(small_pv, &[key])
         } else {
@@ -4652,7 +4671,12 @@ impl PackedProperties {
                         .filter(|(k, _)| k.as_ref() != key)
                         .cloned()
                         .collect();
-                    let encoded_small = if small.is_empty() {
+                    // A large -> typed replacement never owned an entry
+                    // in the small map. Its skipped decode is not an empty
+                    // map: preserve the backing and its property count.
+                    let encoded_small = if !in_small {
+                        ov.small.clone()
+                    } else if small.is_empty() {
                         None
                     } else {
                         let n = small.len();
@@ -4864,6 +4888,24 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn large_to_typed_preserves_unrelated_overflow_fields() {
+        let frame = json!({"position":[0,-1,0],"rotation":[0,0,1,0,1,0,-1,0,0]});
+        let mut map = Map::new();
+        map.insert("CFrame".into(), frame.clone());
+        map.insert("PhysicalConfigData".into(), json!({"$bytes_hex":"ab".repeat(256)}));
+        let mut packed = PackedProperties::new(&map).unwrap();
+        assert!(packed.small_backing().is_some());
+        assert!(packed.large_entries().is_some());
+        let old = packed.clone();
+        packed.set("PhysicalConfigData", json!({"$bytes_hex":"00"})).unwrap();
+        assert_eq!(packed.get("CFrame"), Some(frame));
+        assert_eq!(packed.len(), 2);
+        assert_eq!(old.unpack(), map);
+        map.insert("PhysicalConfigData".into(), json!({"$bytes_hex":"00"}));
+        assert_eq!(packed.unpack(), map);
     }
 
     #[test]

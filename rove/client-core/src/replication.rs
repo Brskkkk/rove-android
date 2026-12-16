@@ -101,6 +101,8 @@ fn world_delta_value(sequence: u64, actions: Vec<Value>) -> Value {
 pub struct Globals {
     pub scope: u64,
     pub flags: Vec<bool>,
+    /// Native four-byte field following the scope; absent in the legacy layout.
+    pub timestamp: Option<u32>,
     /// Root-store normalized create actions; classes are schema names.
     pub world_delta: Value,
     base_sequence: u64,
@@ -472,9 +474,9 @@ impl ReplicationDecoder {
         if scope == 0 {
             return Err(WireError::new("Invalid client scope"));
         }
-        // The newer layout's extra field (966 in the first capture). Nothing
-        // here reads it yet; it is consumed so the count and entries line up.
-        let _extra_field = if extra_u32 { Some(r.u32()?) } else { None };
+        // Native four-byte field following the scope (e.g. timestamp, 966 in the
+        // first capture); absent in the legacy layout.
+        let timestamp = if extra_u32 { Some(r.u32()?) } else { None };
         let count = r.count(1000)?;
         let mut ids = HashSet::with_capacity(count);
         let mut saw_null_datamodel = false;
@@ -556,6 +558,7 @@ impl ReplicationDecoder {
         Ok(Globals {
             scope,
             flags,
+            timestamp,
             world_delta: world_delta_value(final_sequence, actions),
             base_sequence: self.sequence,
             next_sequence: final_sequence,
@@ -1906,6 +1909,26 @@ impl PacketParser<'_> {
                 arguments = tuple;
             } else {
                 return Err(WireError::new("Invalid OnClientEvent tuple"));
+            }
+        }
+        // A server that changes a part's network owner after the part was
+        // created (BasePart:SetNetworkOwner, or automatic ownership moving
+        // between clients) sends no NetworkOwnerV3 property change: it fires
+        // NetworkOwnerChanged on the part with the new owner's address. Only
+        // creation carries NetworkOwnerV3. Keep the property current from the
+        // event, or the client keeps its creation owner forever: it would
+        // refuse to move a part the server handed it, and keep sending poses
+        // and touches for a part the server took back (and ignores).
+        if event.name == "NetworkOwnerChanged"
+            && event.arguments.len() == 1
+            && event.arguments[0].type_id == 34
+        {
+            if let Some(owner) = arguments.first().filter(|value| value.is_u64()) {
+                self.push_action(
+                    "set",
+                    &key,
+                    Some(single_key_obj("NetworkOwnerV3", owner.clone())),
+                )?;
             }
         }
         let mut ev = Map::with_capacity(4);
@@ -3545,6 +3568,38 @@ mod tests {
     }
 
     #[test]
+    fn network_owner_changed_keeps_network_owner_v3_current() {
+        let mut packet_schema = schema(false);
+        packet_schema.classes[0].events.push(0);
+        packet_schema.events.push(crate::schema::EventDesc {
+            id: 0,
+            class: 0,
+            name: "NetworkOwnerChanged".into(),
+            arguments: vec![crate::schema::EventArgument {
+                type_id: 34,
+                enum_id: 65535,
+            }],
+        });
+        let decoder = ReplicationDecoder::new(packet_schema);
+        // hand:SetNetworkOwner(player) on a live server, 8 Dec: the only
+        // receipt is this event on the part (owner 5, the player's address
+        // as the creation NetworkOwnerV3 of the player's own character).
+        let mut bytes = vec![131, 7, 1];
+        bytes.extend_from_slice(&13510u32.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&[5, 0]);
+        let transaction = decoder.packet(&bytes).unwrap();
+        let actions = transaction.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["kind"], "set");
+        assert_eq!(actions[0]["id"], actions[1]["id"]);
+        assert_eq!(actions[0]["fields"]["NetworkOwnerV3"], 5);
+        assert_eq!(actions[1]["kind"], "event");
+        assert_eq!(actions[1]["name"], "NetworkOwnerChanged");
+        assert_eq!(transaction.events.len(), 1);
+    }
+
+    #[test]
     fn event_receipts_share_sequence_and_action_order_with_world_mutations() {
         let mut packet_schema = schema(true);
         packet_schema.classes[0].events.push(0);
@@ -3821,16 +3876,115 @@ mod tests {
         assert_eq!(retained.1.raw().as_ref(), staged_raw);
     }
 
+    fn globals_packet(
+        scope: u64,
+        timestamp: Option<u32>,
+        containers: &[(u32, u16, u8, u8)],
+    ) -> Vec<u8> {
+        let mut bytes = vec![129, 0, 1, 0, 1, 0, 1, 0];
+        append_varuint(scope, &mut bytes);
+        if let Some(timestamp) = timestamp {
+            bytes.extend_from_slice(&timestamp.to_le_bytes());
+        }
+        append_varuint(containers.len() as u64, &mut bytes);
+        for &(index, class_id, first, second) in containers {
+            append_instance_key(index, &mut bytes);
+            bytes.extend_from_slice(&class_id.to_le_bytes());
+            bytes.push(first);
+            bytes.push(second);
+        }
+        bytes
+    }
+
     #[test]
     fn globals_are_staged_and_accept_empty_container_set() {
         let mut decoder = ReplicationDecoder::new(schema(false));
         let tx = decoder.globals(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
         assert_eq!(tx.scope, 1);
+        assert_eq!(tx.timestamp, None);
         assert_eq!(tx.world_delta["actions"].as_array().unwrap().len(), 0);
         decoder.commit_globals(&tx).unwrap();
         assert_eq!(decoder.sequence(), 0);
         assert_eq!(decoder.client_scope(), Some(1));
         assert_eq!(decoder.global_flags(), Some(&[false; 7][..]));
+    }
+
+    #[test]
+    fn timestamped_globals_decode_scope_flags_and_multiple_containers() {
+        let decoder = ReplicationDecoder::new(schema(false));
+        let tx = decoder
+            .globals(&globals_packet(
+                0x4001,
+                Some(0x89ab_cdef),
+                &[(7, 0, 1, 0), (8, 0, 0, 1)],
+            ))
+            .unwrap();
+        assert_eq!(tx.scope, 0x4001);
+        assert_eq!(tx.timestamp, Some(0x89ab_cdef));
+        assert_eq!(tx.flags, [false, true, false, true, false, true, false]);
+        let actions = tx.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["id"], "1:7");
+        assert_eq!(actions[0]["node"]["top_container_flags"], json!([true, false]));
+        assert_eq!(actions[1]["id"], "1:8");
+        assert_eq!(actions[1]["node"]["top_container_flags"], json!([false, true]));
+    }
+
+    #[test]
+    fn timestamped_globals_accept_empty_container_set() {
+        let decoder = ReplicationDecoder::new(schema(false));
+        let tx = decoder
+            .globals(&globals_packet(1, Some(0), &[]))
+            .unwrap();
+        assert_eq!(tx.timestamp, Some(0));
+        assert_eq!(tx.world_delta["actions"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn timestamped_globals_ingest_through_session() {
+        let mut session = crate::session::SessionCore::with_schema(schema(false), 32, 1024).unwrap();
+        let outcome = session
+            .ingest(&globals_packet(
+                0x4001,
+                Some(0x89ab_cdef),
+                &[(7, 0, 1, 0)],
+            ))
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::session::IngestOutcome::GlobalsCommitted {
+                packet_sequence: 1,
+                world_sequence: 1,
+            }
+        );
+        assert_eq!(session.scope(), Some(0x4001));
+        assert_eq!(session.world_sequence(), Some(1));
+    }
+
+    #[test]
+    fn timestamped_globals_reject_duplicates_trailing_data_and_wrong_layout() {
+        let decoder = ReplicationDecoder::new(schema(false));
+        assert!(decoder
+            .globals(&globals_packet(
+                1,
+                Some(0),
+                &[(7, 0, 0, 0), (7, 0, 0, 0)],
+            ))
+            .is_err());
+
+        let mut trailing = globals_packet(1, Some(0), &[]);
+        trailing.push(0);
+        assert!(decoder.globals(&trailing).is_err());
+
+        let mut fixed_width_scope = vec![129, 0, 0, 0, 0, 0, 0, 0];
+        fixed_width_scope.extend_from_slice(&1u32.to_le_bytes());
+        fixed_width_scope.extend_from_slice(&0u32.to_le_bytes());
+        fixed_width_scope.push(0);
+        assert!(decoder.globals(&fixed_width_scope).is_err());
+
+        let mut invalid_bool = globals_packet(1, Some(0), &[]);
+        invalid_bool[1] = 2;
+        assert!(decoder.globals(&invalid_bool).is_err());
     }
 
     #[test]

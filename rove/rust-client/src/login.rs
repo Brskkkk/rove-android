@@ -18,11 +18,11 @@ const VERSION: u32 = 36;
 /// accepting older builds' values some time after a release (the session is
 /// closed with code 280, "your version of Roblox may be out of date").
 ///
-/// Read from RobloxPlayer version-9dfb6a41b3924b16 (macOS arm64)
-/// by running the client's own functions in an emulator; the ticket checksum
-/// template was checked against the client's function for 64 inputs. The two
+/// Read from RobloxPlayer 0.751.0.7511587 (macOS arm64) with IDA and bounded
+/// Unicorn execution of the client's own mixer and ticket checksum. The two
 /// stored words `BUILD_SEED` (C0) and `CHECKSUM_CONSTANT` (C4) have not changed
-/// between 0.747 and 0.749.
+/// between 0.747 and 0.751. The ROT13 key below appears verbatim in the live
+/// 0.751 binary, and the derived C8 matches the client's stored word.
 struct BuildKeys {
     key_rot13: &'static str,
     /// The stored word `A`: first in packet 144 and in the build identifier.
@@ -44,15 +44,15 @@ struct BuildKeys {
 }
 
 const BUILD: BuildKeys = BuildKeys {
-    key_rot13: "p85ns4s719soo715rr06p50s11nq32628rq3pp91",
-    a: 0xc2fd_f7b3,
-    b: 0x844f_9fa4,
-    c8: 0xebff_54be,
-    mix_seed: 0xb76a_7f4f,
-    mix_both: 0x0bd2_c540,
-    mix_both_second: 0x47fd_0700,
-    multiplier: 0x763a_05dd,
-    a_byte_mask: 0xff,
+    key_rot13: "3939qs8r036pn653qsrr0r4n840s1q4o3rnq56rp",
+    a: 0xb50e_8b48,
+    b: 0x4eb7_9434,
+    c8: 0x6bf1_6e33,
+    mix_seed: 0xbe62_05ec,
+    mix_both: 0x0e09_9a8f,
+    mix_both_second: 0xdda6_e22e,
+    multiplier: 0x0000_05df,
+    a_byte_mask: 0x0000_00ff,
 };
 const CHECKSUM_CONSTANT: u32 = 0x557b_b5d7;
 const SUPPORTED_BYTECODE: &[u8] = &[6, 9, 13, 14];
@@ -249,14 +249,56 @@ const ISSUED_JOIN_FIELDS: &[&str] = &[
 /// Keep only issued fields needed by packets 138/144, rather than retaining
 /// the whole HTTPS allocation document and its unrelated transport metadata.
 pub(crate) fn retain_issued_game_fields(join: &serde_json::Map<String, Value>) -> Value {
-    let mut fields=serde_json::Map::new();
+    let mut fields = serde_json::Map::new();
     for key in ISSUED_JOIN_FIELDS.iter().copied().chain([
-        "characterAppearanceId","IsUnknownOrUnder13","CountryCode","RobloxLocale","UgcLocale",
-        "RawJoinData","ClientJoinData","GameJoinContext","ClientTicket","SessionId",
+        "characterAppearanceId",
+        "IsUnknownOrUnder13",
+        "CountryCode",
+        "RobloxLocale",
+        "UgcLocale",
+        "RawJoinData",
+        "ClientJoinData",
+        "GameJoinContext",
+        "ClientTicket",
+        "SessionId",
     ]) {
-        if let Some(value)=join.get(key) {fields.insert(key.to_owned(),value.clone());}
+        if let Some(value) = join.get(key) {
+            fields.insert(key.to_owned(), value.clone());
+        }
+    }
+    // Public DataModel fields only. These are not packet-144 properties.
+    for key in ["PlaceId", "UniverseId"] {
+        if let Some(id) = join.get(key).and_then(public_place_id) {
+            fields.insert(key.into(), id.into());
+        }
+    }
+    if let Some(version) = join.get("PlaceVersion").and_then(Value::as_u64)
+        .filter(|v| *v <= i32::MAX as u64)
+    {
+        fields.insert("PlaceVersion".into(), version.into());
+    }
+    let creator_type = match join.get("CreatorType") {
+        Some(Value::String(kind)) if kind == "User" => Some(0),
+        Some(Value::String(kind)) if kind == "Group" => Some(1),
+        Some(kind) => kind.as_u64().filter(|k| *k <= 1),
+        None => None,
+    };
+    if let (Some(kind), Some(id)) = (creator_type, join.get("CreatorId").and_then(Value::as_u64)
+        .filter(|id| (1..=9_007_199_254_740_991).contains(id)))
+    {
+        fields.insert("CreatorId".into(), id.into());
+        fields.insert("CreatorType".into(), kind.into());
     }
     Value::Object(fields)
+}
+
+// Public experience identifiers can arrive as decimal strings.
+pub(crate) fn public_place_id(value: &Value) -> Option<u64> {
+    let id = match value {
+        Value::String(s) if s.len() <= 16 && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
+        _ => value.as_u64()?,
+    };
+    (1..=9_007_199_254_740_991).contains(&id).then_some(id)
 }
 
 /// Build the native packet-144 fields from data in the current issued join.
@@ -291,8 +333,11 @@ pub fn player_join_info(
         ("IsTeleportedIn", Value::Bool(false)),
         ("VrDevice", Value::String(String::new())),
         (
+            // The 0.751 macOS client's own HTTP user agent (platform prefix read
+            // from the binary: platform 1 -> "Roblox/Darwin"). This matches the
+            // macOS build identity the login packets already present and gamejoin.
             "UserAgentStr",
-            Value::String("RobloxProtocolResearch/0.1 (macOS)".to_owned()),
+            Value::String("Roblox/Darwin".to_owned()),
         ),
         ("OsPlatform", Value::String("OSX".to_owned())),
         ("OsPlatformName", Value::String("MacOS".to_owned())),
@@ -457,7 +502,12 @@ pub fn protocol_sync(
 fn protocol_sync_words(build: &BuildKeys) -> Vec<u32> {
     let a = build.a;
     let mut words = vec![a];
-    for (bits, word) in [(0xc, build.c8), (0x50, build.mix_seed), (0xa0, build.mix_both_second), (0x900, build.b)] {
+    for (bits, word) in [
+        (0xc, build.c8),
+        (0x50, build.mix_seed),
+        (0xa0, build.mix_both_second),
+        (0x900, build.b),
+    ] {
         if a & bits == 0 {
             words.push(a);
         }
@@ -651,15 +701,19 @@ pub fn server_id_packet() -> Vec<u8> {
 /// Native packet 146. The nonce is generated afresh from the same OS-backed
 /// source as join-attempt UUIDs; its first four bytes have no UUID bit masks.
 pub fn verification_packet() -> Result<Vec<u8>, LoginCodecError> {
-    let id=crate::allocation::new_join_attempt_id().map_err(|_|LoginCodecError::new("Could not generate verification nonce"))?;
-    let nonce=u32::from_str_radix(&id[..8],16).map_err(|_|LoginCodecError::new("Invalid generated verification nonce"))?;
+    let id = crate::allocation::new_join_attempt_id()
+        .map_err(|_| LoginCodecError::new("Could not generate verification nonce"))?;
+    let nonce = u32::from_str_radix(&id[..8], 16)
+        .map_err(|_| LoginCodecError::new("Invalid generated verification nonce"))?;
     Ok(verification_with_nonce(nonce))
 }
-fn verification_with_nonce(nonce:u32)->Vec<u8> {
+fn verification_with_nonce(nonce: u32) -> Vec<u8> {
     // The client's own mix: A's low half over mix(C0 * K)'s, then mix(C0 * C4 * K2).
-    let constant=((BUILD.a << 16) | (BUILD.mix_seed & 0xffff)) ^ BUILD.mix_both_second;
-    let value=(u64::from(nonce)<<32)|u64::from(nonce^constant);
-    let mut packet=vec![146];packet.extend(encode_signed(value as i64));packet
+    let constant = ((BUILD.a << 16) | (BUILD.mix_seed & 0xffff)) ^ BUILD.mix_both_second;
+    let value = (u64::from(nonce) << 32) | u64::from(nonce ^ constant);
+    let mut packet = vec![146];
+    packet.extend(encode_signed(value as i64));
+    packet
 }
 
 #[cfg(test)]
@@ -683,46 +737,80 @@ mod tests {
 
     #[test]
     fn native_verification_nonce_vectors_match_existing_codec() {
-        // 0xb04e784f is what the version-9dfb6a41b3924b16 client's own function returns (run in
-        // an emulator); the packet is the nonce over itself xor that value.
+        // 0x56eee7c2 is what the 0.751 client's own function returns (IDA plus
+        // bounded emulation); the packet is the nonce over itself xor that value.
         for nonce in [0u32, 1, 0x8000_0000, u32::MAX] {
-            let value = (u64::from(nonce) << 32) | u64::from(nonce ^ 0xb04e_784f);
+            let value = (u64::from(nonce) << 32) | u64::from(nonce ^ 0x56ee_e7c2);
             let mut expected = vec![146];
             expected.extend(encode_signed(value as i64));
             assert_eq!(verification_with_nonce(nonce), expected);
         }
-        assert_eq!(verification_packet().unwrap()[0],146);
+        assert_eq!(verification_packet().unwrap()[0], 146);
     }
 
-    /// The build's values as version-9dfb6a41b3924b16 produces them: its
+    /// The build's values as the 0.751.0.7511587 client produces them: its
     /// identifier, the words ending packet 144 and its ticket checksum (the
-    /// expected outputs came from running the client's own function).
+    /// expected outputs came from running the client's own functions).
     #[test]
-    fn login_values_match_the_9dfb6a41_client() {
+    fn login_values_match_the_0_751_client() {
         assert_eq!(
             build_identifier(),
-            "c85af4f719fbb715ee06c50f11ad32628ed3cc91!b3be4f40f7547fc5fdff6ad2c2ebb70b."
+            "3939df8e036ca653dfee0e4a840f1d4b3ead56ec!4833ec8f8b6e059a0ef16209b56bbe0e."
         );
         assert_eq!(
             protocol_sync_words(&BUILD),
-            vec![0xc2fd_f7b3, 0xc2fd_f7b3, 0xebff_54be, 0xb76a_7f4f, 0x47fd_0700, 0x844f_9fa4]
+            vec![
+                0xb50e_8b48,
+                0x6bf1_6e33,
+                0xbe62_05ec,
+                0xb50e_8b48,
+                0xdda6_e22e,
+                0x4eb7_9434
+            ]
         );
-        for (input, output) in [(0u32, 3_515_135_556u32), (1, 3_515_790_916), (0x1234_5678, 649_687_797)] {
+        for (input, output) in [
+            (0u32, 968_722_794u32),
+            (1, 3_675_050_430),
+            (0x1234_5678, 728_825_920),
+        ] {
             assert_eq!(ticket_checksum(input), output);
         }
         // The rule that repeats A: Rove's previous build (A = 0x85cb1f5e) sent it twice.
-        let previous = BuildKeys { a: 0x85cb_1f5e, c8: 0xbf90_7b98, mix_seed: 0x8ab1_a79e, mix_both_second: 0x1149_6016, b: 0xcbef_fe78, ..BUILD };
-        assert_eq!(protocol_sync_words(&previous), vec![0x85cb_1f5e, 0xbf90_7b98, 0x8ab1_a79e, 0x85cb_1f5e, 0x1149_6016, 0xcbef_fe78]);
+        let previous = BuildKeys {
+            a: 0x85cb_1f5e,
+            c8: 0xbf90_7b98,
+            mix_seed: 0x8ab1_a79e,
+            mix_both_second: 0x1149_6016,
+            b: 0xcbef_fe78,
+            ..BUILD
+        };
+        assert_eq!(
+            protocol_sync_words(&previous),
+            vec![
+                0x85cb_1f5e,
+                0xbf90_7b98,
+                0x8ab1_a79e,
+                0x85cb_1f5e,
+                0x1149_6016,
+                0xcbef_fe78
+            ]
+        );
     }
 
     #[test]
     fn retained_game_fields_preserve_packet_content_without_unrelated_allocation_data() {
-        let mut join=json!({"UserId":42,"ClientTicket":"owned-ticket","SessionId":"owned-session",
+        let mut join = json!({"UserId":42,"ClientTicket":"owned-ticket","SessionId":"owned-session",
             "RawJoinData":"issued-data","CountryCode":"US","AgeChecked":1,"NetStackTokenValue":"do-not-retain"});
-        join["ExtraLargeUnrelatedObject"]=json!(["ignored"]);
-        let compact=retain_issued_game_fields(join.as_object().unwrap());
-        assert_eq!(protocol_sync(&join,None,Some((13,14))).unwrap(),protocol_sync(&compact,None,Some((13,14))).unwrap());
-        assert_eq!(ticket_packet(&join).unwrap(),ticket_packet(&compact).unwrap());
+        join["ExtraLargeUnrelatedObject"] = json!(["ignored"]);
+        let compact = retain_issued_game_fields(join.as_object().unwrap());
+        assert_eq!(
+            protocol_sync(&join, None, Some((13, 14))).unwrap(),
+            protocol_sync(&compact, None, Some((13, 14))).unwrap()
+        );
+        assert_eq!(
+            ticket_packet(&join).unwrap(),
+            ticket_packet(&compact).unwrap()
+        );
         assert!(compact.get("NetStackTokenValue").is_none());
         assert!(compact.get("ExtraLargeUnrelatedObject").is_none());
     }

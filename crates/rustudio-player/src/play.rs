@@ -639,7 +639,7 @@ pub struct Character {
     /// Membership at the last live rig read, including removed/reparented
     /// descendants that can no longer be found by walking the current tree.
     live_rig_members: HashSet<Ref>,
-    live_rig_diagnostic: Option<(Ref, bool, bool, usize, usize, usize, usize, usize, usize, usize)>,
+    live_rig_diagnostic: Option<(Ref, bool, bool, usize, usize, usize)>,
     pub rig_type: RigType,
     pub body: CharBody,
     /// HumanoidRootPart centre above the capsule centre.
@@ -3563,6 +3563,33 @@ impl Game {
         let owned = locally_owned;
         let root = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.rig.root).unwrap_or_else(Ref::none);
         let pose = live_character_root_pose(&self.doc, model).is_some();
+        // Fast structural check: only walk descendants, solve the rig, and emit
+        // the diagnostic log when the rig's structure or ownership changes (not
+        // on steady-state walking frames where `off_pose` fluctuates).
+        let fast_diagnostic = self
+            .play
+            .as_ref()
+            .and_then(|s| s.character.as_ref())
+            .map(|c| {
+                (
+                    root,
+                    pose,
+                    owned,
+                    c.rig.joints.len(),
+                    c.rig.attached.len(),
+                    c.rig.frozen_attached(),
+                )
+            });
+        if let Some(fast_key) = fast_diagnostic {
+            if self
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .is_some_and(|ch| ch.live_rig_diagnostic == Some(fast_key))
+            {
+                return;
+            }
+        }
         // The welds the server built for this character: how many reached
         // the document, how many still name a part that has not, how many
         // accessories ride along, and what the rig made of them. The
@@ -3611,9 +3638,7 @@ impl Game {
                 (c.rig.joints.len(), c.rig.attached.len(), c.rig.frozen_attached(), off)
             })
             .unwrap_or((0, 0, 0, 0));
-        let diagnostic = (
-            root, pose, owned, welds, weld_open, acc, joints_n, attached_n, frozen_n, off_pose,
-        );
+        let diagnostic = (root, pose, owned, joints_n, attached_n, frozen_n);
         if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
             if ch.live_rig_diagnostic != Some(diagnostic) {
                 log::info!("Live: character rig status: root={root:?} received_pose={pose} locally_owned={owned} joints={joints_n} welds={welds} open={weld_open} acc={acc} attached={attached_n} frozen={frozen_n} off_pose={off_pose}");

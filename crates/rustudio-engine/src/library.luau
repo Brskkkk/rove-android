@@ -607,6 +607,7 @@ local function load_sequence(id)
     local kfs = registered[id]
     local temporary = string.find(id, "rbxtemp", 1, true)
     local n = tonumber(string.match(id, "(%d+)%s*$"))
+    local temp_model = nil
     if not kfs and not temporary then
         if n then
             local state = __rs_asset_ready(n)
@@ -617,6 +618,7 @@ local function load_sequence(id)
                 local ok, model, pending = pcall(__rs_anim_asset_async, n)
                 if ok and pending then return nil, true end
                 if ok and model then
+                    temp_model = model
                     kfs = model:FindFirstChildWhichIsA("KeyframeSequence", true)
                         or model:FindFirstChildWhichIsA("CurveAnimation", true)
                     if model:IsA("AnimationClip") then kfs = model end
@@ -627,6 +629,13 @@ local function load_sequence(id)
     local seq = kfs and parse_sequence(kfs) or false
     -- The clip's authoring rig, for retargeting (anim_retarget.rs).
     if seq then seq.rig = kfs:FindFirstChildOfClass("AnimationRigData") end
+    -- KeyframeSequence poses/frames are extracted into pure Luau tables above;
+    -- free the temporary decoded DOM subtree when no CurveAnimation or
+    -- AnimationRigData instance is retained, so loaded clips don't leak
+    -- thousands of orphaned Keyframe/Pose instances into the DataModel.
+    if temp_model and (not seq or (not seq.curve and not seq.rig)) then
+        temp_model:Destroy()
+    end
     sequences[id] = seq
     -- Roblox's Output line for a clip that didn't come (not public, not
     -- the signed-in account's, or no such asset): the track then never

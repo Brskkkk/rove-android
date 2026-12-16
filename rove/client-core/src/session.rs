@@ -477,6 +477,10 @@ impl SessionCore {
     pub fn instance_state_legacy_pv_sendable(&self) -> bool {
         self.instance_state.legacy_pv_sendable()
     }
+    /// See `instance_state::Receiver::legacy_pv_confirmed`.
+    pub fn instance_state_legacy_pv_confirmed(&self) -> bool {
+        self.instance_state.legacy_pv_confirmed()
+    }
 
     /// Unreliable movement shares the ordinary world's transaction sequence.
     /// Malformed or stale datagrams are counted without ending the connection.

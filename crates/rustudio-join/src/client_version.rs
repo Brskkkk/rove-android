@@ -18,15 +18,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// The platform the `User-Agent` claims. This client speaks the desktop
-/// client's wire protocol, and Windows is the reference deployment of it.
-const PLATFORM: &str = "WindowsPlayer";
+/// Platform the UA claims. The login packets and the native protocol constants
+/// come from the same macOS client, so the HTTP identity must agree with them.
+const PLATFORM: &str = "MacPlayer";
+pub(crate) const AGENT_PREFIX: &str = "Roblox/Darwin";
 const ENDPOINT_HOST: &str = "clientsettings.roblox.com";
 
-/// Used until a live fetch succeeds, and on every later failure. Rove's value
-/// at the time this was ported; a mismatch is exactly what the retry below is
-/// for, and a stale version still admits a join on most days.
-pub const FALLBACK_VERSION: &str = "0.748.0.7481526";
+/// Used until a live fetch succeeds, and on every later failure. Kept current
+/// with the live deployment so a clientsettings outage never drops the UA to a
+/// stale version gamejoin would reject as an unknown agent (status 12).
+pub const FALLBACK_VERSION: &str = "0.751.0.7511587";
 
 /// How long a fetched version stays good before another attempt.
 const TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -58,7 +59,8 @@ pub fn valid_version(text: &str) -> bool {
 /// The `User-Agent` a desktop client sends.
 pub fn user_agent() -> String {
     format!(
-        "Roblox/WinInet RobloxApp/{} ({})",
+        "{} RobloxApp/{} ({})",
+        AGENT_PREFIX,
         current_version(),
         PLATFORM
     )
@@ -154,7 +156,7 @@ mod tests {
         seed("0.999.0.9990001");
         assert_eq!(
             user_agent(),
-            "Roblox/WinInet RobloxApp/0.999.0.9990001 (WindowsPlayer)"
+            "Roblox/Darwin RobloxApp/0.999.0.9990001 (MacPlayer)"
         );
     }
 }

@@ -1695,6 +1695,26 @@ pub fn decode_pcm(bytes: &Arc<Vec<u8>>) -> Result<Pcm, String> {
     Ok(Pcm { rate, chans })
 }
 
+/// Measures an audio asset's duration in seconds without retaining decoded PCM
+/// samples in memory (for legacy `Sound.TimeLength` / `Sound.Loaded`). Matches
+/// `decode_pcm`'s Ogg Vorbis granule length when present, reads container
+/// duration headers in O(1) when available, and otherwise counts frames in
+/// streaming O(1) RAM.
+pub fn decode_length(bytes: &Arc<Vec<u8>>) -> Result<f64, String> {
+    let dec = decoder(bytes)?;
+    if let Some(end) = ogg_vorbis_frames(bytes) {
+        let rate = dec.sample_rate().get().max(1) as f64;
+        return Ok(end as f64 / rate);
+    }
+    if let Some(d) = dec.total_duration() {
+        return Ok(d.as_secs_f64());
+    }
+    let ch = dec.channels().get().max(1) as f64;
+    let rate = dec.sample_rate().get().max(1) as f64;
+    let n = dec.count();
+    Ok(n as f64 / ch / rate)
+}
+
 /// Ogg Vorbis: the last page's granule position is the stream's length in
 /// frames; the final packet is padded past it. Studio (TimeLength, Ended)
 /// and ffmpeg stop there, lewton returns the padded packet whole (MagIn of

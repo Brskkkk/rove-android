@@ -1465,6 +1465,14 @@ impl Receiver {
             && !(self.pv_evidence.adaptive_only > 0 && self.pv_evidence.legacy_only == 0)
     }
 
+    /// Legacy records have been seen from this server and no AdaptivePV-only
+    /// ones: what a send nothing asked for (a part the server handed over at
+    /// spawn) waits for, since it would otherwise go out before the server's
+    /// own records show the format.
+    pub fn legacy_pv_confirmed(&self) -> bool {
+        self.legacy_pv_sendable() && self.pv_evidence.legacy_only > 0
+    }
+
     pub fn report(&self) -> Value {
         json!({"packets_received":self.received,"packets_decoded":self.decoded,"packets_rejected":self.rejected,
             "packets_before_world":self.unavailable,"records_applied":self.applied,"unresolved_records":self.unresolved,

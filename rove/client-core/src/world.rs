@@ -2183,11 +2183,16 @@ fn is_revision_tracked_property(key: &str) -> bool {
             | "AssemblyAngularVelocity"
             | "RotVelocity"
             | "Mass"
+            | "InitialSize"
+            | "UnscaledVolume"
             | "Size"
             | "size"
             | "Shape"
+            | "shape"
             | "Material"
             | "MaterialVariant"
+            | "MaterialVariantSerialized"
+            | "BaseMaterial"
             | "CustomPhysicalProperties"
             | "CurrentPhysicalProperties"
             | "CenterOfMass"
@@ -2253,7 +2258,8 @@ fn apply_set_to_record<'a>(
     // new per-field metadata.
     let mut revision_keys = Vec::new();
     for key in fields.keys() {
-        if !crate::lightweight::omitted(key) && is_revision_tracked_property(key) {
+        let material_override = changed.class_name.as_ref() == "MaterialService" && key.ends_with("Name");
+        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override) {
             revision_keys.push(key);
         }
     }
@@ -2752,6 +2758,12 @@ impl ReadOnlyNode {
     /// an absent property returns `None`.
     pub fn property(&self, key: &str) -> Option<Value> {
         self.0.property(key)
+    }
+
+    /// Probe a short marker without expanding separately stored large payloads.
+    /// Returns None for a missing property or a skipped large value.
+    pub fn small_property(&self, key: &str) -> Option<Value> {
+        self.0.properties.get_small(key)
     }
 
     /// Check whether `key` is present in the node's property map (including

@@ -35,11 +35,11 @@ const VERSION: u32 = 36;
 /// accepting older builds' values some time after a release (the session is
 /// closed with code 280, "your version of Roblox may be out of date").
 ///
-/// Read from RobloxPlayer version-9dfb6a41b3924b16 (macOS arm64)
-/// by running the client's own functions in an emulator; the ticket checksum
-/// template was checked against the client's function for 64 inputs. The two
+/// Read from RobloxPlayer 0.751.0.7511587 (macOS arm64) with IDA and bounded
+/// Unicorn execution of the client's own mixer and ticket checksum. The two
 /// stored words `BUILD_SEED` (C0) and `CHECKSUM_CONSTANT` (C4) have not changed
-/// between 0.747 and 0.749.
+/// between 0.747 and 0.751. The ROT13 key below appears verbatim in the live
+/// 0.751 binary, and the derived C8 matches the client's stored word.
 struct BuildKeys {
     key_rot13: &'static str,
     /// The stored word `A`: first in packet 144 and in the build identifier.
@@ -61,14 +61,14 @@ struct BuildKeys {
 }
 
 const BUILD: BuildKeys = BuildKeys {
-    key_rot13: "p85ns4s719soo715rr06p50s11nq32628rq3pp91",
-    a: 0xc2fd_f7b3,
-    b: 0x844f_9fa4,
-    c8: 0xebff_54be,
-    mix_seed: 0xb76a_7f4f,
-    mix_both: 0x0bd2_c540,
-    mix_both_second: 0x47fd_0700,
-    multiplier: 0x763a_05dd,
+    key_rot13: "3939qs8r036pn653qsrr0r4n840s1q4o3rnq56rp",
+    a: 0xb50e_8b48,
+    b: 0x4eb7_9434,
+    c8: 0x6bf1_6e33,
+    mix_seed: 0xbe62_05ec,
+    mix_both: 0x0e09_9a8f,
+    mix_both_second: 0xdda6_e22e,
+    multiplier: 0x0000_05df,
     a_byte_mask: 0xff,
 };
 const CHECKSUM_CONSTANT: u32 = 0x557b_b5d7;
@@ -299,7 +299,10 @@ pub(crate) fn retain_issued_game_fields(join: &serde_json::Map<String, Value>) -
 /// Android build is the interesting case (there is no `Android` value here),
 /// and that is a decision for the join path to make with evidence, not for a
 /// constant to make by accident.
-pub const USER_AGENT: &str = "RobloxProtocolResearch/0.1 (macOS)";
+/// The 0.751 macOS client's own HTTP user agent (platform prefix read from
+/// the binary: platform 1 -> `"Roblox/Darwin"`). This matches the macOS build
+/// identity the login packets already present and gamejoin.
+pub const USER_AGENT: &str = "Roblox/Darwin";
 pub const OS_PLATFORM: &str = "OSX";
 pub const OS_PLATFORM_NAME: &str = "MacOS";
 
@@ -727,10 +730,10 @@ mod verification_tests {
 
     #[test]
     fn native_verification_nonce_vectors_match_the_reference() {
-        // 0xb04e784f is what the version-9dfb6a41b3924b16 client's own function returns (run in
-        // an emulator); the packet is the nonce over itself xor that value.
+        // 0x56eee7c2 is what the 0.751 client's own function returns (IDA plus
+        // bounded emulation); the packet is the nonce over itself xor that value.
         for nonce in [0u32, 1, 0x8000_0000, u32::MAX] {
-            let value = (u64::from(nonce) << 32) | u64::from(nonce ^ 0xb04e_784f);
+            let value = (u64::from(nonce) << 32) | u64::from(nonce ^ 0x56ee_e7c2);
             let mut expected = vec![146];
             expected.extend(encode_signed(value as i64));
             assert_eq!(verification_with_nonce(nonce), expected);
@@ -738,23 +741,30 @@ mod verification_tests {
         assert_eq!(verification_packet().unwrap()[0], 146);
     }
 
-    /// The build's values as version-9dfb6a41b3924b16 produces them: its
+    /// The build's values as the 0.751.0.7511587 client produces them: its
     /// identifier, the words ending packet 144 and its ticket checksum (the
-    /// expected outputs came from running the client's own function).
+    /// expected outputs came from running the client's own functions).
     #[test]
-    fn login_values_match_the_9dfb6a41_client() {
+    fn login_values_match_the_0_751_client() {
         assert_eq!(
             build_identifier(),
-            "c85af4f719fbb715ee06c50f11ad32628ed3cc91!b3be4f40f7547fc5fdff6ad2c2ebb70b."
+            "3939df8e036ca653dfee0e4a840f1d4b3ead56ec!4833ec8f8b6e059a0ef16209b56bbe0e."
         );
         assert_eq!(
             protocol_sync_words(&BUILD),
-            vec![0xc2fd_f7b3, 0xc2fd_f7b3, 0xebff_54be, 0xb76a_7f4f, 0x47fd_0700, 0x844f_9fa4]
+            vec![
+                0xb50e_8b48,
+                0x6bf1_6e33,
+                0xbe62_05ec,
+                0xb50e_8b48,
+                0xdda6_e22e,
+                0x4eb7_9434
+            ]
         );
         for (input, output) in [
-            (0u32, 3_515_135_556u32),
-            (1, 3_515_790_916),
-            (0x1234_5678, 649_687_797),
+            (0u32, 968_722_794u32),
+            (1, 3_675_050_430),
+            (0x1234_5678, 728_825_920),
         ] {
             assert_eq!(ticket_checksum(input), output);
         }

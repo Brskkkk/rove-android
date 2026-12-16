@@ -929,7 +929,10 @@ mod tests {
         assert_eq!(responder.diagnostics().replies_sent, 1);
         assert_eq!(transport.writes[0].2, DeliveryRoute::Reliable);
         // Reliable replies never open a stream for the unreliable ping channel.
-        assert_eq!((transport.writes[0].0, transport.writes[0].1), (4, PING_RELIABLE_CHANNEL));
+        assert_eq!(
+            (transport.writes[0].0, transport.writes[0].1),
+            (4, PING_RELIABLE_CHANNEL)
+        );
     }
 
     #[test]

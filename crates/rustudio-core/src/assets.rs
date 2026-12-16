@@ -1410,6 +1410,55 @@ pub fn script_fetch_pending(id: &str) -> bool {
     }
 }
 
+/// Shared background download state for [`public_prefetch`] and [`public_ready`].
+static PUBLIC_PREFETCH_STATES: Mutex<Option<HashMap<u64, Option<Result<(), String>>>>> = Mutex::new(None);
+
+/// Non-blocking readiness check for a public asset: returns `Some(Ok(()))` once
+/// the bytes are on disk (or in the local store) WITHOUT reading the file bytes
+/// from disk, `None` while a background download is in flight, or `Some(Err(e))`
+/// when unavailable. Used by `__rs_asset_ready` and sound-load polling so
+/// already-cached assets do not trigger repeated full-file reads.
+pub fn public_ready(id: u64) -> Option<Result<(), String>> {
+    let a = AssetRef { id, version: None };
+    if offline() {
+        return if cache_path(a).exists() || local_asset_path(id).is_some() {
+            Some(Ok(()))
+        } else {
+            Some(Err("offline: asset not cached".into()))
+        };
+    }
+    if cache_path(a).exists() || ledger_path(id).is_some() {
+        return Some(Ok(()));
+    }
+    let mut g = PUBLIC_PREFETCH_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    match map.get(&id) {
+        Some(Some(res)) => return Some(res.clone()),
+        Some(None) => return None,
+        None => {}
+    }
+    if crate::sim_clock::on() {
+        drop(g);
+        let r = public_cached(id).map(|_| ());
+        content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
+        if let Ok(mut g) = PUBLIC_PREFETCH_STATES.lock() {
+            g.get_or_insert_with(HashMap::new).insert(id, Some(r.clone()));
+        }
+        return Some(r);
+    }
+    map.insert(id, None);
+    drop(g);
+    resolve_ahead(id, None);
+    schedule(Priority::Needed, move || {
+        let r = public_cached(id).map(|_| ());
+        content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
+        if let Ok(mut g) = PUBLIC_PREFETCH_STATES.lock() {
+            g.get_or_insert_with(HashMap::new).insert(id, Some(r));
+        }
+    });
+    None
+}
+
 /// Non-blocking [`public_cached`]: Ready once the bytes are on disk (or in
 /// the local store), Pending while a background thread downloads them.
 /// Scripts use it so an asset load never stalls a frame (Roblox loads
@@ -1430,8 +1479,6 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             Err(e) => Fetch::Unavailable(e),
         };
     }
-    use std::sync::Mutex;
-    static STATES: Mutex<Option<HashMap<u64, Option<Result<(), String>>>>> = Mutex::new(None);
     let a = AssetRef { id, version: None };
     // (a local store file isn't "on disk" here: Roblox's copy comes first)
     if cache_path(a).exists() || ledger_path(id).is_some() {
@@ -1440,7 +1487,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             Err(e) => Fetch::Unavailable(e),
         };
     }
-    let mut g = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = PUBLIC_PREFETCH_STATES.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     match map.get(&id) {
         Some(Some(Err(e))) => return Fetch::Unavailable(e.clone()),
@@ -1459,7 +1506,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         drop(g);
         let r = public_cached(id);
         content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
-        if let Ok(mut g) = STATES.lock() {
+        if let Ok(mut g) = PUBLIC_PREFETCH_STATES.lock() {
             g.get_or_insert_with(HashMap::new).insert(id, Some(r.as_ref().map(|_| ()).map_err(|e| e.clone())));
         }
         return match r {
@@ -1476,7 +1523,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     schedule(Priority::Needed, move || {
         let r = public_cached(id).map(|_| ());
         content_track(&format!("rbxassetid://{id}"),if r.is_ok(){2}else{3});
-        if let Ok(mut g) = STATES.lock() {
+        if let Ok(mut g) = PUBLIC_PREFETCH_STATES.lock() {
             g.get_or_insert_with(HashMap::new).insert(id, Some(r));
         }
     });

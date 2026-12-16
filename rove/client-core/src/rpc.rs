@@ -17,10 +17,20 @@ use std::collections::{HashMap, HashSet, VecDeque};
 const MAX_PENDING: usize = 512;
 const MAX_QUEUE: usize = 512;
 const MAX_ARGS: usize = 256;
-const MAX_DEPTH: usize = 16;
+/// How deep an outgoing value may nest: above the VM's own limit for
+/// FireServer/InvokeServer (remotes.rs SEND_MAX_DEPTH, 100).
+const MAX_DEPTH: usize = 128;
 const MAX_VALUE_ITEMS: usize = 10_000;
 const MAX_TUPLE: usize = 262_144;
 const MAX_REMOTE_CALL: usize = 65_536;
+/// A FireServer/InvokeServer as a Roblox client sends it: any number of
+/// arguments (the Lua C stack holds at most 8,000), up to 5,000,000 values
+/// (DFIntClientSendEventVariantCountLimit), and as many bytes as one
+/// reliable frame carries. The VM's remote bridge checks all of these, with
+/// a smaller wire budget, before it queues a call.
+const SEND_MAX_ARGS: usize = 8_192;
+const SEND_VALUE_ITEMS: usize = 5_000_001;
+const SEND_MAX_BODY: usize = crate::channels::MAX_FRAME - 4096;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RpcError {
@@ -138,12 +148,12 @@ pub fn encode_server_event(
             "RemoteEvent reliability does not match its received class".into(),
         ));
     }
-    if event.arguments.len() > MAX_ARGS {
+    if event.arguments.len() > SEND_MAX_ARGS {
         return Err(RpcError::Invalid("Invalid remote event tuple".into()));
     }
     let descriptor = find_event(schema, class, "OnRemoteServerEvent", &[29])?;
     let mut body = varuint(event.arguments.len() as u64);
-    let mut budget = MAX_VALUE_ITEMS;
+    let mut budget = SEND_VALUE_ITEMS;
     for value in &event.arguments {
         body.extend(variant_with_schema(
             value,
@@ -153,7 +163,7 @@ pub fn encode_server_event(
             &mut budget,
         )?);
     }
-    if body.len() > MAX_REMOTE_CALL {
+    if body.len() > SEND_MAX_BODY {
         return Err(RpcError::Invalid("Remote event tuple exceeds limit".into()));
     }
     if unreliable && body.len() > 1000 {
@@ -684,7 +694,7 @@ impl RpcSession {
         self.check_scope(scope)?;
         if call.request_id == 0
             || call.request_id >= (1u64 << 63)
-            || call.arguments.len() > MAX_ARGS
+            || call.arguments.len() > SEND_MAX_ARGS
         {
             return Err(RpcError::Invalid(
                 "Invalid remote invocation tuple or token".into(),
@@ -709,7 +719,7 @@ impl RpcSession {
 
     pub fn queue_server_event(&mut self, scope: u64, event: ServerEvent) -> Result<(), RpcError> {
         self.check_scope(scope)?;
-        if event.arguments.len() > MAX_ARGS {
+        if event.arguments.len() > SEND_MAX_ARGS {
             return Err(RpcError::Invalid("Invalid remote event tuple".into()));
         }
         if self.server_events.len() >= MAX_QUEUE {
@@ -899,7 +909,7 @@ impl RpcSession {
     ) -> Result<Vec<u8>, RpcError> {
         self.bind(scope, view)?;
         if call.request_id == 0 || call.request_id >= (1u64 << 63)
-            || call.arguments.len() > MAX_ARGS
+            || call.arguments.len() > SEND_MAX_ARGS
         {
             return Err(RpcError::Invalid("Invalid remote invocation tuple or token".into()));
         }
@@ -1107,7 +1117,7 @@ impl RpcSession {
             .filter(|v| *v < (1u32 << 31))
             .ok_or_else(|| RpcError::Invalid("Remote invocation wire counter exhausted".into()))?;
         let mut body = varuint(call.arguments.len() as u64);
-        let mut budget = MAX_VALUE_ITEMS;
+        let mut budget = SEND_VALUE_ITEMS;
         for value in &call.arguments {
             body.extend(variant_with_schema(
                 value,
@@ -1117,7 +1127,7 @@ impl RpcSession {
                 &mut budget,
             )?);
         }
-        if body.len() > MAX_REMOTE_CALL {
+        if body.len() > SEND_MAX_BODY {
             return Err(RpcError::Invalid(
                 "Remote invocation tuple exceeds limit".into(),
             ));

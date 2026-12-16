@@ -13,13 +13,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// Platform the UA claims. The wire protocol here is the desktop client's, and
-/// Windows is the reference implementation for it.
-const PLATFORM: &str = "WindowsPlayer";
+/// Platform the UA claims. The login packets and the native protocol constants
+/// come from the same macOS client, so the HTTP identity must agree with them.
+const PLATFORM: &str = "MacPlayer";
+pub(crate) const AGENT_PREFIX: &str = "Roblox/Darwin";
 const ENDPOINT_HOST: &str = "clientsettings.roblox.com";
 
-/// Used until a live fetch succeeds, and on every later failure.
-pub const FALLBACK_VERSION: &str = "0.748.0.7481526";
+/// Used until a live fetch succeeds, and on every later failure. Kept current
+/// with the live deployment so a clientsettings outage never drops the UA to a
+/// stale version gamejoin would reject as an unknown agent (status 12).
+pub const FALLBACK_VERSION: &str = "0.751.0.7511587";
 
 /// How long a fetched version stays good before another attempt.
 const TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -42,15 +45,16 @@ pub fn valid_version(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 32
         && text.split('.').count() == 4
-        && text
-            .split('.')
-            .all(|part| !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()))
+        && text.split('.').all(|part| {
+            !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 /// Full `User-Agent` for a Roblox desktop client on this platform.
 pub fn user_agent() -> String {
     format!(
-        "Roblox/WinInet RobloxApp/{} ({})",
+        "{} RobloxApp/{} ({})",
+        AGENT_PREFIX,
         current_version(),
         PLATFORM
     )
@@ -60,17 +64,19 @@ pub fn user_agent() -> String {
 pub fn current_version() -> String {
     let fresh = {
         let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().filter(|entry| {
-            entry.fetched.elapsed() < if entry.ok { TTL } else { FAILURE_TTL }
-        })
-        .map(|entry| entry.version.clone())
+        guard
+            .as_ref()
+            .filter(|entry| entry.fetched.elapsed() < if entry.ok { TTL } else { FAILURE_TTL })
+            .map(|entry| entry.version.clone())
     };
     if let Some(version) = fresh {
         return version;
     }
     // Refreshing here keeps `user_agent()` synchronous at the call site.
     let fetched = fetch();
-    let version = fetched.clone().unwrap_or_else(|| FALLBACK_VERSION.to_owned());
+    let version = fetched
+        .clone()
+        .unwrap_or_else(|| FALLBACK_VERSION.to_owned());
     let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(Cached {
         version: version.clone(),
@@ -134,6 +140,15 @@ mod tests {
         assert!(!valid_version("0.748.0.7481526\n"));
         assert!(!valid_version(&"1".repeat(40)));
         assert!(!valid_version("0.748.x.1"));
+    }
+
+    #[test]
+    fn http_identity_matches_the_native_macos_login_platform() {
+        seed("0.751.0.7511587");
+        assert_eq!(
+            user_agent(),
+            "Roblox/Darwin RobloxApp/0.751.0.7511587 (MacPlayer)"
+        );
     }
 
     #[test]

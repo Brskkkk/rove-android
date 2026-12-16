@@ -1230,6 +1230,7 @@ fn live_receiver_fixes_the_pv_format_and_never_publishes_an_undecodable_pv() {
     receiver.configure(true);
     receiver.set_lenient(true);
     assert!(receiver.legacy_pv_sendable(), "legacy config with no contradictory evidence");
+    assert!(!receiver.legacy_pv_confirmed(), "unconfirmed until server legacy records arrive");
     // Adaptive-only records prove the connection's format.
     for step in 0..3u32 {
         let prepared = receiver
@@ -1242,6 +1243,7 @@ fn live_receiver_fixes_the_pv_format_and_never_publishes_an_undecodable_pv() {
     assert_eq!(report["pv_format"], "adaptive", "{report}");
     assert_eq!(report["pv_format_evidence"], json!([3, 0]), "{report}");
     assert!(!receiver.legacy_pv_sendable(), "adaptive evidence forbids legacy uploads");
+    assert!(!receiver.legacy_pv_confirmed(), "adaptive evidence never confirms legacy uploads");
 
     // A body that only fits the legacy reader (flags 0xe1: no position, no
     // velocities, rotation selector 1) is not a legacy record on an adaptive
