@@ -478,11 +478,15 @@ pub enum Fetch {
 /// In-RAM cap for raw downloaded asset bytes (all entries are already backed
 /// by the on-disk asset cache or local store, so evicted entries reload from
 /// disk without another network round trip).
-const ASSET_MEMORY_CAP: usize = if cfg!(target_os = "android") {
-    64 << 20
-} else {
-    256 << 20
-};
+fn asset_memory_cap() -> usize {
+    use crate::heap::MemoryTier;
+    match crate::heap::memory_tier() {
+        MemoryTier::UltraLow => 16 << 20,
+        MemoryTier::Low if cfg!(target_os = "android") => 32 << 20,
+        MemoryTier::Standard if cfg!(target_os = "android") => 64 << 20,
+        _ => 256 << 20,
+    }
+}
 
 /// Downloads cloud assets in the background into the disk cache.
 pub struct AssetStore {
@@ -559,7 +563,8 @@ impl AssetStore {
         }
         self.memory_bytes += len;
         self.memory_order.push_back((a, seq));
-        while self.memory_bytes > ASSET_MEMORY_CAP {
+        let cap = asset_memory_cap();
+        while self.memory_bytes > cap {
             let Some((old_ref, old_seq)) = self.memory_order.pop_front() else {
                 self.memory_bytes = self.memory.values().map(|(b, _)| b.len()).sum();
                 break;
@@ -580,6 +585,16 @@ impl AssetStore {
             self.memory_order
                 .retain(|(r, s)| self.memory.get(r).is_some_and(|(_, cur)| *cur == *s));
         }
+    }
+
+    /// Drops RAM-cached raw asset bytes under OS memory pressure; entries stay
+    /// in the on-disk asset cache and reload locally without re-downloading.
+    pub fn trim_memory(&mut self) {
+        self.memory.clear();
+        self.memory.shrink_to_fit();
+        self.memory_order.clear();
+        self.memory_order.shrink_to_fit();
+        self.memory_bytes = 0;
     }
 }
 
@@ -2298,7 +2313,17 @@ pub struct LoadedTexture {
 }
 
 /// Released pixels kept around for the next composite that shares them.
-const LOOSE_PIXELS_BYTES: usize = 192 << 20;
+/// Sized by device memory tier so low-RAM / 32-bit Android devices do not hold
+/// desktop-sized uncompressed RGBA caches (192 MB) in CPU RAM.
+fn loose_pixels_budget() -> usize {
+    use crate::heap::MemoryTier;
+    match crate::heap::memory_tier() {
+        MemoryTier::UltraLow => 8 << 20,
+        MemoryTier::Low if cfg!(target_os = "android") => 16 << 20,
+        MemoryTier::Standard if cfg!(target_os = "android") => 32 << 20,
+        _ => 192 << 20,
+    }
+}
 
 #[derive(Default)]
 pub struct TextureCache {
@@ -2486,6 +2511,7 @@ impl TextureCache {
     }
 
     fn evict_loose(&mut self) {
+        let budget = loose_pixels_budget();
         let mut checked = 0;
         let max_checks = self.loose.len();
         while checked < max_checks {
@@ -2504,7 +2530,7 @@ impl TextureCache {
                 self.loose.push_back(id);
                 continue;
             }
-            if self.loose_bytes <= LOOSE_PIXELS_BYTES && age <= 12 {
+            if self.loose_bytes <= budget && age <= 12 {
                 self.loose.push_back(id);
                 continue;
             }
@@ -2519,6 +2545,27 @@ impl TextureCache {
         }
     }
 
+    /// Drops all unpinned decoded CPU pixel buffers under OS memory pressure.
+    pub fn trim_memory(&mut self) {
+        let mut kept = std::collections::VecDeque::new();
+        while let Some(id) = self.loose.pop_front() {
+            if self.pinned.contains(&id) {
+                kept.push_back(id);
+            } else {
+                self.loose_set.remove(&id);
+                self.pixels.remove(&id);
+                self.last_wanted.remove(&id);
+            }
+        }
+        self.loose = kept;
+        self.loose_bytes = self
+            .loose
+            .iter()
+            .filter_map(|id| self.pixels.get(id).map(|p| p.pixels.len()))
+            .sum();
+        self.pixels.shrink_to_fit();
+    }
+
     /// The composite is made: the pixels wait a while for another one that
     /// shares them, then go.
     pub fn release_pixels<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
@@ -2527,7 +2574,7 @@ impl TextureCache {
                 self.queue_loose(id);
             }
         }
-        if self.loose_bytes > LOOSE_PIXELS_BYTES {
+        if self.loose_bytes > loose_pixels_budget() {
             self.evict_loose();
         }
     }
@@ -2603,7 +2650,7 @@ impl TextureCache {
                 self.pixels.insert(id.to_string(), px.clone());
                 if !self.pinned.contains(id) {
                     self.queue_loose(id);
-                    if self.loose_bytes > LOOSE_PIXELS_BYTES {
+                    if self.loose_bytes > loose_pixels_budget() {
                         self.evict_loose();
                     }
                 }
@@ -2632,7 +2679,7 @@ impl TextureCache {
         self.pixels.insert(id.to_string(), px.clone());
         if !self.pinned.contains(id) {
             self.queue_loose(id);
-            if self.loose_bytes > LOOSE_PIXELS_BYTES {
+            if self.loose_bytes > loose_pixels_budget() {
                 self.evict_loose();
             }
         }

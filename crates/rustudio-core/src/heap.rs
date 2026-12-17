@@ -1,4 +1,5 @@
-//! Giving freed memory back to the system.
+//! Giving freed memory back to the system, device memory-tier budgets, and
+//! cross-subsystem memory-pressure signaling.
 //!
 //! glibc keeps what a program frees: after a place load the thousands of
 //! small blocks behind it (the file's property tables before they are shared,
@@ -6,6 +7,107 @@
 //! editor held the same 1.8 GB with the compact property store as without
 //! it, where Windows fell by 1 GB. `malloc_trim` returns the free pages; it
 //! is called at the two moments a lot was just freed.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+/// Coarse RAM / virtual-address-space budget tier for sizing texture caps,
+/// GPU slabs, decoded pixel/asset caches, and Luau GC aggressiveness without
+/// altering physics or gameplay semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MemoryTier {
+    /// 32-bit address space (<= 3 GB VA) or Android devices with <= 3.5 GB RAM
+    /// (e.g. 3 GB Galaxy Tab S2). Tightest texture/cache/GC budgets.
+    UltraLow,
+    /// Mid/entry Android devices with <= 6.25 GB RAM (4–6 GB phones/tablets).
+    Low,
+    /// High-RAM Android (>= 8 GB) or <= 8 GB desktop machines.
+    Standard,
+    /// Desktop machines with > 8 GB RAM (or unknown non-Android 64-bit hosts).
+    High,
+}
+
+impl MemoryTier {
+    /// Pure classification helper for deterministic testing.
+    pub fn classify(
+        android: bool,
+        ptr_width_32: bool,
+        total_ram_mb: Option<u64>,
+        env_override: Option<&str>,
+        low_ram_flag: bool,
+    ) -> Self {
+        if let Some(raw) = env_override {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "ultra_low" | "ultralow" | "ultra" | "minimal" => return Self::UltraLow,
+                "low" => return Self::Low,
+                "standard" | "normal" | "medium" => return Self::Standard,
+                "high" | "desktop" => return Self::High,
+                _ => {}
+            }
+        }
+        if low_ram_flag || ptr_width_32 {
+            return Self::UltraLow;
+        }
+        if android {
+            return match total_ram_mb {
+                Some(mb) if mb <= 3600 => Self::UltraLow,
+                Some(mb) if mb <= 6400 => Self::Low,
+                _ => Self::Standard,
+            };
+        }
+        match total_ram_mb {
+            Some(mb) if mb <= 4096 => Self::Low,
+            Some(mb) if mb <= 8192 => Self::Standard,
+            _ => Self::High,
+        }
+    }
+
+    pub fn is_constrained(self) -> bool {
+        matches!(self, Self::UltraLow | Self::Low)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UltraLow => "ultra_low",
+            Self::Low => "low",
+            Self::Standard => "standard",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Cached device memory tier for this process.
+/// Overridable via `RUSTUDIO_MEMORY_TIER=ultra_low|low|standard|high` or `RUSTUDIO_LOW_RAM=1`.
+pub fn memory_tier() -> MemoryTier {
+    static TIER: OnceLock<MemoryTier> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let env_override = std::env::var("RUSTUDIO_MEMORY_TIER").ok();
+        let low_ram = std::env::var("RUSTUDIO_LOW_RAM")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+        MemoryTier::classify(
+            cfg!(target_os = "android"),
+            cfg!(target_pointer_width = "32"),
+            crate::platform::total_ram_mb(),
+            env_override.as_deref(),
+            low_ram,
+        )
+    })
+}
+
+static MEMORY_PRESSURE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Signals all subsystems (renderer, caches, Play worker Luau VMs) that the OS
+/// reported low memory or physical RAM fell below the safety floor.
+pub fn signal_memory_pressure() -> u64 {
+    MEMORY_PRESSURE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Monotonic counter incremented by [`signal_memory_pressure`]. Subsystems
+/// compare against their last observed value to run one-shot emergency trims.
+pub fn memory_pressure_epoch() -> u64 {
+    MEMORY_PRESSURE_EPOCH.load(Ordering::Acquire)
+}
 
 /// Returns free heap pages to the system (glibc, and bionic on Android;
 /// nothing elsewhere, where the allocator does it by itself).
@@ -56,5 +158,30 @@ pub fn settle(busy: bool) {
             }
             Some(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_tier_classifies_arm32_and_ram_ranges() {
+        assert_eq!(MemoryTier::classify(true, true, Some(3072), None, false), MemoryTier::UltraLow);
+        assert_eq!(MemoryTier::classify(true, false, Some(2850), None, false), MemoryTier::UltraLow);
+        assert_eq!(MemoryTier::classify(true, false, Some(4096), None, false), MemoryTier::Low);
+        assert_eq!(MemoryTier::classify(true, false, Some(6000), None, false), MemoryTier::Low);
+        assert_eq!(MemoryTier::classify(true, false, Some(8192), None, false), MemoryTier::Standard);
+        assert_eq!(MemoryTier::classify(false, false, Some(16384), None, false), MemoryTier::High);
+        assert_eq!(MemoryTier::classify(false, false, Some(16384), Some("ultra_low"), false), MemoryTier::UltraLow);
+        assert_eq!(MemoryTier::classify(false, false, Some(16384), None, true), MemoryTier::UltraLow);
+    }
+
+    #[test]
+    fn memory_pressure_epoch_is_monotonic() {
+        let before = memory_pressure_epoch();
+        let after = signal_memory_pressure();
+        assert!(after > before);
+        assert!(memory_pressure_epoch() >= after);
     }
 }

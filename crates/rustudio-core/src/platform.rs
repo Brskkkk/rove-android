@@ -5,7 +5,7 @@ use std::path::Path;
 
 /// This process's resident memory in bytes, where the system tells it.
 pub fn resident_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let pages: u64 = std::fs::read_to_string("/proc/self/statm").ok()?.split_whitespace().nth(1)?.parse().ok()?;
         // SAFETY: sysconf has no preconditions.
@@ -58,7 +58,48 @@ pub fn resident_bytes() -> Option<u64> {
                 .then_some(pmc.working_set_size as u64)
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
+    {
+        None
+    }
+}
+
+/// Parses a KiB field (such as `MemTotal:` or `MemAvailable:`) from
+/// `/proc/meminfo` text and returns its value in MiB.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_meminfo_mb(info: &str, key: &str) -> Option<u64> {
+    info.lines().find_map(|line| {
+        let kib = line.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok()?;
+        Some(kib / 1024)
+    })
+}
+
+/// Total physical RAM of this device in MiB, where the OS exposes it.
+/// Cached once per process because physical RAM does not change at runtime.
+pub fn total_ram_mb() -> Option<u64> {
+    use std::sync::OnceLock;
+    static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+            parse_meminfo_mb(&info, "MemTotal:")
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            None
+        }
+    })
+}
+
+/// Currently available physical RAM in MiB, where the OS exposes it.
+pub fn available_ram_mb() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_meminfo_mb(&info, "MemAvailable:")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         None
     }
@@ -87,19 +128,12 @@ pub fn low_memory() -> bool {
             ok != 0 && low != 0
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         // MemAvailable includes reclaimable caches and is reported in KiB.
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|info| {
-                info.lines().find_map(|line| {
-                    line.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()
-                })
-            })
-            .is_some_and(|available| available < 256 * 1024)
+        available_ram_mb().is_some_and(|available_mb| available_mb < 256)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
     {
         false
     }

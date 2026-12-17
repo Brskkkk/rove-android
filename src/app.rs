@@ -3395,20 +3395,25 @@ impl RustudioApp {
                 ),
                 (None, _) => String::new(),
             };
-            let game = &self.ed.game;
-            crate::android::memory::tick(&doing, || {
-                let mut parts = vec![format!("DataModel {} instances", game.doc.dom.descendants().count())];
-                if let Some(r) = game.renderer.as_ref() {
-                    parts.push(r.memory_summary());
-                }
-                if let Some(rs) = game.render_state.as_ref() {
-                    let gpu = crate::android::memory::gpu_line(&rs.device);
-                    if !gpu.is_empty() {
-                        parts.push(gpu);
+            let should_trim = {
+                let game = &self.ed.game;
+                crate::android::memory::tick(&doing, || {
+                    let mut parts = vec![format!("DataModel {} instances", game.doc.dom.descendants().count())];
+                    if let Some(r) = game.renderer.as_ref() {
+                        parts.push(r.memory_summary());
                     }
-                }
-                parts.join("; ")
-            });
+                    if let Some(rs) = game.render_state.as_ref() {
+                        let gpu = crate::android::memory::gpu_line(&rs.device);
+                        if !gpu.is_empty() {
+                            parts.push(gpu);
+                        }
+                    }
+                    parts.join("; ")
+                })
+            };
+            if should_trim {
+                self.ed.game.trim_memory();
+            }
         }
     }
 }
@@ -3597,20 +3602,25 @@ impl RustudioApp {
                 Some(p) => format!("playing {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
                 None => String::new(),
             };
-            let game = &self.ed.game;
-            crate::android::memory::tick(&doing, || {
-                let mut parts = vec![format!("DataModel {} instances", game.doc.dom.descendants().count())];
-                if let Some(r) = game.renderer.as_ref() {
-                    parts.push(r.memory_summary());
-                }
-                if let Some(rs) = game.render_state.as_ref() {
-                    let gpu = crate::android::memory::gpu_line(&rs.device);
-                    if !gpu.is_empty() {
-                        parts.push(gpu);
+            let should_trim = {
+                let game = &self.ed.game;
+                crate::android::memory::tick(&doing, || {
+                    let mut parts = vec![format!("DataModel {} instances", game.doc.dom.descendants().count())];
+                    if let Some(r) = game.renderer.as_ref() {
+                        parts.push(r.memory_summary());
                     }
-                }
-                parts.join("; ")
-            });
+                    if let Some(rs) = game.render_state.as_ref() {
+                        let gpu = crate::android::memory::gpu_line(&rs.device);
+                        if !gpu.is_empty() {
+                            parts.push(gpu);
+                        }
+                    }
+                    parts.join("; ")
+                })
+            };
+            if should_trim {
+                self.ed.game.trim_memory();
+            }
             // As in `frame`: a copy made while the game fills the screen
             // (the bar's Copy of a TextBox, the game's own Ctrl+C) reaches
             // the system clipboard too — it didn't, so a text copied in

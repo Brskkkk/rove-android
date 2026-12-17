@@ -523,6 +523,26 @@ impl Lua {
         }
     }
 
+    /// Tune Luau's incremental GC (`LUA_GCSETGOAL` and `LUA_GCSETSTEPMUL`).
+    /// Non-positive values leave that parameter unchanged.
+    pub fn gc_tune(&self, goal: i32, step_mul: i32) {
+        match self {
+            Lua::Mlua(m) => {
+                let mut params = mlua_c::state::GcIncParams::default();
+                if goal > 0 {
+                    params = params.goal(goal as std::ffi::c_int);
+                }
+                if step_mul > 0 {
+                    params = params.step_multiplier(step_mul as std::ffi::c_int);
+                }
+                m.gc_set_mode(mlua_c::state::GcMode::Incremental(params));
+            }
+            Lua::Luaur(l) => {
+                l.gc_inc(goal as std::ffi::c_int, step_mul as std::ffi::c_int, 0);
+            }
+        }
+    }
+
     pub fn used_memory(&self) -> usize {
         match self {
             Lua::Mlua(m) => m.used_memory(),

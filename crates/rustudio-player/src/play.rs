@@ -1227,6 +1227,18 @@ pub struct PlaySession {
 }
 
 impl PlaySession {
+    /// Collects Luau garbage on inline runtimes under OS memory pressure.
+    /// Background `play_worker` runtimes receive the same signal via
+    /// `rustudio_core::heap::memory_pressure_epoch()`.
+    pub fn trim_memory(&self) {
+        if let Some(side) = self.server.as_ref() {
+            side.runtime.gc_pressure_collect();
+        }
+        if let Some(side) = self.client.as_ref() {
+            side.runtime.gc_pressure_collect();
+        }
+    }
+
     pub(super) fn new(mode: RunMode, saved_doc: Document, saved_cam: Camera, saved_sel: Vec<Ref>) -> Self {
         Self {
             npcs: Default::default(),

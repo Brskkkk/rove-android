@@ -33,10 +33,9 @@
 /// `SERVER_NETWORK_OWNER`), and the client's own scope is a larger word.
 pub const SERVER_PEER: u64 = 1;
 
-use std::collections::{HashMap, HashSet};
-
 use rbx_dom_weak::types::{Ref, Variant};
-use rbx_dom_weak::{ustr, InstanceBuilder};
+use rbx_dom_weak::{ustr, InstanceBuilder, Ustr};
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustudio_core::doc::{default_instance_name, Document};
 use serde_json::Value as J;
 
@@ -187,13 +186,16 @@ impl ApplyStats {
 /// It borrows nothing: the document is passed in on every call, because a live
 /// session's world is re-made by Play/Stop and must not be held here.
 pub struct Live {
-    ids: HashMap<String, Ref>,
-    refs: HashMap<Ref, String>,
+    ids: FxHashMap<String, Ref>,
+    refs: FxHashMap<Ref, String>,
     /// rove ids whose create arrived before their parent's. A create's parent
     /// may be journaled after the child (replication is ordered by receipt,
     /// not by tree), so the child is made under the root and moved when the
     /// parent arrives — the same deferral the snapshot build does.
-    waiting_for_parent: HashMap<String, String>,
+    waiting_for_parent: FxHashMap<String, String>,
+    /// Reverse index of `waiting_for_parent`: missing parent id → waiting child ids,
+    /// so `attach_waiting` only inspects children whose parent actually arrived.
+    waiting_by_parent: FxHashMap<String, Vec<String>>,
     /// Events too old to dispatch (their instances are gone).
     dropped_events: usize,
     /// Every `Class.Property` the converter refused, counted. A join whose
@@ -220,9 +222,9 @@ pub struct Live {
     /// evidence that properties *are* replicating: a report with `Part.CFrame
     /// ×1900` in it is a world being updated, and the same report without one
     /// is a world that arrived and stopped.
-    // Split keys let the hot update path look up borrowed strings. The old
-    // `format!("Class.Property")` allocated for every replicated property.
-    written_properties: std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>>,
+    // Interned `Ustr` keys let the hot property loop increment counts with O(1)
+    // pointer-hash lookups and zero heap allocations per replicated property.
+    written_properties: FxHashMap<Ustr, FxHashMap<Ustr, usize>>,
     /// `$ref` targets that were not in the world when the property arrived and
     /// were dropped: a dangling reference, which is how a Model loses its
     /// PrimaryPart. Only a reference that *cannot* be kept is counted here —
@@ -236,9 +238,14 @@ pub struct Live {
     /// PrimaryPart and a player with no character, on a world where every
     /// value arrived.
     pending_refs: std::collections::BTreeMap<(String, String), String>,
+    /// Reverse index of `pending_refs`: missing target id → waiting `(owner, property)`
+    /// keys so `bind_pending_refs` resolves newly arrived targets in O(1) amortized time.
+    pending_ref_targets: FxHashMap<String, Vec<(String, String)>>,
+    /// Wire IDs newly bound into `self.ids` since the last flush of pending refs/parents.
+    dirty_new_ids: Vec<String>,
     /// Names last received from the server; snapshots must not erase unrelated
     /// client-local attributes. Removed instances discard this bookkeeping.
-    server_attributes: HashMap<Ref, HashSet<String>>,
+    server_attributes: FxHashMap<Ref, FxHashSet<String>>,
     /// Bounded, value-free diagnostics for live Workspace attribute replication.
     workspace_attribute_reports: usize,
     /// Bounded, value-free diagnostics for attribute snapshots/updates on any
@@ -267,11 +274,12 @@ const EFFECT_CLASSES: [&str; 7] = ["ParticleEmitter", "Sparkles", "Beam", "Trail
 impl Live {
     pub fn new() -> Live {
         Live {
-            ids: HashMap::new(),
-            refs: HashMap::new(),
-            waiting_for_parent: HashMap::new(),
+            ids: FxHashMap::default(),
+            refs: FxHashMap::default(),
+            waiting_for_parent: FxHashMap::default(),
+            waiting_by_parent: FxHashMap::default(),
             dropped_events: 0,
-            written_properties: std::collections::BTreeMap::new(),
+            written_properties: FxHashMap::default(),
             refused_properties: std::collections::BTreeMap::new(),
             effect_creates: std::collections::BTreeMap::new(),
             effect_reports: 0,
@@ -279,7 +287,9 @@ impl Live {
             refused_classes: std::collections::BTreeMap::new(),
             dangling_refs: std::collections::BTreeMap::new(),
             pending_refs: std::collections::BTreeMap::new(),
-            server_attributes: HashMap::new(),
+            pending_ref_targets: FxHashMap::default(),
+            dirty_new_ids: Vec::new(),
+            server_attributes: FxHashMap::default(),
             workspace_attribute_reports: 0,
             attribute_reports: 0,
             refs_bound: 0,
@@ -294,11 +304,12 @@ impl Live {
     /// first delta applies to the instances the join already brought.
     pub fn from_world(world: &crate::world::World) -> Live {
         Live {
-            ids: world.ids.clone(),
-            refs: world.refs.clone(),
-            waiting_for_parent: HashMap::new(),
+            ids: world.ids.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+            refs: world.refs.iter().map(|(&k, v)| (k, v.clone())).collect(),
+            waiting_for_parent: FxHashMap::default(),
+            waiting_by_parent: FxHashMap::default(),
             dropped_events: 0,
-            written_properties: std::collections::BTreeMap::new(),
+            written_properties: FxHashMap::default(),
             refused_properties: std::collections::BTreeMap::new(),
             effect_creates: std::collections::BTreeMap::new(),
             effect_reports: 0,
@@ -306,7 +317,13 @@ impl Live {
             refused_classes: std::collections::BTreeMap::new(),
             dangling_refs: std::collections::BTreeMap::new(),
             pending_refs: std::collections::BTreeMap::new(),
-            server_attributes: world.server_attributes.clone(),
+            pending_ref_targets: FxHashMap::default(),
+            dirty_new_ids: Vec::new(),
+            server_attributes: world
+                .server_attributes
+                .iter()
+                .map(|(&r, names)| (r, names.iter().cloned().collect()))
+                .collect(),
             workspace_attribute_reports: 0,
             attribute_reports: 0,
             refs_bound: 0,
@@ -348,6 +365,7 @@ impl Live {
             if !self.ids.contains_key(&id) {
                 self.ids.insert(id.clone(), r);
                 self.refs.insert(r, id.clone());
+                self.dirty_new_ids.push(id.clone());
                 return Some(id);
             }
         }
@@ -426,15 +444,14 @@ impl Live {
     }
 
     fn count_written(&mut self, class: &str, property: &str) {
-        if let Some(properties) = self.written_properties.get_mut(class) {
-            if let Some(count) = properties.get_mut(property) {
-                *count += 1;
-                return;
-            }
-            properties.insert(property.to_owned(), 1);
-        } else {
-            self.written_properties.insert(class.to_owned(), std::collections::BTreeMap::from([(property.to_owned(), 1)]));
-        }
+        let class_u = ustr(class);
+        let prop_u = ustr(property);
+        *self
+            .written_properties
+            .entry(class_u)
+            .or_default()
+            .entry(prop_u)
+            .or_insert(0) += 1;
     }
 
     /// Refusals by class, most-frequent first: "is this one property, or all of
@@ -513,16 +530,13 @@ impl Live {
             }
         }
         // A `$ref` whose target arrived in this batch, then a create that named
-        // a parent which has now arrived.
-        // A held reference can become resolvable only when a create binds a
-        // wire ID to a document instance. Set handles already-present targets
-        // immediately; remove clears its owners. Avoid scanning all pending
-        // references on every unrelated property/physics/event action, which
-        // is particularly costly once play processes actions one at a time.
-        if actions.iter().any(|a| a.get("kind").and_then(J::as_str) == Some("create")) {
-            self.bind_pending_refs(doc, &mut stats);
+        // a parent which has now arrived. Resolved via reverse indices in
+        // O(newly_created) time instead of scanning all pending entries.
+        let new_ids = std::mem::take(&mut self.dirty_new_ids);
+        if !new_ids.is_empty() {
+            self.bind_pending_refs(doc, &new_ids, &mut stats);
+            self.attach_waiting(doc, &new_ids, &mut stats);
         }
-        self.attach_waiting(doc, &mut stats);
         if self.teams_dirty {
             reconcile_teams(doc, &mut stats);
             self.teams_dirty = false;
@@ -560,7 +574,7 @@ impl Live {
             self.refs.remove(&old);
             self.server_attributes.remove(&old);
             self.forget_pending_owner(id);
-            self.waiting_for_parent.remove(id);
+            self.clear_waiting_parent(id);
             doc.replicated_peer.remove(&old);
             for name in ["Source", "Bytecode", "ScriptBytecode"] {
                 doc.live_received_code.remove(&(old, ustr(name)));
@@ -668,12 +682,14 @@ impl Live {
             if parent_ref != root_ref {
                 stats.parents += 1;
             } else if let Some(parent) = wanted_parent {
-                self.waiting_for_parent.insert(id.to_string(), parent);
+                self.set_waiting_parent(id.to_string(), parent);
             }
             r
         };
-        self.ids.insert(id.to_string(), r);
-        self.refs.insert(r, id.to_string());
+        let owned_id = id.to_string();
+        self.ids.insert(owned_id.clone(), r);
+        self.refs.insert(r, owned_id.clone());
+        self.dirty_new_ids.push(owned_id);
         doc.replicated_peer.insert(r, self.peer);
         // A bound singleton was already in the document, so it emits no
         // Created signal. Its initial properties still belong to the server:
@@ -819,7 +835,7 @@ impl Live {
                 if let Some(parent) = parent_id(value) {
                     self.reparent(doc, id, &parent, stats);
                 } else if value.is_null() || value.get("$ref").is_some_and(J::is_null) {
-                    self.waiting_for_parent.remove(id);
+                    self.clear_waiting_parent(id);
                     if let Some(old) = doc.dom.get_by_ref(r).map(|i| i.parent()).filter(|p| p.is_some()) {
                         if r != doc.dom.root_ref() {
                             doc.dom.transfer_within(r, Ref::none());
@@ -834,7 +850,7 @@ impl Live {
             // A newer write supersedes any old unresolved reference, including
             // null and references to a different target.
             if !self.pending_refs.is_empty() {
-                self.pending_refs.remove(&(id.to_string(), property.to_string()));
+                self.remove_pending_ref(&(id.to_string(), property.to_string()));
             }
             let physics = action.get("_physics_fields").and_then(J::as_array)
                 .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(property.as_str())));
@@ -865,7 +881,7 @@ impl Live {
                         doc.note_received_code(r, key, &v);
                     }
                     let old = if !physics { doc.prop(r, property) } else { None };
-                    let changed = !physics && old != Some(v.clone());
+                    let changed = !physics && old.as_ref() != Some(&v);
                     let health = match (&old, &v) {
                         (Some(Variant::Float32(old)), Variant::Float32(new))
                             if changed && class == "Humanoid" && property == "Health" => Some((*old, *new)),
@@ -1014,7 +1030,7 @@ impl Live {
         // boolean (for example a game state flag). Keep unsupported keys in
         // the incoming set so their last known local value is not mistaken for
         // a server deletion. An invalid/unknown snapshot is still ignored.
-        let incoming: HashSet<String> = values.keys().cloned().collect();
+        let incoming: FxHashSet<String> = values.keys().cloned().collect();
         let mut converted = Vec::with_capacity(values.len());
         for (name, value) in values {
             match conv.attribute(value) {
@@ -1119,7 +1135,7 @@ impl Live {
                 // and count it as the duplicate it is.
                 if let Some(id) = self.refs.remove(&r) {
                     self.ids.remove(&id);
-                    self.waiting_for_parent.remove(&id);
+                    self.clear_waiting_parent(&id);
                 }
                 stats.unknown_ids += 1;
                 return;
@@ -1145,7 +1161,7 @@ impl Live {
             }
             if let Some(id) = self.refs.remove(d) {
                 self.ids.remove(&id);
-                self.waiting_for_parent.remove(&id);
+                self.clear_waiting_parent(&id);
                 self.forget_pending_owner(&id);
             }
         }
@@ -1164,6 +1180,32 @@ impl Live {
                 doc.dom.transfer_within(r, Ref::none());
             } else {
                 doc.dom.destroy(r);
+            }
+        }
+    }
+
+    fn set_waiting_parent(&mut self, child: String, parent: String) {
+        if let Some(old_parent) = self.waiting_for_parent.insert(child.clone(), parent.clone()) {
+            if old_parent == parent {
+                return;
+            }
+            if let Some(list) = self.waiting_by_parent.get_mut(&old_parent) {
+                list.retain(|c| c != &child);
+                if list.is_empty() {
+                    self.waiting_by_parent.remove(&old_parent);
+                }
+            }
+        }
+        self.waiting_by_parent.entry(parent).or_default().push(child);
+    }
+
+    fn clear_waiting_parent(&mut self, child: &str) {
+        if let Some(old_parent) = self.waiting_for_parent.remove(child) {
+            if let Some(list) = self.waiting_by_parent.get_mut(&old_parent) {
+                list.retain(|c| c != child);
+                if list.is_empty() {
+                    self.waiting_by_parent.remove(&old_parent);
+                }
             }
         }
     }
@@ -1189,7 +1231,7 @@ impl Live {
                 let mut cursor = parent_ref;
                 while cursor.is_some() {
                     if cursor == r {
-                        self.waiting_for_parent.remove(id);
+                        self.clear_waiting_parent(id);
                         stats.unknown_ids += 1;
                         return;
                     }
@@ -1198,7 +1240,7 @@ impl Live {
                 if r != doc.dom.root_ref() {
                     let old_parent = doc.dom.get_by_ref(r).map(|i| i.parent());
                     if old_parent == Some(parent_ref) {
-                        self.waiting_for_parent.remove(id);
+                        self.clear_waiting_parent(id);
                         return;
                     }
                     doc.dom.transfer_within(r, parent_ref);
@@ -1213,33 +1255,34 @@ impl Live {
                     // has lost a child and the new one has gained one.
                     doc.mark_tree(r);
                     stats.parents += 1;
-                    self.waiting_for_parent.remove(id);
+                    self.clear_waiting_parent(id);
                 }
             }
             _ => {
-                self.waiting_for_parent.insert(id.to_string(), parent.to_string());
+                self.set_waiting_parent(id.to_string(), parent.to_string());
             }
         }
     }
 
     /// A create that named a parent which was not in the world yet, moved now
-    /// that it is. Bounded by the number of creates, so one pass is enough for
-    /// a chain that arrived in reverse.
-    fn attach_waiting(&mut self, doc: &mut Document, stats: &mut ApplyStats) {
-        if self.waiting_for_parent.is_empty() {
+    /// that it is. Uses `waiting_by_parent` reverse index so only children whose
+    /// parent arrived in `new_ids` are visited.
+    fn attach_waiting(&mut self, doc: &mut Document, new_ids: &[String], stats: &mut ApplyStats) {
+        if self.waiting_for_parent.is_empty() || new_ids.is_empty() {
             return;
         }
-        let mut settled: Vec<(String, String)> = Vec::new();
-        for (id, parent) in &self.waiting_for_parent {
-            if self.ids.contains_key(parent) {
-                settled.push((id.clone(), parent.clone()));
+        for parent in new_ids {
+            let Some(children) = self.waiting_by_parent.remove(parent) else {
+                continue;
+            };
+            for child in children {
+                if self.waiting_for_parent.get(&child).map(String::as_str) != Some(parent.as_str()) {
+                    continue;
+                }
+                // reparent removes the edge on success, or re-inserts into
+                // waiting_by_parent if the parent ref was destroyed locally.
+                self.reparent(doc, &child, parent, stats);
             }
-        }
-        for (id, parent) in settled {
-            // reparent removes the edge on success. It can still fail if the
-            // id map points at a ref that was destroyed locally, in which case
-            // it must remain pending rather than silently losing the edge.
-            self.reparent(doc, &id, &parent, stats);
         }
     }
 
@@ -1266,6 +1309,17 @@ impl Live {
         *self.refused_class_totals.entry(class.to_string()).or_default() += 1;
     }
 
+    fn remove_pending_ref(&mut self, key: &(String, String)) {
+        if let Some(old_target) = self.pending_refs.remove(key) {
+            if let Some(waiters) = self.pending_ref_targets.get_mut(&old_target) {
+                waiters.retain(|k| k != key);
+                if waiters.is_empty() {
+                    self.pending_ref_targets.remove(&old_target);
+                }
+            }
+        }
+    }
+
     /// Remove just this owner's pending properties. Scanning the entire map
     /// for every destroyed descendant makes a streamed-out subtree quadratic
     /// when many other instances have unresolved references.
@@ -1275,69 +1329,77 @@ impl Live {
         let keys: Vec<_> = self.pending_refs.range(start..)
             .take_while(|((id, _), _)| id == owner)
             .map(|(key, _)| key.clone()).collect();
-        for key in keys { self.pending_refs.remove(&key); }
+        for key in keys {
+            self.remove_pending_ref(&key);
+        }
     }
 
     /// Remember a `$ref` whose target has not arrived, keyed by the owner and
     /// the property so a later batch can write it (`bind_pending_refs`).
     fn hold_ref(&mut self, owner: &str, property: &str, target: &str) {
-        self.pending_refs
-            .insert((owner.to_string(), property.to_string()), target.to_string());
+        let key = (owner.to_string(), property.to_string());
+        if let Some(old_target) = self.pending_refs.insert(key.clone(), target.to_string()) {
+            if old_target == target {
+                return;
+            }
+            if let Some(waiters) = self.pending_ref_targets.get_mut(&old_target) {
+                waiters.retain(|k| k != &key);
+                if waiters.is_empty() {
+                    self.pending_ref_targets.remove(&old_target);
+                }
+            }
+        }
+        self.pending_ref_targets
+            .entry(target.to_string())
+            .or_default()
+            .push(key);
     }
 
-    /// Write every held `$ref` whose target is now in the world.
+    /// Write every held `$ref` whose target arrived in `new_ids`.
     ///
-    /// Runs after each batch's creates, before `attach_waiting` — a reference is
-    /// cheaper to settle than a parent edge and a parent may be what makes the
-    /// target real. Bounded by the number of held references, and each one is
-    /// removed as it settles, so this cannot grow into a per-frame walk of the
-    /// world.
-    fn bind_pending_refs(&mut self, doc: &mut Document, stats: &mut ApplyStats) {
-        if self.pending_refs.is_empty() {
+    /// Uses `pending_ref_targets` reverse index so resolving newly arrived
+    /// targets is O(newly_created + resolved) instead of O(all_pending_refs).
+    fn bind_pending_refs(&mut self, doc: &mut Document, new_ids: &[String], stats: &mut ApplyStats) {
+        if self.pending_refs.is_empty() || new_ids.is_empty() {
             return;
         }
-        let mut settled: Vec<((String, String), Ref)> = Vec::new();
-        let mut gone: Vec<(String, String)> = Vec::new();
-        for ((owner, property), target) in &self.pending_refs {
-            // The owner was removed while the reference was waiting: nothing
-            // will ever be written for it, so it is dropped rather than held
-            // for the rest of the session.
-            if !self.ids.contains_key(owner) {
-                gone.push((owner.clone(), property.clone()));
-                continue;
-            }
-            let Some(target_ref) = self.ids.get(target).copied() else {
+        for target in new_ids {
+            let Some(waiters) = self.pending_ref_targets.remove(target) else {
                 continue;
             };
-            if doc.dom.get_by_ref(target_ref).is_some() {
-                settled.push(((owner.clone(), property.clone()), target_ref));
-            }
-        }
-        for (key, target_ref) in settled {
-            let (owner, property) = key.clone();
-            let Some(&owner_ref) = self.ids.get(&owner) else {
+            let target_ref = self.ids.get(target).copied().filter(|r| doc.dom.get_by_ref(*r).is_some());
+            let Some(target_ref) = target_ref else {
+                // Target ref is not live in the DOM yet; keep waiters indexed.
+                self.pending_ref_targets.insert(target.clone(), waiters);
                 continue;
             };
-            if doc.dom.get_by_ref(owner_ref).is_some() {
-                if let Some(instance) = doc.dom.get_by_ref_mut(owner_ref) {
-                    clear_weld_script_shadow(instance, &property);
-                    instance.properties.insert(ustr(&property), Variant::Ref(target_ref));
+            for key in waiters {
+                // Ensure the pending entry still points at this target (not superseded).
+                if self.pending_refs.get(&key).map(String::as_str) != Some(target.as_str()) {
+                    continue;
                 }
-                doc.mark_prop(owner_ref, ustr(&property));
-                stats.changes.push(LiveChange::Property { instance: owner_ref, name: ustr(&property) });
-                let class = doc
-                    .dom
-                    .get_by_ref(owner_ref)
-                    .map(|i| i.class.to_string())
-                    .unwrap_or_else(|| "Instance".to_string());
-                self.count_written(&class, &property);
-                stats.properties += 1;
-                self.refs_bound += 1;
+                self.pending_refs.remove(&key);
+                let (owner, property) = key;
+                let Some(&owner_ref) = self.ids.get(&owner) else {
+                    continue;
+                };
+                if doc.dom.get_by_ref(owner_ref).is_some() {
+                    if let Some(instance) = doc.dom.get_by_ref_mut(owner_ref) {
+                        clear_weld_script_shadow(instance, &property);
+                        instance.properties.insert(ustr(&property), Variant::Ref(target_ref));
+                    }
+                    doc.mark_prop(owner_ref, ustr(&property));
+                    stats.changes.push(LiveChange::Property { instance: owner_ref, name: ustr(&property) });
+                    let class = doc
+                        .dom
+                        .get_by_ref(owner_ref)
+                        .map(|i| i.class.to_string())
+                        .unwrap_or_else(|| "Instance".to_string());
+                    self.count_written(&class, &property);
+                    stats.properties += 1;
+                    self.refs_bound += 1;
+                }
             }
-            self.pending_refs.remove(&key);
-        }
-        for key in gone {
-            self.pending_refs.remove(&key);
         }
     }
 
@@ -1478,7 +1540,7 @@ pub(crate) fn name_of(v: &J) -> Option<String> {
 
 /// Ids in the world that no longer answer to a live `Ref`: the check a
 /// disconnect uses to decide whether the map can be dropped.
-pub fn stale_ids(world_ids: &HashSet<String>, live: &Live) -> usize {
+pub fn stale_ids(world_ids: &std::collections::HashSet<String>, live: &Live) -> usize {
     world_ids.iter().filter(|id| live.referent(id).is_none()).count()
 }
 

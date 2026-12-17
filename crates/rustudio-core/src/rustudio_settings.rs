@@ -860,18 +860,29 @@ pub fn weak_gpu() -> bool {
 
 /// A Performance row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
-    choice_default_for(key, weak_gpu(), cfg!(target_os = "android"))
+    choice_default_for(
+        key,
+        weak_gpu(),
+        cfg!(target_os = "android"),
+        crate::heap::memory_tier(),
+    )
 }
 
 /// `choice_default` by its inputs: Graphics quality is Automatic on a weak
 /// GPU (and every phone counts as one: gpu_caps.rs `weak_reason`); on
-/// Android the 3D resolution starts at 75% — the first phone measurements
-/// fell well under the display's rate at full resolution, and at a phone's
-/// pixel density three quarters reads as sharp — until the dialog says
-/// otherwise.
-fn choice_default_for(key: &str, weak: bool, android: bool) -> Option<&'static str> {
+/// Android the 3D resolution starts at 75% (or 50% on UltraLow / 32-bit
+/// <= 3.5 GB devices such as 2048×1536 tablets, cutting HDR/depth/PostFX
+/// VRAM and GPU fillrate 2.25× while keeping 2D GUI text at native sharpness)
+/// — until the dialog says otherwise.
+fn choice_default_for(
+    key: &str,
+    weak: bool,
+    android: bool,
+    tier: crate::heap::MemoryTier,
+) -> Option<&'static str> {
     match key {
         "quality" if weak => Some("automatic"),
+        "resolution" if android && tier == crate::heap::MemoryTier::UltraLow => Some("50"),
         "resolution" if android => Some("75"),
         _ => None,
     }
@@ -1058,21 +1069,27 @@ mod tests {
     use serde_json::json;
 
     /// The Performance rows' platform defaults: Automatic quality on a weak
-    /// GPU, 75% 3D resolution on a phone, the first choice otherwise.
+    /// GPU, 75% 3D resolution on a phone (50% on UltraLow / 32-bit Android),
+    /// the first choice otherwise.
     #[test]
     fn performance_defaults_follow_the_platform() {
-        assert_eq!(choice_default_for("quality", false, false), None);
-        assert_eq!(choice_default_for("quality", true, false), Some("automatic"));
-        assert_eq!(choice_default_for("quality", true, true), Some("automatic"));
-        assert_eq!(choice_default_for("resolution", false, false), None);
-        assert_eq!(choice_default_for("resolution", false, true), Some("75"));
-        assert_eq!(choice_default_for("detail", true, true), None);
+        use crate::heap::MemoryTier;
+        assert_eq!(choice_default_for("quality", false, false, MemoryTier::High), None);
+        assert_eq!(choice_default_for("quality", true, false, MemoryTier::High), Some("automatic"));
+        assert_eq!(choice_default_for("quality", true, true, MemoryTier::Standard), Some("automatic"));
+        assert_eq!(choice_default_for("resolution", false, false, MemoryTier::High), None);
+        assert_eq!(choice_default_for("resolution", false, true, MemoryTier::Standard), Some("75"));
+        assert_eq!(choice_default_for("resolution", false, true, MemoryTier::Low), Some("75"));
+        assert_eq!(choice_default_for("resolution", false, true, MemoryTier::UltraLow), Some("50"));
+        assert_eq!(choice_default_for("detail", true, true, MemoryTier::UltraLow), None);
         // Every default is one of its row's choices.
         for key in ["quality", "resolution"] {
             let OptKind::Choice(items) = opt(key).kind else { panic!("{key} is a choice") };
-            for (weak, android) in [(false, false), (true, false), (false, true), (true, true)] {
-                if let Some(d) = choice_default_for(key, weak, android) {
-                    assert!(items.iter().any(|(id, _)| *id == d), "{key}: {d}");
+            for tier in [MemoryTier::UltraLow, MemoryTier::Low, MemoryTier::Standard, MemoryTier::High] {
+                for (weak, android) in [(false, false), (true, false), (false, true), (true, true)] {
+                    if let Some(d) = choice_default_for(key, weak, android, tier) {
+                        assert!(items.iter().any(|(id, _)| *id == d), "{key}: {d}");
+                    }
                 }
             }
         }

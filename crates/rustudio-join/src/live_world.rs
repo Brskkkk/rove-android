@@ -384,6 +384,9 @@ struct LiveWorldInner {
     /// Next queue length at which `coalesce_spatial_sets` should run (amortizes
     /// scans to O(N) on large non-spatial bursts instead of O(N^2) every 8 pushes).
     next_coalesce_at: AtomicUsize,
+    /// Reused scratch allocations for `coalesce_spatial_sets` so sustained
+    /// physics bursts do not allocate a fresh `HashMap` + `Vec<bool>` every pass.
+    coalesce_scratch: Mutex<(std::collections::HashMap<String, u8>, Vec<bool>)>,
     /// How many stop requests were honoured, for the overlay.
     stopped: AtomicBool,
     /// Set only after the allocated server's certificate pin and bytecode
@@ -446,11 +449,36 @@ pub const POSE_STALE_MS: u64 = 250;
 /// counts (see `dropped()`), so a wedged editor is still visible as a number.
 pub const BATCH_BACKLOG: usize = 16384;
 
+/// Effective queue cap adapted to Android device memory tier. Desktop/CI keeps
+/// the full `BATCH_BACKLOG` (16384), while low-RAM Android tiers cap queued
+/// JSON batches earlier to prevent Scudo/32-bit VA exhaustion under stalled frames.
+fn effective_batch_backlog() -> usize {
+    #[cfg(target_os = "android")]
+    {
+        use rustudio_core::heap::MemoryTier;
+        return match rustudio_core::heap::memory_tier() {
+            MemoryTier::UltraLow => 4096,
+            MemoryTier::Low => 8192,
+            _ => BATCH_BACKLOG,
+        };
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        BATCH_BACKLOG
+    }
+}
+
 /// Backlog size at which `publish_with_initial_tag` starts coalescing
 /// superseded continuous spatial `"set"` updates. Coalescing these under
 /// backlog prevents sustained physics replication from piling up millions of
 /// duplicate `serde_json::Map`s and triggering Android Scudo OOM.
-const COALESCE_BACKLOG_THRESHOLD: usize = 16;
+fn coalesce_backlog_threshold() -> usize {
+    if rustudio_core::heap::memory_tier() == rustudio_core::heap::MemoryTier::UltraLow {
+        8
+    } else {
+        16
+    }
+}
 
 /// Continuous spatial fields whose older queued `"set"` values are
 /// completely superseded by a newer `"set"` for the same `(id, field)` when no
@@ -479,9 +507,12 @@ fn continuous_spatial_bit(key: &str) -> u8 {
 /// Uses a per-instance `u8` bitmask instead of `HashSet<(String, String)>`
 /// so coalescing under sustained live backlog performs zero field-name
 /// allocations and O(1) per-id invalidation on `"create"` / `"remove"`.
-fn coalesce_spatial_sets(queue: &mut std::collections::VecDeque<QueuedBatch>) {
-    use std::collections::HashMap;
-    let mut seen: HashMap<String, u8> = HashMap::new();
+fn coalesce_spatial_sets(
+    queue: &mut std::collections::VecDeque<QueuedBatch>,
+    seen: &mut std::collections::HashMap<String, u8>,
+    keep: &mut Vec<bool>,
+) {
+    seen.clear();
     let mut removed_any_batch = false;
 
     for batch in queue.iter_mut().rev() {
@@ -489,7 +520,7 @@ fn coalesce_spatial_sets(queue: &mut std::collections::VecDeque<QueuedBatch>) {
             seen.clear();
         }
         let batch_len = batch.actions.len();
-        let mut keep: Vec<bool> = Vec::new();
+        keep.clear();
         for (idx, action) in batch.actions.iter_mut().enumerate().rev() {
             let Some(obj) = action.as_object_mut() else {
                 continue;
@@ -625,19 +656,23 @@ impl LiveWorld {
                 initial_world_tag,
                 published_at: std::time::Instant::now(),
             });
+            let backlog_cap = effective_batch_backlog();
             let next_at = self
                 .inner
                 .next_coalesce_at
                 .load(Ordering::Relaxed)
-                .max(COALESCE_BACKLOG_THRESHOLD);
-            if queue.len() >= next_at || queue.len() > BATCH_BACKLOG {
-                coalesce_spatial_sets(&mut queue);
+                .max(coalesce_backlog_threshold());
+            if queue.len() >= next_at || queue.len() > backlog_cap {
+                if let Ok(mut scratch) = self.inner.coalesce_scratch.lock() {
+                    let (seen, keep) = &mut *scratch;
+                    coalesce_spatial_sets(&mut queue, seen, keep);
+                }
                 let stride = (queue.len() / 4).max(8);
                 self.inner
                     .next_coalesce_at
                     .store(queue.len().saturating_add(stride), Ordering::Relaxed);
             }
-            while queue.len() > BATCH_BACKLOG {
+            while queue.len() > backlog_cap {
                 // Prefer shedding stale state-only sets before lifecycle or
                 // initial-world boundary batches, then fall back to the oldest
                 // batch only if no pure property batch can be discarded.
@@ -681,11 +716,22 @@ impl LiveWorld {
             initial_world_tag: batch.initial_world_tag,
             published_at: Some(batch.published_at),
         }).collect();
+        let threshold = coalesce_backlog_threshold();
         self.inner
             .next_coalesce_at
-            .store(COALESCE_BACKLOG_THRESHOLD, Ordering::Relaxed);
+            .store(threshold, Ordering::Relaxed);
         if queue.capacity() > 64 {
             queue.shrink_to(64);
+        }
+        if let Ok(mut scratch) = self.inner.coalesce_scratch.try_lock() {
+            if scratch.0.capacity() > 256 {
+                scratch.0.clear();
+                scratch.0.shrink_to(64);
+            }
+            if scratch.1.capacity() > 256 {
+                scratch.1.clear();
+                scratch.1.shrink_to(64);
+            }
         }
         out
     }
@@ -711,10 +757,11 @@ impl LiveWorld {
         } else {
             None
         };
-        if queue.len() < COALESCE_BACKLOG_THRESHOLD {
+        let threshold = coalesce_backlog_threshold();
+        if queue.len() < threshold {
             self.inner
                 .next_coalesce_at
-                .store(COALESCE_BACKLOG_THRESHOLD, Ordering::Relaxed);
+                .store(threshold, Ordering::Relaxed);
         }
         if queue.is_empty() && queue.capacity() > 64 {
             queue.shrink_to(64);
@@ -735,10 +782,11 @@ impl LiveWorld {
         let completed = if batch.actions.is_empty() {
             queue.pop_front().map(|batch| (batch.counters, batch.initial_world_tag))
         } else { None };
-        if queue.len() < COALESCE_BACKLOG_THRESHOLD {
+        let threshold = coalesce_backlog_threshold();
+        if queue.len() < threshold {
             self.inner
                 .next_coalesce_at
-                .store(COALESCE_BACKLOG_THRESHOLD, Ordering::Relaxed);
+                .store(threshold, Ordering::Relaxed);
         }
         if queue.is_empty() && queue.capacity() > 64 {
             queue.shrink_to(64);

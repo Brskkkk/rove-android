@@ -340,6 +340,20 @@ fn decode_masked(
 mod tests {
     use super::*;
 
+    #[test]
+    fn downscale_to_max_halves_dimensions_and_averages_channels() {
+        let mut pixels = vec![0u8; 8 * 4 * 4];
+        for px in pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&[100, 140, 180, 220]);
+        }
+        let img = Rgba { width: 8, height: 4, pixels };
+        let scaled = downscale_to_max(img, 2);
+        assert_eq!((scaled.width, scaled.height), (2, 1));
+        assert_eq!(scaled.pixels, vec![100, 140, 180, 220, 100, 140, 180, 220]);
+        let untouched = downscale_to_max(scaled.clone(), 4);
+        assert_eq!((untouched.width, untouched.height), (2, 1));
+    }
+
     /// Builds a DDS file: header with the given pixel format, then `data`.
     fn dds(
         w: u32,
@@ -567,11 +581,93 @@ mod tests {
 pub type Decoded = Result<(Rgba, Option<Vec<u8>>, Option<Waiting>), String>;
 
 /// Bytes decoded by the workers and not uploaded yet. The workers pause
-/// above WAITING_LIMIT: they decode faster than frames upload, and a map
+/// above [`waiting_limit`]: they decode faster than frames upload, and a map
 /// load's hundreds of images (each with its mip chain, ~10 MB at 1024²)
 /// otherwise all sat in memory at once.
 static WAITING_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const WAITING_LIMIT: usize = if cfg!(target_os = "android") { 48 << 20 } else { 192 << 20 };
+
+fn waiting_limit() -> usize {
+    use crate::heap::MemoryTier;
+    match crate::heap::memory_tier() {
+        MemoryTier::UltraLow => 12 << 20,
+        MemoryTier::Low if cfg!(target_os = "android") => 24 << 20,
+        MemoryTier::Standard if cfg!(target_os = "android") => 48 << 20,
+        _ => 192 << 20,
+    }
+}
+
+/// Maximum part / SurfaceAppearance texture dimension (pixels) before mipgen
+/// and GPU upload. Overridable via `RUSTUDIO_MAX_TEX` (clamped `>= 64`).
+///
+/// Downscaling on the decode worker *before* generating the mip chain avoids
+/// allocating and averaging full 2048²/1024² mip0/mip1 buffers that the GPU
+/// uploader would immediately discard, cutting decode RAM spikes and mipgen
+/// CPU time by 4×–16× on Android.
+pub fn max_part_texture_dim() -> u32 {
+    static MAX_DIM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX_DIM.get_or_init(|| {
+        if let Ok(raw) = std::env::var("RUSTUDIO_MAX_TEX") {
+            if let Ok(v) = raw.trim().parse::<u32>() {
+                return v.max(64);
+            }
+        }
+        use crate::heap::MemoryTier;
+        match crate::heap::memory_tier() {
+            MemoryTier::UltraLow => 256,
+            MemoryTier::Low | MemoryTier::Standard if cfg!(target_os = "android") => 512,
+            _ => u32::MAX,
+        }
+    })
+}
+
+/// Fast 2×2 box-halving downscale until `max(width, height) <= max_dim`.
+/// Matches `cap_mip_chain`'s power-of-two halving so normalized UVs stay exact
+/// while preventing oversized intermediate mip chains on low-RAM devices.
+pub fn downscale_to_max(mut img: Rgba, max_dim: u32) -> Rgba {
+    if max_dim == 0 || img.width.max(img.height) <= max_dim {
+        return img;
+    }
+    let expected = (img.width as usize)
+        .saturating_mul(img.height as usize)
+        .saturating_mul(4);
+    if img.pixels.len() != expected {
+        return img;
+    }
+    while img.width.max(img.height) > max_dim && img.width.max(img.height) > 1 {
+        let cw = img.width as usize;
+        let ch = img.height as usize;
+        let nw = (cw >> 1).max(1);
+        let nh = (ch >> 1).max(1);
+        let mut next = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            let sy0 = y * 2;
+            let sy1 = (sy0 + 1).min(ch - 1);
+            let row0 = sy0 * cw * 4;
+            let row1 = sy1 * cw * 4;
+            let dst_row = y * nw * 4;
+            for x in 0..nw {
+                let sx0 = x * 2;
+                let sx1 = (sx0 + 1).min(cw - 1);
+                let i00 = row0 + sx0 * 4;
+                let i10 = row0 + sx1 * 4;
+                let i01 = row1 + sx0 * 4;
+                let i11 = row1 + sx1 * 4;
+                let dst = dst_row + x * 4;
+                for c in 0..4 {
+                    let sum = img.pixels[i00 + c] as u32
+                        + img.pixels[i10 + c] as u32
+                        + img.pixels[i01 + c] as u32
+                        + img.pixels[i11 + c] as u32;
+                    next[dst + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+        img.width = nw as u32;
+        img.height = nh as u32;
+        img.pixels = next;
+    }
+    img
+}
 
 /// A decoded image's share of WAITING_BYTES, given back when it is dropped
 /// (uploaded, or its cache gone).
@@ -599,8 +695,10 @@ pub(crate) fn spawn_decode(job: impl FnOnce() + Send + 'static) {
     let pool = POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         let rx = std::sync::Arc::new(Mutex::new(rx));
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) / 2;
-        for i in 0..n.max(1) {
+        let max_workers = if crate::heap::memory_tier() == crate::heap::MemoryTier::UltraLow { 2 } else { 4 };
+        let n = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) / 2)
+            .clamp(1, max_workers);
+        for i in 0..n {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("tex-decode-{i}")).spawn(move || loop {
                 let job = rx.lock().ok().and_then(|r| r.recv().ok());
@@ -620,11 +718,14 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
         // (at most 15 s: images nothing asks for again, their parts
         // gone, must not stop the loading for good)
         let t0 = std::time::Instant::now();
-        while WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > WAITING_LIMIT && t0.elapsed().as_secs() < 15 {
+        let limit = waiting_limit();
+        while WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > limit && t0.elapsed().as_secs() < 15 {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
         let _p = crate::profiler::scope("tex_decode", crate::profiler::Cat::Assets);
+        let max_dim = max_part_texture_dim();
         let r = decode(&bytes).map(|img| {
+            let img = downscale_to_max(img, max_dim);
             let mips = mip_chain_for(&img);
             let waiting = Waiting::new(img.pixels.len() + mips.as_ref().map_or(0, |m| m.len()));
             (img, mips, Some(waiting))

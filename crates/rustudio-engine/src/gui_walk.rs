@@ -90,6 +90,11 @@ impl<T, const N: usize> TextMemo<T, N> {
         }
         self.0[key as usize % N] = Some((key, value));
     }
+
+    fn clear(&mut self) {
+        self.0.clear();
+        self.0.shrink_to_fit();
+    }
 }
 
 fn text_job_hash(job: &LayoutJob, extra: impl std::hash::Hash) -> u64 {
@@ -141,6 +146,14 @@ fn probe_font_definitions(mut definitions: egui::FontDefinitions) -> egui::FontD
 }
 
 impl TextFitCache {
+    pub(super) fn trim_memory(&mut self) {
+        self.sizes.clear();
+        self.wrapped.clear();
+        self.unwrapped.clear();
+        self.unwrapped.shrink_to_fit();
+        self.galleys.clear();
+    }
+
     pub(super) fn begin_frame(&mut self, ctx: &egui::Context, budgeted: bool) {
         let frame = ctx.cumulative_frame_nr();
         if self.frame == Some(frame) {

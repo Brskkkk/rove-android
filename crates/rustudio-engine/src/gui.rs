@@ -417,35 +417,98 @@ enum Img {
 /// levels (`half_image` each), or None when it doesn't decode.
 type DecodedImage = (String, Option<([usize; 2], egui::ColorImage, Vec<egui::ColorImage>)>);
 
-/// Maximum uploaded GUI texture side on Android (sprite-sheet UV math still
-/// uses the original decoded dimensions so ImageRectOffset/Size stay exact).
-const ANDROID_GUI_MAX_DIM: usize = 1024;
-/// Maximum uploaded 3D FX (particle/beam/trail) texture side on Android.
-const ANDROID_FX_MAX_DIM: usize = 512;
+/// Maximum uploaded GUI texture side (sprite-sheet UV math still uses the
+/// original decoded dimensions so ImageRectOffset/Size stay exact).
+fn gui_max_dim() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 512,
+        MemoryTier::Low | MemoryTier::Standard if cfg!(target_os = "android") => 1024,
+        _ => usize::MAX,
+    }
+}
 
-/// LRU budgets for GUI and 3D FX textures (prevents unbounded VRAM growth in
-/// long sessions with hundreds of shop/inventory/pet UI icons).
-const GUI_IMAGE_BYTE_BUDGET: usize = if cfg!(target_os = "android") { 64 << 20 } else { 512 << 20 };
-const GUI_IMAGE_COUNT_BUDGET: usize = if cfg!(target_os = "android") { 160 } else { 2048 };
-const FX_IMAGE_BYTE_BUDGET: usize = if cfg!(target_os = "android") { 32 << 20 } else { 256 << 20 };
-const FX_IMAGE_COUNT_BUDGET: usize = if cfg!(target_os = "android") { 64 } else { 1024 };
+/// Maximum uploaded 3D FX (particle/beam/trail) texture side.
+fn fx_max_dim() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 256,
+        MemoryTier::Low | MemoryTier::Standard if cfg!(target_os = "android") => 512,
+        _ => usize::MAX,
+    }
+}
+
+/// Tier-aware LRU budgets for GUI and 3D FX textures (prevents unbounded VRAM
+/// growth in long sessions with hundreds of shop/inventory/pet UI icons).
+fn gui_image_byte_budget() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 16 << 20,
+        MemoryTier::Low => 32 << 20,
+        MemoryTier::Standard if cfg!(target_os = "android") => 64 << 20,
+        _ => 512 << 20,
+    }
+}
+
+fn gui_image_count_budget() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 96,
+        MemoryTier::Low => 128,
+        MemoryTier::Standard if cfg!(target_os = "android") => 160,
+        _ => 2048,
+    }
+}
+
+fn fx_image_byte_budget() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 8 << 20,
+        MemoryTier::Low => 16 << 20,
+        MemoryTier::Standard if cfg!(target_os = "android") => 32 << 20,
+        _ => 256 << 20,
+    }
+}
+
+fn fx_image_count_budget() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 32,
+        MemoryTier::Low => 48,
+        MemoryTier::Standard if cfg!(target_os = "android") => 64,
+        _ => 1024,
+    }
+}
+
 /// Grace period (frames) before an unreferenced texture can be evicted.
-const IMAGE_EVICT_AGE: u64 = 180;
+fn image_evict_age() -> u64 {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 60,
+        MemoryTier::Low => 120,
+        _ => 180,
+    }
+}
 
 fn decode_gui_image(bytes: &[u8]) -> Option<([usize; 2], egui::ColorImage, Vec<egui::ColorImage>)> {
     let img = rustudio_core::texture::decode(bytes).ok()?;
     let orig_size = [img.width as usize, img.height as usize];
     let mut base = egui::ColorImage::from_rgba_unmultiplied(orig_size, &img.pixels);
-    if cfg!(target_os = "android") {
-        while base.size[0].max(base.size[1]) > ANDROID_GUI_MAX_DIM {
+    let max_dim = gui_max_dim();
+    if max_dim != usize::MAX {
+        while base.size[0].max(base.size[1]) > max_dim {
             base = half_image(&base);
         }
     }
     let mut levels = Vec::new();
     let mut cur = base.clone();
-    // On Android keep at most 2 mip levels (>= 64px) instead of 8 (down to 4px)
-    // to cut per-image Vulkan texture allocations from 9 to <= 3.
-    let (max_levels, min_side) = if cfg!(target_os = "android") { (2, 64) } else { (8, 8) };
+    // On Android / UltraLow keep at most 1–2 mip levels instead of 8 (down to 4px)
+    // to cut per-image Vulkan/GLES texture allocations.
+    let (max_levels, min_side) = match rustudio_core::heap::memory_tier() {
+        rustudio_core::heap::MemoryTier::UltraLow => (1, 128),
+        _ if cfg!(target_os = "android") => (2, 64),
+        _ => (8, 8),
+    };
     while levels.len() < max_levels && (cur.size[0] >= min_side || cur.size[1] >= min_side) {
         cur = half_image(&cur);
         levels.push(cur.clone());
@@ -459,8 +522,9 @@ fn decode_gui_image(bytes: &[u8]) -> Option<([usize; 2], egui::ColorImage, Vec<e
 /// and premultiply (or split RGB/A) in the fragment shader after filtering.
 fn decode_fx_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     let img = rustudio_core::texture::decode(bytes).ok()?;
-    let (w, h, raw) = if cfg!(target_os = "android") && img.width.max(img.height) as usize > ANDROID_FX_MAX_DIM {
-        let scale = ANDROID_FX_MAX_DIM as f32 / img.width.max(img.height) as f32;
+    let max_dim = fx_max_dim();
+    let (w, h, raw) = if max_dim != usize::MAX && img.width.max(img.height) as usize > max_dim {
+        let scale = max_dim as f32 / img.width.max(img.height) as f32;
         let nw = ((img.width as f32 * scale).round() as u32).max(1);
         let nh = ((img.height as f32 * scale).round() as u32).max(1);
         let resized = image::RgbaImage::from_raw(img.width, img.height, img.pixels)
@@ -2412,6 +2476,37 @@ impl Gui {
     /// `RootCache` or `BillboardArchive`. Returns `true` if any GUI image was
     /// evicted (caller should clear `self.memo` so no memo holds a stale id).
     pub(super) fn evict_unused_images(&mut self) -> bool {
+        self.evict_unused_images_with(
+            gui_image_byte_budget(),
+            gui_image_count_budget(),
+            fx_image_byte_budget(),
+            fx_image_count_budget(),
+            image_evict_age(),
+        )
+    }
+
+    /// Reclaims cached GUI/FX textures, display caches, and text layout memos
+    /// under OS memory pressure (`onLowMemory` / low `MemAvailable`).
+    pub fn trim_memory(&mut self) {
+        self.text_fit.trim_memory();
+        self.cache.clear();
+        self.billboard_canvases.clear();
+        self.memo.clear();
+        self.image_warm_queue.clear();
+        self.image_warm_queue.shrink_to_fit();
+        self.image_warm_set.clear();
+        self.image_warm_set.shrink_to_fit();
+        let _ = self.evict_unused_images_with(0, 0, 0, 0, 2);
+    }
+
+    fn evict_unused_images_with(
+        &mut self,
+        gui_byte_budget: usize,
+        gui_count_budget: usize,
+        fx_byte_budget: usize,
+        fx_count_budget: usize,
+        min_age: u64,
+    ) -> bool {
         let mut evicted_gui = false;
         let now = self.image_frame;
 
@@ -2430,7 +2525,7 @@ impl Gui {
                 }
             }
         }
-        if gui_bytes > GUI_IMAGE_BYTE_BUDGET || gui_ready > GUI_IMAGE_COUNT_BUDGET {
+        if gui_bytes > gui_byte_budget || gui_ready > gui_count_budget {
             let mut pinned: HashSet<egui::TextureId> = HashSet::new();
             for rc in self.cache.values() {
                 rc.collect_texture_ids(&mut pinned);
@@ -2445,7 +2540,7 @@ impl Gui {
                 }
                 let Img::Ready(h, _) = img else { continue };
                 let last = self.image_used.get(id).copied().unwrap_or(0);
-                if now.saturating_sub(last) < IMAGE_EVICT_AGE {
+                if now.saturating_sub(last) < min_age {
                     continue;
                 }
                 if pinned.contains(&h.id()) {
@@ -2470,7 +2565,7 @@ impl Gui {
             }
             candidates.sort_by_key(|(last, _, _)| *last);
             for (_, bytes, id) in candidates {
-                if gui_bytes <= GUI_IMAGE_BYTE_BUDGET && gui_ready <= GUI_IMAGE_COUNT_BUDGET {
+                if gui_bytes <= gui_byte_budget && gui_ready <= gui_count_budget {
                     break;
                 }
                 self.images.remove(&id);
@@ -2491,14 +2586,14 @@ impl Gui {
                 fx_bytes += w * hh * 4;
             }
         }
-        if fx_bytes > FX_IMAGE_BYTE_BUDGET || fx_ready > FX_IMAGE_COUNT_BUDGET {
+        if fx_bytes > fx_byte_budget || fx_ready > fx_count_budget {
             let mut candidates: Vec<(u64, usize, String)> = self
                 .fx_images
                 .iter()
                 .filter_map(|(id, entry)| {
                     let h = entry.as_ref()?;
                     let last = self.fx_image_used.get(id).copied().unwrap_or(0);
-                    if now.saturating_sub(last) < IMAGE_EVICT_AGE {
+                    if now.saturating_sub(last) < min_age {
                         return None;
                     }
                     let [w, hh] = h.size();
@@ -2507,7 +2602,7 @@ impl Gui {
                 .collect();
             candidates.sort_by_key(|(last, _, _)| *last);
             for (_, bytes, id) in candidates {
-                if fx_bytes <= FX_IMAGE_BYTE_BUDGET && fx_ready <= FX_IMAGE_COUNT_BUDGET {
+                if fx_bytes <= fx_byte_budget && fx_ready <= fx_count_budget {
                     break;
                 }
                 self.fx_images.remove(&id);

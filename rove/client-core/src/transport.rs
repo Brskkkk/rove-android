@@ -449,15 +449,104 @@ mod quinn_socket {
         }
     }
 
+    /// RFC 4594 §4.3 Real-Time Interactive (online gaming): DSCP CS4 (`32 << 2 = 0x80`).
+    /// Maps to Wi-Fi WMM `AC_VI` under RFC 8325 / Linux `cfg80211_classify8021d` while
+    /// keeping the lower 2 ECN bits cleared (`0b00`) so QUIC ECN probing is unaffected.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    const DEFAULT_GAMING_TOS: i32 = 0x80;
+
+    /// Best-effort UDP kernel socket buffer target (1 MiB) so join / replication bursts
+    /// do not drop datagrams in the default small mobile socket queue.
+    #[cfg(unix)]
+    const UDP_SOCKET_BUF_BYTES: i32 = 1024 * 1024;
+
+    /// Parse `RUSTUDIO_NET_TOS` override (accepts named DSCP presets or decimal / `0x` hex).
+    /// Always clears the lower 2 ECN bits so QUIC ECN signalling is preserved.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) fn parse_gaming_tos(raw: Option<&str>) -> Option<i32> {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Some(DEFAULT_GAMING_TOS);
+        };
+        let lower = raw.to_ascii_lowercase();
+        let val = match lower.as_str() {
+            "off" | "none" | "default" | "cs0" => return None,
+            "gaming" | "interactive" | "cs4" => 0x80,
+            "af41" => 0x88,
+            "cs5" => 0xA0,
+            "ef" | "voice" => 0xB8,
+            "lowdelay" => 0x10,
+            s => {
+                let parsed = if let Some(hex) = s.strip_prefix("0x") {
+                    u8::from_str_radix(hex, 16).ok()
+                } else {
+                    s.parse::<u8>().ok()
+                };
+                match parsed {
+                    Some(v) => i32::from(v),
+                    None => DEFAULT_GAMING_TOS,
+                }
+            }
+        };
+        let masked = val & !0x03;
+        if masked == 0 { None } else { Some(masked) }
+    }
+
+    /// Best-effort gaming QoS (IP_TOS / IPV6_TCLASS) and UDP buffer sizing on the RUPP socket.
+    pub(super) fn configure_gaming_udp_socket(socket: &std::net::UdpSocket, is_ipv4: bool) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = socket.as_raw_fd();
+            let env_val = std::env::var("RUSTUDIO_NET_TOS").ok();
+            if let Some(tos) = parse_gaming_tos(env_val.as_deref()) {
+                let val: libc::c_int = tos;
+                let (level, opt) = if is_ipv4 {
+                    (libc::IPPROTO_IP, libc::IP_TOS)
+                } else {
+                    (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+                };
+                // SAFETY: `fd` is a live UDP socket owned by `socket`, and `val` is a valid `c_int`.
+                let _ = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        level,
+                        opt,
+                        (&val as *const libc::c_int).cast::<libc::c_void>(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+            }
+            let buf: libc::c_int = UDP_SOCKET_BUF_BYTES;
+            for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+                // SAFETY: `fd` is a live UDP socket owned by `socket`, and `buf` is a valid `c_int`.
+                let _ = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&buf as *const libc::c_int).cast::<libc::c_void>(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (socket, is_ipv4);
+        }
+    }
+
     impl RuppUdpSocket {
         pub async fn bind(allocation: &IssuedAllocation) -> Result<Arc<Self>, TransportError> {
             let route = RuppTransport::new(allocation)?;
-            let socket = std::net::UdpSocket::bind(if allocation.endpoint.is_ipv4() {
+            let is_ipv4 = allocation.endpoint.is_ipv4();
+            let socket = std::net::UdpSocket::bind(if is_ipv4 {
                 "0.0.0.0:0"
             } else {
                 "[::]:0"
             })
             .map_err(|_| TransportError::InvalidEndpoint)?;
+            configure_gaming_udp_socket(&socket, is_ipv4);
             socket
                 .set_nonblocking(true)
                 .map_err(|_| TransportError::InvalidEndpoint)?;
@@ -1068,6 +1157,41 @@ mod tests {
                 verify_test_certificate(&certificate, pin),
                 Err(TransportError::InvalidCertificatePolicy)
             );
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn gaming_tos_parsing_and_socket_option() {
+        assert_eq!(quinn_socket::parse_gaming_tos(None), Some(0x80));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("")), Some(0x80));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("gaming")), Some(0x80));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("CS4")), Some(0x80));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("ef")), Some(0xB8));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("0xb9")), Some(0xB8));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("off")), None);
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("0")), None);
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+        quinn_socket::configure_gaming_udp_socket(&socket, true);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `socket` is a live IPv4 UDP socket and `val` has size `len`.
+            let rc = unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_TOS,
+                    (&mut val as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut len,
+                )
+            };
+            if rc == 0 && std::env::var_os("RUSTUDIO_NET_TOS").is_none() {
+                assert_eq!(val & !0x03, 0x80);
+            }
         }
     }
 

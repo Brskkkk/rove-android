@@ -1,8 +1,10 @@
 name: Android
 
-# APKs for aarch64 (arm64-v8a) and x86_64 (the emulator), debug and release,
-# built with xbuild (https://github.com/rust-mobile/xbuild): `x build
-# -p rustudio-android --platform android --arch <arm64|x64> --format apk`.
+# APKs for aarch64 (arm64-v8a), armv7 (armeabi-v7a) and x86_64 (the emulator),
+# debug and release. arm64 and x64 build with xbuild (https://github.com/rust-mobile/xbuild):
+# `x build -p rustudio-android --platform android --arch <arm64|x64> --format apk`.
+# arm32 builds via the Android NDK + aapt2/zipalign/apksigner (tools/android/build-arm32-apk.sh)
+# because xbuild e67b501 supports arm64 and x64 only.
 # crates/rustudio-android is the cdylib NativeActivity loads; its
 # manifest.yaml is the AndroidManifest. Nothing here touches the desktop
 # builds (ci.yml).
@@ -78,11 +80,11 @@ on:
         default: ""
         type: string
       architecture:
-        description: "Build both APK architectures, or just one for a device experiment"
+        description: "Build all APK architectures (arm64, arm32, x64), or just one for a device experiment"
         required: false
-        default: "both"
+        default: "all"
         type: choice
-        options: [both, arm64, x64]
+        options: [all, arm64, arm32, x64]
       turnip:
         description: "Ship the Turnip (Mesa) Vulkan driver + libadrenotools in the arm64 APK (docs/ANDROID.md, Turnip driver)"
         required: false
@@ -150,9 +152,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Tags and normal builds always include both; a manual device
-        # experiment can avoid building the unrelated emulator APK.
-        arch: ${{ fromJSON(github.event.inputs.architecture == 'arm64' && '["arm64"]' || github.event.inputs.architecture == 'x64' && '["x64"]' || '["arm64", "x64"]') }}
+        # Tags and normal builds include arm64, arm32 and x64; a manual device
+        # experiment can build just one ABI.
+        arch: ${{ fromJSON(github.event.inputs.architecture == 'arm64' && '["arm64"]' || github.event.inputs.architecture == 'arm32' && '["arm32"]' || github.event.inputs.architecture == 'x64' && '["x64"]' || '["arm64", "arm32", "x64"]') }}
         # Release only, for every push, pull request, tag and manual run
         # unless a manual run asks for debug explicitly
         # (github.event.inputs is empty outside workflow_dispatch). Debug
@@ -177,12 +179,24 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-33"
+          packages: "platform-tools platforms;android-33 build-tools;33.0.2"
+
+      - name: Ensure Android NDK (arm32)
+        if: matrix.arch == 'arm32'
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME:-}}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            yes | sdkmanager "ndk;27.2.12479018" >/dev/null
+            ndk="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "Using Android NDK: $ndk"
 
       - name: Rust toolchain with Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - name: Build dependencies (clang / lld for the NDK targets, ALSA headers for the host build scripts, zstd for xbuild's sysroot tarball)
         run: |
@@ -197,12 +211,13 @@ jobs:
           cache-on-failure: true
           cache-all-crates: true
           cache-workspace-crates: true
-          # xbuild builds into target/x/<profile>/android/<arch>/cargo.
-          workspaces: ". -> target/x/${{ matrix.profile }}/android/${{ matrix.arch }}/cargo"
+          # xbuild builds into target/x/<profile>/android/<arch>/cargo; arm32 builds directly into target/.
+          workspaces: ${{ matrix.arch == 'arm32' && '. -> target' || format('. -> target/x/{0}/android/{1}/cargo', matrix.profile, matrix.arch) }}
           cache-directories: |
             ~/.cache/x
 
       - name: Restore xbuild binary
+        if: matrix.arch != 'arm32'
         id: xbuild-cache
         uses: actions/cache/restore@v4
         with:
@@ -210,19 +225,20 @@ jobs:
           key: xbuild-${{ runner.os }}-${{ env.XBUILD_REV }}
 
       - name: Install xbuild
-        if: steps.xbuild-cache.outputs.cache-hit != 'true'
+        if: matrix.arch != 'arm32' && steps.xbuild-cache.outputs.cache-hit != 'true'
         run: cargo install --force --git https://github.com/rust-mobile/xbuild --rev "$XBUILD_REV" xbuild
 
       # Save immediately after a successful install, so a later APK failure
       # does not discard the binary. Never cache a failed installation.
       - name: Save xbuild binary
-        if: steps.xbuild-cache.outputs.cache-hit != 'true'
+        if: matrix.arch != 'arm32' && steps.xbuild-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cargo/bin/x
           key: xbuild-${{ runner.os }}-${{ env.XBUILD_REV }}
 
       - name: x doctor
+        if: matrix.arch != 'arm32'
         run: x doctor
 
       # The arm64 APK carries the Mesa Vulkan drivers (Turnip for Adreno,
@@ -292,13 +308,21 @@ jobs:
             echo "Signing the release APK with the provided key"
           fi
           # `--features live,luaur-jit`: the player join (M2c) plus native JIT
-          # codegen for the pure-Rust luaur VM on Android (aarch64 & x86_64,
-          # TouseefX/luaur b4263520).
-          case "$BUILD_KIND" in
-            diagnostic) features=live,luaur-jit ;;
-            public) features=live,luaur-jit,public-release ;;
-            *) echo "Invalid diagnostics build kind: $BUILD_KIND" >&2; exit 1 ;;
-          esac
+          # codegen for the pure-Rust luaur VM on 64-bit Android (aarch64 & x86_64,
+          # TouseefX/luaur b4263520). 32-bit ARM omits luaur-jit (interpreter only).
+          if [ "${{ matrix.arch }}" = "arm32" ]; then
+            case "$BUILD_KIND" in
+              diagnostic) features=live ;;
+              public) features=live,public-release ;;
+              *) echo "Invalid diagnostics build kind: $BUILD_KIND" >&2; exit 1 ;;
+            esac
+          else
+            case "$BUILD_KIND" in
+              diagnostic) features=live,luaur-jit ;;
+              public) features=live,luaur-jit,public-release ;;
+              *) echo "Invalid diagnostics build kind: $BUILD_KIND" >&2; exit 1 ;;
+            esac
+          fi
           if [ "$VM_DEFAULT" = "luaur" ]; then
             features="${features},default-luaur"
           fi
@@ -307,6 +331,7 @@ jobs:
           fi
           case "${{ matrix.arch }}" in
             arm64) target_env=CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS ;;
+            arm32) target_env=CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS ;;
             x64) target_env=CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS ;;
             *) echo "Unknown Android arch: ${{ matrix.arch }}" >&2; exit 1 ;;
           esac
@@ -335,38 +360,64 @@ jobs:
             *) echo "Unknown Android PGO mode: $PGO_MODE" >&2; exit 1 ;;
           esac
           echo "APK kind: $BUILD_KIND; default VM: $VM_DEFAULT; PGO: $PGO_MODE; Cargo features: $features"
-          args=(build -p rustudio-android --features "$features" --platform android --arch "${{ matrix.arch }}" --format apk)
-          if [ "${{ matrix.profile }}" = "release" ]; then
-            args+=(--release)
-          else
-            # A debug build's full DWARF is most of its size (314 MB APK,
-            # ~1 GB installed): line tables only keep backtraces useful and
-            # the APK an ordinary size.
-            export CARGO_PROFILE_DEV_DEBUG=1
-          fi
-          # Through a log, and annotated on failure: `x build` exits 1 with the
-          # reason in the middle of a long log, and this job's log cannot be
-          # fetched back. A red APK step that says only "Process completed with
-          # exit code 1" costs a whole rebuild to diagnose.
-          set +e
-          x "${args[@]}" 2>&1 | tee build.log
-          status=${PIPESTATUS[0]}
-          set -e
-          cp build.log out-build.log
-          if [ "$status" -ne 0 ]; then
-            echo "=== where the build stopped"
-            grep -nE "(^| )error(\[|:)|^Error|panicked|FAILED" build.log | tail -20 || true
-            echo "=== the last 40 lines"
-            tail -40 build.log || true
-            for page in 0; do
-              python3 tools/ci/annotate.py build.log "$page" || true
-            done
-            exit "$status"
-          fi
-          apk="target/x/${{ matrix.profile }}/android/rustudio-android.apk"
-          test -f "$apk"
           mkdir -p dist
-          cp "$apk" "dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk"
+          if [ "${{ matrix.arch }}" = "arm32" ]; then
+            if [ "${{ matrix.profile }}" != "release" ]; then
+              export CARGO_PROFILE_DEV_DEBUG=1
+            fi
+            set +e
+            PROFILE="${{ matrix.profile }}" \
+              CARGO_FEATURES="$features" \
+              OUT_APK="dist/rustudio-arm32-${{ matrix.profile }}.apk" \
+              bash tools/android/build-arm32-apk.sh 2>&1 | tee build.log
+            status=${PIPESTATUS[0]}
+            set -e
+            cp build.log out-build.log
+            if [ "$status" -ne 0 ]; then
+              echo "=== where the build stopped"
+              grep -nE "(^| )error(\[|:)|^Error|panicked|FAILED" build.log | tail -20 || true
+              echo "=== the last 40 lines"
+              tail -40 build.log || true
+              for page in 0; do
+                python3 tools/ci/annotate.py build.log "$page" || true
+              done
+              exit "$status"
+            fi
+            apk="dist/rustudio-arm32-${{ matrix.profile }}.apk"
+            test -f "$apk"
+          else
+            args=(build -p rustudio-android --features "$features" --platform android --arch "${{ matrix.arch }}" --format apk)
+            if [ "${{ matrix.profile }}" = "release" ]; then
+              args+=(--release)
+            else
+              # A debug build's full DWARF is most of its size (314 MB APK,
+              # ~1 GB installed): line tables only keep backtraces useful and
+              # the APK an ordinary size.
+              export CARGO_PROFILE_DEV_DEBUG=1
+            fi
+            # Through a log, and annotated on failure: `x build` exits 1 with the
+            # reason in the middle of a long log, and this job's log cannot be
+            # fetched back. A red APK step that says only "Process completed with
+            # exit code 1" costs a whole rebuild to diagnose.
+            set +e
+            x "${args[@]}" 2>&1 | tee build.log
+            status=${PIPESTATUS[0]}
+            set -e
+            cp build.log out-build.log
+            if [ "$status" -ne 0 ]; then
+              echo "=== where the build stopped"
+              grep -nE "(^| )error(\[|:)|^Error|panicked|FAILED" build.log | tail -20 || true
+              echo "=== the last 40 lines"
+              tail -40 build.log || true
+              for page in 0; do
+                python3 tools/ci/annotate.py build.log "$page" || true
+              done
+              exit "$status"
+            fi
+            apk="target/x/${{ matrix.profile }}/android/rustudio-android.apk"
+            test -f "$apk"
+            cp "$apk" "dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk"
+          fi
           ls -l dist
           size=$(stat -c %s "dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk")
           echo "rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk: $((size / 1048576)) MB ($size bytes)"
@@ -374,12 +425,19 @@ jobs:
           # What fills it, biggest first (lib/ is the app plus the Mesa
           # drivers, assets/ carries api-dump.json): a number in the log,
           # since an artifact is not readable from here.
-          unzip -l "$apk" | awk 'NR>3 && $1 ~ /^[0-9]+$/ {printf "%10d  %s\n", $1, $4}' | sort -rn | head -12
+          unzip -l "dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk" | awk 'NR>3 && $1 ~ /^[0-9]+$/ {printf "%10d  %s\n", $1, $4}' | sort -rn | head -12
 
       - name: APK contents
         run: |
           apk="dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk"
           unzip -l "$apk" | grep -E "lib/|assets/|AndroidManifest" || true
+          if [ "${{ matrix.arch }}" = "arm32" ]; then
+            unzip -p "$apk" "lib/armeabi-v7a/librustudio_android.so" > /tmp/librustudio_android.so || { echo "::error::lib/armeabi-v7a/librustudio_android.so is not in the APK"; exit 1; }
+            if ! readelf -h /tmp/librustudio_android.so | grep -q 'Machine:.*ARM'; then
+              echo "::error::librustudio_android.so in the arm32 APK is not an ARM32 ELF library"; exit 1
+            fi
+            echo "::notice::APK contains armeabi-v7a librustudio_android.so"
+          fi
           # The drivers the arm64 build fetched must have made it in.
           if [ "${{ matrix.arch }}" = "arm64" ] && [ "${{ github.event.inputs.turnip }}" != "false" ]; then
             libs=(libadrenotools.so libhook_impl.so libmain_hook.so libgsl_alloc_hook.so libfile_redirect_hook.so libbytehook.so libshadowhook.so libvulkan_freedreno.so)
@@ -439,6 +497,7 @@ jobs:
         run: |
           mkdir -p dist
           cp apks/rustudio-arm64-release.apk dist/rustudio-android-arm64-v8a.apk
+          cp apks/rustudio-arm32-release.apk dist/rustudio-android-armeabi-v7a.apk
           cp apks/rustudio-x64-release.apk dist/rustudio-android-x86_64.apk
           cp apks/rove-android-source.tar.gz apks/LICENSE apks/LICENSE-MIT apks/LICENSE-APACHE apks/UPSTREAM-NOTICES.md dist/
           cd dist && sha256sum * | tee SHA256SUMS-android

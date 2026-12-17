@@ -1150,10 +1150,16 @@ const MIP_RETRY_FRAMES: u64 = 1800;
 pub fn mip_budget() -> u64 {
     static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        // 24 MB on Android prevents duplicating egui's 32 MB font atlas into a
-        // 42 MB mipmapped copy (sampling it unmipped instead) while keeping
-        // mipmaps for normal world GUI and particle textures.
-        let default_mb: u64 = if cfg!(target_os = "android") { 24 } else { 512 };
+        // Tier-aware world GUI / particle mip cache budget: prevents duplicating
+        // egui's 32 MB font atlas into a 42 MB mipmapped copy on mobile while
+        // keeping mipmaps for normal world GUI and particle textures.
+        use rustudio_core::heap::MemoryTier;
+        let default_mb: u64 = match rustudio_core::heap::memory_tier() {
+            MemoryTier::UltraLow => 8,
+            MemoryTier::Low if cfg!(target_os = "android") => 16,
+            MemoryTier::Standard if cfg!(target_os = "android") => 24,
+            _ => 512,
+        };
         std::env::var("RUSTUDIO_GUI_MIP_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default_mb) << 20
     })
 }

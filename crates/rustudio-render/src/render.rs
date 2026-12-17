@@ -1677,8 +1677,23 @@ pub(crate) struct Slab {
     free: std::sync::Mutex<[Vec<(u64, u64)>; 2]>,
 }
 
-const SLAB_VERTEX_BYTES: u64 = 32 << 20;
-const SLAB_INDEX_BYTES: u64 = 16 << 20;
+fn slab_vertex_bytes() -> u64 {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 8 << 20,
+        MemoryTier::Low | MemoryTier::Standard if cfg!(target_os = "android") => 16 << 20,
+        _ => 32 << 20,
+    }
+}
+
+fn slab_index_bytes() -> u64 {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 4 << 20,
+        MemoryTier::Low | MemoryTier::Standard if cfg!(target_os = "android") => 8 << 20,
+        _ => 16 << 20,
+    }
+}
 
 impl Slab {
     fn take(&self, which: usize, len: u64) -> Option<u64> {
@@ -1769,7 +1784,9 @@ impl MeshPool {
     /// Room for `vlen` vertex bytes and `ilen` index bytes in one slab (a
     /// new slab when none has it); None when they exceed a slab.
     fn place(&mut self, device: &wgpu::Device, vlen: u64, ilen: u64) -> Option<SlabRange> {
-        if vlen == 0 || vlen > SLAB_VERTEX_BYTES || ilen > SLAB_INDEX_BYTES {
+        let slab_v = slab_vertex_bytes();
+        let slab_i = slab_index_bytes();
+        if vlen == 0 || vlen > slab_v || ilen > slab_i {
             return None;
         }
         for slab in &self.slabs {
@@ -1793,10 +1810,10 @@ impl MeshPool {
             b
         };
         let slab = std::sync::Arc::new(Slab {
-            vbuf: buf("mesh slab vertices", SLAB_VERTEX_BYTES, wgpu::BufferUsages::VERTEX),
-            ibuf: buf("mesh slab indices", SLAB_INDEX_BYTES, wgpu::BufferUsages::INDEX),
+            vbuf: buf("mesh slab vertices", slab_v, wgpu::BufferUsages::VERTEX),
+            ibuf: buf("mesh slab indices", slab_i, wgpu::BufferUsages::INDEX),
             id,
-            free: std::sync::Mutex::new([vec![(0, SLAB_VERTEX_BYTES)], vec![(0, SLAB_INDEX_BYTES)]]),
+            free: std::sync::Mutex::new([vec![(0, slab_v)], vec![(0, slab_i)]]),
         });
         self.slabs.push(slab.clone());
         let v = slab.take(0, vlen)?;
@@ -3061,13 +3078,18 @@ pub struct Renderer {
     brdf_view: wgpu::TextureView,
     sky_sampler: wgpu::Sampler,
     /// Studio's light grid: skylight and sun per 4-stud voxel (lightgrid.rs).
+    /// Starts as a 1×1×1 dummy texture so boot and Low-detail frames do not pay
+    /// 28 MB of idle 3D lightgrid/localgrid/lightocc VRAM; allocated lazily on first upload.
     lightgrid_tex: wgpu::Texture,
     lightgrid_view: wgpu::TextureView,
+    lightgrid_allocated: bool,
     localgrid_tex: wgpu::Texture,
     localgrid_view: wgpu::TextureView,
+    localgrid_allocated: bool,
     /// How much of each voxel parts fill, for local lights (lightocc.rs).
     lightocc_tex: wgpu::Texture,
     lightocc_view: wgpu::TextureView,
+    lightocc_allocated: bool,
     /// Studio's legacy surface atlas (studs.dds); grey (no change) until loaded.
     studs_view: wgpu::TextureView,
     studs_sampler: wgpu::Sampler,
@@ -3129,7 +3151,56 @@ pub struct Renderer {
     line_buf: wgpu::Buffer,
     line_cap: usize,
     target: Option<Target>,
+    /// Reused per-frame culling / batching scratch vectors so `render()` avoids
+    /// ~11 fresh heap allocations & reallocations every frame.
+    scratch: FrameScratch,
     pub texture_id: Option<egui::TextureId>,
+}
+
+#[derive(Default)]
+struct FrameScratch {
+    dyn_occluders: Vec<crate::occlusion::OccluderBox>,
+    static_ranges: Vec<(Pass, (usize, usize), u32, u32, usize)>,
+    dyn_opaque: Vec<((usize, usize), InstanceRaw)>,
+    dyn_cutout: Vec<((usize, usize), InstanceRaw)>,
+    dyn_decal: Vec<((usize, usize), InstanceRaw)>,
+    blended: Vec<(f32, (usize, usize), InstanceRaw)>,
+    surface_decals: Vec<(f32, (usize, usize), InstanceRaw)>,
+    water: Vec<((usize, usize), InstanceRaw)>,
+    raw: Vec<InstanceRaw>,
+    shadow_ranges: Vec<((usize, usize), u32, u32)>,
+    shadow_cutout_ranges: Vec<((usize, usize), u32, u32)>,
+}
+
+impl FrameScratch {
+    fn clear(&mut self) {
+        self.dyn_occluders.clear();
+        self.static_ranges.clear();
+        self.dyn_opaque.clear();
+        self.dyn_cutout.clear();
+        self.dyn_decal.clear();
+        self.blended.clear();
+        self.surface_decals.clear();
+        self.water.clear();
+        self.raw.clear();
+        self.shadow_ranges.clear();
+        self.shadow_cutout_ranges.clear();
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.clear();
+        self.dyn_occluders.shrink_to_fit();
+        self.static_ranges.shrink_to_fit();
+        self.dyn_opaque.shrink_to_fit();
+        self.dyn_cutout.shrink_to_fit();
+        self.dyn_decal.shrink_to_fit();
+        self.blended.shrink_to_fit();
+        self.surface_decals.shrink_to_fit();
+        self.water.shrink_to_fit();
+        self.raw.shrink_to_fit();
+        self.shadow_ranges.shrink_to_fit();
+        self.shadow_cutout_ranges.shrink_to_fit();
+    }
 }
 
 impl Renderer {
@@ -3138,7 +3209,7 @@ impl Renderer {
     /// static rebuild count — what grows when memory does.
     pub fn memory_summary(&self) -> String {
         let slabs = self.pool.slabs.len();
-        let slab_mb = slabs as u64 * (SLAB_VERTEX_BYTES + SLAB_INDEX_BYTES) >> 20;
+        let slab_mb = slabs as u64 * (slab_vertex_bytes() + slab_index_bytes()) >> 20;
         let mesh_bytes: u64 = self.meshes.iter().map(|m| m.count as u64 * 4).sum();
         format!(
             "render: {} meshes ({} slabs, {slab_mb} MB; {} MB of corners), {} textures, {} items ({} per frame), static {} instances (cap {}), per-frame cap {}, {} rebuilds, {} draw calls",
@@ -3370,14 +3441,13 @@ impl Renderer {
             view_formats: &[],
         });
         let shadow_view = shadow_tex.create_view(&Default::default());
-        let [lg_x, lg_y, lg_z] = crate::lightgrid::dims().map(|n| n as u32);
+        // Start lightgrid / localgrid / lightocc as 1×1×1 dummy 3D textures so
+        // boot and Low-detail quality levels (1–4) do not pay 28 MB of idle 3D
+        // VRAM (8 + 16 + 4 MB); each allocates full dims lazily on first upload.
+        let dummy_d3 = wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
         let lightgrid_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("light grid"),
-            size: wgpu::Extent3d {
-                width: lg_x,
-                height: lg_z,
-                depth_or_array_layers: lg_y,
-            },
+            label: Some("light grid (dummy)"),
+            size: dummy_d3,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
@@ -3387,22 +3457,19 @@ impl Renderer {
         });
         let lightgrid_view = lightgrid_tex.create_view(&Default::default());
         let localgrid_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("voxel local lights"),
-            size: wgpu::Extent3d { width: lg_x, height: lg_z, depth_or_array_layers: lg_y },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3,
+            label: Some("voxel local lights (dummy)"),
+            size: dummy_d3,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let localgrid_view = localgrid_tex.create_view(&Default::default());
-        let [lo_x, lo_y, lo_z] = crate::lightocc::dims().map(|n| n as u32);
         let lightocc_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("light occupancy"),
-            size: wgpu::Extent3d {
-                width: lo_x,
-                height: lo_y,
-                depth_or_array_layers: lo_z,
-            },
+            label: Some("light occupancy (dummy)"),
+            size: dummy_d3,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
@@ -3944,10 +4011,13 @@ impl Renderer {
             sky_sampler,
             lightgrid_tex,
             lightgrid_view,
+            lightgrid_allocated: false,
             localgrid_tex,
             localgrid_view,
+            localgrid_allocated: false,
             lightocc_tex,
             lightocc_view,
+            lightocc_allocated: false,
             studs_view,
             studs_sampler,
             low_material_sampler,
@@ -3995,6 +4065,7 @@ impl Renderer {
             ),
             line_cap,
             target: None,
+            scratch: FrameScratch::default(),
             texture_id: None,
         };
         r.add_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
@@ -4196,18 +4267,25 @@ impl Renderer {
         width: u32, height: u32, rgba: &[u8],
         mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
     ) -> u32 {
-        // On Android, slice precomputed mip chains down to <= 512px (zero-copy)
-        // to cut part/SurfaceAppearance texture VRAM ~4x and shrink staging peaks.
-        const ANDROID_MAX_TEX: u32 = 512;
-        fn cap_mip_chain<'a>(w: u32, h: u32, levels: u32, data: &'a [u8]) -> (u32, u32, u32, &'a [u8]) {
-            if !cfg!(target_os = "android") || levels <= 1 || w.max(h) <= ANDROID_MAX_TEX {
+        // On Android / UltraLow RAM, slice precomputed mip chains down to
+        // `max_part_texture_dim()` (256px on <=3.5 GB / 32-bit, 512px on standard
+        // Android; zero-copy) to cut part/SurfaceAppearance VRAM 4x–16x.
+        let max_tex_dim = rustudio_core::texture::max_part_texture_dim();
+        fn cap_mip_chain_dim<'a>(
+            max_dim: u32,
+            w: u32,
+            h: u32,
+            levels: u32,
+            data: &'a [u8],
+        ) -> (u32, u32, u32, &'a [u8]) {
+            if max_dim == u32::MAX || levels <= 1 || w.max(h) <= max_dim {
                 return (w, h, levels, data);
             }
             let mut offset = 0usize;
             let mut cw = w;
             let mut ch = h;
             let mut skip = 0u32;
-            while skip + 1 < levels && cw.max(ch) > ANDROID_MAX_TEX {
+            while skip + 1 < levels && cw.max(ch) > max_dim {
                 offset += (cw * ch * 4) as usize;
                 cw = (cw >> 1).max(1);
                 ch = (ch >> 1).max(1);
@@ -4230,7 +4308,7 @@ impl Renderer {
                 std::borrow::Cow::Borrowed(sp)
             };
             let s_levels = if surface_mips.len() > (sw * sh * 4) as usize { s_full } else { 1 };
-            let (sw, sh, s_levels, s_slice) = cap_mip_chain(sw, sh, s_levels, &surface_mips);
+            let (sw, sh, s_levels, s_slice) = cap_mip_chain_dim(max_tex_dim, sw, sh, s_levels, &surface_mips);
             surface_uploaded = s_slice.len();
             device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
                 label: Some("SurfaceAppearance normal roughness metalness"),
@@ -4242,14 +4320,27 @@ impl Renderer {
                 .create_view(&Default::default())
         });
         let mask_view = mask.map(|(w, h, px)| {
+            let (mw, mh, mpx): (u32, u32, std::borrow::Cow<'_, [u8]>) =
+                if max_tex_dim != u32::MAX
+                    && w.max(h) > max_tex_dim
+                    && px.len() == (w.max(1) * h.max(1) * 4) as usize
+                {
+                    let scaled = rustudio_core::texture::downscale_to_max(
+                        rustudio_core::texture::Rgba { width: w.max(1), height: h.max(1), pixels: px.to_vec() },
+                        max_tex_dim,
+                    );
+                    (scaled.width, scaled.height, std::borrow::Cow::Owned(scaled.pixels))
+                } else {
+                    (w.max(1), h.max(1), std::borrow::Cow::Borrowed(px))
+                };
             device
                 .create_texture_with_data(
                     queue,
                     &wgpu::TextureDescriptor {
                         label: Some("emissive mask"),
                         size: wgpu::Extent3d {
-                            width: w.max(1),
-                            height: h.max(1),
+                            width: mw,
+                            height: mh,
                             depth_or_array_layers: 1,
                         },
                         mip_level_count: 1,
@@ -4260,7 +4351,7 @@ impl Renderer {
                         view_formats: &[],
                     },
                     wgpu::util::TextureDataOrder::LayerMajor,
-                    px,
+                    &mpx,
                 )
                 .create_view(&Default::default())
         });
@@ -4277,7 +4368,7 @@ impl Renderer {
             let levels = if rgba.len() == full_size { full_levels } else { 1 };
             (std::borrow::Cow::Borrowed(rgba), levels)
         };
-        let (tw, th, t_levels, t_slice) = cap_mip_chain(w, h, levels, &mips);
+        let (tw, th, t_levels, t_slice) = cap_mip_chain_dim(max_tex_dim, w, h, levels, &mips);
         let tex = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
@@ -4380,6 +4471,16 @@ impl Renderer {
                 freed.push(slot);
             }
         }
+        freed
+    }
+
+    /// Reclaims unused GPU part textures and shrinks per-frame CPU scratch
+    /// buffers under OS memory pressure (`onLowMemory` / low `MemAvailable`).
+    pub fn trim_memory(&mut self) -> Vec<u32> {
+        let freed = self.prune_unused_textures(0);
+        self.texture_used_scratch.clear();
+        self.texture_used_scratch.shrink_to_fit();
+        self.scratch.shrink_to_fit();
         freed
     }
 
@@ -4852,15 +4953,22 @@ impl Renderer {
         let layer = self.materials.cpu.len() as u32;
         self.materials.cpu.push(maps.clone());
         self.materials.layers.insert(maps.pack, layer);
-        if layer >= self.materials.capacity || self.materials.size != crate::matpack::LAYER_SIZE {
+        let layer_sz = crate::matpack::layer_size();
+        if layer >= self.materials.capacity || self.materials.size != layer_sz {
             // Grow in fixed steps (4 layers on Android, 8 on desktop) instead
             // of doubling via next_power_of_two(), which wasted ~15 unused
             // 1024^2 PBR layers (~200 MB VRAM) as soon as a scene crossed 16
             // materials.
-            let step: u32 = if cfg!(target_os = "android") { 4 } else { 8 };
+            let step: u32 = if cfg!(target_os = "android")
+                || rustudio_core::heap::memory_tier() == rustudio_core::heap::MemoryTier::UltraLow
+            {
+                4
+            } else {
+                8
+            };
             let cap = (layer + 1).div_ceil(step).max(1) * step;
             let params = std::mem::take(&mut self.materials.params);
-            let mut grown = MaterialArrays::with_params(device, crate::matpack::LAYER_SIZE, cap, params);
+            let mut grown = MaterialArrays::with_params(device, layer_sz, cap, params);
             grown.layers = std::mem::take(&mut self.materials.layers);
             grown.cpu = std::mem::take(&mut self.materials.cpu);
             // The layers already there are copied on the GPU (their maps
@@ -5013,12 +5121,73 @@ impl Renderer {
         }
     }
 
+    fn ensure_lightgrid(&mut self, device: &wgpu::Device) {
+        if self.lightgrid_allocated {
+            return;
+        }
+        let [lg_x, lg_y, lg_z] = crate::lightgrid::dims().map(|n| n as u32);
+        self.lightgrid_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("light grid"),
+            size: wgpu::Extent3d { width: lg_x, height: lg_z, depth_or_array_layers: lg_y },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.lightgrid_view = self.lightgrid_tex.create_view(&Default::default());
+        self.lightgrid_allocated = true;
+        self.rebind_globals(device);
+    }
+
+    fn ensure_localgrid(&mut self, device: &wgpu::Device) {
+        if self.localgrid_allocated {
+            return;
+        }
+        let [lg_x, lg_y, lg_z] = crate::lightgrid::dims().map(|n| n as u32);
+        self.localgrid_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("voxel local lights"),
+            size: wgpu::Extent3d { width: lg_x, height: lg_z, depth_or_array_layers: lg_y },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.localgrid_view = self.localgrid_tex.create_view(&Default::default());
+        self.localgrid_allocated = true;
+        self.rebind_globals(device);
+    }
+
+    fn ensure_lightocc(&mut self, device: &wgpu::Device) {
+        if self.lightocc_allocated {
+            return;
+        }
+        let [lo_x, lo_y, lo_z] = crate::lightocc::dims().map(|n| n as u32);
+        self.lightocc_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("light occupancy"),
+            size: wgpu::Extent3d { width: lo_x, height: lo_y, depth_or_array_layers: lo_z },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.lightocc_view = self.lightocc_tex.create_view(&Default::default());
+        self.lightocc_allocated = true;
+        self.rebind_globals(device);
+    }
+
     /// Uploads the light grid (lightgrid.rs: skylight and sun bytes, X, then Z, then Y).
-    pub fn set_lightgrid(&mut self, queue: &wgpu::Queue, data: &[u8]) {
+    pub fn set_lightgrid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8]) {
         let [nx, ny, nz] = crate::lightgrid::dims().map(|n| n as u32);
         if data.len() != (2 * nx * ny * nz) as usize {
             return;
         }
+        self.ensure_lightgrid(device);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.lightgrid_tex,
@@ -5042,11 +5211,12 @@ impl Renderer {
 
     /// Uploads the voxels `lo..=hi` of the light grid from the whole grid's
     /// bytes `data` (as `set_lightgrid` takes them).
-    pub fn set_lightgrid_region(&mut self, queue: &wgpu::Queue, data: &[u8], lo: [usize; 3], hi: [usize; 3]) {
+    pub fn set_lightgrid_region(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8], lo: [usize; 3], hi: [usize; 3]) {
         let [nx, ny, nz] = crate::lightgrid::dims().map(|n| n as u32);
         if data.len() != (2 * nx * ny * nz) as usize || (0..3).any(|k| lo[k] > hi[k]) {
             return;
         }
+        self.ensure_lightgrid(device);
         let size = [0, 1, 2].map(|k| (hi[k] - lo[k] + 1) as u32);
         // (the texture is X, Z, Y: rows of X along Z, layers along Y)
         let offset = 2 * ((lo[1] as u64 * nz as u64 + lo[2] as u64) * nx as u64 + lo[0] as u64);
@@ -5063,9 +5233,10 @@ impl Renderer {
         );
     }
 
-    pub fn set_localgrid(&mut self, queue: &wgpu::Queue, data: &[u8]) {
+    pub fn set_localgrid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8]) {
         let [nx, ny, nz] = crate::lightgrid::dims().map(|n| n as u32);
         if data.len() != (nx * ny * nz * 4) as usize { return; }
+        self.ensure_localgrid(device);
         queue.write_texture(wgpu::TexelCopyTextureInfo {
             texture: &self.localgrid_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
@@ -5074,9 +5245,10 @@ impl Renderer {
     }
 
     /// Uploads part of the local light channel (lightgrid::LocalPatch).
-    pub fn set_localgrid_region(&mut self, queue: &wgpu::Queue, p: &crate::lightgrid::LocalPatch) {
+    pub fn set_localgrid_region(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, p: &crate::lightgrid::LocalPatch) {
         let size = [0, 1, 2].map(|k| (p.hi[k] - p.lo[k] + 1) as u32);
         if p.data.len() != (size[0] * size[1] * size[2] * 4) as usize { return; }
+        self.ensure_localgrid(device);
         queue.write_texture(wgpu::TexelCopyTextureInfo {
             texture: &self.localgrid_tex, mip_level: 0,
             origin: wgpu::Origin3d { x: p.lo[0] as u32, y: p.lo[2] as u32, z: p.lo[1] as u32 },
@@ -5086,11 +5258,12 @@ impl Renderer {
     }
 
     /// Uploads the parts' light occupancy (lightocc.rs: X, then Y, then Z).
-    pub fn set_lightocc(&mut self, queue: &wgpu::Queue, data: &[u8]) {
+    pub fn set_lightocc(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8]) {
         let [nx, ny, nz] = crate::lightocc::dims().map(|n| n as u32);
         if data.len() != (nx * ny * nz) as usize {
             return;
         }
+        self.ensure_lightocc(device);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.lightocc_tex,
@@ -5621,11 +5794,35 @@ impl Renderer {
         let lod_k = lod_px / focal;
         let draw_distance = effective_draw_distance(frame.quality, frame.draw_distance_cap);
 
+        let FrameScratch {
+            mut dyn_occluders,
+            mut static_ranges,
+            mut dyn_opaque,
+            mut dyn_cutout,
+            mut dyn_decal,
+            mut blended,
+            surface_decals: mut surface_decals_buf,
+            mut water,
+            mut raw,
+            mut shadow_ranges,
+            mut shadow_cutout_ranges,
+        } = std::mem::take(&mut self.scratch);
+        dyn_occluders.clear();
+        static_ranges.clear();
+        dyn_opaque.clear();
+        dyn_cutout.clear();
+        dyn_decal.clear();
+        blended.clear();
+        surface_decals_buf.clear();
+        water.clear();
+        raw.clear();
+        shadow_ranges.clear();
+        shadow_cutout_ranges.clear();
+
         static NO_OCCLUSION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let occlusion_enabled = !*NO_OCCLUSION.get_or_init(|| std::env::var_os("RUSTUDIO_NO_OCCLUSION").is_some());
         if occlusion_enabled {
             let _occ_scope = rustudio_core::bench::scope("r_occlusion");
-            let mut dyn_occluders: Vec<crate::occlusion::OccluderBox> = Vec::new();
             for r in &self.dyn_occluders {
                 let Some(item) = self.items.get(r) else { continue };
                 for d in &item.draws {
@@ -5672,7 +5869,6 @@ impl Renderer {
 
         let r_scope = rustudio_core::bench::scope("r_static_cull");
         // Static batches: frustum + occlusion test per cell, then trim the smallest parts.
-        let mut static_ranges: Vec<(Pass, (usize, usize), u32, u32, usize)> = Vec::new();
         let mut push_range = |pass, key, start, end| {
             let lod = scene_lod(key, &self.st.raw[start as usize..end as usize]);
             match static_ranges.last_mut() {
@@ -5757,17 +5953,11 @@ impl Renderer {
         drop(r_scope);
         let r_scope = rustudio_core::bench::scope("r_per_frame_cull");
         // Per-frame items: moving, new and see-through parts.
-        let mut dyn_opaque: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut dyn_cutout: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut dyn_decal: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut blended: Vec<(f32, (usize, usize), InstanceRaw)> = Vec::new();
         // Decals / Textures on a solid (or invisible) host: part of the
         // surface, so drawn with the opaque scene, before terrain water and
         // glass read it. Studio's water covers a hull's Textures below the
         // waterline (Pirate Island's Cutter); after the water they showed
         // through it. Decals on see-through hosts stay sorted with them.
-        let mut surface_decals: Vec<(f32, (usize, usize), InstanceRaw)> = Vec::new();
-        let mut water: Vec<((usize, usize), InstanceRaw)> = Vec::new();
         // Terrain water's whole box is in view (its pieces may all be culled):
         // the frame still takes the water path, as with the water drawn whole.
         let mut water_seen = false;
@@ -5844,7 +6034,7 @@ impl Renderer {
                     }
                     None if solid_host && d.tex_mode == TexMode::Decal && d.texture.is_some() => {
                         see_bound(&mut see_bounds);
-                        surface_decals.push((dist, draw_key(d), raw))
+                        surface_decals_buf.push((dist, draw_key(d), raw))
                     }
                     None => {
                         see_bound(&mut see_bounds);
@@ -5864,7 +6054,7 @@ impl Renderer {
         // Preserve the existing back-to-front distance order within each group.
         sort_stable_by(&mut blended, |a, b| transparent_order(a.2.extra[0], a.0, b.2.extra[0], b.0));
         // Back to front; equal distances keep source order (stable sort).
-        sort_stable_by(&mut surface_decals, |a, b| b.0.total_cmp(&a.0));
+        sort_stable_by(&mut surface_decals_buf, |a, b| b.0.total_cmp(&a.0));
         for d in frame.overlay.iter().filter(|d| shows(d)) {
             if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) {
                 see_bounds.set_full();
@@ -5878,16 +6068,17 @@ impl Renderer {
             .filter(|d| shows(d))
             .map(|d| (draw_key(d), to_raw(&PartDraw { hover: true, ..*d }, 0.0)))
             .collect();
-        let raw: Vec<InstanceRaw> = dyn_opaque
-            .iter()
-            .map(|e| e.1)
-            .chain(dyn_cutout.iter().map(|e| e.1))
-            .chain(dyn_decal.iter().map(|e| e.1))
-            .chain(surface_decals.iter().map(|e| e.2))
-            .chain(blended.iter().map(|e| e.2))
-            .chain(overlay.iter().map(|e| e.1))
-            .chain(water.iter().map(|e| e.1))
-            .collect();
+        raw.extend(
+            dyn_opaque
+                .iter()
+                .map(|e| e.1)
+                .chain(dyn_cutout.iter().map(|e| e.1))
+                .chain(dyn_decal.iter().map(|e| e.1))
+                .chain(surface_decals_buf.iter().map(|e| e.2))
+                .chain(blended.iter().map(|e| e.2))
+                .chain(overlay.iter().map(|e| e.1))
+                .chain(water.iter().map(|e| e.1)),
+        );
         if raw.len() > self.instance_cap {
             self.instance_cap = raw.len().next_power_of_two();
             self.instance_buf = Self::make_buf(
@@ -5920,8 +6111,8 @@ impl Renderer {
         base += dyn_cutout.len() as u32;
         let decal_runs = runs(&mut dyn_decal.iter().map(|e| e.0), base);
         base += dyn_decal.len() as u32;
-        let surface_decal_runs = runs(&mut surface_decals.iter().map(|e| e.1), base);
-        base += surface_decals.len() as u32;
+        let surface_decal_runs = runs(&mut surface_decals_buf.iter().map(|e| e.1), base);
+        base += surface_decals_buf.len() as u32;
         let glass_count = blended.iter().take_while(|e| (e.2.extra[0] as u32 & 7) == 3).count();
         let glass_end = base + glass_count as u32;
         let mut blend_runs = runs(&mut blended[..glass_count].iter().map(|e| e.1), base);
@@ -6013,8 +6204,8 @@ impl Renderer {
             // Casters: static opaque cells that can reach the cascade's box
             // (trimmed like the view), plus this frame's moving opaque parts.
             let sp = frustum(cascade.caster_view_proj());
-            let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
-            let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
+            shadow_ranges.clear();
+            shadow_cutout_ranges.clear();
             // Small casters are trimmed by their distance from the camera. At
             // Shading detail Low, cascades 1..3 measure it from their own
             // (snapped) centre instead, so their static casters stay the same
@@ -7024,6 +7215,19 @@ impl Renderer {
         let after = self.clouds[cloud_slot].as_mut().and_then(|c| c.after_submit());
         crate::render_thread::finish(queue, vec![encoder], after);
         self.stats = stats;
+        self.scratch = FrameScratch {
+            dyn_occluders,
+            static_ranges,
+            dyn_opaque,
+            dyn_cutout,
+            dyn_decal,
+            blended,
+            surface_decals: surface_decals_buf,
+            water,
+            raw,
+            shadow_ranges,
+            shadow_cutout_ranges,
+        };
         rustudio_core::bench::perf::end_frame(svc_t0.elapsed().as_secs_f64(), 0.0);
         draw_top::end_frame();
         self.texture_id
@@ -8101,7 +8305,8 @@ impl Renderer {
         // same order: f32::total_cmp is the order of these bits.
         // The row (the order the draws came in) last makes every key
         // distinct, so an unstable sort of these gives the stable order.
-        let packable = keys.iter().all(|k| k.key.0 < 1 << 31 && k.key.1 < 1 << 32) && rows.len() < 1 << 32;
+        let packable = keys.iter().all(|k| (k.key.0 as u64) < (1u64 << 31) && (k.key.1 as u64) < (1u64 << 32))
+            && (rows.len() as u64) < (1u64 << 32);
         if packable {
             let mut packed: Vec<(u64, u64, u64)> = keys
                 .iter()
