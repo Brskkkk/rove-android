@@ -3851,7 +3851,7 @@ impl IsrWriter {
             &mut self.packet_buf,
             step,
             std::slice::from_ref(&self.record_buf),
-            offset,
+            Some(offset),
         ) {
             log::debug!("session: ISR packet batch skipped: {error}");
             return false;
