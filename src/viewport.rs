@@ -805,10 +805,9 @@ impl Editor {
         // then apply the same render-only remote-character correction.
         self.game.restore_remote_presentation();
         self.game.sync_view_draws(&ctx);
-        // (the buffer samples by publication time, not by frame dt: the player
-        // viewport passes no dt either, so a fixed timestep does not change what
-        // a remote rig shows — live_remote_presentation.rs.)
-        self.game.apply_remote_presentation();
+        // Pass `dt` for fallback tweening when a remote rig has no buffered
+        // physics samples yet (`live_remote_presentation.rs`).
+        self.game.apply_remote_presentation(dt);
         let vp_prepare = rustudio_core::bench::scope("vp_prepare");
         // Hover: the hovered part (or model's parts) drawn again, highlighted.
         let mut overlay = Vec::new();
