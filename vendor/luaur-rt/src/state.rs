@@ -361,10 +361,10 @@ impl Lua {
             }
             let state = self.state();
             unsafe {
-                if crate::ffi::lua_checkstack(state, 1) == 0 {
+                if lua_checkstack(state, 1) == 0 {
                     return;
                 }
-                let top = crate::ffi::lua_gettop(state);
+                let top = lua_gettop(state);
                 f.push_to_stack();
                 use luaur_code_gen::enums::code_gen_flags::CodeGenFlags;
                 use luaur_code_gen::records::compilation_options::CompilationOptions;
@@ -379,7 +379,7 @@ impl Lua {
                     &opts,
                     core::ptr::null_mut(),
                 );
-                crate::ffi::lua_settop(state, top);
+                lua_settop(state, top);
             }
         }
         #[cfg(not(feature = "native-codegen"))]
