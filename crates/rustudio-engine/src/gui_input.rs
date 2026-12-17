@@ -225,8 +225,10 @@ impl Gui {
         }
         match marks {
             doc::Marks::Some(marks) if d.id == self.roots_doc => {
+                let mut saw_tree = false;
                 for m in marks {
                     let doc::Mark::Tree(t) = m else { continue };
+                    saw_tree = true;
                     for r in d.subtree(t) {
                         self.queue_image_warm(d, r);
                         let adorn = d.dom.get_by_ref(r).is_some_and(|i| {
@@ -256,7 +258,7 @@ impl Gui {
                         }
                     }
                 }
-                if !self.world_roots.is_empty() && marks.iter().any(|m| matches!(m, doc::Mark::Tree(_))) {
+                if saw_tree && !self.world_roots.is_empty() {
                     self.world_roots.retain(|r| {
                         let alive = d.exists(*r);
                         if !alive {
