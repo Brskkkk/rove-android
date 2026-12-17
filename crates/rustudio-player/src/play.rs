@@ -54,13 +54,24 @@ fn live_root_is_owned(doc: &Document, part: Ref, root: Ref) -> bool {
         && doc.owner().is_none_or(|owner| owner.owns(doc, part, root))
 }
 
+/// Find a server-replicated `TouchTransmitter` child on `part`, if any.
+fn replicated_touch_transmitter(doc: &Document, part: Ref) -> Option<Ref> {
+    doc.dom.get_by_ref(part)?.children().iter().copied().find(|&child| {
+        doc.class_of(child).as_deref() == Some("TouchTransmitter")
+            && doc.replicated_peer.contains_key(&child)
+    })
+}
+
 /// Keep only actual contacts whose two parts and listener were received from
 /// the server. The caller also requires ownership of the local character.
+/// Either touched part may carry the server's `TouchTransmitter` (e.g. a world
+/// hazard on `other`, or an equipped weapon `Handle` / character limb on `part`).
 fn observed_received_contacts(doc: &Document, contacts: &[(Ref, Ref, bool)]) -> Vec<(Ref, Ref, Ref, bool)> {
     contacts.iter().filter_map(|&(part, other, began)| {
         if !doc.replicated_peer.contains_key(&part) || !doc.replicated_peer.contains_key(&other) { return None; }
-        let listener = doc.find_child(other, "TouchTransmitter")?;
-        doc.replicated_peer.contains_key(&listener).then_some((part, other, listener, began))
+        let listener = replicated_touch_transmitter(doc, other)
+            .or_else(|| replicated_touch_transmitter(doc, part))?;
+        Some((part, other, listener, began))
     }).collect()
 }
 
@@ -806,6 +817,8 @@ impl PlaySession {
             ],
             velocity: [velocity.x as f64, velocity.y as f64, velocity.z as f64],
             grounded: ch.body.grounded,
+            humanoid_state: ch.state.wire_value(),
+            produced_at: self.last_physics_pose_at.unwrap_or_else(std::time::Instant::now),
         })
     }
 
@@ -1048,6 +1061,11 @@ pub struct OwnedRoot {
     pub rotation: [f64; 9],
     pub velocity: [f64; 3],
     pub grounded: bool,
+    /// Numeric `Enum.HumanoidStateType` value produced by the solver.
+    pub humanoid_state: u8,
+    /// Monotonic instant when this pose was produced by a completed physics step,
+    /// used to timestamp uplink frames accurately and avoid re-sending reused poses.
+    pub produced_at: std::time::Instant,
 }
 
 pub struct PlaySession {
@@ -1130,6 +1148,8 @@ pub struct PlaySession {
     pub map: RepMap,
     pub physics: PlayPhysics,
     pending_frame: Option<PendingPlayFrame>,
+    /// Instant the last physics step finished updating the character root pose.
+    last_physics_pose_at: Option<std::time::Instant>,
     /// A tick whose server half the gameplay worker already ran while it
     /// waited for the display boundary (`play_worker_idle`), with the
     /// elapsed time its step deferred.
@@ -1253,6 +1273,7 @@ impl PlaySession {
             map: Default::default(),
             physics: PlayPhysics(None),
             pending_frame: None,
+            last_physics_pose_at: None,
             closing: None,
             close_done: false,
             server_phase: None,
@@ -7078,6 +7099,9 @@ impl Game {
         if let Some(mut o) = hum_out {
             let _s = rustudio_core::bench::scope("p3a_humanoid_post");
             self.hum_post(&mut o);
+            if let Some(s) = self.play.as_mut() {
+                s.last_physics_pose_at = Some(std::time::Instant::now());
+            }
             char_touches = std::mem::take(&mut o.touches);
             state_change = o.state_change;
             if let (Some((_, next)), Some(s)) = (state_change, self.play.as_mut()) {
@@ -10055,6 +10079,15 @@ mod character_set_tests {
         assert_eq!(observed_received_contacts(&doc, &observed), vec![(character, other, listener, true), (character, other, listener, false)]);
         doc.replicated_peer.remove(&listener);
         assert!(observed_received_contacts(&doc, &observed).is_empty());
+
+        // Character/tool-side TouchTransmitter (e.g. equipped weapon Handle or
+        // Smiler limb carrying the server's TouchInterest) must also be accepted.
+        let weapon_listener = doc.dom.insert(character, InstanceBuilder::new("TouchTransmitter").with_name("TouchInterest"));
+        doc.replicated_peer.insert(weapon_listener, 1);
+        assert_eq!(
+            observed_received_contacts(&doc, &observed),
+            vec![(character, other, weapon_listener, true), (character, other, weapon_listener, false)],
+        );
     }
 
     #[test]

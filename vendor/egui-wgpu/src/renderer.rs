@@ -775,8 +775,20 @@ impl Renderer {
                 // earlier passes using it are submitted, and wgpu waits for them)
                 if id == epaint::TextureId::default() {
                     // A font reset returns to the smaller atlas. Retain one
-                    // allocation so that full replacement can reuse it.
-                    let previous = std::mem::replace(&mut self.short_font_atlas, old);
+                    // small allocation (<= 16 MiB) so full replacement can reuse
+                    // it without pinning 32–128 MiB grown atlases in mobile VRAM.
+                    let retain_short = old.as_ref().and_then(|t| t.texture.as_ref()).is_some_and(|tex| {
+                        let s = tex.size();
+                        u64::from(s.width) * u64::from(s.height) * 4 <= (16 << 20)
+                    });
+                    let previous = if retain_short {
+                        std::mem::replace(&mut self.short_font_atlas, old)
+                    } else {
+                        if let Some(old_entry) = old {
+                            crate::prewarm::drop_later(old_entry);
+                        }
+                        None
+                    };
                     if previous.is_some() {
                         crate::prewarm::drop_later(previous);
                     }

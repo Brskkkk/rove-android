@@ -1543,9 +1543,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // style_targets plus each node's ClassName, Name and tag set, read in one
     // native pass (the restyle index otherwise makes three Lua→Rust calls a
     // node, which dominates restyling CoreGui).
+    let known_style_refs = std::rc::Rc::new(std::cell::RefCell::new(FxHashSet::<Ref>::default()));
+    let known_for_index = std::rc::Rc::clone(&known_style_refs);
     g.set(
         "style_index",
-        lua.create_function(|lua, (root, seeds): (Value, Option<Vec<Value>>)| {
+        lua.create_function(move |lua, (root, seeds): (Value, Option<Vec<Value>>)| {
             let Some(root_r) = opt_inst(&root) else {
                 return Ok((lua.create_table()?, lua.create_table()?, lua.create_table()?, lua.create_table()?));
             };
@@ -1566,6 +1568,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     Some((r, inst.class.to_string(), inst.name.to_string(), tags))
                 }).collect()
             };
+            known_for_index.borrow_mut().extend(found.iter().map(|(r, ..)| *r));
             let nodes = lua.create_table_with_capacity(found.len(), 0)?;
             let classes = lua.create_table_with_capacity(found.len(), 0)?;
             let names = lua.create_table_with_capacity(found.len(), 0)?;
@@ -1594,7 +1597,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let style_position = std::cell::Cell::new(None);
     g.set(
         "style_marks",
-        lua.create_function(move |lua, ()| {
+        lua.create_function(move |lua, roots: Option<Vec<Value>>| {
+            let root_list: Option<Vec<Ref>> = roots.map(|values| {
+                values.iter().filter_map(opt_inst).collect()
+            });
             let (full, changes) = {
                 let mut w = world(lua)?;
                 let d = w.dm();
@@ -1604,15 +1610,114 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     return Ok((false, None));
                 }
                 let marks = d.take_style_marks();
+                let same_doc = old.is_some_and(|(id, _)| id == d.id);
                 let (full, marks) = match marks {
-                    Marks::Some(marks) if old.is_some_and(|(id, _)| id == d.id) => (false, marks),
+                    Marks::Some(marks) if same_doc => (false, marks),
                     _ => (true, Vec::new()),
                 };
+                let mut known = known_style_refs.borrow_mut();
+                if full || !same_doc {
+                    known.clear();
+                }
+                let is_style_config = |cls: &str| {
+                    rustudio_core::doc::is_a(cls, "StyleBase")
+                        || rustudio_core::doc::is_a(cls, "StyleDerive")
+                        || rustudio_core::doc::is_a(cls, "StyleQuery")
+                        || cls == "StyleLink"
+                };
+                let style_relevant_leaf = |cls: &str| {
+                    rustudio_core::doc::is_a(cls, "GuiBase2d")
+                        || rustudio_core::doc::is_a(cls, "UIBase")
+                        || is_style_config(cls)
+                };
                 let mut changes = rustc_hash::FxHashMap::<Ref, bool>::default();
+                // Mirror Roblox's `StyleEngine::ensureUnderRoot`: when active
+                // `StyleLink` roots are supplied, ignore instances outside any
+                // root (and not styling config nodes or root ancestors), so 3D
+                // Workspace models/parts/folders never trigger Lua subtree walks.
+                let mut root_set: Option<FxHashSet<Ref>> = root_list.map(|list| {
+                    let mut set = FxHashSet::default();
+                    for r in list {
+                        set.insert(r);
+                        known.insert(r);
+                        if d.dom.get_by_ref(r).is_none() {
+                            changes.insert(r, true);
+                        }
+                    }
+                    set
+                });
+                if let Some(set) = root_set.as_mut() {
+                    for mark in &marks {
+                        let r = match *mark {
+                            Mark::Tree(r) | Mark::Prop(r, _) => r,
+                        };
+                        if let Some(inst) = d.dom.get_by_ref(r) {
+                            if inst.class.as_str() == "StyleLink" && inst.parent().is_some() {
+                                set.insert(inst.parent());
+                            }
+                        }
+                    }
+                }
+                let root_ancestors: FxHashSet<Ref> = if let Some(set) = root_set.as_ref() {
+                    let mut anc = FxHashSet::default();
+                    for &root_r in set {
+                        let mut cur = d.dom.get_by_ref(root_r).map(|i| i.parent());
+                        let mut hops = 0u32;
+                        while let Some(p) = cur.filter(|p| p.is_some()) {
+                            if !anc.insert(p) || hops >= 256 {
+                                break;
+                            }
+                            cur = d.dom.get_by_ref(p).map(|i| i.parent());
+                            hops += 1;
+                        }
+                    }
+                    anc
+                } else {
+                    FxHashSet::default()
+                };
+                let under_any_root = |r: Ref, set: &FxHashSet<Ref>| -> bool {
+                    let mut cur = r;
+                    let mut hops = 0u32;
+                    while cur.is_some() && hops < 256 {
+                        if set.contains(&cur) {
+                            return true;
+                        }
+                        cur = match d.dom.get_by_ref(cur) {
+                            Some(inst) => inst.parent(),
+                            None => break,
+                        };
+                        hops += 1;
+                    }
+                    false
+                };
                 for mark in marks {
-                    match mark {
-                        Mark::Tree(r) => { changes.insert(r, true); }
-                        Mark::Prop(r, _) => { changes.entry(r).or_insert(false); }
+                    let (r, is_tree) = match mark {
+                        Mark::Tree(r) => (r, true),
+                        Mark::Prop(r, _) => (r, false),
+                    };
+                    if let Some(inst) = d.dom.get_by_ref(r) {
+                        if inst.children().is_empty() && !style_relevant_leaf(&inst.class) {
+                            continue;
+                        }
+                        if let Some(set) = root_set.as_ref() {
+                            if is_style_config(&inst.class)
+                                || root_ancestors.contains(&r)
+                                || under_any_root(r, set)
+                            {
+                                known.insert(r);
+                            } else if !changes.contains_key(&r) && !known.remove(&r) {
+                                continue;
+                            }
+                        } else {
+                            known.insert(r);
+                        }
+                    } else if root_set.is_some() && !changes.contains_key(&r) && !known.remove(&r) {
+                        continue;
+                    }
+                    if is_tree {
+                        changes.insert(r, true);
+                    } else {
+                        changes.entry(r).or_insert(false);
                     }
                 }
                 (full, changes)

@@ -5341,6 +5341,16 @@ impl Renderer {
         fx: Option<&crate::world_gui::FxFrame>,
         tone_curve: Option<[f32; 5]>,
     ) {
+        let fx_any = fx.is_some_and(|f| !f.draws.is_empty());
+        if !fx_any && batches.iter().all(|b| b.indices.is_empty()) {
+            return;
+        }
+        // `Renderer::render` hands the 3D scene encoder to `render_thread::finish`,
+        // which holds the finished CommandBuffer until `wait()`. World GUIs and
+        // effects sample this frame's depth buffer and composite over HDR/display,
+        // so the held 3D scene MUST be submitted first or it will run last in
+        // `before_paint` and overwrite every world GUI and effect.
+        crate::render_thread::wait();
         let Some(t) = self.target.as_ref() else { return };
         let pass = self.world_gui[sample_slot(t.samples)]
             .get_or_insert_with(|| crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples));
@@ -5389,6 +5399,12 @@ impl Renderer {
                 work.push((h, meshes));
             }
         }
+        if work.is_empty() {
+            return;
+        }
+        // Highlights sample the 3D scene's depth buffer and composite over
+        // `display_view`; submit any held 3D scene command buffer first.
+        crate::render_thread::wait();
         pass.draw(&rs.device, &rs.queue, t.size, t.samples, &t.depth, &t.display_view, self.last_view_proj, &work);
     }
 
@@ -5398,6 +5414,9 @@ impl Renderer {
         if list.is_empty() {
             return;
         }
+        // Adornments depth-test against the scene depth buffer and draw onto
+        // `display_view`; submit any held 3D scene command buffer first.
+        crate::render_thread::wait();
         let Some(t) = self.target.as_ref() else { return };
         let pass = self.adorn[sample_slot(t.samples)]
             .get_or_insert_with(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples));

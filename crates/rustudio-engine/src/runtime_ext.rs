@@ -5774,7 +5774,73 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "GetNetworkOwner" => one(Value::Nil),
         "CanSetNetworkOwnership" => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
-        "Resize" | "CanCollideWith" => one(Value::Boolean(true)),
+        "Resize" => one(Value::Boolean(true)),
+        "CanCollideWith" => {
+            let other = opt_inst(&arg(args, 1))
+                .ok_or_else(|| rt_err("CanCollideWith expects a BasePart argument."))?;
+            let can = {
+                let w = world(lua)?;
+                let d = w.d();
+                if !d.class_of(other).is_some_and(|c| doc::is_a(&c, "BasePart")) {
+                    return Err(rt_err("CanCollideWith expects a BasePart argument."));
+                }
+                let can_this = !matches!(d.prop(this, "CanCollide"), Some(Variant::Bool(false)));
+                let can_other = !matches!(d.prop(other, "CanCollide"), Some(Variant::Bool(false)));
+                if !can_this || !can_other {
+                    false
+                } else {
+                    let group_ok = w
+                        .groups
+                        .lock()
+                        .map(|cg| {
+                            let ga = cg.resolve_part_group(d, this);
+                            let gb = cg.resolve_part_group(d, other);
+                            cg.collidable(&ga, &gb)
+                        })
+                        .unwrap_or(true);
+                    if !group_ok {
+                        false
+                    } else {
+                        // Check active NoCollisionConstraint between `this` and `other`
+                        // under either part, their parents, or Workspace direct children.
+                        let has_ncc = |container: Ref| -> bool {
+                            let Some(inst) = d.dom.get_by_ref(container) else { return false };
+                            inst.children().iter().copied().any(|child| {
+                                if d.class_of(child).as_deref() != Some("NoCollisionConstraint") {
+                                    return false;
+                                }
+                                if matches!(d.prop(child, "Enabled"), Some(Variant::Bool(false))) {
+                                    return false;
+                                }
+                                let p0 = match d.prop(child, "Part0") {
+                                    Some(Variant::Ref(r)) if r.is_some() => r,
+                                    _ => return false,
+                                };
+                                let p1 = match d.prop(child, "Part1") {
+                                    Some(Variant::Ref(r)) if r.is_some() => r,
+                                    _ => return false,
+                                };
+                                (p0 == this && p1 == other) || (p0 == other && p1 == this)
+                            })
+                        };
+                        let mut blocked = has_ncc(this) || has_ncc(other);
+                        if !blocked {
+                            if let Some(p) = d.dom.get_by_ref(this).map(|i| i.parent()).filter(|p| p.is_some()) {
+                                blocked |= has_ncc(p);
+                            }
+                            if let Some(p) = d.dom.get_by_ref(other).map(|i| i.parent()).filter(|p| p.is_some()) {
+                                blocked |= has_ncc(p);
+                            }
+                            if let Some(ws) = d.workspace() {
+                                blocked |= has_ncc(ws);
+                            }
+                        }
+                        !blocked
+                    }
+                }
+            };
+            one(Value::Boolean(can))
+        }
         "GetVelocityAtPosition" => {
             let v = world(lua)?
                 .velocities
@@ -6586,14 +6652,23 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, kids)?))
         }
         "GetPlayers" => {
-            // Team:GetPlayers(): players whose Team is this one.
+            // Team:GetPlayers(): non-neutral players whose Team is this one.
             let found: Vec<Ref> = {
                 let w = world(lua)?;
                 let d = w.d();
                 let players = d.find_child(d.dom.root_ref(), "Players");
                 players
                     .and_then(|p| d.dom.get_by_ref(p))
-                    .map(|i| i.children().iter().copied().filter(|p| matches!(d.prop(*p, "Team"), Some(Variant::Ref(t)) if t == this)).collect())
+                    .map(|i| {
+                        i.children()
+                            .iter()
+                            .copied()
+                            .filter(|p| {
+                                !matches!(d.prop(*p, "Neutral"), Some(Variant::Bool(true)))
+                                    && matches!(d.prop(*p, "Team"), Some(Variant::Ref(t)) if t == this)
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default()
             };
             one(Value::Table(list(lua, found)?))

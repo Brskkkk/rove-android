@@ -57,6 +57,31 @@ pub fn encode_root_frame_with_rotation(
     velocity: [f64; 3],
     grounded: bool,
 ) -> Result<Vec<u8>, &'static str> {
+    encode_root_frame_with_state(
+        root,
+        timestamp_ms,
+        sequence,
+        position,
+        orientation,
+        velocity,
+        if grounded { 8 } else { 5 },
+    )
+}
+
+/// Encode an own-root physics frame carrying the character's exact
+/// `Enum.HumanoidStateType` byte (matching `rove/rust-client/src/physics_sender.rs`).
+pub fn encode_root_frame_with_state(
+    root: u64,
+    timestamp_ms: u64,
+    sequence: u64,
+    position: [f64; 3],
+    orientation: [f64; 9],
+    velocity: [f64; 3],
+    humanoid_state: u8,
+) -> Result<Vec<u8>, &'static str> {
+    if humanoid_state > 18 {
+        return Err("physics-humanoid-state-invalid");
+    }
     let packed_rotation = if orientation == IDENTITY { None } else { Some(encode_rotation(orientation)?) };
     if sequence == 0 {
         return Err("physics-sequence-invalid");
@@ -68,7 +93,7 @@ pub fn encode_root_frame_with_rotation(
     output.push(0x85);
     reference(&mut output, (root >> 32) as u32, root as u32)?;
     output.extend_from_slice(&[0, 1]); // No cached block; current body present.
-    output.push(if grounded { 8 } else { 5 }); // Running / Freefall.
+    output.push(humanoid_state);
     output.push(0); // Empty motor block for the supported own-root branch.
     output.push(if packed_rotation.is_some() { 0 } else { 1 });
     output.extend(encode_position(position).map_err(|_| "physics-position-invalid")?);

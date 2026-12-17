@@ -120,9 +120,30 @@ impl Physics {
         self.hums.by_model.get(m)?.parts.iter().find(|p| p.part == r).map(|p| p.collider)
     }
 
+    /// All colliders representing `r`: its primary collider plus any ownership
+    /// ghost stand-in copies in `self.hums.ghosts`.
+    fn colliders_of_part(&self, r: Ref) -> Vec<rp::ColliderHandle> {
+        let mut out = Vec::new();
+        if let Some(c) = self.collider_of_part(r) {
+            out.push(c);
+            for gh in self.hums.ghosts.values() {
+                for &(orig, copy) in &gh.colliders {
+                    if orig == c {
+                        out.push(copy);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Creates, updates or drops the joints for the joint constraints.
     pub(super) fn apply_joints(&mut self, doc: &Document) {
+        self.no_collide_parts.clear();
         if self.joint_cons.is_empty() && self.live_joints.is_empty() {
+            if let Some(sv) = self.studio.as_mut() {
+                sv.contacts.no_collide.clear();
+            }
             return;
         }
         let Some(ws) = doc.workspace() else { return };
@@ -140,12 +161,24 @@ impl Physics {
             if self.studio.is_some() && class != "NoCollisionConstraint" && is_joint_constraint(&class) {
                 continue;
             }
-            if !is_joint_constraint(&class) || !doc.is_ancestor(ws, r) {
+            let in_ws = doc.is_ancestor(ws, r)
+                || (class == "NoCollisionConstraint"
+                    && joint_parts(doc, r)
+                        .is_some_and(|(p0, p1)| doc.is_ancestor(ws, p0) && doc.is_ancestor(ws, p1)));
+            if !is_joint_constraint(&class) || !in_ws {
                 self.joint_cons.remove(&r);
                 continue;
             }
             if matches!(class.as_str(), "SpringConstraint" | "TorsionSpringConstraint" | "LineForce") {
                 continue; // apply_springs
+            }
+            // Record active NoCollisionConstraint part pairs for BOTH Studio and
+            // Rapier solvers so humanoid ray/shape queries skip them as well.
+            if class == "NoCollisionConstraint" && bool_prop(doc, r, "Enabled", true) {
+                if let Some((p0, p1)) = joint_parts(doc, r) {
+                    self.no_collide_parts.insert((p0, p1));
+                    self.no_collide_parts.insert((p1, p0));
+                }
             }
             // RUSTUDIO_SOLVER=studio: the constraints are the solver's connectors
             // (studio_constraints); rapier keeps only NoCollisionConstraint's joint, as
@@ -154,14 +187,18 @@ impl Physics {
                 continue;
             }
             // Studio path: a NoCollisionConstraint removes the contact of its two parts
-            // (ContactStore::no_collide); it is no rapier joint (the collision pipeline
-            // ignores joints).
+            // (ContactStore::no_collide), including any ownership ghost copies.
             if self.studio.is_some() {
                 if bool_prop(doc, r, "Enabled", true) {
                     if let Some((p0, p1)) = joint_parts(doc, r) {
-                        if let (Some(c0), Some(c1)) = (self.collider_of_part(p0), self.collider_of_part(p1)) {
-                            let (a, b) = (c0.into_raw_parts().0, c1.into_raw_parts().0);
-                            no_collide.insert((a.min(b), a.max(b)));
+                        let c0s = self.colliders_of_part(p0);
+                        let c1s = self.colliders_of_part(p1);
+                        for &c0 in &c0s {
+                            let a = c0.into_raw_parts().0;
+                            for &c1 in &c1s {
+                                let b = c1.into_raw_parts().0;
+                                no_collide.insert((a.min(b), a.max(b)));
+                            }
                         }
                     }
                 }

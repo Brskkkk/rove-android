@@ -2942,7 +2942,7 @@ pub async fn run(
                 // receives, and a client that sends none is one whose character
                 // stands still for everyone but itself.
                 if let Some(now_ms) = physics_now_ms {
-                    physics.tick(&mut session, &sender, &connection, now_ms).await;
+                    physics.tick(&mut session, &sender, &connection, &clock).await;
                     isr.tick(&mut session, &sender, &connection, &delivery, now_ms).await;
                 }
                 // **The counters, every second, whatever else moved.** The
@@ -3893,27 +3893,37 @@ struct PhysicsWriter {
 
 #[cfg(feature = "transport")]
 impl PhysicsWriter {
-    /// Send the pose, if there is a fresh one. Returns whether a datagram went.
+    /// Send the pose, if there is a fresh unsent one. Returns whether a datagram went.
     async fn tick(
         &mut self,
         session: &mut Session,
         sender: &ReliableSender,
         connection: &Connection,
-        now_ms: u64,
+        clock: &SessionWireClock,
     ) -> bool {
-        let Some(pose) = session
-            .handover
-            .as_ref()
-            .and_then(|live| live.character_pose())
-        else {
-            // No character, or a pose too old to describe one: nothing to say,
-            // and an old record is worse than silence. Counted, because `phys 0`
-            // in a stall report is this line and nothing else: whether the
-            // editor has a pose at all (`character_pose` is `None`) or nobody
-            // owns the character to publish one (`play_owned_root`) are two
-            // different answers, and the session cannot see which.
+        let Some(live) = session.handover.as_ref() else {
             session.physics_skipped = session.physics_skipped.saturating_add(1);
             return false;
+        };
+        let Some((produced_at, pose)) = live.take_unsent_character_pose() else {
+            // Only count a skip when no owned character pose is active at all;
+            // waiting between simulation steps (e.g. 16–30 FPS vs the 50 Hz
+            // tick) is normal and must NOT resend a frozen duplicate pose with
+            // an advancing wire timestamp.
+            if live.character_pose().is_none() {
+                session.physics_skipped = session.physics_skipped.saturating_add(1);
+            }
+            return false;
+        };
+        // Stamp with the frame's own simulation time, as Roblox/rove does, so
+        // 50 Hz tick jitter does not shift the pose in time.
+        let age_ns = u64::try_from(produced_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let frame_ms = match clock.physics_milliseconds_ago(age_ns) {
+            Ok(ms) => ms,
+            Err(error) => {
+                log::warn!("session: physics frame timestamp unavailable: {error}");
+                return false;
+            }
         };
         if !self.announced {
             let Ok(announcement) = rove_client_core::channels::control_open(
@@ -3941,14 +3951,14 @@ impl PhysicsWriter {
             return false;
         };
         self.sequence = next;
-        let payload = match crate::physics_sender::encode_root_frame_with_rotation(
+        let payload = match crate::physics_sender::encode_root_frame_with_state(
             pose.root,
-            now_ms,
+            frame_ms,
             self.sequence,
             pose.position.map(f64::from),
             pose.rotation,
             pose.velocity,
-            pose.grounded,
+            pose.humanoid_state,
         ) {
             Ok(payload) => payload,
             Err(error) => {
@@ -4280,10 +4290,12 @@ fn encode_character_contacts(
     if !is_part(root) { return Err("character root unavailable"); }
     let mut valid = Vec::with_capacity(contacts.len().min(64));
     for c in contacts.iter().take(64) {
+        let listener_parent = view.parent(&c.listener);
         if c.part == c.other || !valid_part(&c.part) || !valid_part(&c.other)
             || !received_descendant(view, &c.part, character)
             || view.class_name(&c.listener) != Some("TouchTransmitter")
-            || view.parent(&c.listener) != Some(c.other.as_str()) { continue; }
+            || (listener_parent != Some(c.other.as_str()) && listener_parent != Some(c.part.as_str()))
+        { continue; }
         let (Ok(a), Ok(b)) = (parse_instance_guid(&c.part), parse_instance_guid(&c.other)) else { continue };
         valid.push((a, b, c.began));
     }
@@ -4939,7 +4951,9 @@ mod worker_timing_tests {
                 {"id":"1:4", "class_name":"Part", "name":"Coin", "parent":null, "properties":{}},
                 {"id":"1:5", "class_name":"TouchTransmitter", "name":"TouchInterest", "parent":"1:4", "properties":{}},
                 {"id":"1:6", "class_name":"Part", "name":"Other", "parent":null, "properties":{"CanTouch":false}},
-                {"id":"1:7", "class_name":"TouchTransmitter", "name":"TouchInterest", "parent":"1:6", "properties":{}}
+                {"id":"1:7", "class_name":"TouchTransmitter", "name":"TouchInterest", "parent":"1:6", "properties":{}},
+                {"id":"1:8", "class_name":"TouchTransmitter", "name":"TouchInterest", "parent":"1:3", "properties":{}},
+                {"id":"1:9", "class_name":"Part", "name":"Target", "parent":null, "properties":{}}
             ]
         })).unwrap();
         let view = store.view();
@@ -4951,6 +4965,9 @@ mod worker_timing_tests {
         let (payload, count) = encode_character_contacts(&view, "1:1", "1:3", &[begin.clone(), end]).unwrap();
         assert_eq!(count, 2);
         assert_eq!(payload, rove_client_core::replication_out::contact_step_batch(&[((1,3), (1,4), true), ((1,3), (1,4), false)]).unwrap());
+        let (weapon_payload, weapon_count) = encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:9", "1:8", true)]).unwrap();
+        assert_eq!(weapon_count, 1);
+        assert_eq!(weapon_payload, rove_client_core::replication_out::contact_step_batch(&[((1,3), (1,9), true)]).unwrap());
         assert!(encode_character_contacts(&view, "1:1", "1:4", &[begin]).is_err(), "stale root");
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:4", "1:3", "1:5", true)]).is_err(), "not local character");
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:4", "1:7", true)]).is_err(), "wrong listener parent");

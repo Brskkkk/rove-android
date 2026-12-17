@@ -345,6 +345,15 @@ pub struct CharacterPose {
     /// position — the reason this is carried and not omitted.
     pub velocity: [f64; 3],
     pub grounded: bool,
+    /// Numeric `Enum.HumanoidStateType` byte (8 = Running, 5 = Freefall, 3 = Jumping, ...).
+    pub humanoid_state: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PoseSlot {
+    at: std::time::Instant,
+    pose: CharacterPose,
+    unsent: bool,
 }
 
 /// The channel between the join's worker thread and the editor.
@@ -405,7 +414,7 @@ struct LiveWorldInner {
     /// The age is kept as an [`Instant`] rather than a number so that the
     /// staleness rule does not depend on two clocks with different origins
     /// agreeing about what "now" is.
-    pose: Mutex<Option<(std::time::Instant, CharacterPose)>>,
+    pose: Mutex<Option<PoseSlot>>,
 }
 
 /// How old a character pose may be before the session stops sending it.
@@ -437,46 +446,50 @@ pub const POSE_STALE_MS: u64 = 250;
 /// counts (see `dropped()`), so a wedged editor is still visible as a number.
 pub const BATCH_BACKLOG: usize = 16384;
 
-/// Continuous spatial/kinematic properties where an earlier `"set"` is
-/// completely superseded by a newer `"set"` for the same `(id, field)` when no
-/// causal barrier (`"event"`, `"create"`, `"remove"`, `initial_world_tag`)
-/// intervenes. Coalescing these under backlog prevents sustained physics
-/// replication from piling up millions of duplicate `serde_json::Map`s and
-/// triggering Android Scudo OOM (observed 5.35 GB / 931k 288-byte blocks).
-const CONTINUOUS_SPATIAL_FIELDS: &[&str] = &[
-    "CFrame",
-    "AssemblyLinearVelocity",
-    "AssemblyAngularVelocity",
-    "Velocity",
-    "RotVelocity",
-    "Transform",
-    "Position",
-    "Orientation",
-];
-
 /// Backlog size at which `publish_with_initial_tag` starts coalescing
-/// superseded continuous spatial `"set"` updates.
+/// superseded continuous spatial `"set"` updates. Coalescing these under
+/// backlog prevents sustained physics replication from piling up millions of
+/// duplicate `serde_json::Map`s and triggering Android Scudo OOM.
 const COALESCE_BACKLOG_THRESHOLD: usize = 16;
 
-fn is_continuous_spatial_field(key: &str) -> bool {
-    CONTINUOUS_SPATIAL_FIELDS.contains(&key)
+/// Continuous spatial fields whose older queued `"set"` values are
+/// completely superseded by a newer `"set"` for the same `(id, field)` when no
+/// causal barrier (`"event"`, `"create"`, `"remove"`, `initial_world_tag`)
+/// intervenes. Mapped to a single `u8` bitmask so coalescing performs zero
+/// field-name allocations under backlog.
+fn continuous_spatial_bit(key: &str) -> u8 {
+    match key {
+        "CFrame" => 1 << 0,
+        "AssemblyLinearVelocity" => 1 << 1,
+        "AssemblyAngularVelocity" => 1 << 2,
+        "Velocity" => 1 << 3,
+        "RotVelocity" => 1 << 4,
+        "Transform" => 1 << 5,
+        "Position" => 1 << 6,
+        "Orientation" => 1 << 7,
+        _ => 0,
+    }
 }
 
 /// Drops superseded continuous spatial `"set"` fields across queued batches
 /// while strictly preserving causal ordering across `"event"`, `"create"`,
 /// `"remove"`, `initial_world_tag`, and non-spatial edge-triggered fields
 /// (such as `Playing` or `AnimTrackPlayState*`).
+///
+/// Uses a per-instance `u8` bitmask instead of `HashSet<(String, String)>`
+/// so coalescing under sustained live backlog performs zero field-name
+/// allocations and O(1) per-id invalidation on `"create"` / `"remove"`.
 fn coalesce_spatial_sets(queue: &mut std::collections::VecDeque<QueuedBatch>) {
-    use std::collections::HashSet;
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    use std::collections::HashMap;
+    let mut seen: HashMap<String, u8> = HashMap::new();
     let mut removed_any_batch = false;
 
     for batch in queue.iter_mut().rev() {
         if batch.initial_world_tag {
             seen.clear();
         }
-        let mut keep = vec![true; batch.actions.len()];
-        let mut any_dropped = false;
+        let batch_len = batch.actions.len();
+        let mut keep: Vec<bool> = Vec::new();
         for (idx, action) in batch.actions.iter_mut().enumerate().rev() {
             let Some(obj) = action.as_object_mut() else {
                 continue;
@@ -489,28 +502,53 @@ fn coalesce_spatial_sets(queue: &mut std::collections::VecDeque<QueuedBatch>) {
                 }
                 "create" | "remove" => {
                     if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
-                        seen.retain(|(seen_id, _)| seen_id != id);
+                        seen.remove(id);
                     } else {
                         seen.clear();
                     }
                 }
                 "set" => {
-                    let Some(id) = obj.get("id").and_then(|v| v.as_str()).map(str::to_owned) else {
+                    let Some(id) = obj.get("id").and_then(|v| v.as_str()) else {
                         continue;
                     };
                     let has_extra_keys = obj.keys().any(|k| !matches!(k.as_str(), "kind" | "id" | "fields"));
+                    // Look up existing bitmask without allocating `id` unless a new spatial field is seen.
+                    let existing_mask = seen.get(id).copied().unwrap_or(0);
+                    let mut new_bits: u8 = 0;
+                    let id_owned_needed;
                     let Some(fields) = obj.get_mut("fields").and_then(|v| v.as_object_mut()) else {
                         continue;
                     };
                     fields.retain(|k, _| {
-                        if !is_continuous_spatial_field(k) {
+                        let bit = continuous_spatial_bit(k);
+                        if bit == 0 {
                             return true;
                         }
-                        seen.insert((id.clone(), k.to_string()))
+                        if (existing_mask | new_bits) & bit != 0 {
+                            false
+                        } else {
+                            new_bits |= bit;
+                            true
+                        }
                     });
-                    if fields.is_empty() && !has_extra_keys {
+                    if new_bits != 0 {
+                        id_owned_needed = existing_mask == 0;
+                        let id_str = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        if id_owned_needed {
+                            seen.insert(id_str.to_owned(), new_bits);
+                        } else if let Some(entry) = seen.get_mut(id_str) {
+                            *entry |= new_bits;
+                        }
+                    }
+                    let fields_empty = obj
+                        .get("fields")
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|f| f.is_empty());
+                    if fields_empty && !has_extra_keys {
+                        if keep.is_empty() {
+                            keep.resize(batch_len, true);
+                        }
                         keep[idx] = false;
-                        any_dropped = true;
                     }
                 }
                 _ => {
@@ -518,7 +556,7 @@ fn coalesce_spatial_sets(queue: &mut std::collections::VecDeque<QueuedBatch>) {
                 }
             }
         }
-        if any_dropped {
+        if !keep.is_empty() {
             let mut i = 0usize;
             batch.actions.retain(|_| {
                 let k = keep[i];
@@ -990,7 +1028,37 @@ impl LiveWorld {
         velocity: [f64; 3],
         grounded: bool,
     ) -> bool {
+        self.set_character_pose_with_state_at(
+            root,
+            position,
+            rotation,
+            velocity,
+            grounded,
+            if grounded { 8 } else { 5 },
+            std::time::Instant::now(),
+        )
+    }
+
+    /// Publish a stepped character pose with its exact `Enum.HumanoidStateType`
+    /// byte and the instant the physics step produced it.
+    ///
+    /// Re-publishing the exact same `produced_at` instant (for example on a UI
+    /// frame that reused the previous play presentation while the worker is
+    /// still stepping) does NOT re-arm the uplink, preventing duplicate frozen
+    /// poses from being sent to the server with advancing wire timestamps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_character_pose_with_state_at(
+        &self,
+        root: u64,
+        position: [f32; 3],
+        rotation: [f64; 9],
+        velocity: [f64; 3],
+        grounded: bool,
+        humanoid_state: u8,
+        produced_at: std::time::Instant,
+    ) -> bool {
         if root == 0
+            || humanoid_state > 18
             || !position.iter().all(|v| v.is_finite())
             || !rotation.iter().all(|v| v.is_finite())
             || !velocity.iter().all(|v| v.is_finite())
@@ -1003,10 +1071,20 @@ impl LiveWorld {
             rotation,
             velocity,
             grounded,
+            humanoid_state,
         };
         match self.inner.pose.lock() {
             Ok(mut slot) => {
-                *slot = Some((std::time::Instant::now(), pose));
+                if let Some(existing) = slot.as_ref() {
+                    if existing.at == produced_at && existing.pose == pose {
+                        return true;
+                    }
+                }
+                *slot = Some(PoseSlot {
+                    at: produced_at,
+                    pose,
+                    unsent: true,
+                });
                 true
             }
             Err(_) => false,
@@ -1023,14 +1101,25 @@ impl LiveWorld {
 
     /// The last pose, if one is younger than [`POSE_STALE_MS`].
     ///
-    /// `None` before the editor has written one, and after it stops writing:
-    /// a session that kept sending an old pose would be telling the server about
-    /// a character that is no longer where the frame says it is, which is the
-    /// one thing a client's own root frame must not do.
+    /// Non-consuming peek used by contact/event helpers and ownership checks.
     pub fn character_pose(&self) -> Option<CharacterPose> {
         let slot = self.inner.pose.lock().ok()?;
-        let (at, pose) = (*slot)?;
-        (at.elapsed() <= std::time::Duration::from_millis(POSE_STALE_MS)).then_some(pose)
+        let entry = (*slot)?;
+        (entry.at.elapsed() <= std::time::Duration::from_millis(POSE_STALE_MS)).then_some(entry.pose)
+    }
+
+    /// Consume the latest unsent character pose for the physics uplink,
+    /// returning `(produced_at, pose)` so the sender stamps the frame with its
+    /// true simulation time and never resends the same frozen pose across
+    /// multiple 50 Hz ticks when frame rate is below 50 FPS.
+    pub fn take_unsent_character_pose(&self) -> Option<(std::time::Instant, CharacterPose)> {
+        let mut slot = self.inner.pose.lock().ok()?;
+        let entry = slot.as_mut()?;
+        if !entry.unsent || entry.at.elapsed() > std::time::Duration::from_millis(POSE_STALE_MS) {
+            return None;
+        }
+        entry.unsent = false;
+        Some((entry.at, entry.pose))
     }
 
     pub fn request_stop(&self) {

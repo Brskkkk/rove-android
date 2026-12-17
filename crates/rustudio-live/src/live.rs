@@ -539,13 +539,15 @@ impl Live {
         if let Some(&old) = self.ids.get(id) {
             if let Some(existing) = doc.dom.get_by_ref(old) {
                 // A repeated ID must not insert a second instance. However a
-                // later full receipt may carry an authoritative attribute
-                // snapshot absent from the earlier placeholder. Do not lose it.
+                // later full receipt may carry authoritative properties and/or
+                // an attribute snapshot absent from an earlier placeholder.
+                let existing_class = existing.class.to_string();
                 let same_class = action.get("node").and_then(|n| n.get("class_name"))
-                    .and_then(J::as_str).is_some_and(|class| existing.class.as_str() == class);
+                    .and_then(J::as_str).is_some_and(|class| existing_class == class);
                 stats.duplicate_creates += 1;
                 if same_class {
                     if let Some(node) = action.get("node") {
+                        self.apply_node_properties(doc, id, old, &existing_class, node, true, conv, stats);
                         self.attribute_snapshot(doc, old, node, conv, stats);
                     }
                 }
@@ -679,83 +681,98 @@ impl Live {
 
         // The create's properties: the converter is the only reader of rove's
         // tagged values, and the class decides an untagged one's type.
-        if let Some(properties) = node.get("properties").and_then(J::as_object) {
-            let mut values: Vec<(String, Variant)> = Vec::with_capacity(properties.len());
-            for (property, value) in properties {
-                if property == "Name" {
-                    continue;
-                }
-                // Decoded into the attribute map below; never stored as a
-                // script-visible property.
-                if property == "AttributesReplicate" {
-                    continue;
-                }
-                match self.convert(property, class, value, conv) {
-                    Ok(v) => values.push((property.clone(), v)),
-                    // A reference into the same delta: the target is made by a
-                    // create later in this batch, so it is held, not refused.
-                    // `Model.PrimaryPart` and a weld's `Part1` arrive this way.
-                    Err(ConvertError::Ref(target)) => {
-                        values.push((property.clone(), Variant::Ref(Ref::none())));
-                        self.hold_ref(id, property, &target);
-                    }
-                    Err(ConvertError::Value(_)) => {
-                        self.refuse(class, property, stats);
-                    }
-                }
+        self.apply_node_properties(doc, id, r, class, node, bound, conv, stats);
+        self.attribute_snapshot(doc, r, node, conv, stats);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_node_properties(
+        &mut self,
+        doc: &mut Document,
+        id: &str,
+        r: Ref,
+        class: &str,
+        node: &J,
+        notify_changes: bool,
+        conv: &mut ValueConverter,
+        stats: &mut ApplyStats,
+    ) {
+        let Some(properties) = node.get("properties").and_then(J::as_object) else {
+            return;
+        };
+        let mut values: Vec<(String, Variant)> = Vec::with_capacity(properties.len());
+        for (property, value) in properties {
+            if property == "Name" {
+                continue;
             }
-            if matches!(class, "Script" | "LocalScript" | "ModuleScript") {
-                for (property, value) in &values {
-                    if matches!(property.as_str(), "Source" | "Bytecode" | "ScriptBytecode") {
-                        doc.note_received_code(r, ustr(property), value);
-                    }
-                }
+            // Decoded into the attribute map below; never stored as a
+            // script-visible property.
+            if property == "AttributesReplicate" {
+                continue;
             }
-            let has_explicit_cg = values.iter().any(|(p, _)| p == "CollisionGroup");
-            let mut derived_cg: Option<String> = None;
-            let mut changed_keys: Vec<rbx_dom_weak::Ustr> = Vec::new();
-            if let Some(instance) = doc.dom.get_by_ref_mut(r) {
-                for (property, value) in values {
-                    if !has_explicit_cg && property == "CollisionGroupReplicate" {
-                        derived_cg = decode_replicated_collision_group(&value);
-                    }
-                    let key = ustr(&property);
-                    // A bound singleton/container already existed: report the
-                    // initial server write just as `set` does so `Changed` /
-                    // `GetPropertyChangedSignal` handlers see e.g. Gravity or
-                    // ResetOnSpawn on arrival rather than never firing.
-                    let changed = bound && instance.properties.get(&key) != Some(&value);
-                    instance.properties.insert(key, value);
-                    stats.properties += 1;
-                    if changed {
-                        stats.changes.push(LiveChange::Property { instance: r, name: key });
-                        changed_keys.push(key);
-                    }
-                    // **A create's properties are written properties too.**
-                    // Only `set` recorded them, so the report's per-property
-                    // count was a count of *updates*: a joined world whose
-                    // parts were all created with their `CFrame` reported
-                    // `Part.CFrame 0`, which reads as "the frames never
-                    // arrived" when in fact every one did. That is the number
-                    // the M3 report is read for.
-                    self.count_written(class, &property);
+            match self.convert(property, class, value, conv) {
+                Ok(v) => values.push((property.clone(), v)),
+                // A reference into the same delta: the target is made by a
+                // create later in this batch, so it is held, not refused.
+                // `Model.PrimaryPart` and a weld's `Part1` arrive this way.
+                Err(ConvertError::Ref(target)) => {
+                    values.push((property.clone(), Variant::Ref(Ref::none())));
+                    self.hold_ref(id, property, &target);
                 }
-                if let Some(group) = derived_cg {
-                    let cg_key = ustr("CollisionGroup");
-                    let cg_val = Variant::String(group);
-                    let changed = bound && instance.properties.get(&cg_key) != Some(&cg_val);
-                    instance.properties.insert(cg_key, cg_val);
-                    if changed {
-                        stats.changes.push(LiveChange::Property { instance: r, name: cg_key });
-                        changed_keys.push(cg_key);
-                    }
+                Err(ConvertError::Value(_)) => {
+                    self.refuse(class, property, stats);
                 }
-            }
-            for key in changed_keys {
-                doc.mark_prop(r, key);
             }
         }
-        self.attribute_snapshot(doc, r, node, conv, stats);
+        if matches!(class, "Script" | "LocalScript" | "ModuleScript") {
+            for (property, value) in &values {
+                if matches!(property.as_str(), "Source" | "Bytecode" | "ScriptBytecode") {
+                    doc.note_received_code(r, ustr(property), value);
+                }
+            }
+        }
+        let has_explicit_cg = values.iter().any(|(p, _)| p == "CollisionGroup");
+        let mut derived_cg: Option<String> = None;
+        let mut changed_keys: Vec<rbx_dom_weak::Ustr> = Vec::new();
+        if let Some(instance) = doc.dom.get_by_ref_mut(r) {
+            for (property, value) in values {
+                if !has_explicit_cg && property == "CollisionGroupReplicate" {
+                    derived_cg = decode_replicated_collision_group(&value);
+                }
+                let key = ustr(&property);
+                // A bound singleton/container or duplicate full create already
+                // existed: report changed server writes just as `set` does so
+                // `Changed` / `GetPropertyChangedSignal` and physics marks see them.
+                let changed = notify_changes && instance.properties.get(&key) != Some(&value);
+                instance.properties.insert(key, value);
+                stats.properties += 1;
+                if changed {
+                    stats.changes.push(LiveChange::Property { instance: r, name: key });
+                    changed_keys.push(key);
+                }
+                // **A create's properties are written properties too.**
+                // Only `set` recorded them, so the report's per-property
+                // count was a count of *updates*: a joined world whose
+                // parts were all created with their `CFrame` reported
+                // `Part.CFrame 0`, which reads as "the frames never
+                // arrived" when in fact every one did. That is the number
+                // the M3 report is read for.
+                self.count_written(class, &property);
+            }
+            if let Some(group) = derived_cg {
+                let cg_key = ustr("CollisionGroup");
+                let cg_val = Variant::String(group);
+                let changed = notify_changes && instance.properties.get(&cg_key) != Some(&cg_val);
+                instance.properties.insert(cg_key, cg_val);
+                if changed {
+                    stats.changes.push(LiveChange::Property { instance: r, name: cg_key });
+                    changed_keys.push(cg_key);
+                }
+            }
+        }
+        for key in changed_keys {
+            doc.mark_prop(r, key);
+        }
     }
 
     fn set(&mut self, doc: &mut Document, action: &J, conv: &mut ValueConverter, stats: &mut ApplyStats) {
@@ -1382,11 +1399,16 @@ fn reconcile_teams(doc: &mut Document, stats: &mut ApplyStats) {
     let color = |r| match doc.prop(r, "TeamColor") {
         Some(Variant::BrickColor(c)) => Some(c),
         Some(Variant::Int32(n)) => BrickColor::from_number(n as u16),
-        _ => None,
+        _ => Some(BrickColor::White),
     };
     let updates: Vec<_> = players.into_iter().filter(|p| doc.class_of(*p).is_some_and(|c| c == "Player"))
         .filter_map(|player| {
-            let neutral = match doc.prop(player, "Neutral") { Some(Variant::Bool(v)) => v, _ => return None };
+            // Roblox's wire omits default property values: Player.Neutral defaults
+            // to true and TeamColor defaults to BrickColor::White (1).
+            let neutral = match doc.prop(player, "Neutral") {
+                Some(Variant::Bool(v)) => v,
+                _ => true,
+            };
             let wanted = if neutral { Ref::none() } else {
                 let player_color = color(player)?;
                 teams.iter().copied().find(|t| doc.class_of(*t).is_some_and(|c| c == "Team")
@@ -2816,6 +2838,34 @@ mod tests {
         let stats2 = live.apply(&mut doc, &reset, &mut conv);
         assert_eq!(stats2.refused_values, 0);
         assert_eq!(doc.prop(part, "CollisionGroup"), Some(Variant::String("Default".into())));
+    }
+
+    #[test]
+    fn duplicate_same_class_create_applies_properties_and_white_default_team_matches() {
+        use serde_json::json;
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        let create = |id: &str, class: &str, parent: Option<&str>, props: J| json!({
+            "kind":"create", "id":id, "node":{"class_name":class,"name":class,"parent":parent,"properties":props}
+        });
+        // Create placeholder Player and White Team whose TeamColor is omitted (wire default = BrickColor::White).
+        live.apply(&mut doc, &[
+            create("players", "Players", None, json!({})),
+            create("teams", "Teams", None, json!({})),
+            create("white_team", "Team", Some("teams"), json!({})),
+            create("p", "Player", Some("players"), json!({})),
+        ], &mut conv);
+        let p = live.referent("p").unwrap();
+        let white_team = live.referent("white_team").unwrap();
+        // Neutral omitted -> defaults to true -> no team yet.
+        assert!(!matches!(doc.prop(p, "Team"), Some(Variant::Ref(r)) if r.is_some()));
+
+        // Duplicate same-class create delivers Neutral=false (TeamColor still omitted -> White).
+        let stats = live.apply(&mut doc, &[
+            create("p", "Player", Some("players"), json!({"Neutral": false})),
+        ], &mut conv);
+        assert_eq!(stats.duplicate_creates, 1);
+        assert_eq!(doc.prop(p, "Team"), Some(Variant::Ref(white_team)));
     }
 }
 

@@ -1919,8 +1919,27 @@ local function step_styles()
         styles_dirty = false
         return
     end
-    local full, marks = G.style_marks()
-    full = full or styles_dirty
+    local link_roots = {}
+    local watched_dead = false
+    for link in links do
+        if G.style_live(link) then
+            local p = link.Parent
+            if p then table.insert(link_roots, p) end
+        end
+    end
+    for link, old in watch.links do
+        if old.root then table.insert(link_roots, old.root) end
+        if not G.style_live(link) or not G.style_live(old.root) or not G.style_live(old.sheet) then
+            watched_dead = true
+        end
+    end
+    if not watched_dead and watch.sheets then
+        for sheet in watch.sheets do
+            if not G.style_live(sheet) then watched_dead = true break end
+        end
+    end
+    local full, marks = G.style_marks(link_roots)
+    full = full or styles_dirty or watched_dead
     local query_changed = false
     local w, h, hover_sig = G.style_state(watch.states == true)
     if watch.queries then

@@ -16,6 +16,21 @@ fn safe_font_size(size: f32) -> f32 {
     }
 }
 
+/// Quantize rasterized font sizes so continuous BillboardGui / UIScale /
+/// TextScaled floats reuse cached glyphs in epaint's `GlyphCacheKey` (which
+/// hashes `px_scale_factor.to_bits()`) instead of bloating the font atlas.
+fn raster_font_size(size: f32) -> f32 {
+    let s = safe_font_size(size);
+    let step = if s >= 32.0 {
+        1.0
+    } else if s >= 12.0 {
+        0.5
+    } else {
+        0.25
+    };
+    ((s / step).round() * step).max(mech::GUI_MIN_FONT_SIZE)
+}
+
 pub(super) fn constrain_font_size(size: f32, min: f32, max: f32) -> f32 {
     let min = safe_font_size(min);
     size.clamp(min, safe_font_size(max).max(min))
@@ -1419,14 +1434,14 @@ impl Walk<'_, '_> {
                     (false, false) => (family.clone(), k),
                 };
                 let shaped = apply_font_ligatures(&fam, &run.text);
-                let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * em), fam), Color32::WHITE);
+                let mut f = TextFormat::simple(FontId::new(raster_font_size(rs * em), fam), Color32::WHITE);
                 f.studio_text_size = Some(rs);
                 f.line_height = Some(rs * lh);
                 job.append(shaped.as_ref(), 0.0, f);
             }
         } else {
             let shaped = apply_font_ligatures(&family, &text);
-            let mut f = TextFormat::simple(FontId::new(safe_font_size(size * k), family), Color32::WHITE);
+            let mut f = TextFormat::simple(FontId::new(raster_font_size(size * k), family), Color32::WHITE);
             f.studio_text_size = Some(size);
             f.line_height = Some(size * lh);
             job.append(shaped.as_ref(), 0.0, f);
@@ -2942,7 +2957,7 @@ impl Walk<'_, '_> {
                     },
                     (false, false) => (family.clone(), em_per_size, base_is_italic_file, bold_face),
                 };
-                let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * em), fam), color);
+                let mut f = TextFormat::simple(FontId::new(raster_font_size(rs * em), fam), color);
                 f.studio_text_size = Some(rs);
                 f.line_height = Some(rs * line_height);
                 f.italics = run.italic && !real_italic;

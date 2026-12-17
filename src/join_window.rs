@@ -186,9 +186,14 @@ fn live_drain_budget(playing: bool, pending_batches: usize) -> Duration {
             _ => 16,
         }
     } else {
+        // Ramp smoothly once even a small backlog forms so 15–30 FPS mobile
+        // frames keep inbound replication lag under ~100 ms instead of sitting
+        // permanently at a 64-batch (~780 ms) cliff before draining faster.
         match pending_batches {
-            0..=63 => 1,
-            64..=255 => 4,
+            0..=7 => 1,
+            8..=23 => 2,
+            24..=63 => 3,
+            64..=255 => 5,
             256..=511 => 8,
             _ => 12,
         }
@@ -1751,8 +1756,14 @@ impl Editor {
             live.clear_character_pose();
             return;
         };
-        let (root, position, rotation, velocity, grounded) = (
-            owned.root, owned.position, owned.rotation, owned.velocity, owned.grounded,
+        let (root, position, rotation, velocity, grounded, humanoid_state, produced_at) = (
+            owned.root,
+            owned.position,
+            owned.rotation,
+            owned.velocity,
+            owned.grounded,
+            owned.humanoid_state,
+            owned.produced_at,
         );
         let Some(applied) = self.join_win.live_local.as_ref() else {
             live.clear_character_pose();
@@ -1766,12 +1777,14 @@ impl Editor {
             live.clear_character_pose();
             return;
         };
-        if !live.set_character_pose(
+        if !live.set_character_pose_with_state_at(
             (u64::from(scope) << 32) | u64::from(index),
             position,
             rotation,
             velocity,
             grounded,
+            humanoid_state,
+            produced_at,
         ) {
             live.clear_character_pose();
         }
@@ -2882,11 +2895,14 @@ mod live_handover_tests {
         use super::{live_drain_budget, LIVE_DRAIN_BUDGET};
         assert_eq!(live_drain_budget(false, 0), LIVE_DRAIN_BUDGET * 4);
         assert_eq!(live_drain_budget(true, 0), LIVE_DRAIN_BUDGET);
-        assert_eq!(live_drain_budget(true, 63), LIVE_DRAIN_BUDGET);
+        assert_eq!(live_drain_budget(true, 7), LIVE_DRAIN_BUDGET);
+        assert_eq!(live_drain_budget(true, 8), LIVE_DRAIN_BUDGET * 2);
+        assert_eq!(live_drain_budget(true, 24), LIVE_DRAIN_BUDGET * 3);
+        assert_eq!(live_drain_budget(true, 63), LIVE_DRAIN_BUDGET * 3);
         assert_eq!(live_drain_budget(false, 64), LIVE_DRAIN_BUDGET * 8);
         assert_eq!(live_drain_budget(false, 256), LIVE_DRAIN_BUDGET * 12);
         assert_eq!(live_drain_budget(false, usize::MAX), LIVE_DRAIN_BUDGET * 16);
-        assert_eq!(live_drain_budget(true, 64), LIVE_DRAIN_BUDGET * 4);
+        assert_eq!(live_drain_budget(true, 64), LIVE_DRAIN_BUDGET * 5);
         assert_eq!(live_drain_budget(true, 256), LIVE_DRAIN_BUDGET * 8);
         assert_eq!(live_drain_budget(true, 512), LIVE_DRAIN_BUDGET * 12);
         assert_eq!(live_drain_budget(true, usize::MAX), LIVE_DRAIN_BUDGET * 12);

@@ -894,13 +894,16 @@ pub struct WorldGuiPass {
     /// Static textures' mip copies being made on another thread (None: the
     /// device refused the copy's memory).
     mips_making: std::collections::HashMap<wgpu::Texture, std::sync::mpsc::Receiver<Option<(wgpu::Texture, wgpu::TextureView)>>>,
-    /// Textures whose mip copy the device refused (out of memory, or over
-    /// [`mip_budget`]) and the frame it did: drawn from egui's own texture,
-    /// unmipped, until [`MIP_RETRY_FRAMES`] later — not asked again every
-    /// frame (a refused copy left in `mips` fails every view and bind group
-    /// made from it, and a phone's driver gives up the device after enough
-    /// of those: 2026-11-23 crash reports).
-    mips_refused: std::collections::HashMap<wgpu::Texture, u64>,
+    /// Non-owning identity of textures whose mip copy the device refused (out
+    /// of memory, or temporarily over [`mip_budget`]) and the frame it did:
+    /// drawn from egui's own texture, unmipped, until [`MIP_RETRY_FRAMES`]
+    /// later — not asked again every frame (a refused copy left in `mips`
+    /// fails every view and bind group made from it, and a phone's driver
+    /// gives up the device after enough of those: 2026-11-23 crash reports).
+    /// Keyed by `(hash(tex), width, height)` instead of a strong `wgpu::Texture`
+    /// so dead replaced textures (such as grown egui font atlases) are never
+    /// pinned in GPU VRAM for `MIP_RETRY_FRAMES`.
+    mips_refused: std::collections::HashMap<(u64, u32, u32), u64>,
     /// Let-go mip copies waiting to be freed a few at a time (and whether
     /// they may be destroyed).
     mips_release: std::collections::VecDeque<(wgpu::Texture, bool)>,
@@ -1124,6 +1127,16 @@ fn draw_mips(
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+/// Non-owning identity key for [`WorldGuiPass::mips_refused`] so refused
+/// textures (such as grown egui font atlases) are never pinned in GPU memory.
+fn mip_refusal_key(tex: &wgpu::Texture) -> (u64, u32, u32) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tex.hash(&mut h);
+    let size = tex.size();
+    (h.finish(), size.width, size.height)
 }
 
 /// Frames a refused mip copy waits before it is asked for again (~30 s).
@@ -1612,16 +1625,36 @@ impl WorldGuiPass {
         }
     }
 
-    /// Whether `tex`'s mip copy was refused lately (`mips_refused`).
+    /// Whether `tex`'s mip copy cannot fit in [`mip_budget`] or was refused
+    /// lately (`mips_refused`).
     fn mip_refused(&mut self, tex: &wgpu::Texture) -> bool {
+        let size = tex.size();
+        if mip_copy_bytes(size.width, size.height) > mip_budget() {
+            return true;
+        }
         let frame = self.frame;
-        match self.mips_refused.get(tex) {
+        let key = mip_refusal_key(tex);
+        match self.mips_refused.get(&key) {
             Some(at) if frame.saturating_sub(*at) < MIP_RETRY_FRAMES => true,
             Some(_) => {
-                self.mips_refused.remove(tex);
+                self.mips_refused.remove(&key);
                 false
             }
             None => false,
+        }
+    }
+
+    /// Immediately release cached mip resources for a texture that egui has
+    /// replaced (e.g. a grown font atlas) so dead copies are not pinned for
+    /// 600 frames.
+    fn release_replaced_texture(&mut self, old: &wgpu::Texture) {
+        self.mips_making.remove(old);
+        self.tex_groups.retain(|_, (s, _, _)| s != old);
+        if let Some((copy, view, ..)) = self.mips.remove(old) {
+            egui_wgpu::prewarm::drop_later(view);
+            // Keep `destroy = false` so any in-flight pass referencing the
+            // old texture completes safely before the driver reclaims it.
+            self.mips_release.push_back((copy, false));
         }
     }
 
@@ -1718,7 +1751,9 @@ impl WorldGuiPass {
             match made {
                 Some(t) => t,
                 None => {
-                    self.mips_refused.insert(tex.clone(), frame);
+                    if mip_copy_bytes(size.width, size.height) <= mip_budget() {
+                        self.mips_refused.insert(mip_refusal_key(tex), frame);
+                    }
                     return None;
                 }
             }
@@ -1837,6 +1872,7 @@ impl WorldGuiPass {
             } else {
                 TextureRevision::Static
             };
+            let mut replaced_tex = None;
             if let Some((t, bg, used)) = this.tex_groups.get_mut(&(id, wrap)) {
                 if *t == tex {
                     let bg = bg.clone();
@@ -1850,7 +1886,12 @@ impl WorldGuiPass {
                     if !remake {
                         return Some(bg);
                     }
+                } else {
+                    replaced_tex = Some(t.clone());
                 }
+            }
+            if let Some(old) = replaced_tex {
+                this.release_replaced_texture(&old);
             }
             // (a static image's mip copy is made on another thread the first
             // time it is drawn; while it builds, render with the resident
@@ -1870,7 +1911,7 @@ impl WorldGuiPass {
                         }
                         Some(Ok(None)) => {
                             this.mips_making.remove(&tex);
-                            this.mips_refused.insert(tex.clone(), frame);
+                            this.mips_refused.insert(mip_refusal_key(&tex), frame);
                             mipped = false;
                         }
                         Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
@@ -1881,7 +1922,9 @@ impl WorldGuiPass {
                             this.mips_making.remove(&tex);
                         }
                         None if !this.mip_room_for(mip_copy_bytes(size.width, size.height)) => {
-                            this.mips_refused.insert(tex.clone(), frame);
+                            if mip_copy_bytes(size.width, size.height) <= mip_budget() {
+                                this.mips_refused.insert(mip_refusal_key(&tex), frame);
+                            }
                             mipped = false;
                         }
                         None => {

@@ -1353,6 +1353,10 @@ pub struct Physics {
     /// the joints made for them (physics_joints.rs).
     joint_cons: HashSet<Ref>,
     live_joints: HashMap<Ref, joints::LiveJoint>,
+    /// Active `NoCollisionConstraint` part pairs `(min, max)` consulted by
+    /// humanoid ray/shape queries (`find_floor`, `jump_ceiling`, `ladder_normal`,
+    /// `hum_move`) in addition to the narrow-phase contact filter.
+    pub(super) no_collide_parts: rustc_hash::FxHashSet<(Ref, Ref)>,
     /// The fixed body anchored constraint ends hang on.
     ground: Option<rp::RigidBodyHandle>,
     /// Bodies that carry mover forces from the last step (reset each step).
@@ -1578,6 +1582,7 @@ impl Physics {
             ropes: HashSet::default(),
             joint_cons: HashSet::default(),
             live_joints: HashMap::default(),
+            no_collide_parts: Default::default(),
             ground: None,
             pushed: HashSet::default(),
             pushed_last: HashMap::default(),
@@ -1764,6 +1769,7 @@ impl Physics {
         self.terrain_colliders.clear();
         self.terrain_tris = 0;
         self.terrain = None;
+        self.no_collide_parts.clear();
         // The world is new: characters' bodies are built again by their owner.
         self.hums.new_world();
         let Some(ws) = Self::workspace_of(doc) else {
@@ -2610,6 +2616,11 @@ impl Physics {
                     }
                 }
                 doc::Mark::Tree(r) => {
+                    if r == ws
+                        || doc.class_of(r).is_some_and(|c| matches!(c.as_str(), "Workspace" | "PhysicsService" | "WorldModel"))
+                    {
+                        groups_dirty = true;
+                    }
                     if std::env::var_os("RUSTUDIO_SNAPSHOT_LOG").is_some() {
                         let n = doc.subtree(r).len();
                         if n > 200 {
@@ -2621,6 +2632,9 @@ impl Physics {
                         }
                     }
                     for d in doc.subtree(r) {
+                        if doc.class_of(d).is_some_and(|c| matches!(c.as_str(), "WorldModel" | "PhysicsService")) {
+                            groups_dirty = true;
+                        }
                         self.note_other(doc, d, &mut movers, &mut attachments, &mut terrain);
                         if self.joints.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| is_rigid_joint(&c))
@@ -4485,9 +4499,14 @@ impl Physics {
         let centre = root + look * r;
         let lo = Vec3::new(centre.x - r, root.y - max_drop, centre.z - r);
         let hi = Vec3::new(centre.x + r, root.y + mech::CLIMB_QUERY_TOP, centre.z + r);
+        let groups = self.interaction(&self.char_group);
         let candidates: HashSet<rp::ColliderHandle> = {
-            let not_own = |h: rp::ColliderHandle, _: &rp::Collider| by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !self.link.hides_from(h, by_collider, own);
-            let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().predicate(&not_own));
+            let not_own = |h: rp::ColliderHandle, _: &rp::Collider| {
+                by_collider.get(&h).is_none_or(|r| !own.contains(r))
+                    && !self.link.hides_from(h, by_collider, own)
+                    && !self.no_collide_with_own(h, own)
+            };
+            let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&not_own));
             qp.intersect_aabb_conservative(rp::Aabb::new(rv(lo), rv(hi)))
                 .filter(|(_, co)| {
                     let b = co.compute_aabb();
@@ -4499,7 +4518,7 @@ impl Physics {
         };
         if candidates.is_empty() { return None; }
         let listed = |h: rp::ColliderHandle, _: &rp::Collider| candidates.contains(&h);
-        let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().predicate(&listed));
+        let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&listed));
         // Studio: clamp the downward offset to the floor hit distance.
         let drop = qp.cast_ray(&rp::Ray::new(rv(root), rv(-Vec3::Y)), max_drop, true)
             .map_or(max_drop, |(_, toi)| toi);
@@ -4939,13 +4958,33 @@ impl Physics {
     /// Studio = 0.4), each 1.5 × the root's height (.rdata Studio)
     /// plus the Head's height long, sizes not under 0.05; anything that is
     /// not the character ends the take-off.
+    /// True when an enabled `NoCollisionConstraint` disables collisions between
+    /// the part backing `h` and any part in `own`.
+    fn no_collide_with_own<S: std::hash::BuildHasher>(
+        &self,
+        h: rp::ColliderHandle,
+        own: &std::collections::HashSet<Ref, S>,
+    ) -> bool {
+        if self.no_collide_parts.is_empty() {
+            return false;
+        }
+        let Some(&other) = self.by_collider.get(&h) else {
+            return false;
+        };
+        own.iter().any(|&mine| self.no_collide_parts.contains(&(mine, other)))
+    }
+
     pub fn jump_ceiling(&self, root: Vec3, rot: Quat, root_size: Vec3, head_height: Option<f32>, own: &std::collections::HashSet<Ref>) -> bool {
         let size = root_size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
         let len = 1.5 * size.y + head_height.map_or(0.0, |h| h.max(mech::FLOOR_RAY_MIN_SIZE));
         let groups = self.interaction(&self.char_group);
         let by_collider = &self.by_collider;
         let link = &self.link;
-        let keep = |h: rp::ColliderHandle, _: &rp::Collider| by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !link.hides_from(h, by_collider, own);
+        let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
+            by_collider.get(&h).is_none_or(|r| !own.contains(r))
+                && !link.hides_from(h, by_collider, own)
+                && !self.no_collide_with_own(h, own)
+        };
         let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep));
         let hit = |local: Vec3| {
             let ray = rp::Ray::new(rv(root + rot * local), rp::Vector::new(0.0, 1.0, 0.0));
@@ -4967,7 +5006,10 @@ impl Physics {
             let mut inside: Vec<rp::ColliderHandle> = Vec::new();
             for _ in 0..4 {
                 let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
-                    by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !inside.contains(&h) && !self.link.hides_from(h, by_collider, own)
+                    by_collider.get(&h).is_none_or(|r| !own.contains(r))
+                        && !inside.contains(&h)
+                        && !self.link.hides_from(h, by_collider, own)
+                        && !self.no_collide_with_own(h, own)
                 };
                 let qp = self.world.query_pipeline_with_filter(
                     rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep),
@@ -5289,7 +5331,11 @@ impl Physics {
             let center = root + rot * mid;
             let at = rp::Pose::from_parts(rv(center), yaw_rot(*yaw));
             let by_collider = &self.by_collider;
-            let not_own = |hd: rp::ColliderHandle, _: &rp::Collider| by_collider.get(&hd).is_none_or(|r| !own.contains(r)) && !self.link.hides_from(hd, by_collider, own);
+            let not_own = |hd: rp::ColliderHandle, _: &rp::Collider| {
+                by_collider.get(&hd).is_none_or(|r| !own.contains(r))
+                    && !self.link.hides_from(hd, by_collider, own)
+                    && !self.no_collide_with_own(hd, own)
+            };
             let qp = self.world.query_pipeline_with_filter(
                 rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&not_own),
             );

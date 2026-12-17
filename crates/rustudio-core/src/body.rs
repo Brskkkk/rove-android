@@ -272,6 +272,25 @@ impl State {
             State::Physics => "Physics",
         }
     }
+
+    /// Numeric `Enum.HumanoidStateType` wire byte sent in physics root frames.
+    pub fn wire_value(self) -> u8 {
+        match self {
+            State::FallingDown => 0,
+            State::Ragdoll => 1,
+            State::GettingUp => 2,
+            State::Jumping => 3,
+            State::Swimming => 4,
+            State::Freefall => 5,
+            State::Landed => 7,
+            State::Running => 8,
+            State::Climbing => 12,
+            State::Seated => 13,
+            State::PlatformStanding => 14,
+            State::Dead => 15,
+            State::Physics => 16,
+        }
+    }
 }
 
 #[cfg(test)]

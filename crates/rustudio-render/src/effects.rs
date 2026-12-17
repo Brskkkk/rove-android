@@ -34,7 +34,17 @@ use crate::world_gui::{FxFrame, FxLook, FxParticle, FxVertex};
 #[path = "effects_constraints.rs"]
 mod constraints;
 
-const CLASSES: [&str; 7] = ["ParticleEmitter", "Sparkles", "Beam", "Trail", "RopeConstraint", "RodConstraint", "SpringConstraint"];
+const CLASSES: [&str; 9] = [
+    "ParticleEmitter",
+    "Sparkles",
+    "Fire",
+    "Smoke",
+    "Beam",
+    "Trail",
+    "RopeConstraint",
+    "RodConstraint",
+    "SpringConstraint",
+];
 
 // ------------------------------------------------------------ script calls
 
@@ -575,7 +585,7 @@ pub fn is_emitter_host(d: &Document, part: Ref) -> bool {
     fn contains(d: &Document, r: Ref) -> bool {
         d.dom.get_by_ref(r).is_some_and(|i| i.children().iter().any(|&child| {
             match d.class_of(child).as_deref() {
-                Some("ParticleEmitter") => true,
+                Some("ParticleEmitter" | "Fire" | "Smoke" | "Sparkles") => true,
                 Some("Attachment" | "Bone") => contains(d, child),
                 _ => false,
             }
@@ -892,6 +902,106 @@ fn sparkles_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 2] {
     e2.rot_speed = (-500.0, 500.0);
 
     [e1, e2]
+}
+
+fn color_prop(d: &Document, r: Ref, key: &str, default: Vec3) -> Vec3 {
+    match d.prop(r, key) {
+        Some(Variant::Color3(k)) => Vec3::new(k.r, k.g, k.b),
+        Some(Variant::Color3uint8(k)) => Vec3::new(k.r as f32, k.g as f32, k.b as f32) / 255.0,
+        _ => default,
+    }
+}
+
+/// Legacy `Fire` instance rendered through the standard billboard particle
+/// pipeline using Roblox's `fire_main.dds` texture and `Color`,
+/// `SecondaryColor`, `Heat`, `Size`, `Enabled`, and `TimeScale` properties.
+fn fire_cfg(d: &Document, r: Ref) -> EmitterCfg {
+    let base = emitter_cfg(d, r);
+    let primary = color_prop(d, r, "Color", Vec3::new(236.0, 139.0, 70.0) / 255.0);
+    let secondary = color_prop(d, r, "SecondaryColor", Vec3::new(139.0, 80.0, 55.0) / 255.0);
+    let heat = num(d, r, "Heat", 9.0).clamp(-25.0, 25.0);
+    let size = num(d, r, "Size", 5.0).clamp(2.0, 30.0);
+    let speed = heat.abs().max(1.0) * 0.45;
+    let mut e = base;
+    e.rate = 24.0;
+    e.life = (0.5, 0.85);
+    e.speed = (speed * 0.8, speed * 1.25);
+    e.spread = Vec2::new(18.0, 18.0);
+    e.dir = if heat >= 0.0 { 1 } else { 4 }; // Top (+Y) or Bottom (-Y)
+    e.shape = 0;
+    e.drag = 0.6;
+    e.accel = Vec3::new(0.0, heat * 0.6, 0.0);
+    e.size = Seq(vec![
+        (0.0, size * 0.35, 0.0),
+        (0.25, size * 0.50, 0.0),
+        (1.0, (size * 0.05).max(0.1), 0.0),
+    ]);
+    e.color = CSeq(vec![(0.0, primary), (0.65, secondary), (1.0, secondary)]);
+    e.transparency = Seq(vec![
+        (0.0, 0.9, 0.0),
+        (0.15, 0.15, 0.0),
+        (0.75, 0.35, 0.0),
+        (1.0, 1.0, 0.0),
+    ]);
+    e.squash = Seq(vec![(0.0, 0.0, 0.0)]);
+    e.rotation = (-180.0, 180.0);
+    e.rot_speed = (-90.0, 90.0);
+    e.texture = Some("rbxasset://textures/particles/fire_main.dds".into());
+    e.grid = (1, 1);
+    e.locked = false;
+    e.inherit = 0.0;
+    e.look = Look {
+        influence: 0.0,
+        brightness: 1.4,
+        emission: 0.85,
+        alpha: e.look.alpha,
+    };
+    e
+}
+
+/// Legacy `Smoke` instance rendered through the standard billboard particle
+/// pipeline using Roblox's `smoke_main.dds` texture and `Color`, `Opacity`,
+/// `RiseVelocity`, `Size`, `Enabled`, and `TimeScale` properties.
+fn smoke_cfg(d: &Document, r: Ref) -> EmitterCfg {
+    let base = emitter_cfg(d, r);
+    // Roblox initializes `Smoke.Color` to `Color3::white()` (1, 1, 1).
+    let color = color_prop(d, r, "Color", Vec3::ONE);
+    let opacity = num(d, r, "Opacity", 0.5).clamp(0.0, 1.0);
+    let rise = num(d, r, "RiseVelocity", 1.0).clamp(-25.0, 25.0);
+    let size = num(d, r, "Size", 1.0).clamp(0.1, 100.0);
+    let speed = rise.abs().max(0.25);
+    let peak_trans = (1.0 - opacity).clamp(0.0, 1.0);
+    let mut e = base;
+    e.rate = 8.0;
+    e.life = (3.5, 5.0);
+    e.speed = (speed * 0.75, speed * 1.25);
+    e.spread = Vec2::new(25.0, 25.0);
+    e.dir = if rise >= 0.0 { 1 } else { 4 }; // Top (+Y) or Bottom (-Y)
+    e.shape = 0;
+    e.drag = 0.35;
+    e.accel = Vec3::new(0.0, rise * 0.25, 0.0);
+    e.size = Seq(vec![(0.0, size * 0.65, 0.0), (1.0, size * 1.85, 0.0)]);
+    e.color = CSeq(vec![(0.0, color), (1.0, color)]);
+    e.transparency = Seq(vec![
+        (0.0, 1.0, 0.0),
+        (0.15, peak_trans, 0.0),
+        (0.7, (peak_trans + 0.25).min(1.0), 0.0),
+        (1.0, 1.0, 0.0),
+    ]);
+    e.squash = Seq(vec![(0.0, 0.0, 0.0)]);
+    e.rotation = (-180.0, 180.0);
+    e.rot_speed = (-30.0, 30.0);
+    e.texture = Some("rbxasset://textures/particles/smoke_main.dds".into());
+    e.grid = (1, 1);
+    e.locked = false;
+    e.inherit = 0.0;
+    e.look = Look {
+        influence: 1.0,
+        brightness: 1.0,
+        emission: 0.0,
+        alpha: e.look.alpha,
+    };
+    e
 }
 
 #[derive(Clone)]
@@ -2295,6 +2405,8 @@ impl Effects {
             let cfg = self.cfg.entry(r).or_insert_with(|| {
                 match d.class_of(r).as_deref() {
                     Some("ParticleEmitter") => Cfg::Emitter(Box::new(emitter_cfg(d, r))),
+                    Some("Fire") => Cfg::Emitter(Box::new(fire_cfg(d, r))),
+                    Some("Smoke") => Cfg::Emitter(Box::new(smoke_cfg(d, r))),
                     Some("Sparkles") => Cfg::Sparkles(Box::new(sparkles_cfgs(d, r))),
                     Some("Beam") => Cfg::Beam(Box::new(beam_cfg(d, r))),
                     Some("RopeConstraint" | "RodConstraint" | "SpringConstraint") => Cfg::Constraint(r),
@@ -3121,5 +3233,60 @@ mod texture_tests {
         assert!(total >= 35, "expected >= 35 live sparkle particles, got {total}");
         let max_y = st1.particles.iter().map(|p| p.pos.y).fold(0.0f32, f32::max);
         assert!(max_y >= 4.0, "expected sparkles to rise >= 4 studs, got {max_y:.2}");
+    }
+
+    #[test]
+    fn legacy_fire_and_smoke_emit_and_respect_properties() {
+        use rbx_dom_weak::types::Color3;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part"));
+        let fire = d.dom.insert(
+            part,
+            InstanceBuilder::new("Fire")
+                .with_property("Color", Color3::new(1.0, 0.4, 0.1))
+                .with_property("SecondaryColor", Color3::new(0.8, 0.2, 0.0))
+                .with_property("Heat", 12.0f32)
+                .with_property("Size", 8.0f32),
+        );
+        let smoke = d.dom.insert(
+            part,
+            InstanceBuilder::new("Smoke")
+                .with_property("Color", Color3::new(0.3, 0.3, 0.3))
+                .with_property("Opacity", 0.7f32)
+                .with_property("RiseVelocity", 4.0f32)
+                .with_property("Size", 3.0f32),
+        );
+        assert!(is_effect(&d, fire));
+        assert!(is_effect(&d, smoke));
+        assert!(is_emitter_host(&d, part));
+
+        let fc = fire_cfg(&d, fire);
+        assert_eq!(fc.texture.as_deref(), Some("rbxasset://textures/particles/fire_main.dds"));
+        assert!(fc.look.emission > 0.5 && fc.enabled);
+        let mut fst = EmitterState { rng: Some(Rng(13)), ..Default::default() };
+        let xf = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+        for _ in 0..45 {
+            fst.step(&fc, fire, &xf, Vec3::ONE, 1.0 / 60.0, 0, None, Vec3::ZERO);
+        }
+        assert!(!fst.particles.is_empty(), "Fire must spawn rising particles");
+        let fmax_y = fst.particles.iter().map(|p| p.pos.y).fold(0.0f32, f32::max);
+        assert!(fmax_y > 0.5, "Fire with positive Heat must rise, got {fmax_y:.2}");
+
+        let sc = smoke_cfg(&d, smoke);
+        assert_eq!(sc.texture.as_deref(), Some("rbxasset://textures/particles/smoke_main.dds"));
+        assert!(sc.look.influence > 0.5 && sc.enabled);
+        let mut sst = EmitterState { rng: Some(Rng(29)), ..Default::default() };
+        for _ in 0..60 {
+            sst.step(&sc, smoke, &xf, Vec3::ONE, 1.0 / 60.0, 0, None, Vec3::ZERO);
+        }
+        assert!(!sst.particles.is_empty(), "Smoke must spawn rising particles");
+        let smax_y = sst.particles.iter().map(|p| p.pos.y).fold(0.0f32, f32::max);
+        assert!(smax_y > 0.5, "Smoke with positive RiseVelocity must rise, got {smax_y:.2}");
+
+        // Unset Smoke.Color defaults to Color3::white() (1, 1, 1).
+        let default_smoke = d.dom.insert(part, InstanceBuilder::new("Smoke"));
+        let dsc = smoke_cfg(&d, default_smoke);
+        assert_eq!(dsc.color.0.first().map(|&(_, c)| c), Some(Vec3::ONE));
     }
 }

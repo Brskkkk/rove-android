@@ -155,10 +155,15 @@ pub fn parse_collision_groups_text(text: &str) -> Option<Vec<ReplicatedGroup>> {
 
 /// Decode a BasePart's replicated `CollisionGroupReplicate` payload:
 /// Roblox prefixes the UTF-8 group name with a 1-byte header (typically
-/// `0x01`, or `0x00`/empty for `"Default"`). `len <= 1` resolves to `"Default"`.
+/// `0x01`, or `0x00`/empty for `"Default"`). A single non-zero byte may carry
+/// a numeric group ID rather than `"Default"` and returns `None` here so
+/// [`CollisionGroups::resolve_part_group`] can resolve it via `name_by_id`.
 pub fn decode_collision_group_replicate(bytes: &[u8]) -> Option<String> {
-    if bytes.len() <= 1 {
+    if bytes.is_empty() || (bytes.len() == 1 && bytes[0] == 0) {
         return Some(DEFAULT.to_string());
+    }
+    if bytes.len() == 1 {
+        return None;
     }
     let raw = &bytes[1..];
     let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
@@ -281,19 +286,25 @@ impl CollisionGroups {
     }
 
     /// Read and import any replicated collision group table stored in `doc`
-    /// (`Workspace.CollisionGroupData`, `WorldModel.CollisionGroupData`,
-    /// `Workspace.CollisionGroups`, or `PhysicsService.CollisionGroups`).
+    /// (`Workspace.CollisionGroupData`, `PhysicsService.CollisionGroupData`,
+    /// `WorldModel.CollisionGroupData`, `Workspace.CollisionGroups`, or
+    /// `PhysicsService.CollisionGroups`).
+    /// Reads stored instance properties directly so `doc.prop`'s reflection
+    /// default on `Workspace` does not shadow replicated tables stored on
+    /// `PhysicsService`, `WorldModel`, or `CollisionGroups`.
     pub fn sync_from_document(&mut self, doc: &crate::doc::Document) -> bool {
         let read_data = |r: Ref| -> Option<Vec<ReplicatedGroup>> {
-            match doc.prop(r, "CollisionGroupData") {
+            let inst = doc.dom.get_by_ref(r)?;
+            match inst.properties.get(&rbx_dom_weak::ustr("CollisionGroupData")) {
                 Some(Variant::BinaryString(b)) => parse_collision_group_data(b.as_ref()),
                 Some(Variant::String(s)) => parse_collision_group_data(s.as_bytes()),
                 _ => None,
             }
         };
         let read_text = |r: Ref| -> Option<Vec<ReplicatedGroup>> {
-            match doc.prop(r, "CollisionGroups") {
-                Some(Variant::String(s)) => parse_collision_groups_text(&s),
+            let inst = doc.dom.get_by_ref(r)?;
+            match inst.properties.get(&rbx_dom_weak::ustr("CollisionGroups")) {
+                Some(Variant::String(s)) => parse_collision_groups_text(s),
                 Some(Variant::BinaryString(b)) => {
                     std::str::from_utf8(b.as_ref()).ok().and_then(parse_collision_groups_text)
                 }
@@ -304,6 +315,7 @@ impl CollisionGroups {
         let ps = doc.find_child(doc.dom.root_ref(), "PhysicsService");
         let parsed = ws
             .and_then(read_data)
+            .or_else(|| ps.and_then(read_data))
             .or_else(|| {
                 ws.and_then(|w| {
                     doc.dom
@@ -337,18 +349,20 @@ impl CollisionGroups {
                 return s.clone();
             }
         }
-        match inst.properties.get(&rbx_dom_weak::ustr("CollisionGroupReplicate")) {
-            Some(Variant::BinaryString(b)) => {
-                if let Some(name) = decode_collision_group_replicate(b.as_ref()) {
-                    return name;
+        let rep_bytes = match inst.properties.get(&rbx_dom_weak::ustr("CollisionGroupReplicate")) {
+            Some(Variant::BinaryString(b)) => Some(b.as_ref()),
+            Some(Variant::String(s)) => Some(s.as_bytes()),
+            _ => None,
+        };
+        if let Some(bytes) = rep_bytes {
+            if let Some(name) = decode_collision_group_replicate(bytes) {
+                return name;
+            }
+            if bytes.len() == 1 {
+                if let Some(name) = self.name_by_id(i32::from(bytes[0])) {
+                    return name.to_string();
                 }
             }
-            Some(Variant::String(s)) => {
-                if let Some(name) = decode_collision_group_replicate(s.as_bytes()) {
-                    return name;
-                }
-            }
-            _ => {}
         }
         let id = match inst.properties.get(&rbx_dom_weak::ustr("CollisionGroupId")) {
             Some(Variant::Int32(n)) => Some(*n),
@@ -598,5 +612,35 @@ mod tests {
         assert_eq!(g.resolve_part_group(&doc, p_id), "Players");
         assert_eq!(g.resolve_part_group(&doc, p_rep), "Doors");
         assert_eq!(g.resolve_part_group(&doc, p_explicit), "Default");
+
+        // Single non-zero byte CollisionGroupReplicate resolves by group ID
+        // rather than collapsing to "Default".
+        assert_eq!(decode_collision_group_replicate(&[5]), None);
+        let p_byte_id = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("ByByteId"));
+        doc.set_prop_live(
+            p_byte_id,
+            rbx_dom_weak::ustr("CollisionGroupReplicate"),
+            Variant::BinaryString(vec![5u8].into()),
+        );
+        assert_eq!(g.resolve_part_group(&doc, p_byte_id), "Players");
+
+        // PhysicsService.CollisionGroupData is also read when Workspace lacks it.
+        let mut doc2 = crate::doc::Document::empty();
+        let root2 = doc2.dom.root_ref();
+        let _ws2 = doc2.dom.insert(root2, rbx_dom_weak::InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let ps2 = doc2.dom.insert(root2, rbx_dom_weak::InstanceBuilder::new("PhysicsService").with_name("PhysicsService"));
+        let mut ps_bytes = vec![1u8, 2u8];
+        for (id, mask, name) in [(0u8, u32::MAX, "Default"), (3, !(1u32 << 3), "Smilers")] {
+            ps_bytes.push(id);
+            ps_bytes.push(4);
+            ps_bytes.extend_from_slice(&mask.to_le_bytes());
+            ps_bytes.push(name.len() as u8);
+            ps_bytes.extend_from_slice(name.as_bytes());
+        }
+        doc2.set_prop_live(ps2, rbx_dom_weak::ustr("CollisionGroupData"), Variant::BinaryString(ps_bytes.into()));
+        let mut g2 = CollisionGroups::default();
+        assert!(g2.sync_from_document(&doc2));
+        assert_eq!(g2.name_by_id(3), Some("Smilers"));
+        assert!(!g2.collidable("Smilers", "Smilers"));
     }
 }

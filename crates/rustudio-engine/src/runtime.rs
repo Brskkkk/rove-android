@@ -6919,16 +6919,35 @@ fn lock_bridge(lua: &Lua) -> mlua::Result<()> {
 }
 
 /// Turns a Lua error into one Output line: `Script.Path:line: message`.
+/// Preserves short multi-line validation reasons (such as CorePackage `t`
+/// schema errors) joined with ` | `, stopping before any embedded stack trace.
 pub fn describe_error(e: &mlua::Error) -> String {
+    fn format_lines(m: &str) -> String {
+        let mut out = String::new();
+        for line in m
+            .lines()
+            .take_while(|l| !l.trim_start().starts_with("stack traceback:"))
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(4)
+        {
+            if !out.is_empty() {
+                out.push_str(" | ");
+            }
+            out.push_str(line);
+            if out.len() >= 384 {
+                break;
+            }
+        }
+        out
+    }
     fn cause_msg(e: &mlua::Error) -> String {
         match e {
-            mlua::Error::RuntimeError(m) => m.lines().next().unwrap_or("").to_string(),
-            mlua::Error::SyntaxError { message, .. } => {
-                message.lines().next().unwrap_or("").to_string()
-            }
+            mlua::Error::RuntimeError(m) => format_lines(m),
+            mlua::Error::SyntaxError { message, .. } => format_lines(message),
             mlua::Error::CallbackError { cause, .. } => cause_msg(cause),
             mlua::Error::WithContext { cause, .. } => cause_msg(cause),
-            other => other.to_string().lines().next().unwrap_or("").to_string(),
+            other => format_lines(&other.to_string()),
         }
     }
     // Errors raised from Rust callbacks are engine errors: the message
@@ -7788,8 +7807,8 @@ impl Runtime {
                                 rustudio_core::collision_groups::MAX_GROUPS
                             )));
                         }
-                        let n = cg.names().get(id as usize).cloned().unwrap_or_default();
-                        Value::String(lua.create_string(&n)?)
+                        let n = cg.name_by_id(id as i32).unwrap_or_default();
+                        Value::String(lua.create_string(n)?)
                     }
                     "collidable" => Value::Boolean(cg.collidable(&a, &b)),
                     "registered" => Value::Boolean(cg.is_registered(&a)),
@@ -7798,7 +7817,7 @@ impl Runtime {
                         for (i, n) in cg.names().iter().enumerate() {
                             let e = lua.create_table()?;
                             e.set("name", n.as_str())?;
-                            e.set("id", i)?;
+                            e.set("id", cg.id(n).unwrap_or(i))?;
                             e.set("mask", (cg.bits(n).1) as f64)?;
                             t.set(i + 1, e)?;
                         }
@@ -14964,6 +14983,82 @@ mod weld_offset_tests {
     }
 
     #[test]
+    fn can_collide_with_and_team_get_players_and_sparse_cg_ids() {
+        let out = run(|_| {}, r#"
+            local physics = game:GetService("PhysicsService")
+            local teams = game:GetService("Teams")
+            local players = game:GetService("Players")
+
+            -- BasePart:CanCollideWith respects CanCollide, CollisionGroups, NoCollisionConstraint,
+            -- and errors on non-BasePart arguments.
+            local a = Instance.new("Part", workspace)
+            local b = Instance.new("Part", workspace)
+            assert(a:CanCollideWith(b) == true)
+            local ok = pcall(function() a:CanCollideWith(workspace) end)
+            assert(not ok, "CanCollideWith must reject non-BasePart")
+
+            b.CanCollide = false
+            assert(a:CanCollideWith(b) == false)
+            b.CanCollide = true
+            assert(a:CanCollideWith(b) == true)
+
+            physics:RegisterCollisionGroup("Humans")
+            physics:RegisterCollisionGroup("Barrier")
+            physics:CollisionGroupSetCollidable("Humans", "Barrier", false)
+            a.CollisionGroup = "Humans"
+            b.CollisionGroup = "Barrier"
+            assert(a:CanCollideWith(b) == false)
+            b.CollisionGroup = "Default"
+            assert(a:CanCollideWith(b) == true)
+
+            local ncc = Instance.new("NoCollisionConstraint")
+            ncc.Part0 = a
+            ncc.Part1 = b
+            ncc.Parent = a
+            assert(a:CanCollideWith(b) == false)
+            ncc.Enabled = false
+            assert(a:CanCollideWith(b) == true)
+
+            -- Team:GetPlayers filters out Neutral players.
+            local red = Instance.new("Team")
+            red.Name = "Red"
+            red.TeamColor = BrickColor.new("Bright red")
+            red.Parent = teams
+            local p1 = Instance.new("Player")
+            p1.Name = "P1"
+            p1.Neutral = false
+            p1.Team = red
+            p1.Parent = players
+            local p2 = Instance.new("Player")
+            p2.Name = "P2"
+            p2.Neutral = true
+            p2.Team = red
+            p2.Parent = players
+            local list = red:GetPlayers()
+            assert(#list == 1 and list[1] == p1, "Neutral player must not appear in Team:GetPlayers()")
+
+            -- Sparse collision group IDs after unregistering an earlier group.
+            physics:UnregisterCollisionGroup("Humans")
+            local bid = physics:GetCollisionGroupId("Barrier")
+            assert(physics:GetCollisionGroupName(bid) == "Barrier")
+            local found_barrier = false
+            for _, g in ipairs(physics:GetCollisionGroups()) do
+                if g.name == "Barrier" then
+                    assert(g.id == bid, "list id must match sparse slot id")
+                    found_barrier = true
+                end
+            end
+            assert(found_barrier)
+            local found_reg = false
+            for _, g in ipairs(physics:GetRegisteredCollisionGroups()) do
+                if g.name == "Barrier" then found_reg = true end
+            end
+            assert(found_reg)
+        "#);
+        assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+    }
+
+    #[test]
     fn get_humanoid_description_populates_clothing_and_accessories() {
         let mut d = Document::empty();
         let root = d.dom.root_ref();
@@ -15643,6 +15738,22 @@ mod weld_offset_tests {
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "OK"), "", "{out:?}");
+    }
+
+    #[test]
+    fn describe_error_preserves_multiline_validation_without_traceback() {
+        let err = mlua::Error::RuntimeError(
+            "ExpChat.mountClientApp:1705: Bad settings object passed to Chat:SetBubbleChatSettings:\n\
+             [interface] bad value for Font:\n\
+             (optional) EnumItem expected, got Font\n\
+             stack traceback:\n\
+             \t[C]: in function 'error'".into(),
+        );
+        let msg = describe_error(&err);
+        assert!(msg.contains("Bad settings object passed to Chat:SetBubbleChatSettings:"), "{msg}");
+        assert!(msg.contains("[interface] bad value for Font:"), "{msg}");
+        assert!(msg.contains("EnumItem expected, got Font"), "{msg}");
+        assert!(!msg.contains("stack traceback"), "{msg}");
     }
 }
 
