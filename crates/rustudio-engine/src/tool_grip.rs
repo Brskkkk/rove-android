@@ -20,7 +20,14 @@ pub struct GrippedTool {
 }
 
 fn is_r15_character(d: &Document, model: Ref, hum: Ref) -> bool {
-    match rustudio_render::scene::enum_u32(d.prop(hum, "RigType")) {
+    // `Document::prop` supplies Humanoid.RigType's class default (R6) even
+    // when the wire omitted the property. For live rigs, absence means infer
+    // the rig from its limbs instead; only honor the enum when it was explicit.
+    let rig_type = d
+        .dom
+        .get_by_ref(hum)
+        .and_then(|i| i.properties.get(&ustr("RigType")).cloned());
+    match rustudio_render::scene::enum_u32(rig_type) {
         Some(v) => v != 0,
         None => {
             d.find_named(model, "RightHand").is_some()
