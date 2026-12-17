@@ -163,6 +163,10 @@ pub struct RemoteMsg {
 pub struct World {
     /// A privileged DataModel:Shutdown call asks the host to end Play.
     pub shutdown_requested: bool,
+    /// A Roblox CoreScript reset (`Humanoid.Health = 0` or `Character:BreakJoints()`
+    /// on `Players.LocalPlayer.Character`) asks a live client host to send the
+    /// native server reset request.
+    pub reset_requested: bool,
     pub doc: Option<Document>,
     pub mode: RunMode,
     pub side: Side,
@@ -448,8 +452,8 @@ impl World {
         }
     }
 
-    /// Whether `r` is in the LocalPlayer's Character (client).
-    fn in_local_character(&self, r: Ref) -> bool {
+    /// The LocalPlayer's Character ref (client), if present in the document.
+    fn local_character(&self) -> Option<Ref> {
         let d = self.d();
         let root = d.dom.root_ref();
         d.find_child(root, "Players")
@@ -461,7 +465,12 @@ impl World {
                 Some(Variant::Ref(c)) if d.exists(c) => Some(c),
                 _ => None,
             })
-            .is_some_and(|c| d.is_ancestor(c, r))
+    }
+
+    /// Whether `r` is in the LocalPlayer's Character (client).
+    fn in_local_character(&self, r: Ref) -> bool {
+        let d = self.d();
+        self.local_character().is_some_and(|c| d.is_ancestor(c, r))
     }
 
     /// Queues scripts at and under `r` that now run here.
@@ -826,6 +835,36 @@ pub fn world(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, World>> {
         .ok_or_else(|| rt_err("the play session has ended"))
 }
 
+/// A Roblox CoreScript (e.g. `SettingsHub`'s `ResetCharacter` callback) resets
+/// the local character in a live game by writing `Humanoid.Health = 0` or
+/// calling `Character:BreakJoints()`. In a live client, local property writes
+/// do not replicate to the server, so record the intent for the host to send
+/// `Humanoid.ServerResetCharacter()` + `NetworkHumanoidState = Dead`.
+pub(crate) fn maybe_mark_core_character_reset(
+    lua: &Lua,
+    w: &mut World,
+    target: Ref,
+    is_humanoid: bool,
+) {
+    if w.mode != RunMode::Client || security::current(lua) < security::CORE {
+        return;
+    }
+    let Some(character) = w.local_character() else {
+        return;
+    };
+    let matches = if is_humanoid {
+        w.d()
+            .dom
+            .get_by_ref(target)
+            .is_some_and(|i| i.parent() == character)
+    } else {
+        target == character
+    };
+    if matches {
+        w.reset_requested = true;
+    }
+}
+
 fn cache(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, Cache>> {
     lua.app_data_mut::<Cache>()
         .ok_or_else(|| rt_err("runtime cache missing"))
@@ -847,6 +886,7 @@ impl World {
             signal_mode: signal_timing::SignalMode::of(&doc),
             doc: Some(doc),
             shutdown_requested: false,
+            reset_requested: false,
             mode,
             side: Side::Server,
             has_peer: false,
@@ -4847,6 +4887,9 @@ fn newindex_routed(
         };
         store_prop(lua, r, canon, Variant::Float32(new))?;
         let mut w = world(lua)?;
+        if new <= 0.0 {
+            maybe_mark_core_character_reset(lua, &mut w, r, true);
+        }
         w.fire(r, "HealthChanged", vec![Value::Number(new as f64)]);
         if new <= 0.0 && old > 0.0 {
             w.fire(r, "Died", vec![]);

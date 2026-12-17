@@ -112,7 +112,7 @@ fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
                 rec.atts.push(a);
             }
         }
-        let pp = |k: &str| refp(d, r, k).and_then(|a| d.dom.get_by_ref(a)).map(|a| a.parent());
+        let pp = |k: &str| refp(d, r, k).and_then(|a| rustudio_core::body::attachment_part(d, a));
         (pp("Attachment0"), pp("Attachment1"))
     };
     for p in [pair.0, pair.1].into_iter().flatten() {
@@ -122,12 +122,13 @@ fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
     }
     if let (Some(a), Some(b)) = pair {
         // A kinematic AnimationConstraint (the avatar joint upgrade's rig
-        // joint) holds its parts rigidly, like a Motor6D: Studio reports
-        // one 14.2551 assembly rooted at the HumanoidRootPart.
+        // joint) and a RigidConstraint hold their parts rigidly, like a
+        // Motor6D or WeldConstraint.
         let kinematic_ac = class == "AnimationConstraint"
             && boolp(d, r, "IsKinematic", true);
+        let rigid_constraint = class == "RigidConstraint";
         if a != b
-            && (rigid_joint(class) || kinematic_ac)
+            && (rigid_joint(class) || kinematic_ac || rigid_constraint)
             // A disabled WeldConstraint (State bit 0 — the wire never
             // carries Enabled for one) holds nothing.
             && (class != "WeldConstraint" || rustudio_core::body::joint_enabled(d, r))
@@ -353,7 +354,19 @@ thread_local! {
 fn structural_prop(name: &str) -> bool {
     matches!(
         name,
-        "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled" | "Anchored" | "Massless" | "RootPriority" | "Parent"
+        "Part0"
+            | "Part1"
+            | "Part0Internal"
+            | "Part1Internal"
+            | "Attachment0"
+            | "Attachment1"
+            | "Enabled"
+            | "State"
+            | "IsKinematic"
+            | "Anchored"
+            | "Massless"
+            | "RootPriority"
+            | "Parent"
     )
 }
 

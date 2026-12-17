@@ -1,22 +1,21 @@
 //! Render-only presentation of server-created rigid attachments to characters.
 //!
-//! Some experiences put weapon displays outside the character model. Their
-//! RigidConstraint is under the display, so a rig-descendant joint walk cannot
-//! see it. This deliberately changes draws only: server poses, ownership,
-//! physics and replication are untouched.
+//! Some experiences put weapon displays or props outside the character model.
+//! Their RigidConstraint, WeldConstraint, or JointInstance may live under the
+//! display model or under the character, so a rig-descendant joint walk alone
+//! cannot always see the whole assembly. This deliberately changes draws only:
+//! server poses, ownership, physics and replication are untouched.
 use std::collections::{HashMap, HashSet, VecDeque};
-use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
 use rustudio_core::doc::{self, ClassIndex, Document, Reader};
 use rustudio_core::math::Xform;
-use rustudio_core::{body, ukey};
+use rustudio_core::body;
 
 const MAX_DISPLAY_JOINTS: usize = 256;
 
 fn compose(a: Xform, b: Xform) -> Xform {
     Xform { pos: a.apply(b.pos), rot: a.rot * b.rot }
 }
-fn identity() -> Xform { Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY } }
 fn part(doc: &Document, r: Ref) -> bool {
     doc.class_of(r).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
 }
@@ -31,17 +30,45 @@ fn character_of(doc: &Document, p: Ref, ws: Ref) -> Option<Ref> {
     }
     None
 }
-fn attachment(doc: &Document, joint: Ref, key: &str) -> Option<(Ref, Xform)> {
-    let Variant::Ref(a) = doc.prop(joint, key)? else { return None };
-    let node = doc.dom.get_by_ref(a)?;
-    if node.class != "Attachment" || !part(doc, node.parent()) { return None; }
-    let frame = match doc.prop(a, "CFrame") {
-        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-        None => identity(),
-        _ => return None,
-    };
-    if !frame.pos.is_finite() || !frame.rot.is_finite() { return None; }
-    Some((node.parent(), frame))
+/// Nearest non-Workspace, non-character `Model` holding `target`, falling back
+/// to `target` itself when the part sits directly under a Folder or Workspace.
+fn display_root_of(doc: &Document, target: Ref, ws: Ref) -> Ref {
+    let mut cur = doc.dom.get_by_ref(target).map(|i| i.parent());
+    while let Some(p) = cur.filter(|&p| p.is_some() && p != ws) {
+        if let Some(node) = doc.dom.get_by_ref(p) {
+            if node.class == "Model" {
+                let is_character = node
+                    .children()
+                    .iter()
+                    .any(|r| doc.class_of(*r).is_some_and(|c| c == "Humanoid"));
+                if !is_character {
+                    return p;
+                }
+                break;
+            }
+            cur = Some(node.parent());
+        } else {
+            break;
+        }
+    }
+    target
+}
+fn joint_edge(doc: &Document, joint: Ref) -> Option<(Ref, Ref, Xform, Xform)> {
+    let node = doc.dom.get_by_ref(joint)?;
+    if !body::is_rigid_joint(node.class.as_str()) || !body::joint_enabled(doc, joint) {
+        return None;
+    }
+    let (p0, p1, mut c0, c1) = body::joint_frames_for(doc, node)?;
+    if p0 == p1 || !part(doc, p0) || !part(doc, p1) {
+        return None;
+    }
+    if let Some(Variant::CFrame(t)) = doc.prop(joint, "Transform") {
+        c0 = compose(c0, Xform::from_cframe(&t));
+    }
+    if !c0.pos.is_finite() || !c0.rot.is_finite() || !c1.pos.is_finite() || !c1.rot.is_finite() {
+        return None;
+    }
+    Some((p0, p1, c0, c1))
 }
 fn movable(doc: &Document, p: Ref) -> bool {
     part(doc, p) && doc.replicated_peer.contains_key(&p)
@@ -60,34 +87,44 @@ impl ExternalAttachments {
     pub(crate) fn poses(&mut self, doc: &mut Document, displayed: impl Fn(Ref) -> Option<Xform>) -> Vec<(Ref, Xform)> {
         let Some(ws) = doc.workspace() else { return Vec::new() };
         let index = self.index.get_or_insert_with(|| ClassIndex::new(Reader::LiveExternalAttachments));
-        index.update(doc, |class| class == "RigidConstraint");
+        index.update(doc, body::is_rigid_joint);
         let mut proposals: HashMap<Ref, Xform> = HashMap::new();
         let mut conflicts = HashSet::new();
         for &j in index.list() {
-            if !doc.replicated_peer.contains_key(&j) || !doc.is_ancestor(ws, j) || !body::joint_enabled(doc, j) { continue; }
-            let (Some((p0, c0)), Some((p1, c1))) = (attachment(doc, j, "Attachment0"), attachment(doc, j, "Attachment1")) else { continue };
-            if p0 == p1 || !doc.is_ancestor(ws, p0) || !doc.is_ancestor(ws, p1) { continue; }
-            let (source, source_frame, target, target_frame) = match (character_of(doc, p0, ws), character_of(doc, p1, ws)) {
-                (Some(_), None) => (p0, c0, p1, c1),
-                (None, Some(_)) => (p1, c1, p0, c0),
+            if !doc.replicated_peer.contains_key(&j) || !doc.is_ancestor(ws, j) { continue; }
+            let Some((p0, p1, c0, c1)) = joint_edge(doc, j) else { continue };
+            if !doc.is_ancestor(ws, p0) || !doc.is_ancestor(ws, p1) { continue; }
+            let (source_char, source, source_frame, target, target_frame) = match (character_of(doc, p0, ws), character_of(doc, p1, ws)) {
+                (Some(ch), None) => (ch, p0, c0, p1, c1),
+                (None, Some(ch)) => (ch, p1, c1, p0, c0),
                 _ => continue,
             };
-            if !movable(doc, target) || !doc.is_ancestor(target, j) { continue; }
+            if !movable(doc, target) { continue; }
+            let mut root = display_root_of(doc, target, ws);
+            let mut nodes: Vec<_> = doc.dom.descendants_of(root).take(MAX_DISPLAY_JOINTS + 1).collect();
+            if nodes.len() > MAX_DISPLAY_JOINTS && root != target {
+                root = target;
+                nodes = doc.dom.descendants_of(root).take(MAX_DISPLAY_JOINTS + 1).collect();
+            }
+            if nodes.len() > MAX_DISPLAY_JOINTS { continue; }
+            let joint_in_scope = j == root
+                || doc.is_ancestor(root, j)
+                || doc.is_ancestor(source_char, j);
+            if !joint_in_scope { continue; }
             let Some(source_pose) = displayed(source) else { continue };
             let target_pose = compose(compose(source_pose, source_frame), target_frame.inverse());
 
-            // The display may contain child parts joined to its handle with
-            // ManualWelds. Solve those explicit links, never arbitrary nearby
-            // parts or a second character. Bail out on unusually large trees.
-            let nodes: Vec<_> = doc.dom.descendants_of(target).take(MAX_DISPLAY_JOINTS + 1).collect();
-            if nodes.len() > MAX_DISPLAY_JOINTS { continue; }
+            // The display may contain sibling or child parts joined by any
+            // enabled rigid joint (WeldConstraint, RigidConstraint, Weld,
+            // ManualWeld, Motor6D, Snap, Glue). Solve those explicit links,
+            // never arbitrary nearby parts or a second character.
             let mut edges = Vec::new();
             for node in nodes {
-                if !matches!(node.class.as_str(), "Weld" | "ManualWeld" | "Motor" | "Motor6D" | "Snap" | "Glue") || !body::joint_enabled(doc, node.referent()) { continue; }
-                let Some((a, b, mut c0, c1)) = body::joint_frames_for(doc, node) else { continue };
-                if !(a == target || doc.is_ancestor(target, a)) || !(b == target || doc.is_ancestor(target, b))
+                let r = node.referent();
+                if r == j { continue; }
+                let Some((a, b, c0, c1)) = joint_edge(doc, r) else { continue };
+                if !(a == root || doc.is_ancestor(root, a)) || !(b == root || doc.is_ancestor(root, b))
                     || !movable(doc, a) || !movable(doc, b) { continue; }
-                if let Some(Variant::CFrame(t)) = doc.prop(node.referent(), "Transform") { c0 = compose(c0, Xform::from_cframe(&t)); }
                 edges.push((a, b, c0, c1));
             }
             let mut seen = HashSet::from([target]);
@@ -140,5 +177,39 @@ mod tests {
         d.set_prop_live(constraint, ustr("Enabled"), Variant::Bool(true));
         d.set_prop_live(handle, ustr("Anchored"), Variant::Bool(true));
         assert!(p.poses(&mut d, |r| (r == torso).then_some(pose(10.0))).is_empty());
+    }
+
+    #[test]
+    fn external_model_connected_and_assembled_with_weld_constraints_follows_character() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        let torso = d.dom.insert(character, InstanceBuilder::new("Part").with_property("CFrame", cf(0.0)));
+        let weapon = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("HolsteredGun"));
+        let handle = d.dom.insert(weapon, InstanceBuilder::new("Part").with_name("Handle").with_property("CFrame", cf(0.0)));
+        let muzzle = d.dom.insert(weapon, InstanceBuilder::new("Part").with_name("Muzzle").with_property("CFrame", cf(0.0)));
+        let mount = d.dom.insert(
+            weapon,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0Internal", torso)
+                .with_property("Part1Internal", handle)
+                .with_property("State", 3i32)
+                .with_property("CFrame0", cf(1.5)),
+        );
+        let barrel = d.dom.insert(
+            weapon,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0Internal", handle)
+                .with_property("Part1Internal", muzzle)
+                .with_property("State", 3i32)
+                .with_property("CFrame0", cf(2.5)),
+        );
+        for r in [torso, handle, muzzle, mount, barrel] { d.replicated_peer.insert(r, 1); }
+        d.mark_all();
+        let mut p = ExternalAttachments::default();
+        let result: HashMap<_, _> = p.poses(&mut d, |r| (r == torso).then_some(pose(20.0))).into_iter().collect();
+        assert!((result[&handle].pos.x - 21.5).abs() < 1e-5);
+        assert!((result[&muzzle].pos.x - 24.0).abs() < 1e-5);
     }
 }

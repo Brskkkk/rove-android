@@ -174,15 +174,16 @@ impl LivePrediction {
     /// Reconcile an incoming authoritative server pose for the local character
     /// root against our predicted history.
     ///
-    /// Returns `Some(reconciled_xform)` when a rewind/resimulation occurred and
-    /// the local character body should move to `reconciled_xform`, while
-    /// placing the visual delta into `self.visual_offset` for smooth rendering.
+    /// Returns `Some((reconciled_xform, reconciled_velocity))` when a
+    /// rewind/resimulation or server teleport snap occurred and the local
+    /// character body should move to `reconciled_xform`, while placing any
+    /// smoothable visual delta into `self.visual_offset`.
     pub fn observe_server_pose(
         &mut self,
         model: Ref,
         server_xform: Xform,
         server_velocity: Vec3,
-    ) -> Option<Xform> {
+    ) -> Option<(Xform, Vec3)> {
         if !server_xform.pos.is_finite() || !server_velocity.is_finite() {
             return None;
         }
@@ -228,25 +229,32 @@ impl LivePrediction {
         }
         let matched = self.history[best_idx];
 
-        // Suspect-jump confirmation filter (prevents single dropped/corrupt
-        // packet from snapping the player across the map).
+        // Suspect-jump confirmation filter: hold high-speed outliers across
+        // several packets so a single corrupt PV packet cannot fling the player,
+        // while allowing calm server teleports/respawns (`<= CONFIRM_SPEED`,
+        // e.g. Prison Life spawn/cell teleports) to snap on their single packet.
         if best_dist > SUSPECT_DISTANCE {
-            let confirmed = match self.suspect {
-                Some(mut s) => {
-                    let step_delta = (server_xform.pos - s.pos).length();
-                    if step_delta <= CONFIRM_SPEED * 0.1 {
-                        s.pos = server_xform.pos;
-                        s.count = s.count.saturating_add(1);
-                        self.suspect = Some(s);
-                        s.count >= CONFIRMATIONS
-                    } else {
+            let calm_teleport = server_velocity.length() <= CONFIRM_SPEED;
+            let confirmed = if calm_teleport {
+                true
+            } else {
+                match self.suspect {
+                    Some(mut s) => {
+                        let step_delta = (server_xform.pos - s.pos).length();
+                        if step_delta <= CONFIRM_SPEED * 0.1 {
+                            s.pos = server_xform.pos;
+                            s.count = s.count.saturating_add(1);
+                            self.suspect = Some(s);
+                            s.count >= CONFIRMATIONS
+                        } else {
+                            self.suspect = Some(SuspectPose { pos: server_xform.pos, count: 1 });
+                            false
+                        }
+                    }
+                    None => {
                         self.suspect = Some(SuspectPose { pos: server_xform.pos, count: 1 });
                         false
                     }
-                }
-                None => {
-                    self.suspect = Some(SuspectPose { pos: server_xform.pos, count: 1 });
-                    false
                 }
             };
             if !confirmed {
@@ -258,6 +266,18 @@ impl LivePrediction {
             self.suspect = None;
         }
 
+        // Large confirmed server teleport/respawn: snap directly to the server
+        // pose without replaying stale pre-teleport inputs onto the new room.
+        if best_dist > SMOOTH_LIMIT {
+            self.visual_offset = Vec3::ZERO;
+            self.snaps += 1;
+            self.history.clear();
+            self.inputs.clear();
+            self.server_floor_y = (server_velocity.y.abs() < GROUND_SPEED)
+                .then_some(server_xform.pos.y);
+            return Some((server_xform, server_velocity));
+        }
+
         let vy_err = (matched.velocity.y - server_velocity.y).abs();
         if best_dist <= POSITION_TOLERANCE && vy_err <= VERTICAL_SPEED_TOLERANCE {
             return None;
@@ -265,12 +285,19 @@ impl LivePrediction {
 
         // Rewind to the authoritative server pose at `matched.step` and replay
         // buffered inputs forward to `self.current_step` using Rove's 240 Hz
-        // live character step law.
+        // live character step law. Seed floor support when the local character
+        // was grounded and server vertical speed is calm so missing floor history
+        // never accelerates the replay downward through solid geometry.
         let mut pos = server_xform.pos;
-        let mut rot = server_xform.rot;
+        let rot = latest.xform.rot;
         let mut vel = server_velocity;
+        let effective_floor_y = self.server_floor_y.or_else(|| {
+            (matched.grounded && server_velocity.y.abs() < GROUND_SPEED)
+                .then_some(server_xform.pos.y)
+        });
         let mut grounded = server_velocity.y.abs() < GROUND_SPEED
-            && self.server_floor_y.is_some_and(|fy| (pos.y - fy).abs() <= FLOOR_SNAP);
+            && (effective_floor_y.is_some_and(|fy| (pos.y - fy).abs() <= FLOOR_SNAP)
+                || matched.grounded);
 
         let replay_from = matched.step;
         let mut step_cursor = replay_from;
@@ -288,15 +315,23 @@ impl LivePrediction {
                     &mut grounded,
                     inp,
                     jump_now,
-                    self.server_floor_y,
+                    effective_floor_y,
                 );
             }
             step_cursor = input_step;
         }
-        // Keep the player's latest yaw orientation unless server forced a large
-        // teleport/respawn.
-        if best_dist <= SMOOTH_LIMIT {
-            rot = latest.xform.rot;
+        // `step_once` has no world collider: when no floor height is known yet
+        // and neither the server nor the local body was falling, never drop
+        // below the supporting server/local floor height.
+        if effective_floor_y.is_none() && server_velocity.y >= -GROUND_SPEED && latest.grounded {
+            let min_y = server_xform.pos.y.min(latest.xform.pos.y);
+            if pos.y < min_y {
+                pos.y = min_y;
+                if vel.y < 0.0 {
+                    vel.y = 0.0;
+                }
+                grounded = true;
+            }
         }
 
         let reconciled = Xform { pos, rot };
@@ -316,7 +351,7 @@ impl LivePrediction {
             back.velocity = vel;
             back.grounded = grounded;
         }
-        Some(reconciled)
+        Some((reconciled, vel))
     }
 }
 
@@ -410,11 +445,13 @@ mod tests {
             pred.record_local_frame(m, xf(x, 3.0, 0.0), Vec3::new(16.0, 0.0, 0.0), true, inp, 1.0 / 60.0);
         }
         // Server pushes the character back by 2 studs at an earlier step.
-        let reconciled = pred
+        let (reconciled, vel) = pred
             .observe_server_pose(m, xf(-1.0, 3.0, 0.0), Vec3::new(16.0, 0.0, 0.0))
             .expect("should rewind on >0.15 stud deviation");
         assert_eq!(pred.rewinds, 1);
         assert!(reconciled.pos.x > -1.0, "buffered inputs replayed forward from server pose");
+        assert!((reconciled.pos.y - 3.0).abs() < 0.05, "grounded replay must not tunnel through floor: y={}", reconciled.pos.y);
+        assert!(vel.y.abs() < 0.5, "grounded replay must keep calm vertical speed: vy={}", vel.y);
         let initial_vis = pred.visual_offset().length();
         assert!(initial_vis > 0.1 && initial_vis <= SMOOTH_LIMIT);
         pred.decay_visual_offset(0.05);
@@ -422,21 +459,32 @@ mod tests {
     }
 
     #[test]
-    fn teleport_requires_confirmations_and_snaps_without_visual_lag() {
+    fn high_speed_outlier_requires_confirmations_while_calm_teleport_snaps_immediately() {
         let mut pred = LivePrediction::default();
         let m = Ref::new();
         let inp = StepInput::default();
         pred.record_local_frame(m, xf(0.0, 3.0, 0.0), Vec3::ZERO, true, inp, 1.0 / 60.0);
-        // First 3 large jumps are held as unconfirmed suspects.
+        // High-speed jumps require CONFIRMATIONS consistent packets.
+        let fast = Vec3::new(CONFIRM_SPEED + 20.0, 0.0, 0.0);
         for _ in 0..(CONFIRMATIONS - 1) {
-            assert!(pred.observe_server_pose(m, xf(100.0, 3.0, 0.0), Vec3::ZERO).is_none());
+            assert!(pred.observe_server_pose(m, xf(100.0, 3.0, 0.0), fast).is_none());
         }
-        // 4th consistent pose confirms the teleport and snaps immediately.
-        let snapped = pred
-            .observe_server_pose(m, xf(100.0, 3.0, 0.0), Vec3::ZERO)
-            .expect("confirmed teleport snaps");
+        let (snapped, snapped_vel) = pred
+            .observe_server_pose(m, xf(100.0, 3.0, 0.0), fast)
+            .expect("confirmed high-speed jump snaps");
         assert!((snapped.pos.x - 100.0).abs() < 1e-3);
+        assert!((snapped_vel - fast).length() < 1e-3);
         assert_eq!(pred.snaps, 1);
+        assert_eq!(pred.visual_offset(), Vec3::ZERO);
+
+        // Calm server respawn/cell teleport snaps on its single packet.
+        pred.record_local_frame(m, xf(100.0, 3.0, 0.0), Vec3::ZERO, true, inp, 1.0 / 60.0);
+        let (teleported, tp_vel) = pred
+            .observe_server_pose(m, xf(250.0, 100.0, 0.0), Vec3::ZERO)
+            .expect("calm server teleport snaps immediately");
+        assert!((teleported.pos - Vec3::new(250.0, 100.0, 0.0)).length() < 1e-3);
+        assert_eq!(tp_vel, Vec3::ZERO);
+        assert_eq!(pred.snaps, 2);
         assert_eq!(pred.visual_offset(), Vec3::ZERO);
     }
 }

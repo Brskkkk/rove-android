@@ -193,17 +193,15 @@ pub fn joint_frames_for(doc: &Document, i: &rbx_dom_weak::Instance) -> Option<(R
         Some(Variant::CFrame(c)) => Xform::from_cframe(c),
         _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
     };
-    if i.class == "AnimationConstraint" {
+    if i.class == "AnimationConstraint" || i.class == "RigidConstraint" {
         if let (Some(a0), Some(a1)) = (refp(crate::ukey!("Attachment0")), refp(crate::ukey!("Attachment1"))) {
             let (i0, i1) = (doc.dom.get_by_ref(a0)?, doc.dom.get_by_ref(a1)?);
-            let (p0, p1) = (i0.parent(), i1.parent());
-            let part = |p: Ref| doc.class_of(p).is_some_and(|k| doc::is_a(&k, "BasePart"));
-            if part(p0) && part(p1) {
-                let cframe = crate::ukey!("CFrame");
-                return Some((p0, p1, cf_of(i0, cframe), cf_of(i1, cframe)));
-            }
-            return None;
+            let p0 = attachment_part(doc, a0)?;
+            let p1 = attachment_part(doc, a1)?;
+            let cframe = crate::ukey!("CFrame");
+            return Some((p0, p1, cf_of(i0, cframe), cf_of(i1, cframe)));
         }
+        return None;
     }
     // A WeldConstraint holds its parts by the hidden CFrame0 (Part0⁻¹ ·
     // Part1) — never by C0/C1, which it does not have (the wire and the

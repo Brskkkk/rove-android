@@ -5651,6 +5651,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
     }
     match name {
         "BreakJoints" => {
+            if let Ok(mut w) = world(lua) {
+                maybe_mark_core_character_reset(lua, &mut w, this, false);
+            }
             break_joints(lua, this)?;
             none()
         }

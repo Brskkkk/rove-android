@@ -65,27 +65,110 @@ fn tool_handle(d: &Document, tool: Ref) -> Option<Ref> {
 }
 
 /// Capture the currently received parts relative to the received Handle.
-/// Empty means the Handle or its pose is not ready; callers can retry when a
-/// streamed descendant arrives without firing another Equipped signal.
-fn tool_part_offsets(doc: &Document, tool: Ref) -> Vec<(Ref, Xform)> {
-    let Some(base) = tool_handle(doc, tool).and_then(|h| rustudio_render::scene::xform_of(doc, h)) else { return Vec::new() };
+/// Prefers explicit enabled rigid joints inside the Tool (WeldConstraint
+/// `CFrame0`, Weld/Motor6D `C0 * C1⁻¹`, RigidConstraint/AnimationConstraint
+/// attachment frames) via BFS from `Handle`, falling back to raw CFrame deltas
+/// only for parts without an explicit joint path.
+fn tool_part_offsets_tagged(doc: &Document, tool: Ref) -> Vec<(Ref, Xform, bool)> {
+    let Some(handle) = tool_handle(doc, tool) else { return Vec::new() };
+    let Some(base) = rustudio_render::scene::xform_of(doc, handle) else { return Vec::new() };
+    let ident = Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+    let mut adj: HashMap<Ref, Vec<(Ref, Xform)>> = HashMap::new();
+    for inst in doc.dom.descendants_of(tool) {
+        let j = inst.referent();
+        if !rustudio_core::body::is_rigid_joint(inst.class.as_str())
+            || !rustudio_core::body::joint_enabled(doc, j)
+        {
+            continue;
+        }
+        let Some((p0, p1, mut c0, c1)) = rustudio_core::body::joint_frames_for(doc, inst) else {
+            continue;
+        };
+        if p0 == p1 || !doc.is_ancestor(tool, p0) || !doc.is_ancestor(tool, p1) {
+            continue;
+        }
+        if let Some(Variant::CFrame(t)) = doc.prop(j, "Transform") {
+            c0 = rustudio_engine::ltypes::cf_mul(&c0, &Xform::from_cframe(&t));
+        }
+        let rel = rustudio_engine::ltypes::cf_mul(&c0, &rustudio_engine::ltypes::cf_inv(&c1));
+        if !rel.pos.is_finite() || !rel.rot.is_finite() {
+            continue;
+        }
+        adj.entry(p0).or_default().push((p1, rel));
+        adj.entry(p1).or_default().push((p0, rustudio_engine::ltypes::cf_inv(&rel)));
+    }
+    let mut from_joint: HashMap<Ref, Xform> = HashMap::from([(handle, ident)]);
+    let mut queue = std::collections::VecDeque::from([handle]);
+    while let Some(cur) = queue.pop_front() {
+        let cur_xf = from_joint[&cur];
+        if let Some(nexts) = adj.get(&cur) {
+            for &(next, rel) in nexts {
+                if from_joint.contains_key(&next) {
+                    continue;
+                }
+                from_joint.insert(next, rustudio_engine::ltypes::cf_mul(&cur_xf, &rel));
+                queue.push_back(next);
+            }
+        }
+    }
     let inv = rustudio_engine::ltypes::cf_inv(&base);
-    doc.dom.descendants_of(tool).filter(|i| doc::is_a(&i.class, "BasePart"))
-        .filter_map(|i| rustudio_render::scene::xform_of(doc, i.referent())
-            .map(|x| (i.referent(), rustudio_engine::ltypes::cf_mul(&inv, &x))))
+    doc.dom
+        .descendants_of(tool)
+        .filter(|i| doc::is_a(&i.class, "BasePart"))
+        .filter_map(|i| {
+            let r = i.referent();
+            if let Some(&xf) = from_joint.get(&r) {
+                Some((r, xf, true))
+            } else {
+                rustudio_render::scene::xform_of(doc, r)
+                    .map(|x| (r, rustudio_engine::ltypes::cf_mul(&inv, &x), false))
+            }
+        })
         .collect()
 }
 
-/// Reconcile late-streamed descendants without re-basing already held parts
-/// on a moving handle. If the handle changed, all offsets need a fresh base.
+/// Capture the currently received parts relative to the received Handle.
+/// Empty means the Handle or its pose is not ready; callers can retry when a
+/// streamed descendant arrives without firing another Equipped signal.
+fn tool_part_offsets(doc: &Document, tool: Ref) -> Vec<(Ref, Xform)> {
+    tool_part_offsets_tagged(doc, tool)
+        .into_iter()
+        .map(|(r, xf, _)| (r, xf))
+        .collect()
+}
+
+/// Whether the Tool contains an enabled rigid joint whose endpoints/offset
+/// have not finished streaming yet (e.g. a WeldConstraint before its State or
+/// CFrame0 property packet arrives).
+fn tool_has_pending_joints(doc: &Document, tool: Ref) -> bool {
+    doc.dom.descendants_of(tool).any(|inst| {
+        let j = inst.referent();
+        rustudio_core::body::is_rigid_joint(inst.class.as_str())
+            && rustudio_core::body::joint_enabled(doc, j)
+            && rustudio_core::body::joint_frames_for(doc, inst).is_none()
+    })
+}
+
+/// Reconcile late-streamed descendants without re-basing already held fallback
+/// parts on a moving handle. Explicit joint-derived offsets always supersede
+/// earlier CFrame-delta fallbacks so late WeldConstraint/Weld properties repair
+/// displaced tool parts immediately.
 fn reconcile_tool_offsets(doc: &Document, tool: Ref, old: &[(Ref, Xform)]) -> Vec<(Ref, Xform)> {
     let Some(handle) = tool_handle(doc, tool) else { return Vec::new() };
-    let captured = tool_part_offsets(doc, tool);
+    let captured = tool_part_offsets_tagged(doc, tool);
     let same_handle = old.iter().any(|(r, _)| *r == handle);
-    captured.into_iter().map(|(r, fresh)| {
-        let previous = same_handle.then(|| old.iter().find(|(id, _)| *id == r)).flatten();
-        (r, previous.map(|(_, offset)| *offset).unwrap_or(fresh))
-    }).collect()
+    captured
+        .into_iter()
+        .map(|(r, fresh, via_joint)| {
+            if via_joint {
+                return (r, fresh);
+            }
+            let previous = same_handle
+                .then(|| old.iter().find(|(id, _)| *id == r))
+                .flatten();
+            (r, previous.map(|(_, offset)| *offset).unwrap_or(fresh))
+        })
+        .collect()
 }
 
 struct Walk {
@@ -1493,25 +1576,7 @@ impl Game {
         } else {
             self.with_side(Side::Server, |rt, _, _| rt.apply_parent(tool, model));
         }
-        let handle = tool_handle(&self.doc, tool);
-        let parts: Vec<Ref> = self
-            .doc
-            .dom
-            .descendants_of(tool)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .map(|i| i.referent())
-            .collect();
-        let base = handle.and_then(|h| rustudio_render::scene::xform_of(&self.doc, h));
-        let offsets: Vec<(Ref, Xform)> = match base {
-            Some(b) => parts
-                .iter()
-                .filter_map(|p| {
-                    rustudio_render::scene::xform_of(&self.doc, *p)
-                        .map(|x| (*p, rustudio_engine::ltypes::cf_mul(&rustudio_engine::ltypes::cf_inv(&b), &x)))
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let offsets = tool_part_offsets(&self.doc, tool);
         if let Some(s) = self.play.as_mut() {
             let captured: Vec<Ref> = offsets.iter().map(|(r, _)| *r).collect();
             s.physics.skip.extend(captured.iter().copied());
@@ -1550,15 +1615,7 @@ impl Game {
             return;
         }
         let parts: Vec<Ref> = cd.dom.descendants_of(tool).filter(|i| doc::is_a(&i.class, "BasePart")).map(|i| i.referent()).collect();
-        let handle = tool_handle(cd, tool);
-        let base = handle.and_then(|h| rustudio_render::scene::xform_of(cd, h));
-        let offsets: Vec<(Ref, Xform)> = match base {
-            Some(b) => parts
-                .iter()
-                .filter_map(|p| rustudio_render::scene::xform_of(cd, *p).map(|x| (*p, rustudio_engine::ltypes::cf_mul(&rustudio_engine::ltypes::cf_inv(&b), &x))))
-                .collect(),
-            None => Vec::new(),
-        };
+        let offsets = tool_part_offsets(cd, tool);
         let in_hand = cd.dom.get_by_ref(tool).map(|i| i.parent()) == Some(model);
         let tree_revision = cd.tree_revision;
         s.client_sim.hold(&parts, true);
@@ -1726,22 +1783,24 @@ impl Game {
             (Some(t), h) if Some(t) == h
                 && self.doc.exists(t)
                 && self.doc.dom.get_by_ref(t).is_some_and(|i| Some(i.parent()) == model) => {
-                    // Streaming can deliver the Handle or other parts after
-                    // the Tool. Refresh only when the document's tree changes,
-                    // retaining previously computed offsets while it moves.
+                    // Streaming can deliver the Handle, child parts, or a
+                    // WeldConstraint's CFrame0/State after the Tool. Refresh
+                    // on tree changes or while any tool joint is still pending.
                     let revision = self.doc.tree_revision;
+                    let pending_joints = tool_has_pending_joints(&self.doc, t);
                     if let Some(e) = s.game.equipped.as_ref().filter(|e|
-                        e.offsets.is_empty() || e.tree_revision != revision) {
+                        e.offsets.is_empty() || e.tree_revision != revision || pending_joints) {
                         let offsets = reconcile_tool_offsets(&self.doc, t, &e.offsets);
                         let old: HashSet<_> = e.offsets.iter().map(|(r, _)| *r).collect();
                         let new: HashSet<_> = offsets.iter().map(|(r, _)| *r).collect();
                         let added: Vec<_> = new.difference(&old).copied().collect();
                         let removed: Vec<_> = old.difference(&new).copied().collect();
-                        let changed = !added.is_empty() || !removed.is_empty();
+                        let membership_changed = !added.is_empty() || !removed.is_empty();
+                        let offsets_changed = membership_changed || e.offsets != offsets;
                         if let Some(s) = self.play.as_mut() {
                             for r in &removed { s.physics.skip.remove(r); }
                             s.physics.skip.extend(added.iter().copied());
-                            if changed {
+                            if membership_changed {
                                 s.physics.refresh(added.into_iter().chain(removed));
                             }
                             if let Some(e) = s.game.equipped.as_mut() {
@@ -1749,7 +1808,7 @@ impl Game {
                                 e.tree_revision = revision;
                             }
                         }
-                        if changed { self.place_live_held_tools_now(); }
+                        if offsets_changed { self.place_live_held_tools_now(); }
                     }
                     return;
                 },
@@ -3571,6 +3630,41 @@ mod tool_tests {
         d.dom.transfer_within(a, d.dom.root_ref());
         let updated = reconcile_tool_offsets(&d, tool, &updated);
         assert!(!updated.iter().any(|(r, _)| *r == a));
+    }
+
+    #[test]
+    fn welded_tool_parts_use_joint_offsets_even_after_handle_moves() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let at = |x| CFrame::new(Vector3::new(x, 0.0, 0.0), Matrix3::identity());
+        let mut d = doc::Document::new_place();
+        let tool = d.dom.insert(d.dom.root_ref(), InstanceBuilder::new("Tool"));
+        let handle = d.dom.insert(
+            tool,
+            InstanceBuilder::new("Part").with_name("Handle").with_property("CFrame", at(50.0)),
+        );
+        // Muzzle streamed in with stale spawn CFrame (0.0), far from moved Handle (50.0),
+        // but joined by an activated WeldConstraint with CFrame0 = (0, 0, -2) -> (+2, 0, 0).
+        let muzzle = d.dom.insert(
+            tool,
+            InstanceBuilder::new("Part").with_name("Muzzle").with_property("CFrame", at(0.0)),
+        );
+        let wc = d.dom.insert(
+            handle,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0Internal", handle)
+                .with_property("Part1Internal", muzzle)
+                .with_property("State", 1i32),
+        );
+        // Before State activates to 3 with CFrame0, pending_joints is true and fallback captures -50.
+        assert!(tool_has_pending_joints(&d, tool));
+        let fallback = tool_part_offsets(&d, tool);
+        assert!((fallback.iter().find(|(r, _)| *r == muzzle).unwrap().1.pos.x + 50.0).abs() < 1e-3);
+        // When State=3 + CFrame0 arrives, reconcile supersedes the bogus fallback with +2.0.
+        d.set_prop_live(wc, ustr("State"), Variant::Int32(3));
+        d.set_prop_live(wc, ustr("CFrame0"), Variant::CFrame(at(2.0)));
+        assert!(!tool_has_pending_joints(&d, tool));
+        let fixed = reconcile_tool_offsets(&d, tool, &fallback);
+        assert!((fixed.iter().find(|(r, _)| *r == muzzle).unwrap().1.pos.x - 2.0).abs() < 1e-3);
     }
 
     #[test]

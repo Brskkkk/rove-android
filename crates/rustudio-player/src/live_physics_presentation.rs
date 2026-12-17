@@ -384,17 +384,43 @@ impl crate::game::Game {
         // Rove-style prediction rewind so server corrections reconcile cleanly
         // with smooth visual/camera decay instead of fighting or snapping.
         if let Some((model, root)) = local_info {
+            if !self.live_character_owned() {
+                self.live_prediction.clear();
+                return;
+            }
             if before.iter().any(|(part, _)| *part == root) {
                 if let Some(server_xf) = frame(&self.doc, root) {
                     let server_vel = linear_velocity(&self.doc, root).unwrap_or(Vec3::ZERO);
-                    if let Some(reconciled) =
+                    if let Some((reconciled, reconciled_vel)) =
                         self.live_prediction.observe_server_pose(model, server_xf, server_vel)
                     {
                         if let Some(s) = self.play.as_mut() {
                             s.physics.teleport_humanoid(model, &reconciled);
+                            s.physics.set_humanoid_velocity(model, Some(reconciled_vel), Some(Vec3::ZERO));
                             if let Some(ch) = s.character.as_mut() {
                                 ch.last_root = Some(reconciled);
                             }
+                        }
+                        self.doc.set_prop_live(
+                            root,
+                            rbx_dom_weak::ustr("CFrame"),
+                            Variant::CFrame(reconciled.to_cframe()),
+                        );
+                    } else if let Some(last) = self
+                        .play
+                        .as_ref()
+                        .and_then(|s| s.character.as_ref())
+                        .and_then(|ch| ch.last_root)
+                    {
+                        // Keep the document CFrame aligned with our accepted
+                        // predicted root so `hum_written_root` does not treat a
+                        // matching/rejected server echo as a script teleport.
+                        if last != server_xf {
+                            self.doc.set_prop_live(
+                                root,
+                                rbx_dom_weak::ustr("CFrame"),
+                                Variant::CFrame(last.to_cframe()),
+                            );
                         }
                     }
                 }

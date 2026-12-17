@@ -1377,8 +1377,32 @@ impl Rig {
     /// touch this rig but are filed outside the model (`Rig::read_with`).
     pub fn refresh_attached_with(&mut self, doc: &Document, model: Ref, outside: &[Ref]) -> Vec<Ref> {
         self.refresh_accessories(doc, model);
-        // An equipped Tool's parts follow its grip (play_game::tool_pose).
+        // On the local player's character, an equipped Tool's parts follow its
+        // grip (`play_game::tool_pose`). Remote players and NPCs have no
+        // `tool_pose`, so their equipped Tools must ride their replicated
+        // `RightGrip` weld and internal rigid joints through this rig.
+        let skip_tools = {
+            let root = doc.dom.root_ref();
+            let players = doc.find_child(root, "Players");
+            match players.and_then(|ps| match doc.prop(ps, "LocalPlayer") {
+                Some(Variant::Ref(lp)) if doc.exists(lp) => Some(lp),
+                _ => None,
+            }) {
+                Some(lp) => matches!(doc.prop(lp, "Character"), Some(Variant::Ref(c)) if c == model),
+                None => players.is_some_and(|ps| {
+                    doc.dom.get_by_ref(ps).is_some_and(|pinst| {
+                        pinst.children().iter().any(|&pl| {
+                            doc.class_of(pl).is_some_and(|c| c == "Player")
+                                && matches!(doc.prop(pl, "Character"), Some(Variant::Ref(c)) if c == model)
+                        })
+                    })
+                }),
+            }
+        };
         let in_tool = |r: Ref| {
+            if !skip_tools {
+                return false;
+            }
             let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
             while let Some(p) = cur.filter(|p| *p != model && p.is_some()) {
                 if doc.class_of(p).is_some_and(|k| doc::is_a(&k, "BackpackItem")) {
@@ -1511,20 +1535,31 @@ impl Rig {
         // left a game's saw — cloned into the Workspace and Motor6D'd to the
         // hand, its parts held together by its own welds — following the hand
         // with the rest of itself left behind: *it followed, but it was off*.
+        let ws = doc.workspace();
         for p in placed.clone() {
             if !p.is_some() || in_model(p) {
                 continue;
             }
             rigid_edges_under(doc, p, &motors, &mut seen_joints, &mut edges);
             // A joint is usually a child of one of its parts, but a game may
-            // parent it to the model that holds them.
+            // parent it to a Folder or the enclosing Model (e.g. a holstered
+            // weapon or prop Model with parts nested in sub-folders). Never
+            // scan Workspace itself.
             if let Some(m) = doc
                 .dom
                 .get_by_ref(p)
                 .map(|i| i.parent())
-                .filter(|m| m.is_some() && !doc.class_of(*m).is_some_and(|k| doc::is_a(&k, "BasePart")))
+                .filter(|m| {
+                    m.is_some()
+                        && Some(*m) != ws
+                        && !doc.class_of(*m).is_some_and(|k| doc::is_a(&k, "BasePart"))
+                })
             {
                 rigid_edges_under(doc, m, &motors, &mut seen_joints, &mut edges);
+            }
+            let h = holder_of(doc, p);
+            if h.is_some() && h != model && Some(h) != ws {
+                rigid_edges_under(doc, h, &motors, &mut seen_joints, &mut edges);
             }
         }
         // Whether a part reached through a joint joins this rig: another
@@ -1619,10 +1654,15 @@ impl Rig {
                             .map(|i| i.parent())
                             .filter(|m| {
                                 m.is_some()
+                                    && Some(*m) != ws
                                     && !doc.class_of(*m).is_some_and(|k| doc::is_a(&k, "BasePart"))
                             })
                         {
                             rigid_edges_under(doc, m, &motors, &mut seen_joints, &mut edges);
+                        }
+                        let h = holder_of(doc, free);
+                        if h.is_some() && h != model && Some(h) != ws {
+                            rigid_edges_under(doc, h, &motors, &mut seen_joints, &mut edges);
                         }
                         grew = true;
                     }

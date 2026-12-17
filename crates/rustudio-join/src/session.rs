@@ -3404,9 +3404,11 @@ async fn flush_remote_events(
             }
             crate::live_world::ClientRemote::ResetCharacter(character) => {
                 // Only the explicitly confirmed, still-current local character
-                // may produce a request. This wire item is experimental: a
-                // successful write is not proof the server accepted a reset.
-                let payload = (|| {
+                // may produce a reset request. Prefer Humanoid's reflected
+                // `ServerResetCharacter()` / `ServerBreakJoints()` plus
+                // `NetworkHumanoidState = Dead` (15), falling back to legacy
+                // `request_character` only when no Humanoid event is available.
+                let encoded = (|| {
                     if !handover.pinned_session_code() { return Err("session not authorized"); }
                     let view = session.core.world_view().ok_or("world unavailable")?;
                     let uid = session.account_user_id.ok_or("account unavailable")?;
@@ -3417,17 +3419,52 @@ async fn flush_remote_events(
                     });
                     let player = players.next().ok_or("local player unavailable")?;
                     if players.next().is_some() { return Err("ambiguous local player"); }
-                    encode_menu_reset(&view, player, &character)
+                    encode_menu_reset(
+                        session.core.schema(),
+                        &view,
+                        &session.client_property_versions,
+                        player,
+                        &character,
+                    )
                 })();
-                match payload {
-                    Ok(payload) => {
-                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
-                            log::info!("session: menu character request written; server acceptance unconfirmed");
+                match encoded {
+                    Ok(reset) => {
+                        let primary_ok = send_bounded(session, sender, 4, 1, &reset.primary).await.is_ok();
+                        let mut state_ok = true;
+                        if let Some((hum_id, state_payload, version)) = reset.dead_state {
+                            if state_payload.is_empty() {
+                                if primary_ok {
+                                    session.client_property_versions.mark_written(
+                                        &hum_id,
+                                        "NetworkHumanoidState",
+                                        version,
+                                    );
+                                }
+                            } else if send_bounded(session, sender, 4, 1, &state_payload).await.is_ok() {
+                                session.client_property_versions.mark_written(
+                                    &hum_id,
+                                    "NetworkHumanoidState",
+                                    version,
+                                );
+                            } else {
+                                state_ok = false;
+                            }
+                        }
+                        if primary_ok && state_ok {
+                            sent += 1;
+                            log::info!(
+                                "session: menu character reset written ({}); server acceptance unconfirmed",
+                                reset.kind
+                            );
                         } else {
-                            log::warn!("session: menu character request write failed");
+                            refused += 1;
+                            log::warn!("session: menu character reset write failed ({})", reset.kind);
                         }
                     }
-                    Err(reason) => log::warn!("session: menu character request refused: {reason}"),
+                    Err(reason) => {
+                        refused += 1;
+                        log::warn!("session: menu character request refused: {reason}");
+                    }
                 }
             }
             crate::live_world::ClientRemote::Reply(reply) => {
@@ -3727,17 +3764,26 @@ impl PhysicsWriter {
 ///
 /// Ported from `rove`'s `live_session.rs` + `isr_sender.rs` + `isr_clock.rs`:
 /// tracks QUIC datagram acknowledgments via `DatagramDelivery` alongside the
-/// latest received remote ISR step (`SessionCore::last_remote_step`) so the
-/// server receives real `IsrClock`-estimated offsets and `ReplicationPV`
-/// (`type_id = 57`) poses for our owned character root.
+/// latest received remote ISR step (`SessionCore::last_remote_step`) so
+/// non-character owned parts can be sent with real `IsrClock`-estimated
+/// offsets.
+///
+/// **Do not send the local character's `HumanoidRootPart` here**: the character
+/// root is already sent by `PhysicsWriter` (`0x85` on `(4, 6)` wire id 8).
+/// Double-sending `HumanoidRootPart` as both `0x85` and ISR `161` causes live
+/// servers (such as Prison Life) to echo `HumanoidRootPart` back on every tick
+/// and snap the character into a void/death loop.
 #[cfg(feature = "transport")]
 #[derive(Default)]
 struct IsrWriter {
+    #[allow(dead_code)]
     announced: bool,
     sequence: u64,
     last_step: u32,
     clock: crate::isr_clock::IsrClock,
+    #[allow(dead_code)]
     record_buf: Vec<u8>,
+    #[allow(dead_code)]
     packet_buf: Vec<u8>,
 }
 
@@ -3746,8 +3792,8 @@ impl IsrWriter {
     async fn tick(
         &mut self,
         session: &mut Session,
-        sender: &ReliableSender,
-        connection: &Connection,
+        _sender: &ReliableSender,
+        _connection: &Connection,
         delivery: &DatagramDelivery,
         now_ms: u64,
     ) -> bool {
@@ -3768,34 +3814,35 @@ impl IsrWriter {
         } else {
             self.last_step.wrapping_add(1)
         };
-        let offset = match self.clock.update(step) {
+        let _offset = match self.clock.update(step) {
             Ok(off) => off,
             Err(_) => self.clock.offset,
         };
-        // Only send legacy ReplicationPV records when the connection's received
-        // ISR traffic has not ruled out legacy PV compatibility.
+        self.last_step = step;
+        // Character poses go exclusively through `PhysicsWriter` (`0x85` on
+        // `(4, 6)` wire 8). ISR `161` is reserved for non-character owned parts.
+        false
+    }
+
+    #[allow(dead_code)]
+    async fn send_part(
+        &mut self,
+        session: &mut Session,
+        sender: &ReliableSender,
+        connection: &Connection,
+        delivery: &DatagramDelivery,
+        frame: &crate::isr_sender::IsrPartFrame,
+        step: u32,
+        offset: i32,
+    ) -> bool {
         if !session.core.instance_state_legacy_pv_sendable() {
             return false;
         }
-        let Some(pose) = session
-            .handover
-            .as_ref()
-            .and_then(|live| live.character_pose())
-        else {
-            return false;
-        };
         let (Some(schema), Some(view)) = (session.core.schema(), session.core.world_view()) else {
             return false;
         };
-        let frame = crate::isr_sender::IsrPartFrame {
-            id: pose.root,
-            position: pose.position.map(f64::from),
-            rotation: pose.rotation,
-            linear: pose.velocity,
-            angular: [0.0; 3],
-        };
         if let Err(error) =
-            crate::isr_sender::record_into(&mut self.record_buf, schema, &view, &frame)
+            crate::isr_sender::record_into(&mut self.record_buf, schema, &view, frame)
         {
             log::debug!("session: ISR owned-part record skipped: {error}");
             return false;
@@ -4312,7 +4359,21 @@ fn validate_tool_parent(view: &rove_client_core::world::WorldView, player: &str,
     Ok(())
 }
 
-fn encode_menu_reset(view: &rove_client_core::world::WorldView, player: &str, character: &str) -> Result<Vec<u8>, &'static str> {
+#[allow(dead_code)]
+struct MenuResetPayloads {
+    primary: Vec<u8>,
+    dead_state: Option<(String, Vec<u8>, Option<u32>)>,
+    kind: &'static str,
+}
+
+#[allow(dead_code)]
+fn encode_menu_reset(
+    schema: Option<&rove_client_core::schema::Schema>,
+    view: &rove_client_core::world::WorldView,
+    versions: &rove_client_core::client_properties::ClientPropertyVersions,
+    player: &str,
+    character: &str,
+) -> Result<MenuResetPayloads, &'static str> {
     if view.class_name(player) != Some("Player") || view.class_name(character) != Some("Model") {
         return Err("player or character unavailable");
     }
@@ -4320,8 +4381,79 @@ fn encode_menu_reset(view: &rove_client_core::world::WorldView, player: &str, ch
     if current.as_ref().and_then(|v| v.get("$ref")).and_then(|v| v.as_str()) != Some(character) {
         return Err("character changed before reset");
     }
+    // Live Roblox servers reset an alive character via Humanoid's native
+    // reflected events (`ServerResetCharacter`, or `ServerBreakJoints`) paired
+    // with `Humanoid.NetworkHumanoidState = 15` (Dead). The legacy `ID_DATA`
+    // item 8 `request_character` opcode is ignored while a character is alive.
+    let humanoid = view
+        .children_of(character)
+        .into_iter()
+        .find(|node| view.class_name(node.id()) == Some("Humanoid"))
+        .map(|node| node.id().to_owned());
+    if let (Some(schema), Some(humanoid)) = (schema, humanoid) {
+        let dead_state = {
+            let version = versions.pending(&humanoid, "NetworkHumanoidState");
+            rove_client_core::client_properties::encode_change(
+                schema,
+                view,
+                &humanoid,
+                "NetworkHumanoidState",
+                &serde_json::json!(15u32),
+                version,
+            )
+            .ok()
+            .map(|payload| (humanoid.clone(), payload, version))
+        };
+        for event_name in ["ServerResetCharacter", "ServerBreakJoints"] {
+            let matching = schema
+                .events
+                .iter()
+                .filter(|e| {
+                    e.name == event_name
+                        && e.arguments.is_empty()
+                        && schema
+                            .classes
+                            .get(e.class)
+                            .is_some_and(|c| c.name == "Humanoid" && c.events.contains(&e.id))
+                })
+                .count();
+            if matching == 1 {
+                let signal = rove_client_core::rpc::ReflectedSignal {
+                    node: humanoid.clone(),
+                    name: event_name.into(),
+                    argument_types: Vec::new(),
+                    arguments: Vec::new(),
+                };
+                if let Ok(primary) = rove_client_core::rpc::encode_reflected_signal(
+                    schema,
+                    view,
+                    &signal,
+                    &Default::default(),
+                ) {
+                    return Ok(MenuResetPayloads {
+                        primary,
+                        dead_state,
+                        kind: event_name,
+                    });
+                }
+            }
+        }
+        if let Some((hum_id, payload, version)) = dead_state {
+            return Ok(MenuResetPayloads {
+                primary: payload,
+                dead_state: Some((hum_id, Vec::new(), version)),
+                kind: "NetworkHumanoidState(Dead)",
+            });
+        }
+    }
     let guid = parse_instance_guid(player).map_err(|_| "invalid local player reference")?;
-    rove_client_core::replication_out::request_character(guid).map_err(|_| "character request encoding failed")
+    let primary = rove_client_core::replication_out::request_character(guid)
+        .map_err(|_| "character request encoding failed")?;
+    Ok(MenuResetPayloads {
+        primary,
+        dead_state: None,
+        kind: "request_character",
+    })
 }
 
 /// `"scope:index"` as the wire's two-number instance key.
@@ -4694,6 +4826,7 @@ mod worker_timing_tests {
     #[test]
     fn menu_reset_only_encodes_the_current_character() {
         use super::encode_menu_reset;
+        let versions = rove_client_core::client_properties::ClientPropertyVersions::default();
         let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
             "version": 1, "sequence": 0, "nodes": [
                 {"id":"1:1", "class_name":"Player", "name":"Me", "parent":null,
@@ -4703,11 +4836,68 @@ mod worker_timing_tests {
             ]
         })).unwrap();
         let view = store.view();
-        assert_eq!(encode_menu_reset(&view, "1:1", "1:2").unwrap(),
+        let fallback = encode_menu_reset(None, &view, &versions, "1:1", "1:2").unwrap();
+        assert_eq!(fallback.primary,
             rove_client_core::replication_out::request_character((1, 1)).unwrap());
-        assert!(encode_menu_reset(&view, "1:1", "1:3").is_err());
-        assert!(encode_menu_reset(&view, "1:2", "1:2").is_err());
-        assert!(encode_menu_reset(&view, "1:1", "1:99").is_err());
+        assert_eq!(fallback.kind, "request_character");
+        assert!(fallback.dead_state.is_none());
+        assert!(encode_menu_reset(None, &view, &versions, "1:1", "1:3").is_err());
+        assert!(encode_menu_reset(None, &view, &versions, "1:2", "1:2").is_err());
+        assert!(encode_menu_reset(None, &view, &versions, "1:1", "1:99").is_err());
+    }
+
+    #[test]
+    fn menu_reset_prefers_humanoid_server_reset_and_dead_state() {
+        use super::encode_menu_reset;
+        use rove_client_core::schema::{ClassDesc, EventDesc, PropertyDesc, Schema};
+        let versions = rove_client_core::client_properties::ClientPropertyVersions::default();
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
+            "version": 1, "sequence": 0, "nodes": [
+                {"id":"1:1", "class_name":"Player", "name":"Me", "parent":null,
+                    "properties":{"Character":{"$ref":"1:2"}}},
+                {"id":"1:2", "class_name":"Model", "name":"Current", "parent":null, "properties":{}},
+                {"id":"1:4", "class_name":"Humanoid", "name":"Humanoid", "parent":"1:2", "properties":{}}
+            ]
+        })).unwrap();
+        let schema = Schema {
+            version: 3,
+            flags: 0,
+            enums: Vec::new(),
+            classes: vec![ClassDesc {
+                id: 0,
+                name: "Humanoid".into(),
+                properties: vec![0],
+                events: vec![0],
+                isr_properties: Vec::new(),
+                unknown_u16: 0,
+            }],
+            properties: vec![PropertyDesc {
+                id: 0,
+                class: 0,
+                name: "NetworkHumanoidState".into(),
+                type_id: 7,
+                enum_id: None,
+                lr_type: None,
+            }],
+            events: vec![EventDesc {
+                id: 0,
+                class: 0,
+                name: "ServerResetCharacter".into(),
+                arguments: Vec::new(),
+            }],
+            strings: Vec::new(),
+            names: Vec::new(),
+            lr_types: Vec::new(),
+            parent_property_id: 1,
+            decoded_bytes: 0,
+        };
+        let view = store.view();
+        let reset = encode_menu_reset(Some(&schema), &view, &versions, "1:1", "1:2").unwrap();
+        assert_eq!(reset.kind, "ServerResetCharacter");
+        assert_eq!(&reset.primary[..2], &[0x83, 0x07]);
+        let (hum_id, dead_payload, _) = reset.dead_state.expect("dead state payload expected");
+        assert_eq!(hum_id, "1:4");
+        assert_eq!(&dead_payload[..2], &[0x83, 0x03]);
     }
 
     #[test]

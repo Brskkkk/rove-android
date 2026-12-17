@@ -648,7 +648,30 @@ impl Game {
                                     mine_dirty = true;
                                 }
                                 let Some(&(model, part)) = npcs.member_of.get(&r) else { continue };
-                                let relevant = if part { !motion.contains(&name) } else { name == name_key };
+                                let relevant = if part {
+                                    !motion.contains(&name)
+                                } else {
+                                    name == name_key
+                                        || (matches!(
+                                            key,
+                                            "Part0"
+                                                | "Part1"
+                                                | "Part0Internal"
+                                                | "Part1Internal"
+                                                | "Attachment0"
+                                                | "Attachment1"
+                                                | "Enabled"
+                                                | "State"
+                                                | "C0"
+                                                | "C1"
+                                                | "CFrame0"
+                                                | "CFrame1"
+                                        ) && self.doc.class_of(r).is_some_and(|c| {
+                                            rustudio_core::body::is_rigid_joint(&c)
+                                        }))
+                                        || (key == "CFrame"
+                                            && self.doc.class_of(r).is_some_and(|c| c == "Attachment"))
+                                };
                                 if relevant {
                                     dirty.push(model);
                                 }

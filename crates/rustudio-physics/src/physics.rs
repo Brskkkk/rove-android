@@ -2488,10 +2488,13 @@ impl Physics {
                     | "MeshData"
                     | "Part0"
                     | "Part1"
+                    | "Part0Internal"
+                    | "Part1Internal"
                     | "Attachment0"
                     | "Attachment1"
                     | "IsKinematic"
                     | "Enabled"
+                    | "State"
                     | "CollisionGroup"
                     | "CollisionGroupId"
             )

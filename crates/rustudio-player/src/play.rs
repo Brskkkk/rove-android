@@ -3499,7 +3499,17 @@ impl Game {
                 }
             }
         }
-        if dirty && self.doc.exists(model) {
+        // When network ownership transitions `false -> true`, re-sync the rig
+        // and `physics.skip`/`ch.carried` so accessories or external welded
+        // models that streamed in while unowned are immediately carried instead
+        // of remaining loose in Rapier.
+        let ownership_gained = locally_owned
+            && self
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .is_some_and(|ch| ch.live_rig_diagnostic.is_none_or(|d| !d.2));
+        if (dirty || ownership_gained) && self.doc.exists(model) {
             let outside: Vec<Ref> = self
                 .play
                 .as_ref()
@@ -3752,7 +3762,7 @@ impl Game {
     /// Play Solo's character is local by construction. In a joined client,
     /// missing ownership is not a grant: integrating it could fight a server
     /// pose, and sending that result would claim authority we have not seen.
-    fn live_character_owned(&self) -> bool {
+    pub(crate) fn live_character_owned(&self) -> bool {
         let Some(s) = self.play.as_ref() else { return true };
         if s.mode != RunMode::Client {
             return true;
@@ -6611,10 +6621,15 @@ impl Game {
             }
         }
         self.server_front();
-        let reset_requested = self
-            .play
-            .as_mut()
-            .is_some_and(|s| std::mem::take(&mut s.game.reset_request));
+        let reset_requested = self.play.as_mut().is_some_and(|s| {
+            let menu = std::mem::take(&mut s.game.reset_request);
+            let core = s
+                .client
+                .as_mut()
+                .and_then(|vm| vm.world.as_mut())
+                .is_some_and(|w| std::mem::take(&mut w.reset_requested));
+            menu || core
+        });
         // `RunMode::Client` is a join (`network_client`, start_play): Play Solo
         // is `RunMode::Play` with two DataModels, and there the server is this
         // process, so its reset is a local death.

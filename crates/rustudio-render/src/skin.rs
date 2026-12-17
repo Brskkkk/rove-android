@@ -316,7 +316,8 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> HashMap<Ref, Xform> {
         }
         let edge = if i.class == "WeldConstraint" {
             rustudio_core::body::joint_parts(doc, j).map(|(p0, p1)| {
-                let rel = mul(&inv(&cf(doc, p0, "CFrame")), &cf(doc, p1, "CFrame"));
+                let rel = rustudio_core::body::weld_offset(doc, j)
+                    .unwrap_or_else(|| mul(&inv(&cf(doc, p0, "CFrame")), &cf(doc, p1, "CFrame")));
                 (p0, p1, rel)
             })
         } else if i.class == "RigidConstraint" || i.class == "AnimationConstraint" {

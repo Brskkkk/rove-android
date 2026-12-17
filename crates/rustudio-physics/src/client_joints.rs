@@ -667,7 +667,14 @@ impl ClientJoints {
                     if !supported { continue; }
                 }
                 if track {
-                    for k in [ukey!("Part0"), ukey!("Part1"), ukey!("Attachment0"), ukey!("Attachment1")] {
+                    for k in [
+                        ukey!("Part0"),
+                        ukey!("Part1"),
+                        ukey!("Part0Internal"),
+                        ukey!("Part1Internal"),
+                        ukey!("Attachment0"),
+                        ukey!("Attachment1"),
+                    ] {
                         if let Some(Variant::Ref(r)) = joint.properties.get(&k) {
                             if r.is_some() {
                                 reads.push(*r);
