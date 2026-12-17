@@ -781,8 +781,24 @@ impl Physics {
                     // A volatile joint on a still / sleeping character (or a Tree
                     // mark that changed no frame) needs only `keep`, not `apply`.
                     if next != c.descs[i] {
+                        let became_active = c.descs[i].is_none() && next.is_some();
                         c.descs[i] = next;
                         upsert.push(i);
+                        if became_active && !c.volatile.contains(&i) {
+                            let parent = doc.dom.get_by_ref(r).map(|x| x.parent());
+                            let mut live = self.hums.owned_movers.contains(&r);
+                            for a in [ref_prop(doc, r, "Attachment0"), ref_prop(doc, r, "Attachment1")].into_iter().flatten() {
+                                if let Some(p) = attachment_part(doc, a) {
+                                    live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                                }
+                            }
+                            if let Some(p) = parent {
+                                live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                            }
+                            if live {
+                                c.volatile.push(i);
+                            }
+                        }
                     }
                 }
                 c
@@ -796,6 +812,7 @@ impl Physics {
                 for i in 0..c.refs.len() {
                     let r = c.refs[i];
                     let desc = self.studio_desc_of(doc, ws, r);
+                    let is_active = desc.is_some();
                     c.descs.push(desc);
                     // NoCollisionConstraint has no connector description: its
                     // Part0/Part1 collision filter is maintained separately by
@@ -805,19 +822,28 @@ impl Physics {
                         continue;
                     }
                     let mut dep = vec![r];
-                    let mut live = self.hums.owned_movers.contains(&r);
+                    let owned = self.hums.owned_movers.contains(&r);
+                    let mut live = owned;
                     let parent = doc.dom.get_by_ref(r).map(|x| x.parent());
                     for a in [ref_prop(doc, r, "Attachment0"), ref_prop(doc, r, "Attachment1")].into_iter().flatten() {
                         dep.push(a);
                         if let Some(p) = attachment_part(doc, a) {
                             dep.push(p);
-                            live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                            if is_active {
+                                live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                            }
                         }
                     }
                     if let Some(p) = parent {
                         dep.push(p);
-                        live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                        if is_active {
+                            live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                        }
                     }
+                    // Disabled or unsimulated character constraints (e.g. ragdoll
+                    // sockets on 40+ remote players) are still tracked in `c.deps`
+                    // so enabling them wakes immediately, without re-parsing all
+                    // their DOM properties every physics step while inactive.
                     if live {
                         c.volatile.push(i);
                     }

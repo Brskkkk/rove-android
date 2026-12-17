@@ -617,9 +617,12 @@ impl Game {
         // The character collides as its HumanoidRootPart's CollisionGroup.
         {
             let s = self.play.as_mut().expect("playing");
-            let from = |d: &Document, r: Ref| match d.prop(r, "CollisionGroup") {
-                Some(Variant::String(g)) if !g.is_empty() => Some(g),
-                _ => None,
+            let from = |d: &Document, r: Ref| {
+                s.physics
+                    .groups
+                    .lock()
+                    .ok()
+                    .map(|g| g.resolve_part_group(d, r))
             };
             let g = s
                 .map

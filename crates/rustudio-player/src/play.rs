@@ -2035,6 +2035,9 @@ impl Game {
         // set it, the client's queries and the physics read it.
         let mut client = client;
         let groups = rustudio_core::collision_groups::shared();
+        if let Ok(mut g) = groups.lock() {
+            g.sync_from_document(&self.doc);
+        }
         for w in [
             server.as_mut().and_then(|s| s.world.as_mut()),
             client.as_mut().and_then(|c| c.world.as_mut()),
@@ -2051,6 +2054,7 @@ impl Game {
             w.realtime = self.fixed_dt.is_none();
         }
         physics.groups = groups;
+        physics.sync_collision_groups(&self.doc);
         if network_client {
             // **A live client runs the physics it owns, and only that.** Never
             // "nothing" and never "everything": Roblox's network ownership says

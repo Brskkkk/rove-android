@@ -37,6 +37,10 @@ pub struct Packet {
     /// fields are dropped (never published as null), later records still
     /// decode because every body is length prefixed.
     pub undecodable_records: u32,
+    /// Lenient decoding only: records that specifically failed while decoding
+    /// `ReplicationPV` (type 57). Only these indicate a possible PV format
+    /// mismatch; unrelated unknown properties must not reset a proven format.
+    pub pv_undecodable_records: u32,
 }
 
 /// Which PV format the bytes proved, per record, while probing.
@@ -129,6 +133,7 @@ fn decode_packet_mode(
     }
     let mut records = Vec::new();
     let mut undecodable_records = 0u32;
+    let mut pv_undecodable_records = 0u32;
     for _ in 0..group_count {
         // Live packets may end mid-group; keep what decodes.
         let header = (|| -> Result<(u16, u8, u8), WireError> {
@@ -187,6 +192,7 @@ fn decode_packet_mode(
             let body_reader = r.take(length)?;
             let mut body = Reader::new(body_reader);
             let mut fields = Map::new();
+            let mut failed_on_pv = false;
             let decoded = (|| -> Result<(), WireError> {
                 for i in 0..bits {
                     if mask[i / 64] & (1 << (i % 64)) == 0 {
@@ -195,7 +201,7 @@ fn decode_packet_mode(
                     let Some(property) = lookup_isr_property(class, schema, i) else {
                         break;
                     };
-                    let (value, swallowed_tail) = decode_isr_property(
+                    let (value, swallowed_tail) = match decode_isr_property(
                         &mut body,
                         property,
                         class,
@@ -207,7 +213,15 @@ fn decode_packet_mode(
                         pv_mode,
                         lenient,
                         Some(&mut *evidence),
-                    )?;
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            if property.type_id == 57 {
+                                failed_on_pv = true;
+                            }
+                            return Err(error);
+                        }
+                    };
                     // A value that could not be sized is not a value: never
                     // publish it (a null ReplicationPV made a moving part
                     // fall back to its creation CFrame).
@@ -229,6 +243,9 @@ fn decode_packet_mode(
                 // already be misaligned: drop the whole record.
                 fields.clear();
                 undecodable_records = undecodable_records.saturating_add(1);
+                if failed_on_pv {
+                    pv_undecodable_records = pv_undecodable_records.saturating_add(1);
+                }
             }
             // Live record bodies may end with zero pad bytes; anything else
             // left over means the field parse drifted.
@@ -265,6 +282,7 @@ fn decode_packet_mode(
         group_count,
         records,
         undecodable_records,
+        pv_undecodable_records,
     })
 }
 
@@ -1398,9 +1416,10 @@ impl Receiver {
         self.decoded += 1;
         self.undecodable += u64::from(packet.undecodable_records);
         self.last_timestamp = Some(packet.timestamp);
-        if self.pv_format.is_some() && packet.undecodable_records > 0 {
-            // A proven format no longer accounts for a record: prove it again
-            // rather than keep dropping poses.
+        if self.pv_format.is_some() && packet.pv_undecodable_records > 0 {
+            // A proven PV format failed to decode a ReplicationPV field: prove
+            // it again rather than keep dropping poses (unrelated non-PV field
+            // failures must not destabilize a proven PV format).
             self.pv_format = None;
             self.pv_evidence = PvEvidence::default();
         }
@@ -1423,6 +1442,7 @@ impl Receiver {
             records: Vec::with_capacity(cap),
             stamps: Vec::with_capacity(cap),
         };
+        let mut packet_stamps: HashMap<Arc<str>, Stamp> = HashMap::new();
         for record in packet.records {
             self.lods[record.lod as usize] += 1;
             let Some(node) = record.id.as_deref().and_then(|id| world.read_only_node(id)) else {
@@ -1435,19 +1455,25 @@ impl Receiver {
                 self.unresolved += 1;
                 continue;
             }
+            let effective_ts = packet.timestamp.wrapping_sub(u32::from(record.time_delta));
             let stamp = Stamp {
-                timestamp: packet.timestamp,
+                timestamp: effective_ts,
                 creation: node.created_sequence(),
             };
-            if self.stamps.get(node.id()).is_some_and(|old| {
-                old.creation == stamp.creation
-                    && stamp.timestamp.wrapping_sub(old.timestamp) >= 0x8000_0000
+            let existing = packet_stamps
+                .get(node.id())
+                .or_else(|| self.stamps.get(node.id()));
+            if existing.is_some_and(|old| {
+                let delta = stamp.timestamp.wrapping_sub(old.timestamp);
+                old.creation == stamp.creation && (delta == 0 || delta >= 0x8000_0000)
             }) {
                 self.stale += 1;
                 continue;
             }
             if !record.fields.is_empty() {
-                prepared.stamps.push((node.shared_id(), stamp));
+                let shared_id = node.shared_id();
+                packet_stamps.insert(Arc::clone(&shared_id), stamp);
+                prepared.stamps.push((shared_id, stamp));
                 prepared.records.push(record);
             }
         }

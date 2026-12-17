@@ -478,18 +478,43 @@ fn face_controls(doc: &Document, part: Ref) -> Vec<Ref> {
     doc.dom.descendants_of(part).filter(|i| i.class == "FaceControls").map(|i| i.referent()).collect()
 }
 
-/// Bumped when Bones, rigid joints or FaceControls are added, removed,
-/// renamed or re-pointed (scene.rs sees the marks): cached bone lookups
-/// are rebuilt after it.
+/// Bumped when Bones or FaceControls are added, removed, renamed or re-pointed
+/// (requires rebuilding `RigIndex`'s document-wide `bone_above`/`face_above` sets).
 static RIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Bumped when rigid joints (Motor6D/Weld/RigidConstraint/etc.) change. Invalidates
+/// cached bone `Lookup`s and only the affected `ModelRig` without forcing a full-DOM
+/// `RigIndex::build` scan across tens of thousands of instances.
+static JOINT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn rig_changed() {
     RIG_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Scoped invalidation for rigid-joint changes (Motor6D, Weld, WeldConstraint,
+/// RigidConstraint). Evicts only the touched `Model`'s cached `ModelRig` (or all
+/// `ModelRig`s for `doc_id` if `model` is `None`) without bumping `RIG_GEN`,
+/// avoiding full-document `RigIndex::build` rescans in crowded servers.
+pub fn joint_rig_changed(doc_id: u64, model: Option<Ref>) {
+    JOINT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut all) = RIG_INDEX.lock() {
+        if let Some(index) = all.get_mut(&doc_id) {
+            if let Some(m) = model {
+                index.models.remove(&m);
+            } else {
+                index.models.clear();
+            }
+        }
+    }
+}
+
+/// Whether instances of this class are `Bone` or `FaceControls` (document-wide rig index).
+pub fn bone_rig_class(class: &str) -> bool {
+    matches!(class, "Bone" | "FaceControls")
+}
+
 /// Whether instances of this class change which Bones skin a part.
 pub fn rig_class(class: &str) -> bool {
-    matches!(class, "Bone" | "FaceControls") || rustudio_core::body::is_rigid_joint(class)
+    bone_rig_class(class) || rustudio_core::body::is_rigid_joint(class)
 }
 
 /// What drives one mesh bone: a Bone instance, or a BasePart in the same
@@ -504,11 +529,11 @@ pub enum Target {
 /// A part's mesh bones resolved to Bone or jointed BasePart instances (by
 /// mesh bone index), and what it redraws on.
 pub struct Lookup {
-    gen: u64,
+    gen: (u64, u64),
     doc: u64,
     pub bones: Vec<Option<Target>>,
     /// For each `Target::Part(B)`: `B_rest⁻¹ × P_rest` (precomputed from the
-    /// assembly's joint rest pose, cached until `RIG_GEN` changes).
+    /// assembly's joint rest pose, cached until `RIG_GEN`/`JOINT_GEN` changes).
     pub part_rest: Vec<Option<Xform>>,
     pub deps: Vec<Ref>,
     /// The part is skinned: Bones (its own or its assembly's), FaceControls,
@@ -523,7 +548,10 @@ static LOOKUPS: std::sync::LazyLock<Mutex<HashMap<Ref, (usize, Arc<Lookup>)>>> =
 /// mesh bone name → the part's own Bone of that name, else a Bone of its
 /// assembly, else a jointed BasePart of its assembly (S15 / R15).
 pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
-    let gen = RIG_GEN.load(std::sync::atomic::Ordering::Relaxed);
+    let gen = (
+        RIG_GEN.load(std::sync::atomic::Ordering::Relaxed),
+        JOINT_GEN.load(std::sync::atomic::Ordering::Relaxed),
+    );
     // Checked before the cache too: a cached Lookup from before `part` was
     // destroyed still names its old Bones / jointed parts if `RIG_GEN` has
     // not caught up with the removal yet.

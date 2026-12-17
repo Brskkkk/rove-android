@@ -729,7 +729,7 @@ fn beam_light(in: VOut) -> vec3<f32> {
     var voxel = 1.0;
     let q = (in.world * 0.25 - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(sun_grid));
     if (tone.grid.w > 0.0 && all(abs(q - vec3<f32>(0.5)) < vec3<f32>(0.4921875))) {
-        voxel = textureSampleLevel(sun_grid, samp, q, 0.0).g;
+        voxel = textureSampleLevel(sun_grid, sun_sampler, q, 0.0).g;
     }
     var visibility = voxel;
     if (visible >= 0.0) {
@@ -1853,9 +1853,11 @@ impl WorldGuiPass {
                 }
             }
             // (a static image's mip copy is made on another thread the first
-            // time it is drawn; until it is, it draws as an image still
-            // loading does: not at all. Fixed-step runs make it here.)
+            // time it is drawn; while it builds, render with the resident
+            // unmipped texture without caching the temporary bind group so
+            // world GUIs never disappear or flicker under Android mip pressure.)
             let mut mipped = mipped;
+            let mut mips_pending = false;
             if mipped && revision == TextureRevision::Static && !this.mips.contains_key(&tex) && !rustudio_core::sim_clock::on() {
                 let size = tex.size();
                 if this.mip_refused(&tex) {
@@ -1871,7 +1873,10 @@ impl WorldGuiPass {
                             this.mips_refused.insert(tex.clone(), frame);
                             mipped = false;
                         }
-                        Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return None,
+                        Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                            mipped = false;
+                            mips_pending = true;
+                        }
                         Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                             this.mips_making.remove(&tex);
                         }
@@ -1911,7 +1916,8 @@ impl WorldGuiPass {
                             });
                             if made.is_ok() {
                                 this.mips_making.insert(tex.clone(), rx);
-                                return None;
+                                mipped = false;
+                                mips_pending = true;
                             }
                         }
                     }
@@ -1930,7 +1936,9 @@ impl WorldGuiPass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                 ],
             });
-            this.tex_groups.insert((id, wrap), (tex, bg.clone(), frame));
+            if !mips_pending {
+                this.tex_groups.insert((id, wrap), (tex, bg.clone(), frame));
+            }
             Some(bg)
         };
         let mut vertices: Vec<GuiVertex> = Vec::new();

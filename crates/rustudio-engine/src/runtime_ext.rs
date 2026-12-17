@@ -1617,6 +1617,9 @@ struct Filter {
     /// Collision groups that don't collide with the query's CollisionGroup
     /// (PhysicsService:CollisionGroupSetCollidable): their parts are passed.
     skip_groups: HashSet<String>,
+    /// Shared collision-group table used to resolve CollisionGroupId /
+    /// CollisionGroupReplicate / Default when `skip_groups` is non-empty.
+    groups: Option<rustudio_core::collision_groups::Shared>,
     /// RaycastParams.IgnoreWater (and the legacy ignoreWater argument):
     /// rays and shapecasts pass through water terrain.
     ignore_water: bool,
@@ -1629,16 +1632,26 @@ impl Filter {
             include: false,
             respect_collide: false,
             skip_groups: HashSet::new(),
+            groups: None,
             ignore_water: false,
         }
     }
 
     fn passes(&self, d: &Document, r: Ref) -> bool {
         if !self.skip_groups.is_empty() {
-            if let Some(Variant::String(g)) = d.prop(r, "CollisionGroup") {
-                if self.skip_groups.contains(&g) {
-                    return false;
+            let group = if let Some(shared) = self.groups.as_ref() {
+                shared
+                    .lock()
+                    .map(|g| g.resolve_part_group(d, r))
+                    .unwrap_or_else(|_| rustudio_core::collision_groups::DEFAULT.to_string())
+            } else {
+                match d.prop(r, "CollisionGroup") {
+                    Some(Variant::String(g)) if !g.is_empty() => g,
+                    _ => rustudio_core::collision_groups::DEFAULT.to_string(),
                 }
+            };
+            if self.skip_groups.contains(&group) {
+                return false;
             }
         }
         if self.list.is_empty() {
@@ -1694,6 +1707,9 @@ fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
         if let Ok(g) = w.groups.lock() {
             f.skip_groups.extend(g.uncollidable_with(&group));
         }
+        if !f.skip_groups.is_empty() {
+            f.groups = Some(w.groups.clone());
+        }
     }
     f
 }
@@ -1705,6 +1721,7 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
         include: q.is_include(),
         respect_collide: q.respect_can_collide,
         skip_groups: HashSet::new(),
+        groups: None,
         ignore_water: q.ignore_water,
     }
 }
@@ -1722,6 +1739,7 @@ fn params_filter(v: &Value) -> Filter {
         include,
         respect_collide,
         skip_groups: HashSet::new(),
+        groups: None,
         ignore_water,
     }
 }
@@ -6058,6 +6076,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 include: name == "FindPartOnRayWithWhitelist",
                 respect_collide: false,
                 skip_groups: HashSet::new(),
+                groups: None,
                 ignore_water: matches!(arg(args, water_arg), Value::Boolean(true)),
             };
             match cast(lua, origin, dir, &filter)? {
@@ -6105,6 +6124,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 include: name.ends_with("WhiteList"),
                 respect_collide: false,
                 skip_groups: HashSet::new(),
+                groups: None,
                 ignore_water: false,
             };
             let max = num(&arg(args, 3)).map(|n| n as usize).unwrap_or(20);

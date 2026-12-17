@@ -260,7 +260,33 @@ impl RuntimeDeltaNormalizer {
         record: &SessionRecord,
         initial_replication_complete: bool,
     ) -> Result<NormalizedWorkerDelta, String> {
-        self.normalize_worker_record(pre_receipt_view, None, record, initial_replication_complete)
+        self.normalize_worker_record(
+            pre_receipt_view,
+            None,
+            record,
+            initial_replication_complete,
+            false,
+        )
+    }
+
+    /// Normalize a pure-`set` record (such as an ISR 161 movement packet)
+    /// against the post-receipt view. Because `set` actions never change an
+    /// instance's class name or destroy/create nodes, the caller does not have
+    /// to retain a pre-receipt `WorldView` across `ingest_instance_state`,
+    /// allowing `WorldStore` to mutate uniquely-owned state in place.
+    pub fn normalize_worker_post_set(
+        &mut self,
+        post_receipt_view: &WorldView,
+        record: &SessionRecord,
+        initial_replication_complete: bool,
+    ) -> Result<NormalizedWorkerDelta, String> {
+        self.normalize_worker_record(
+            post_receipt_view,
+            None,
+            record,
+            initial_replication_complete,
+            true,
+        )
     }
 
     /// Normalize against the matching post-receipt view. Unambiguous create
@@ -296,6 +322,7 @@ impl RuntimeDeltaNormalizer {
             Some(post_receipt_view),
             record,
             initial_replication_complete,
+            false,
         )
     }
 
@@ -311,6 +338,7 @@ impl RuntimeDeltaNormalizer {
             post_receipt_view,
             record,
             initial_replication_complete,
+            false,
         )?;
         Ok(NormalizedRuntimeDelta {
             worker_delta: worker.worker_delta,
@@ -329,6 +357,7 @@ impl RuntimeDeltaNormalizer {
         post_receipt_view: Option<&WorldView>,
         record: &SessionRecord,
         initial_replication_complete: bool,
+        allow_post_set: bool,
     ) -> Result<NormalizedWorkerDelta, String> {
         let envelope = record
             .world_delta
@@ -358,7 +387,14 @@ impl RuntimeDeltaNormalizer {
             .get("actions")
             .and_then(Value::as_array)
             .ok_or("session world delta actions must be an array")?;
-        if actions
+        if allow_post_set {
+            if !actions
+                .iter()
+                .all(|action| action.get("kind").and_then(Value::as_str) == Some("set"))
+            {
+                return Err("post-set normalization only supports pure set deltas".into());
+            }
+        } else if actions
             .first()
             .and_then(|action| action.get("sequence"))
             .and_then(Value::as_u64)

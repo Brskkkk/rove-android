@@ -652,16 +652,16 @@ async fn build_quinn_endpoint(
     let mut transport = quinn::TransportConfig::default();
     transport.datagram_observer(delivery.map(|d| d as std::sync::Arc<dyn quinn_proto::DatagramObserver>));
     transport
-        .receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024))
-        .stream_receive_window(quinn::VarInt::from_u32(1024 * 1024))
+        .receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024))
+        .stream_receive_window(quinn::VarInt::from_u32(4 * 1024 * 1024))
         // Real-time state must not sit behind seconds of obsolete datagrams
-        // while the VM applies reliable world updates. Quinn drops the oldest
-        // unread datagrams at this bound; reliable stream windows are separate.
-        // Still admit the client's full 64 KiB maximum application datagram.
-        .datagram_receive_buffer_size(Some(64 * 1024))
-        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(32))
-        .max_concurrent_uni_streams(quinn::VarInt::from_u32(256))
-        .max_idle_timeout(Some(quinn::VarInt::from_u32(15_000).into()))
+        // while the VM applies reliable world updates, yet crowded 40+ player
+        // servers burst well past 64 KiB of ISR datagrams during heavy reliable
+        // snapshot frames. 256 KiB absorbs bursts while keeping latency bounded.
+        .datagram_receive_buffer_size(Some(256 * 1024))
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(128))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(512))
+        .max_idle_timeout(Some(quinn::VarInt::from_u32(30_000).into()))
         .keep_alive_interval(Some(std::time::Duration::from_secs(2)));
     let mut client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_crypto));
     client_config.transport_config(std::sync::Arc::new(transport));

@@ -20,10 +20,10 @@ const MAX_ADAPTIVE_DELAY_S: f32 = 0.250;
 /// Maximum delay adjustment slew rate (seconds per second) so playback never
 /// visibly accelerates or steps backwards while adapting to network jitter.
 const DELAY_SLEW_PER_SEC: f32 = 0.030;
-const IDLE: Duration = Duration::from_secs(1);
+const IDLE: Duration = Duration::from_secs(2);
 const MAX_TRACKS: usize = 2048;
-const MAX_SAMPLES: usize = 8;
-const TELEPORT: f32 = 12.0;
+const MAX_SAMPLES: usize = 32;
+const TELEPORT: f32 = 24.0;
 // Prediction is visual only and deliberately short. Cap both time and speed
 // so a delayed or bursty worker publication cannot project a rig far away.
 const PREDICT_MAX: Duration = Duration::from_millis(80);
@@ -353,8 +353,10 @@ impl PhysicsPresentation {
             let Some(model) = eligible(doc, part, local, ws, owner) else { return false };
             let Some(current) = frame(doc, part) else { return false };
             let Some(last) = track.samples.back() else { return false };
-            // A client-side write after replication must win immediately.
-            if !last.xf.pos.abs_diff_eq(current.pos, 0.001) || !last.xf.rot.abs_diff_eq(current.rot, 0.001) { return false; }
+            // Only discard the buffer on a genuine client-side override, not on
+            // quantization drift between 0x83 and ISR 161 poses. This avoids
+            // dropping a track and ejecting the rig into the fallback tween.
+            if !last.xf.pos.abs_diff_eq(current.pos, 0.05) || !last.xf.rot.abs_diff_eq(current.rot, 0.02) { return false; }
             let Some(xf) = track.sample(now, model.is_some()) else { return false };
             // A humanoid root is always emitted: its sample is what places the
             // rig, even at zero offset at the end of a segment.

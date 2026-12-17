@@ -298,6 +298,32 @@ impl ValueConverter {
         if property.eq_ignore_ascii_case("tags") {
             return Ok(Variant::BinaryString(tags(v)));
         }
+        // Roblox collision-group replication properties are absent from
+        // `api-dump.json`, so untagged JSON strings (`CollisionGroups` text,
+        // UTF-8 `CollisionGroupReplicate` / `CollisionGroupData`) would be
+        // refused by `project_values`. Tagged `$bytes_hex` still decodes hex
+        // bytes cleanly; plain strings preserve their raw bytes/text.
+        if matches!(property, "CollisionGroupData" | "CollisionGroupReplicate") {
+            if let Some((tag, inner)) = tagged(v) {
+                self.converted += 1;
+                return self.tagged(tag, inner, property, class).map(|var| match var {
+                    Variant::String(s) => Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(s.into_bytes())),
+                    other => other,
+                });
+            }
+            if let J::String(s) = v {
+                self.converted += 1;
+                return Ok(Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(
+                    s.as_bytes().to_vec(),
+                )));
+            }
+        }
+        if property == "CollisionGroups" {
+            if let J::String(s) = v {
+                self.converted += 1;
+                return Ok(Variant::String(s.clone()));
+            }
+        }
         // The `…Value` family's `Value`, which the class types and the stream
         // tags: read where both are known (`Vector3Value.Value` was a refusal,
         // `Vector3Value.Value ×7` in the phone's report).

@@ -427,11 +427,15 @@ fn a_malformed_attempt_id_never_reaches_the_network() {
 }
 
 #[test]
-fn the_poll_gives_up_after_eight_pending_replies() {
-    use rustudio_join::allocation::request_allocation_until_ready_with;
+fn the_poll_gives_up_after_max_pending_replies() {
+    use rustudio_join::allocation::{
+        request_allocation_until_ready_with, MAX_ALLOCATION_POLL_ATTEMPTS,
+    };
     let fixture = fixture();
     let mut http = Recorded {
-        replies: (0..8).map(|_| reply_of(&fixture["pending"])).collect(),
+        replies: (0..MAX_ALLOCATION_POLL_ATTEMPTS)
+            .map(|_| reply_of(&fixture["pending"]))
+            .collect(),
         asked: Vec::new(),
     };
     let attempt = rustudio_join::allocation::new_join_attempt_id().unwrap();
@@ -446,8 +450,41 @@ fn the_poll_gives_up_after_eight_pending_replies() {
     )
     .expect("the last pending is still a pending");
     assert!(matches!(result, AllocationResult::Pending { .. }), "{result:?}");
-    assert_eq!(http.asked.len(), 8, "eight POSTs");
-    assert_eq!(waits, 7, "a wait between them and none after the last");
+    assert_eq!(http.asked.len(), MAX_ALLOCATION_POLL_ATTEMPTS, "max poll POSTs");
+    assert_eq!(
+        waits,
+        MAX_ALLOCATION_POLL_ATTEMPTS - 1,
+        "a wait between them and none after the last"
+    );
+}
+
+#[test]
+fn server_full_queue_status_six_is_treated_as_pending() {
+    use rustudio_join::allocation::request_allocation_until_ready_with;
+    let fixture = fixture();
+    let queued = Reply {
+        http_status: 200,
+        challenge_present: false,
+        content_type: "application/json".into(),
+        data: Some(serde_json::json!({ "status": 6, "queuePosition": 3 })),
+    };
+    let mut http = Recorded {
+        replies: vec![queued, reply_of(&fixture["ready"])],
+        asked: Vec::new(),
+    };
+    let attempt = rustudio_join::allocation::new_join_attempt_id().unwrap();
+    let mut waits = 0;
+    let result = request_allocation_until_ready_with(
+        &mut http,
+        &target(),
+        None,
+        &attempt,
+        USER,
+        |_| waits += 1,
+    )
+    .expect("status 6 queues instead of rejecting");
+    assert!(matches!(result, AllocationResult::Ready(_)), "{result:?}");
+    assert_eq!(waits, 1, "waited once while queued");
 }
 
 #[test]

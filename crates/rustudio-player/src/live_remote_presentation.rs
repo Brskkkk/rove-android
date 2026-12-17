@@ -16,19 +16,76 @@
 //! draw passes and is restored immediately afterward so input/scripts always see
 //! authoritative coordinates.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use glam::Vec3;
 use rbx_dom_weak::types::{Ref, Variant};
-use rustudio_core::{doc::Document, math::Xform};
+use rustudio_core::doc::{ClassIndex, Document, Reader};
+use rustudio_core::math::Xform;
 use rustudio_render::scene::Scene;
 
-/// Render-only presentation state for remote characters: the parts moved last
-/// frame (restored before the next sync), any camera shift applied so the camera
-/// follows the interpolated/smoothed root, and external rigid constraints.
+const MIN_TWEEN: f32 = 0.05;
+const MAX_TWEEN: f32 = 0.20;
+const INITIAL_TWEEN: f32 = 0.10;
+const TELEPORT_DISTANCE: f32 = 24.0;
+const MAX_VISUAL_LAG: f32 = 3.0;
+
+
+#[derive(Clone, Copy)]
+struct Motion {
+    root: Ref,
+    pos: Vec3,
+    from: Vec3,
+    target: Vec3,
+    elapsed: f32,
+    duration: f32,
+    since_update: f32,
+}
+
+impl Motion {
+    fn new(root: Ref, pos: Vec3) -> Self {
+        Self { root, pos, from: pos, target: pos, elapsed: 0.0, duration: INITIAL_TWEEN, since_update: 0.0 }
+    }
+
+    fn step(&mut self, target: Vec3, dt: f32) -> Vec3 {
+        if !target.is_finite() { return self.pos; }
+        if !self.pos.is_finite() || !dt.is_finite() || dt > 0.25
+            || (target - self.pos).length() > TELEPORT_DISTANCE {
+            *self = Self::new(self.root, target);
+            return target;
+        }
+        let dt = dt.clamp(0.0, 0.1);
+        self.since_update += dt;
+        if target != self.target {
+            self.from = self.pos;
+            self.target = target;
+            self.duration = self.since_update.clamp(MIN_TWEEN, MAX_TWEEN);
+            self.since_update = 0.0;
+            self.elapsed = 0.0;
+        }
+        self.elapsed += dt;
+        self.pos = self.from.lerp(self.target, (self.elapsed / self.duration).clamp(0.0, 1.0));
+        let lag = self.pos - target;
+        if lag.length_squared() > MAX_VISUAL_LAG * MAX_VISUAL_LAG {
+            self.pos = target + lag.normalize() * MAX_VISUAL_LAG;
+            // Continue from the bounded position, without jumping backwards
+            // on the next frame if no newer packet has arrived.
+            self.from = self.pos;
+            self.elapsed = 0.0;
+        }
+        self.pos
+    }
+}
+
+
+/// Render-only presentation state for remote characters: fallback motion,
+/// external attachments, draw offsets and camera shift.
 #[derive(Default)]
 pub(crate) struct RemotePresentation {
+    index: Option<ClassIndex>,
+    doc_id: u64,
+    motions: HashMap<Ref, Motion>,
     pub(crate) external_attachments: crate::live_external_attachments::ExternalAttachments,
     /// Draws offset last frame; restore their authoritative scene transforms
     /// before the incremental renderer sync (also handles removal/ownership).
@@ -40,9 +97,67 @@ pub(crate) struct RemotePresentation {
 
 impl RemotePresentation {
     pub(crate) fn clear(&mut self) {
+        self.index = None;
+        self.doc_id = 0;
+        self.motions.clear();
         self.offset_parts.clear();
         self.external_attachments.clear();
         self.saved_camera_shift = None;
+    }
+
+    /// Keep the fallback tween anchored to the exact pose currently displayed
+    /// by `PhysicsPresentation`, so handing off when a jitter buffer expires
+    /// continues smoothly instead of snapping +100 ms forward.
+    pub(crate) fn sync_buffered(&mut self, model: Ref, root: Ref, displayed_pos: Vec3) {
+        if !displayed_pos.is_finite() {
+            return;
+        }
+        self.motions.insert(model, Motion::new(root, displayed_pos));
+    }
+
+    /// Return per-part offsets. Rotations are deliberately not interpolated:
+    /// a backwards turn in a received pose is shown immediately. Local or
+    /// client-owned bodies and anchored roots are never presentation-driven.
+    pub(crate) fn offsets(&mut self, doc: &mut Document, local: Option<Ref>, dt: f32) -> Vec<(Ref, Vec3)> {
+        if self.doc_id != doc.id {
+            self.clear();
+            self.doc_id = doc.id;
+        }
+        let index = self.index.get_or_insert_with(|| ClassIndex::new(Reader::LiveRemotePresentation));
+        index.update(doc, |class| class == "Humanoid");
+        let humanoids = index.list().to_vec();
+        let Some(ws) = doc.workspace() else { self.motions.clear(); return Vec::new() };
+        let Some(owner) = doc.owner() else { self.motions.clear(); return Vec::new() };
+        let mut alive = HashSet::new();
+        let mut offsets = Vec::new();
+        for h in humanoids {
+            let Some(instance) = doc.dom.get_by_ref(h) else { continue };
+            let model = instance.parent();
+            if alive.contains(&model) || Some(model) == local || !doc.is_ancestor(ws, model) || !doc.class_of(model).is_some_and(|c| c == "Model") { continue; }
+            let Some(root) = doc.find_named(model, "HumanoidRootPart").or_else(|| doc.find_named(model, "Torso")) else { continue };
+            if !doc.replicated_peer.contains_key(&root) || owner.owns(doc, root, root)
+                || matches!(doc.prop(root, "Anchored"), Some(Variant::Bool(true))) { continue; }
+            // Do not start at an implied/default origin while a root is still streaming.
+            let Some(Variant::CFrame(frame)) = doc.dom.get_by_ref(root).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("CFrame"))) else { continue };
+            let target = rustudio_core::math::Xform::from_cframe(frame).pos;
+            if !target.is_finite() { continue; }
+            let motion = self.motions.entry(model).or_insert_with(|| Motion::new(root, target));
+            if motion.root != root { *motion = Motion::new(root, target); }
+            let delta = motion.step(target, dt) - target;
+            alive.insert(model);
+            if delta.length_squared() < 1e-8 { continue; }
+            // Move each visible rig part by the same offset; preserve its own
+            // replicated/animated rotation and all relative weld offsets.
+            for part in doc.dom.descendants_of(model) {
+                let r = part.referent();
+                if rustudio_core::doc::is_a(part.class.as_str(), "BasePart")
+                    && !matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))) {
+                    offsets.push((r, delta));
+                }
+            }
+        }
+        self.motions.retain(|model, _| alive.contains(model));
+        offsets
     }
 }
 
@@ -141,7 +256,7 @@ impl crate::game::Game {
     ///   offset, it shifts every movable part of the local rig smoothly.
     /// - Finally, `self.cam` follows the displayed (interpolated/smoothed)
     ///   `CameraSubject` root so camera motion never stutters against the rig.
-    pub fn apply_remote_presentation(&mut self) {
+    pub fn apply_remote_presentation(&mut self, dt: f32) {
         let _scope = rustudio_core::bench::scope("live_buffer_draw");
         let client = self
             .play
@@ -164,12 +279,15 @@ impl crate::game::Game {
         let local = local_info.map(|(m, _)| m);
         let local_root = local_info.map(|(_, r)| r);
         let physics = self.physics_presentation.transforms(&self.doc, local, Instant::now());
+        let fallback_offsets = self.remote_presentation.offsets(&mut self.doc, local, dt);
         let local_visual_offset = local
             .map(|m| self.live_prediction.visual_offset_for(m))
             .unwrap_or(Vec3::ZERO);
         let renderer = self.renderer.as_mut().expect("renderer checked above");
+        let mut buffered_rig_parts = HashSet::new();
         for (r, model, desired) in physics {
             if let Some(model) = model {
+                self.remote_presentation.sync_buffered(model, r, desired.pos);
                 // A remote Humanoid's root: one rigid transform moves the body,
                 // its welded parts and the gear it holds together.
                 let Some(root) = self.scene.get(r) else { continue };
@@ -179,6 +297,7 @@ impl crate::game::Game {
                     let part_ref = part.referent();
                     if !rustudio_core::doc::is_a(part.class.as_str(), "BasePart")
                         || matches!(self.doc.prop(part_ref, "Anchored"), Some(Variant::Bool(true))) { continue; }
+                    buffered_rig_parts.insert(part_ref);
                     let (Some(sp), Some(old)) = (self.scene.get(part_ref), self.draw_cache.xf.get(&part_ref).copied()) else { continue };
                     let pose = rigid_presentation(sp.xf, root_xf, desired);
                     if pose == sp.xf { continue; }
@@ -193,6 +312,17 @@ impl crate::game::Game {
                     self.draw_cache.xf.insert(r, desired);
                     self.remote_presentation.offset_parts.push(r);
                 }
+            }
+        }
+        // When no physics-buffer sample is available, retain the short
+        // position-only fallback tween. Buffered parts take precedence.
+        for (r, delta) in fallback_offsets {
+            if buffered_rig_parts.contains(&r) { continue; }
+            let (Some(sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
+            let pose = Xform { pos: sp.xf.pos + delta, rot: sp.xf.rot };
+            if renderer.move_item(r, old, pose) {
+                self.draw_cache.xf.insert(r, pose);
+                self.remote_presentation.offset_parts.push(r);
             }
         }
         // Apply decaying prediction-rewind visual offset to the local character
@@ -289,6 +419,57 @@ mod tests {
         presentation.clear();
         assert!(presentation.offset_parts.is_empty());
         assert!(presentation.saved_camera_shift.is_none());
+    }
+
+    #[test]
+    fn fallback_motion_converges_retargets_and_snaps_teleports() {
+        let mut motion = Motion::new(Ref::none(), Vec3::ZERO);
+        let target = Vec3::new(2.0, 0.0, 0.0);
+        let first = motion.step(target, 1.0 / 60.0);
+        assert!(first.x > 0.0 && first.x < target.x);
+        for _ in 0..120 { motion.step(target, 1.0 / 60.0); }
+        assert!(motion.pos.abs_diff_eq(target, 0.001));
+
+        for i in 1..=120 {
+            let before = motion.pos.x;
+            let moving_target = Vec3::new(2.0 + i as f32 * 0.01, 0.0, 0.0);
+            let now = motion.step(moving_target, 1.0 / 60.0);
+            assert!(now.x > before && now.x <= moving_target.x);
+        }
+        let teleport = Vec3::new(100.0, 2.0, 0.0);
+        assert_eq!(motion.step(teleport, 1.0 / 60.0), teleport);
+        assert_eq!(motion.step(Vec3::ZERO, 0.5), Vec3::ZERO);
+    }
+
+    #[test]
+    fn fallback_offsets_handle_torso_and_exclude_owned_or_local_rigs() {
+        use rbx_dom_weak::{ustr, InstanceBuilder};
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Torso"));
+        let limb = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Limb"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        doc.replicated_peer.insert(root, 1);
+        doc.self_peer = Some(42);
+        doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(1));
+        let pose = |x| Variant::CFrame(Xform { pos: Vec3::new(x, 0.0, 0.0), rot: Mat3::IDENTITY }.to_cframe());
+        doc.set_prop_live(root, ustr("CFrame"), pose(0.0));
+
+        let mut presentation = RemotePresentation::default();
+        assert!(presentation.offsets(&mut doc, None, 1.0 / 60.0).is_empty());
+        doc.set_prop_live(root, ustr("CFrame"), pose(2.0));
+        let offsets = presentation.offsets(&mut doc, None, 1.0 / 60.0);
+        let root_offset = offsets.iter().find(|(r, _)| *r == root).unwrap().1;
+        let limb_offset = offsets.iter().find(|(r, _)| *r == limb).unwrap().1;
+        assert_eq!(root_offset, limb_offset);
+        assert!(root_offset.x < 0.0);
+
+        doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(42));
+        assert!(presentation.offsets(&mut doc, None, 1.0 / 60.0).is_empty());
+        doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(1));
+        assert!(presentation.offsets(&mut doc, Some(model), 1.0 / 60.0).is_empty());
     }
 
     #[test]

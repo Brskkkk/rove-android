@@ -82,7 +82,13 @@ impl std::error::Error for AllocationError {}
 /// Response and token bounds shared with the live client. Unused when the crate
 /// is built without `live`, which is the build the offline tests run in.
 #[cfg_attr(not(feature = "live"), allow(dead_code))]
-pub(crate) const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+pub(crate) /// Bound on any single gamejoin reply: a crowded place's join script with
+/// server metadata and feature tables stays well below this, while a bogus
+/// response cannot exhaust memory.
+const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+/// Maximum GameJoin poll attempts while the server reports pending/queued
+/// (`status` 0, 1, or 6 — waiting, loading, or server-full queue).
+pub const MAX_ALLOCATION_POLL_ATTEMPTS: usize = 20;
 #[cfg_attr(not(feature = "live"), allow(dead_code))]
 const MAX_CSRF_TOKEN: usize = 8 * 1024;
 const MAX_CERT_PINS: usize = 16;
@@ -474,9 +480,9 @@ pub fn classify(
         && data
             .and_then(|d| d.get("joinScriptUrl"))
             .map_or(true, Value::is_null);
-    if reply.http_status == 200 && matches!(status, Some(0 | 1)) && no_script {
+    if reply.http_status == 200 && matches!(status, Some(0 | 1 | 6)) && no_script {
         return Ok(AllocationResult::Pending {
-            status: status.expect("matched 0 or 1"),
+            status: status.expect("matched 0, 1, or 6"),
             http_status: reply.http_status,
         });
     }
@@ -877,9 +883,10 @@ pub(crate) fn valid_csrf_token(token: &str) -> bool {
         && token.bytes().all(|b| (33..=126).contains(&b))
 }
 
-/// At most eight POSTs, three seconds apart, and only while the server keeps
-/// saying "pending". A challenge or a rejection stops at once, because neither
-/// becomes a join by waiting.
+/// At most [`MAX_ALLOCATION_POLL_ATTEMPTS`] POSTs, three seconds apart, and
+/// only while the server keeps saying "pending" or queued (`status` 0, 1, 6).
+/// A challenge or a rejection stops at once, because neither becomes a join by
+/// waiting.
 pub fn request_allocation_until_ready(
     http: &mut dyn HttpClient,
     target: &JoinTarget,
@@ -904,9 +911,10 @@ pub fn request_allocation_until_ready_with(
 ) -> Result<AllocationResult, AllocationError> {
     #[cfg_attr(not(feature = "live"), allow(unused_mut, unused_variables))]
     let mut refreshed_version = false;
-    for attempt in 0..8 {
+    let last_attempt = MAX_ALLOCATION_POLL_ATTEMPTS - 1;
+    for attempt in 0..MAX_ALLOCATION_POLL_ATTEMPTS {
         let result = request_allocation(http, target, invite, attempt_id, expected_user_id)?;
-        if matches!(result, AllocationResult::Pending { .. }) && attempt < 7 {
+        if matches!(result, AllocationResult::Pending { .. }) && attempt < last_attempt {
             wait(attempt);
             continue;
         }
@@ -918,7 +926,7 @@ pub fn request_allocation_until_ready_with(
         #[cfg(feature = "live")]
         if !refreshed_version
             && matches!(result, AllocationResult::Rejected { status: Some(12), .. })
-            && attempt < 7
+            && attempt < last_attempt
         {
             refreshed_version = true;
             crate::client_version::invalidate();

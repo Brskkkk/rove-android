@@ -1964,6 +1964,104 @@ impl WorldStore {
         Ok(())
     }
 
+    /// Fast in-place path for validated pure-`set` instance-state (161) deltas
+    /// when `self.data` is uniquely owned (`Arc::strong_count == 1`).
+    ///
+    /// Stages only the modified `NodeRecord`s before mutating `self.data` in
+    /// place, eliminating the per-datagram 2048-`Arc` `WorldData` clone and
+    /// `NodeMap` shard CoW clones while remaining 100% atomic on any error.
+    /// Falls back to `apply_delta_internal` whenever `self.data` is shared or
+    /// an action requires general delta handling.
+    pub(crate) fn apply_instance_state_delta(&mut self, delta: &Value) -> Result<(), String> {
+        if Arc::strong_count(&self.data) != 1 {
+            return self.apply_delta_internal(delta, None, None, None);
+        }
+        let Some(envelope) = delta.as_object() else {
+            return self.apply_delta_internal(delta, None, None, None);
+        };
+        if envelope.get("version").and_then(Value::as_u64) != Some(1)
+            || envelope.get("delta").and_then(Value::as_bool) != Some(true)
+        {
+            return self.apply_delta_internal(delta, None, None, None);
+        }
+        let Some(target_sequence) = envelope.get("sequence").and_then(Value::as_u64) else {
+            return self.apply_delta_internal(delta, None, None, None);
+        };
+        let Some(actions) = envelope.get("actions").and_then(Value::as_array) else {
+            return self.apply_delta_internal(delta, None, None, None);
+        };
+        if target_sequence < self.data.sequence {
+            return Err("world delta sequence moved backwards".into());
+        }
+
+        // Validate and stage every touched NodeRecord without touching `self.data`
+        // so any error leaves `self.data` completely unchanged.
+        let mut staged: Vec<NodeRecord> = Vec::with_capacity(actions.len());
+        let mut staged_index: HashMap<&str, usize> = HashMap::with_capacity(actions.len());
+        let mut last_action_sequence = self.data.sequence;
+        for action in actions {
+            let object = action
+                .as_object()
+                .ok_or("world delta action must be an object")?;
+            let sequence = object
+                .get("sequence")
+                .and_then(Value::as_u64)
+                .ok_or("world delta action sequence must be an unsigned integer")?;
+            if sequence <= self.data.sequence {
+                continue;
+            }
+            if sequence <= last_action_sequence || sequence > target_sequence {
+                return Err(
+                    "world delta action sequence is unordered or beyond its envelope".into(),
+                );
+            }
+            last_action_sequence = sequence;
+            if object.get("kind").and_then(Value::as_str) != Some("set") {
+                return self.apply_delta_internal(delta, None, None, None);
+            }
+            let id = required_str(object.get("id"), "set id")?;
+            let fields = object
+                .get("fields")
+                .and_then(Value::as_object)
+                .ok_or("set action fields must be an object")?;
+            if fields.contains_key("Parent") || fields.contains_key("Name") {
+                return self.apply_delta_internal(delta, None, None, None);
+            }
+            let slot = if let Some(&idx) = staged_index.get(id) {
+                idx
+            } else {
+                let Some(record) = self.data.get(id) else {
+                    return self.apply_delta_internal(delta, None, None, None);
+                };
+                let idx = staged.len();
+                staged.push(record.as_ref().clone());
+                staged_index.insert(id, idx);
+                idx
+            };
+            apply_set_to_record(
+                &mut staged[slot],
+                &self.data,
+                &mut self.pool,
+                sequence,
+                fields,
+                None,
+                &mut |_| None,
+                object.get("attribute_snapshot"),
+                object.get("tag_snapshot"),
+            )?;
+        }
+
+        let Some(data) = Arc::get_mut(&mut self.data) else {
+            return self.apply_delta_internal(delta, None, None, None);
+        };
+        for record in staged {
+            data.replace_record(record);
+        }
+        data.sequence = target_sequence;
+        self.prune_interns();
+        Ok(())
+    }
+
     /// Serialize a normalized snapshot. This is an allocation-heavy boundary
     /// operation; Actor simulation should use `view()` instead.
     pub fn to_snapshot(&self) -> Value {

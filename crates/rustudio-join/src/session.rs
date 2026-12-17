@@ -69,11 +69,10 @@ pub const INSTANCE_STATE_CHANNEL: u32 = 5;
 pub const BYTECODE_RANGE: (u8, u8) = (13, 14);
 pub const BYTECODE_RANGE_CAPABILITY: u64 = 0x10_0000;
 
-/// World packets that may wait for globals. A real join sent 793 replication
-/// packets before globals arrived; 4096 leaves room for a much larger place
-/// while keeping a server that never sends globals from growing the buffer
-/// without limit.
-const HELD_PACKETS: usize = 4096;
+/// World packets that may wait for globals. Crowded 40+ player servers can
+/// burst several thousand packets before globals commit; 16384 absorbs those
+/// bursts while keeping a broken server from growing memory without bound.
+const HELD_PACKETS: usize = 16384;
 
 /// The application and channel the clock's own datagrams ride, as this client
 /// announces them (`(6, 2)` on wire 2 and `(6, 3)` on wire 4 upstream; the
@@ -116,7 +115,7 @@ const DRAIN_BATCH: usize = 64;
 /// connection that is being read) and far shorter than a join is allowed to sit
 /// there. What a timeout means is counted and said out loud, not guessed at.
 #[cfg(feature = "transport")]
-const WRITE_STALL_MS: u64 = 5_000;
+const WRITE_STALL_MS: u64 = 15_000;
 
 /// **How long a live session may go without a packet before it says so.**
 ///
@@ -483,6 +482,11 @@ pub struct Session {
     pub unknown_datagrams: u64,
     /// Datagrams fed through [`Session::feed_on`] (everything but the clock's).
     pub datagrams_fed: u64,
+    /// Highest unreliable datagram sequence accepted per `wire_id`, used to
+    /// drop out-of-order / duplicate world datagrams before they reach ISR.
+    datagram_sequences: std::collections::BTreeMap<u32, u64>,
+    /// Out-of-order or duplicate world datagrams dropped by sequence fencing.
+    pub stale_datagrams: u64,
     /// Fragments that arrived incomplete (the transport splits large
     /// datagrams; an incomplete one is not a packet).
     pub fragmented_datagrams: u64,
@@ -614,7 +618,7 @@ impl Session {
         // `with_limits_live`: a join's packets come from a real server, and a
         // record this client cannot fully decode must cost that record, not
         // the packet (upstream's lenient ISR policy; see rove's session.rs).
-        let mut core = SessionCore::with_limits_live(4096, 8 << 20)
+        let mut core = SessionCore::with_limits_live(16384, 32 << 20)
             .expect("a session with sane limits");
         let reader = core.retain(0).expect("a journal reader");
         Self {
@@ -682,6 +686,8 @@ impl Session {
             channels: std::collections::BTreeMap::new(),
             unknown_datagrams: 0,
             datagrams_fed: 0,
+            datagram_sequences: std::collections::BTreeMap::new(),
+            stale_datagrams: 0,
             fragmented_datagrams: 0,
             unreadable_datagrams: 0,
             program_challenges: 0,
@@ -985,6 +991,7 @@ impl Session {
     pub fn datagram(
         &mut self,
         wire_id: u32,
+        sequence: u64,
         payload: &[u8],
         clock: &SessionWireClock,
         sync: &mut TimeSyncProbe,
@@ -1012,6 +1019,24 @@ impl Session {
                 Err(error) => log::warn!("session: time-sync reply refused: {error}"),
             }
             return false;
+        }
+        // Reject out-of-order and duplicate unreliable world datagrams per
+        // `wire_id` before they reach ISR decoding (an unsequenced channel
+        // that always emits 0 is still allowed through).
+        match self.datagram_sequences.entry(wire_id) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(sequence);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let prev = *entry.get();
+                if prev > 0 && sequence <= prev {
+                    self.stale_datagrams = self.stale_datagrams.saturating_add(1);
+                    return false;
+                }
+                if sequence > prev {
+                    entry.insert(sequence);
+                }
+            }
         }
         self.datagrams_fed += 1;
         self.feed_on(application, channel, payload)
@@ -1288,6 +1313,22 @@ impl Session {
         let Some(me) = self.local_player() else {
             return false;
         };
+        if self.handover.is_some() {
+            // In handover mode the worker thread does not mirror `Document`,
+            // so read `Player.Character` directly from `SessionCore`'s live view.
+            let Some(view) = self.core.world_view() else {
+                return false;
+            };
+            let Some(character_value) = view.get_property(&me, "Character") else {
+                return false;
+            };
+            let Some(character_id) = character_value.get("$ref").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            return view.read_only_node(character_id).is_some_and(|node| {
+                node.record_field("destroyed") != Some(serde_json::Value::Bool(true))
+            });
+        }
         self.live
             .referent(&me)
             .is_some_and(|r| match self.document.prop(r, "Character") {
@@ -1596,11 +1637,11 @@ impl Session {
     /// `ingest_instance_state` rather than `ingest`.
     fn feed_instance_state(&mut self, payload: &[u8]) -> bool {
         self.ingested.packets += 1;
-        // The world as it stood before this packet: what the normaliser needs
-        // to read the record the ingest is about to commit. (Captured here and
-        // not in the drain because by then the commit has moved the view past
-        // the record's own sequence.)
-        self.pre_view = self.core.world_view();
+        // Drop any lingering pre_view BEFORE ingest_instance_state so `WorldData`
+        // stays uniquely owned (`Arc::strong_count == 1`) and `WorldStore` can
+        // apply pure-set ISR 161 updates in place with zero WorldData/shard CoW
+        // clones. `drain_batch` normalizes ISR 161 via `normalize_worker_post_set`.
+        self.pre_view = None;
         let cpu_start = self.worker_timing.decode_cpu_start();
         let started = std::time::Instant::now();
         let result = self.core.ingest_instance_state(payload);
@@ -1704,6 +1745,7 @@ impl Session {
                 self.note_rpc_ingest(outcome);
                 if matches!(outcome, IngestOutcome::SchemaInstalled { .. }) {
                     // A schema installs the decoder and journals no world delta.
+                    self.pre_view = None;
                     self.ingested.without_actions += 1;
                 } else {
                     self.drain();
@@ -1714,6 +1756,7 @@ impl Session {
                 true
             }
             Err(error) => {
+                self.pre_view = None;
                 self.ingested.refused += 1;
                 log::warn!(
                     "session: packet refused: {error}; application {application}, channel {channel}, packet kind {:?}, bytes {}",
@@ -1732,6 +1775,10 @@ impl Session {
     /// that is always a few hundred instances short of what arrived.
     fn drain(&mut self) {
         while self.drain_batch() == DRAIN_BATCH {}
+        // Release the pre-receipt `WorldView` as soon as the drain finishes so
+        // `WorldStore`'s `Arc<WorldData>` drops back to strong_count == 1
+        // before the next datagram arrives.
+        self.pre_view = None;
         // The overlay's numbers, whether or not anything was applied: a second
         // in which the world did not change is not a stuck session, and the
         // only way to tell those apart is for the counters to keep moving.
@@ -1771,7 +1818,11 @@ impl Session {
             held: self.held,
             released: self.released,
             dropped: self.dropped,
-            instances: self.live.len(),
+            instances: if self.handover.is_some() {
+                self.core.world_view().map_or(0, |v| v.node_count())
+            } else {
+                self.live.len()
+            },
             other_streams: self.other_streams,
             pings: self.pings,
             sync_requests: self.sync_requests,
@@ -1946,17 +1997,9 @@ impl Session {
         // Captured before the drain, not inside it: this is one `WorldView`
         // clone for the batch rather than one per record, and every record in
         // the batch is entitled to the same "before the packet" answer.
-        let pre_view = self.pre_view.clone().unwrap_or_else(empty_world_view);
+        let mut fallback_pre_view: Option<rove_client_core::world::WorldView> = None;
+        let mut post_view: Option<rove_client_core::world::WorldView> = None;
         for row in rows {
-            // The world as it stood before this record. Each drain consumes the
-            // one captured at ingest; a second record in the same batch reuses
-            // it only when its sequence is still above that view's, which the
-            // normaliser checks and refuses rather than guessing at.
-            //
-            // It is *not* consumed: a packet can commit more than one record,
-            // and every record in it needs the same "before the packet" world.
-            // The normaliser itself refuses a view that is too new, so a stale
-            // one can only cost a normalization, never a misread.
             // Tag 13 is rove's "the initial world has arrived". It is read from
             // the record, as upstream reads it, before the record is given to
             // the normaliser — records after it may emit compact creates.
@@ -1965,7 +2008,19 @@ impl Session {
             let normalization_started = std::time::Instant::now();
             let normalized = match &mut self.normalizer {
                 Some(normalizer) => {
-                    match normalizer.normalize_worker(&pre_view, &row.value, self.initial_tag) {
+                    let result = if row.value.packet_kind == 161 && self.pre_view.is_none() {
+                        let view = post_view.get_or_insert_with(|| {
+                            self.core.world_view().unwrap_or_else(empty_world_view)
+                        });
+                        normalizer.normalize_worker_post_set(view, &row.value, self.initial_tag)
+                    } else {
+                        let view = match self.pre_view.as_ref() {
+                            Some(view) => view,
+                            None => fallback_pre_view.get_or_insert_with(empty_world_view),
+                        };
+                        normalizer.normalize_worker(view, &row.value, self.initial_tag)
+                    };
+                    match result {
                         Ok(normalized) => Some(normalized.worker_delta),
                         Err(error) => {
                             self.normalize_refused += 1;
@@ -2152,12 +2207,21 @@ impl Session {
                 log::info!("session: spawn region acknowledged; the server will stream the character");
             }
             if actions.is_empty() { self.ingested.without_actions += 1; }
-            let apply_started = std::time::Instant::now();
-            let stats = self.live.apply(&mut self.document, &actions, &mut self.converter);
-            let apply_time = apply_started.elapsed();
-            self.worker_timing.apply += apply_time;
-            self.worker_timing.apply_max = self.worker_timing.apply_max.max(apply_time);
-            self.applied.add(&stats);
+            let stats = if self.handover.is_none() {
+                let apply_started = std::time::Instant::now();
+                let stats = self.live.apply(&mut self.document, &actions, &mut self.converter);
+                let apply_time = apply_started.elapsed();
+                self.worker_timing.apply += apply_time;
+                self.worker_timing.apply_max = self.worker_timing.apply_max.max(apply_time);
+                self.applied.add(&stats);
+                Some(stats)
+            } else {
+                // In handover mode the editor/UI thread owns the live Document
+                // and applies these exact actions; maintaining a second full
+                // WeakDom copy on the worker thread doubles CPU and RAM in
+                // crowded places with zero readers.
+                None
+            };
             self.observe_rpc_record(&row.value, &mut actions);
             if actions.is_empty() {
                 if initial_world_tag {
@@ -2174,12 +2238,14 @@ impl Session {
             // Published *after* applying, so a batch this side could not use is
             // never sent as if it had been, and with the counters of the moment
             // so the overlay describes the world the batch is about to move.
-            log::debug!(
-                "session: applied {} action(s) at sequence {}: {:?}",
-                actions.len(),
-                row.sequence,
-                stats
-            );
+            if let Some(stats) = stats {
+                log::debug!(
+                    "session: applied {} action(s) at sequence {}: {:?}",
+                    actions.len(),
+                    row.sequence,
+                    stats
+                );
+            }
             if let Some(handover) = &self.handover {
                 handover.publish_with_initial_tag(actions, self.overlay_counters(), initial_world_tag);
             }
@@ -2430,7 +2496,7 @@ pub fn transport_allocation(issued: &IssuedJoinAllocation) -> Result<IssuedAlloc
 /// this file asked for when it was written — was one busy place away from
 /// failing the join for a reason that had nothing to do with the join.
 #[cfg(feature = "transport")]
-const MAX_STREAMS: usize = 256;
+const MAX_STREAMS: usize = 512;
 
 /// How many read packets may wait for the feed loop. Bounded so a server that
 /// floods a stream cannot grow the queue without limit; a reader that finds it
@@ -2493,7 +2559,7 @@ pub async fn run(
     session.stage = Stage::Allocated;
     let delivery = std::sync::Arc::new(DatagramDelivery::default());
     let (endpoint, connection, _socket) = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(35),
         connect_webtransport_with_delivery(&allocation, Some(delivery.clone())),
     )
     .await
@@ -2916,8 +2982,13 @@ pub async fn run(
                         // `(6, 3)` on wire 4), and `sync.receive` is the reader
                         // that knows what a reply means. Every other datagram is
                         // a game packet and takes `feed_on`'s path.
-                        let fed_world =
-                            session.datagram(packet.wire_id, &packet.payload, &clock, &mut sync);
+                        let fed_world = session.datagram(
+                            packet.wire_id,
+                            packet.sequence,
+                            &packet.payload,
+                            &clock,
+                            &mut sync,
+                        );
                         if fed_world {
                             // Republished every 16 accepted packets, reliable or
                             // not: a session moving only on datagrams still

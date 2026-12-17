@@ -193,6 +193,52 @@ impl<T> ReplayJournal<T> {
         })
     }
 
+    /// Check and prune capacity for a record before mutating upstream state.
+    /// When this returns `Ok(())`, a subsequent `append_arc` with the same
+    /// `sequence` and `retained_payload_bytes` is guaranteed not to fail with
+    /// backpressure or ordering errors.
+    pub fn ensure_capacity(
+        &mut self,
+        sequence: u64,
+        retained_payload_bytes: usize,
+    ) -> Result<(), JournalError> {
+        let internal_overhead = size_of::<Retained<T>>()
+            .checked_add(size_of::<JournalEntry<T>>())
+            .and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))
+            .ok_or(JournalError::AccountingOverflow)?;
+        let accounted_bytes = internal_overhead
+            .checked_add(retained_payload_bytes)
+            .ok_or(JournalError::AccountingOverflow)?;
+        if let Some(previous) = self.newest_sequence {
+            if sequence <= previous {
+                return Err(JournalError::SequenceNotIncreasing {
+                    previous,
+                    requested: sequence,
+                });
+            }
+        }
+        self.prune_acknowledged();
+        loop {
+            let new_total = self
+                .accounted_bytes
+                .checked_add(accounted_bytes)
+                .ok_or(JournalError::AccountingOverflow)?;
+            if self.records.len() < self.max_records && new_total <= self.max_bytes {
+                return Ok(());
+            }
+            let Some(oldest) = self.records.front() else {
+                return Ok(());
+            };
+            if self.reader_needs(oldest.entry.sequence) {
+                return Err(JournalError::Backpressure {
+                    records: self.records.len(),
+                    accounted_bytes: self.accounted_bytes,
+                });
+            }
+            self.discard_oldest();
+        }
+    }
+
     /// Append a value using an already shared payload allocation.
     pub fn append_shared(
         &mut self,

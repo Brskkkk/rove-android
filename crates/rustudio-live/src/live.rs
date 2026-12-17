@@ -711,9 +711,14 @@ impl Live {
                     }
                 }
             }
+            let has_explicit_cg = values.iter().any(|(p, _)| p == "CollisionGroup");
+            let mut derived_cg: Option<String> = None;
             let mut changed_keys: Vec<rbx_dom_weak::Ustr> = Vec::new();
             if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                 for (property, value) in values {
+                    if !has_explicit_cg && property == "CollisionGroupReplicate" {
+                        derived_cg = decode_replicated_collision_group(&value);
+                    }
                     let key = ustr(&property);
                     // A bound singleton/container already existed: report the
                     // initial server write just as `set` does so `Changed` /
@@ -734,6 +739,16 @@ impl Live {
                     // arrived" when in fact every one did. That is the number
                     // the M3 report is read for.
                     self.count_written(class, &property);
+                }
+                if let Some(group) = derived_cg {
+                    let cg_key = ustr("CollisionGroup");
+                    let cg_val = Variant::String(group);
+                    let changed = bound && instance.properties.get(&cg_key) != Some(&cg_val);
+                    instance.properties.insert(cg_key, cg_val);
+                    if changed {
+                        stats.changes.push(LiveChange::Property { instance: r, name: cg_key });
+                        changed_keys.push(cg_key);
+                    }
                 }
             }
             for key in changed_keys {
@@ -822,6 +837,11 @@ impl Live {
             match self.convert(property, &class, value, conv) {
                 Ok(v) => {
                     let key = ustr(property);
+                    let derived_cg = if property == "CollisionGroupReplicate" {
+                        decode_replicated_collision_group(&v)
+                    } else {
+                        None
+                    };
                     if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript")
                         && matches!(property.as_str(), "Source" | "Bytecode" | "ScriptBytecode")
                     {
@@ -834,6 +854,7 @@ impl Live {
                             if changed && class == "Humanoid" && property == "Health" => Some((*old, *new)),
                         _ => None,
                     };
+                    let mut cg_changed = false;
                     if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                         clear_weld_script_shadow(instance, property);
                         instance.properties.insert(key, v);
@@ -844,12 +865,24 @@ impl Live {
                                 stats.changes.push(LiveChange::Health { instance: r, old_bits: old.to_bits(), new_bits: new.to_bits() });
                             }
                         }
+                        if let Some(group) = derived_cg {
+                            let cg_key = ustr("CollisionGroup");
+                            let cg_val = Variant::String(group);
+                            cg_changed = instance.properties.get(&cg_key) != Some(&cg_val);
+                            instance.properties.insert(cg_key, cg_val);
+                            if cg_changed {
+                                stats.changes.push(LiveChange::Property { instance: r, name: cg_key });
+                            }
+                        }
                         self.count_written(&class, property);
                     }
                     // The mark is what tells the scene, the physics and the
                     // Properties panel that this instance changed. Without it a
                     // moving part is a part that never moves on screen.
                     doc.mark_prop(r, key);
+                    if cg_changed {
+                        doc.mark_prop(r, ustr("CollisionGroup"));
+                    }
                     if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript")
                         && matches!(property.as_str(), "Source" | "Bytecode" | "ScriptBytecode")
                     {
@@ -1366,6 +1399,14 @@ fn reconcile_teams(doc: &mut Document, stats: &mut ApplyStats) {
         doc.set_prop_live(player, ustr("Team"), Variant::Ref(new));
         stats.changes.push(LiveChange::Property { instance: player, name: ustr("Team") });
         stats.changes.push(LiveChange::TeamMembership { player, old, new });
+    }
+}
+
+fn decode_replicated_collision_group(v: &Variant) -> Option<String> {
+    match v {
+        Variant::BinaryString(b) => rustudio_core::collision_groups::decode_collision_group_replicate(b.as_ref()),
+        Variant::String(s) => rustudio_core::collision_groups::decode_collision_group_replicate(s.as_bytes()),
+        _ => None,
     }
 }
 
@@ -2718,6 +2759,64 @@ mod tests {
         assert_eq!(live.referent("7:1"), None);
         assert_eq!(live.unregister_local_replicated(r1), None);
     }
+
+    #[test]
+    fn collision_groups_and_replicate_property_apply_without_refusal() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        let mut table = vec![1u8, 2u8];
+        for (id, mask, name) in [
+            (0u8, u32::MAX, "Default"),
+            (5u8, u32::MAX & !(1 << 5), "Players"),
+        ] {
+            table.push(id);
+            table.push(4);
+            table.extend_from_slice(&mask.to_le_bytes());
+            table.push(name.len() as u8);
+            table.extend_from_slice(name.as_bytes());
+        }
+        let table_hex: String = table.iter().map(|b| format!("{b:02x}")).collect();
+        let rep_hex: String = b"\x01Players".iter().map(|b| format!("{b:02x}")).collect();
+
+        let actions = [
+            action(serde_json::json!({
+                "sequence": 1, "kind": "create", "id": "ws:1",
+                "node": {
+                    "id": "ws:1", "class_name": "Workspace",
+                    "properties": {
+                        "CollisionGroupData": { "$bytes_hex": table_hex },
+                        "CollisionGroups": "Default^0^-1\\Players^5^-33"
+                    }
+                }
+            })),
+            action(serde_json::json!({
+                "sequence": 2, "kind": "create", "id": "p:1",
+                "node": {
+                    "id": "p:1", "class_name": "Part", "parent": "ws:1",
+                    "properties": {
+                        "CollisionGroupReplicate": { "$bytes_hex": rep_hex }
+                    }
+                }
+            })),
+        ];
+        let stats = live.apply(&mut doc, &actions, &mut conv);
+        assert_eq!(stats.refused_values, 0, "collision group properties must not be refused");
+        let part = live.referent("p:1").unwrap();
+        assert_eq!(doc.prop(part, "CollisionGroup"), Some(Variant::String("Players".into())));
+
+        let mut cg = rustudio_core::collision_groups::CollisionGroups::default();
+        assert!(cg.sync_from_document(&doc));
+        assert!(!cg.collidable("Players", "Players"));
+        assert!(cg.collidable("Players", "Default"));
+
+        let reset = [action(serde_json::json!({
+            "sequence": 3, "kind": "set", "id": "p:1",
+            "fields": { "CollisionGroupReplicate": { "$bytes_hex": "00" } }
+        }))];
+        let stats2 = live.apply(&mut doc, &reset, &mut conv);
+        assert_eq!(stats2.refused_values, 0);
+        assert_eq!(doc.prop(part, "CollisionGroup"), Some(Variant::String("Default".into())));
+    }
 }
 
 /// A live wire update to `WeldConstraint`'s replicated properties (`State`,
@@ -2735,4 +2834,5 @@ fn clear_weld_script_shadow(instance: &mut rbx_dom_weak::Instance, property: &st
         _ => return,
     };
     instance.properties.remove(&ustr(shadow));
+
 }

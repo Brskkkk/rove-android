@@ -429,10 +429,10 @@ pub const POSE_STALE_MS: u64 = 250;
 /// is exactly what this number was.
 ///
 /// The queue is bounded rather than unbounded because the alternative is a
-/// renderer that has stopped growing it without limit. 4096 batches is the
-/// whole of a place's patch with room to spare, and the drop path still counts
-/// (see `dropped()`), so a wedged editor is still visible as a number.
-pub const BATCH_BACKLOG: usize = 4096;
+/// renderer that has stopped growing it without limit. 16384 batches is a
+/// crowded place's initial patch with room to spare, and the drop path still
+/// counts (see `dropped()`), so a wedged editor is still visible as a number.
+pub const BATCH_BACKLOG: usize = 16384;
 
 /// Continuous spatial/kinematic properties where an earlier `"set"` is
 /// completely superseded by a newer `"set"` for the same `(id, field)` when no
@@ -590,12 +590,21 @@ impl LiveWorld {
                 coalesce_spatial_sets(&mut queue);
             }
             while queue.len() > BATCH_BACKLOG {
-                // Drop the *oldest*, not the newest: the newest is the state a
-                // person is looking at, and the next `create` for anything
-                // dropped is not coming. Counted, because this is a real loss
-                // and the report must say so rather than present a world that
-                // is quietly missing a piece of itself.
-                queue.pop_front();
+                // Prefer shedding stale state-only sets before lifecycle or
+                // initial-world boundary batches, then fall back to the oldest
+                // batch only if no pure property batch can be discarded.
+                let drop_idx = queue.iter().position(|b| {
+                    !b.initial_world_tag
+                        && !b.actions.is_empty()
+                        && b.actions
+                            .iter()
+                            .all(|a| a.get("kind").and_then(J::as_str) == Some("set"))
+                });
+                if let Some(idx) = drop_idx {
+                    queue.remove(idx);
+                } else {
+                    queue.pop_front();
+                }
                 self.inner.dropped_batches.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1166,6 +1175,24 @@ mod tests {
         let taken = live.take();
         let last = taken.last().expect("a batch");
         assert_eq!(last.actions[0]["id"], format!("p{}", BATCH_BACKLOG + 2));
+    }
+
+    #[test]
+    fn backlog_sheds_pure_set_batches_before_dropping_creates() {
+        let live = LiveWorld::new();
+        live.publish(vec![create("hero")], counters(0));
+        let set_action = serde_json::json!({"kind": "set", "id": "hero", "fields": {}});
+        for i in 1..BATCH_BACKLOG {
+            live.publish(vec![set_action.clone()], counters(i));
+        }
+        // Queue is now full: 1 create + (BATCH_BACKLOG - 1) set-only batches.
+        // Publishing one more create must evict an old set batch, keeping "hero".
+        live.publish(vec![create("newest")], counters(BATCH_BACKLOG));
+        assert_eq!(live.pending(), BATCH_BACKLOG);
+        assert_eq!(live.dropped(), 1);
+        let taken = live.take();
+        assert_eq!(taken.first().unwrap().actions[0]["id"], "hero");
+        assert_eq!(taken.last().unwrap().actions[0]["id"], "newest");
     }
 
     #[test]

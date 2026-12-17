@@ -748,9 +748,23 @@ impl Scene {
         // Parts whose SurfaceAppearance Color changed: only the tint is re-read.
         let mut retinted = std::mem::take(&mut self.scratch_retinted);
         let cframe = rbx_dom_weak::ustr("CFrame");
-        // A Bone / joint / FaceControls added, removed, renamed or re-pointed:
-        // skinned parts look their Bones up again and are redrawn.
-        let mut rig = false;
+        // Bone/FaceControls changes require rebuilding the document-wide RigIndex;
+        // rigid-joint changes (Motor6D/Weld/etc.) only invalidate the touched
+        // Model's ModelRig and skinned parts, avoiding full-DOM rescans and
+        // redrawing every other player's skinned rig on a crowded server.
+        let mut bone_rig = false;
+        let mut joint_rig_global = false;
+        let mut joint_rig_models: HashSet<Ref> = HashSet::new();
+        let ancestor_model = |r: Ref| -> Option<Ref> {
+            let mut cur = doc.dom.get_by_ref(r)?.parent();
+            while let Some(inst) = doc.dom.get_by_ref(cur) {
+                if doc::is_a(&inst.class, "Model") {
+                    return Some(cur);
+                }
+                cur = inst.parent();
+            }
+            None
+        };
         let mut skipped_dependencies = 0usize;
         let mut skipped_pose_dependencies = 0usize;
         // What the marks were, which says why the frame re-read what it did:
@@ -776,10 +790,18 @@ impl Scene {
                     self.terrain_dirty = true;
                 }
                 doc::Mark::Prop(r, name) => {
-                    if matches!(name.as_str(), "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
-                        && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
-                    {
-                        rig = true;
+                    if matches!(name.as_str(), "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1") {
+                        if let Some(c) = doc.class_of(r) {
+                            if crate::skin::bone_rig_class(&c) {
+                                bone_rig = true;
+                            } else if crate::skin::rig_class(&c) {
+                                if let Some(model) = ancestor_model(r) {
+                                    joint_rig_models.insert(model);
+                                } else {
+                                    joint_rig_global = true;
+                                }
+                            }
+                        }
                     }
                     marks_typed += 1;
                     if self.index.contains_key(&r) {
@@ -837,8 +859,18 @@ impl Scene {
                 doc::Mark::Tree(r) => {
                     marks_trees += 1;
                     for d in doc.subtree(r) {
-                        if !rig && doc.class_any(d).is_some_and(|c| crate::skin::rig_class(&c)) {
-                            rig = true;
+                        if !bone_rig {
+                            if let Some(c) = doc.class_any(d) {
+                                if crate::skin::bone_rig_class(&c) {
+                                    bone_rig = true;
+                                } else if !joint_rig_global && crate::skin::rig_class(&c) {
+                                    if let Some(model) = ancestor_model(d) {
+                                        joint_rig_models.insert(model);
+                                    } else {
+                                        joint_rig_global = true;
+                                    }
+                                }
+                            }
                         }
                         if self.index.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| self.is_part_class(c))
@@ -878,10 +910,28 @@ impl Scene {
         drop(marks_scope);
         rustudio_core::bench::add("ss_dep_physics_skipped", skipped_dependencies as f64, 1);
         rustudio_core::bench::add("ss_dep_pose_skipped", skipped_pose_dependencies as f64, 1);
-        if rig {
+        if bone_rig {
             crate::skin::rig_changed();
             for p in &self.parts {
                 if p.skinned {
+                    full.insert(p.r);
+                }
+            }
+        } else if joint_rig_global {
+            crate::skin::joint_rig_changed(doc.id, None);
+            for p in &self.parts {
+                if p.skinned {
+                    full.insert(p.r);
+                }
+            }
+        } else if !joint_rig_models.is_empty() {
+            for &model in &joint_rig_models {
+                crate::skin::joint_rig_changed(doc.id, Some(model));
+            }
+            for p in &self.parts {
+                if p.skinned
+                    && ancestor_model(p.r).is_some_and(|m| joint_rig_models.contains(&m))
+                {
                     full.insert(p.r);
                 }
             }

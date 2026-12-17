@@ -2433,6 +2433,7 @@ impl Physics {
         let marks = match marks {
             doc::Marks::All => {
                 let _p = rustudio_core::bench::scope("ps_reconcile");
+                self.sync_collision_groups(doc);
                 self.queued.clear();
                 self.held_marks.clear();
                 self.reconcile(doc);
@@ -2497,12 +2498,14 @@ impl Physics {
                     | "State"
                     | "CollisionGroup"
                     | "CollisionGroupId"
+                    | "CollisionGroupReplicate"
             )
         };
         // Movers to re-read, attachments that moved between parts, terrain.
         let mut movers: HashSet<Ref> = HashSet::default();
         let mut attachments: HashSet<Ref> = HashSet::default();
         let mut terrain = false;
+        let mut groups_dirty = false;
         // Queued refs lost their property names: re-check them all ways.
         for r in &seeds {
             self.note_other(doc, *r, &mut movers, &mut attachments, &mut terrain);
@@ -2518,6 +2521,10 @@ impl Physics {
                         }
                         continue;
                     }
+                    if matches!(name.as_str(), "CollisionGroupData" | "CollisionGroups") {
+                        groups_dirty = true;
+                        continue;
+                    }
                     if self.movers.contains_key(&r)
                         || doc.class_of(r).is_some_and(|c| is_mover_class(&c))
                     {
@@ -2528,25 +2535,66 @@ impl Physics {
                     {
                         terrain = true;
                     }
-                    if matches!(name.as_str(), "CollisionGroup" | "CollisionGroupId")
-                        && self.parts.contains_key(&r)
-                    {
-                        // A part's new collision group goes onto its collider
-                        // in place (as `reapply_groups` does when the group table
-                        // changes): rebuilding it woke it, and a script that
-                        // regroups the whole map — LBG does, 6500 parts at a
-                        // time — rebuilt and woke every resting part at once.
+                    if matches!(
+                        name.as_str(),
+                        "CollisionGroup" | "CollisionGroupId" | "CollisionGroupReplicate"
+                    ) {
                         let g = self.part_groups(doc, r);
-                        let c = self.parts[&r].collider;
-                        if let Some(col) = self.world.colliders.get_mut(c) {
-                            if col.collision_groups() != g {
-                                col.set_collision_groups(g);
-                                if let Some(sv) = self.studio.as_mut() {
-                                    sv.support_changed(c);
+                        let mut handled = false;
+                        if let Some(pb) = self.parts.get(&r) {
+                            let c = pb.collider;
+                            if let Some(col) = self.world.colliders.get_mut(c) {
+                                if col.collision_groups() != g {
+                                    col.set_collision_groups(g);
+                                    if let Some(sv) = self.studio.as_mut() {
+                                        sv.support_changed(c);
+                                    }
                                 }
                             }
+                            handled = true;
                         }
-                        continue;
+                        if let Some(model) = self.hums.of_part.get(&r).copied() {
+                            if let Some(hb) = self.hums.by_model.get(&model) {
+                                let hum_cols: Vec<rp::ColliderHandle> = hb
+                                    .parts
+                                    .iter()
+                                    .filter(|hp| hp.part == r)
+                                    .map(|hp| hp.collider)
+                                    .collect();
+                                for c in hum_cols {
+                                    if let Some(col) = self.world.colliders.get_mut(c) {
+                                        if col.collision_groups() != g {
+                                            col.set_collision_groups(g);
+                                            if let Some(sv) = self.studio.as_mut() {
+                                                sv.support_changed(c);
+                                            }
+                                        }
+                                    }
+                                }
+                                let ghost_cols: Vec<(rp::ColliderHandle, rp::ColliderHandle)> = self
+                                    .hums
+                                    .ghosts
+                                    .values()
+                                    .flat_map(|gh| gh.colliders.iter().copied())
+                                    .collect();
+                                for (orig, copy) in ghost_cols {
+                                    if self.by_collider.get(&orig) == Some(&r) {
+                                        if let Some(col) = self.world.colliders.get_mut(copy) {
+                                            if col.collision_groups() != g {
+                                                col.set_collision_groups(g);
+                                                if let Some(sv) = self.studio.as_mut() {
+                                                    sv.support_changed(copy);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            handled = true;
+                        }
+                        if handled {
+                            continue;
+                        }
                     }
                     if structural(name.as_str()) {
                         if self.joints.contains_key(&r)
@@ -2586,6 +2634,9 @@ impl Physics {
             }
         }
         drop(marks_scope);
+        if groups_dirty {
+            self.sync_collision_groups(doc);
+        }
         if !attachments.is_empty() {
             for (r, m) in &self.movers {
                 if m.att0.is_some_and(|a| attachments.contains(&a))
@@ -4277,12 +4328,22 @@ impl Physics {
         self.studio.as_ref().map(|s| s.stats)
     }
 
-    /// A part's interaction groups from its CollisionGroup.
+    /// Import any replicated collision group table from `doc` (`CollisionGroupData`
+    /// or `CollisionGroups`) and update every collider if the table version changed.
+    pub fn sync_collision_groups(&mut self, doc: &Document) {
+        if let Ok(mut g) = self.groups.lock() {
+            g.sync_from_document(doc);
+        }
+        self.reapply_groups(doc);
+    }
+
+    /// A part's interaction groups from its CollisionGroup / CollisionGroupReplicate / CollisionGroupId.
     fn part_groups(&self, doc: &Document, r: Ref) -> rp::InteractionGroups {
-        let name = match doc.prop(r, "CollisionGroup") {
-            Some(Variant::String(s)) if !s.is_empty() => s,
-            _ => rustudio_core::collision_groups::DEFAULT.to_string(),
-        };
+        let name = self
+            .groups
+            .lock()
+            .map(|g| g.resolve_part_group(doc, r))
+            .unwrap_or_else(|_| rustudio_core::collision_groups::DEFAULT.to_string());
         self.interaction(&name)
     }
 
@@ -4295,8 +4356,8 @@ impl Physics {
         )
     }
 
-    /// Scripts changed the collision groups: every collider takes its
-    /// group's new bits.
+    /// Scripts or replicated CollisionGroupData changed the collision groups:
+    /// every part, humanoid, and ghost collider takes its group's new bits.
     fn reapply_groups(&mut self, doc: &Document) {
         let v = self.groups.lock().map(|g| g.version).unwrap_or(0);
         if v == self.groups_seen {
@@ -4312,6 +4373,42 @@ impl Physics {
                     col.set_collision_groups(g);
                     if let Some(sv) = self.studio.as_mut() {
                         sv.support_changed(c);
+                    }
+                }
+            }
+        }
+        let hum_cols: Vec<(Ref, rp::ColliderHandle)> = self
+            .hums
+            .by_model
+            .values()
+            .flat_map(|hb| hb.parts.iter().map(|hp| (hp.part, hp.collider)))
+            .collect();
+        for (r, c) in hum_cols {
+            let g = self.part_groups(doc, r);
+            if let Some(col) = self.world.colliders.get_mut(c) {
+                if col.collision_groups() != g {
+                    col.set_collision_groups(g);
+                    if let Some(sv) = self.studio.as_mut() {
+                        sv.support_changed(c);
+                    }
+                }
+            }
+        }
+        let ghost_cols: Vec<(rp::ColliderHandle, rp::ColliderHandle)> = self
+            .hums
+            .ghosts
+            .values()
+            .flat_map(|gh| gh.colliders.iter().copied())
+            .collect();
+        for (orig, copy) in ghost_cols {
+            let Some(g) = self.world.colliders.get(orig).map(|c| c.collision_groups()) else {
+                continue;
+            };
+            if let Some(col) = self.world.colliders.get_mut(copy) {
+                if col.collision_groups() != g {
+                    col.set_collision_groups(g);
+                    if let Some(sv) = self.studio.as_mut() {
+                        sv.support_changed(copy);
                     }
                 }
             }
