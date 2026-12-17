@@ -81,11 +81,11 @@ impl std::error::Error for AllocationError {}
 
 /// Response and token bounds shared with the live client. Unused when the crate
 /// is built without `live`, which is the build the offline tests run in.
-#[cfg_attr(not(feature = "live"), allow(dead_code))]
-pub(crate) /// Bound on any single gamejoin reply: a crowded place's join script with
+/// Bound on any single gamejoin reply: a crowded place's join script with
 /// server metadata and feature tables stays well below this, while a bogus
 /// response cannot exhaust memory.
-const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+#[cfg_attr(not(feature = "live"), allow(dead_code))]
+pub(crate) const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// Maximum GameJoin poll attempts while the server reports pending/queued
 /// (`status` 0, 1, or 6 — waiting, loading, or server-full queue).
 pub const MAX_ALLOCATION_POLL_ATTEMPTS: usize = 20;

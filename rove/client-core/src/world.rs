@@ -1974,21 +1974,21 @@ impl WorldStore {
     /// an action requires general delta handling.
     pub(crate) fn apply_instance_state_delta(&mut self, delta: &Value) -> Result<(), String> {
         if Arc::strong_count(&self.data) != 1 {
-            return self.apply_delta_internal(delta, None, None, None);
+            return self.apply_delta_internal(delta, None, &[], &[]);
         }
         let Some(envelope) = delta.as_object() else {
-            return self.apply_delta_internal(delta, None, None, None);
+            return self.apply_delta_internal(delta, None, &[], &[]);
         };
-        if envelope.get("version").and_then(Value::as_u64) != Some(1)
+        if envelope.get("version").and_then(Value::as_u64) != Some(REQUIRED_VERSION)
             || envelope.get("delta").and_then(Value::as_bool) != Some(true)
         {
-            return self.apply_delta_internal(delta, None, None, None);
+            return self.apply_delta_internal(delta, None, &[], &[]);
         }
         let Some(target_sequence) = envelope.get("sequence").and_then(Value::as_u64) else {
-            return self.apply_delta_internal(delta, None, None, None);
+            return self.apply_delta_internal(delta, None, &[], &[]);
         };
         let Some(actions) = envelope.get("actions").and_then(Value::as_array) else {
-            return self.apply_delta_internal(delta, None, None, None);
+            return self.apply_delta_internal(delta, None, &[], &[]);
         };
         if target_sequence < self.data.sequence {
             return Err("world delta sequence moved backwards".into());
@@ -2017,7 +2017,7 @@ impl WorldStore {
             }
             last_action_sequence = sequence;
             if object.get("kind").and_then(Value::as_str) != Some("set") {
-                return self.apply_delta_internal(delta, None, None, None);
+                return self.apply_delta_internal(delta, None, &[], &[]);
             }
             let id = required_str(object.get("id"), "set id")?;
             let fields = object
@@ -2025,13 +2025,13 @@ impl WorldStore {
                 .and_then(Value::as_object)
                 .ok_or("set action fields must be an object")?;
             if fields.contains_key("Parent") || fields.contains_key("Name") {
-                return self.apply_delta_internal(delta, None, None, None);
+                return self.apply_delta_internal(delta, None, &[], &[]);
             }
             let slot = if let Some(&idx) = staged_index.get(id) {
                 idx
             } else {
                 let Some(record) = self.data.get(id) else {
-                    return self.apply_delta_internal(delta, None, None, None);
+                    return self.apply_delta_internal(delta, None, &[], &[]);
                 };
                 let idx = staged.len();
                 staged.push(record.as_ref().clone());
@@ -2052,7 +2052,7 @@ impl WorldStore {
         }
 
         let Some(data) = Arc::get_mut(&mut self.data) else {
-            return self.apply_delta_internal(delta, None, None, None);
+            return self.apply_delta_internal(delta, None, &[], &[]);
         };
         for record in staged {
             data.replace_record(record);
