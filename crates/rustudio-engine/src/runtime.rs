@@ -14984,7 +14984,30 @@ mod weld_offset_tests {
 
     #[test]
     fn can_collide_with_and_team_get_players_and_sparse_cg_ids() {
-        let out = run(|_| {}, r#"
+        let out = run(|d| {
+            let root = d.dom.root_ref();
+            let teams = d.find_child(root, "Teams").unwrap_or_else(|| {
+                d.dom.insert(root, InstanceBuilder::new("Teams").with_name("Teams"))
+            });
+            let players = d.find_child(root, "Players").unwrap_or_else(|| {
+                d.dom.insert(root, InstanceBuilder::new("Players").with_name("Players"))
+            });
+            let red = d.dom.insert(teams, InstanceBuilder::new("Team").with_name("Red"));
+            d.dom.insert(
+                players,
+                InstanceBuilder::new("Player")
+                    .with_name("P1")
+                    .with_property("Neutral", false)
+                    .with_property("Team", red),
+            );
+            d.dom.insert(
+                players,
+                InstanceBuilder::new("Player")
+                    .with_name("P2")
+                    .with_property("Neutral", true)
+                    .with_property("Team", red),
+            );
+        }, r#"
             local physics = game:GetService("PhysicsService")
             local teams = game:GetService("Teams")
             local players = game:GetService("Players")
@@ -15019,23 +15042,18 @@ mod weld_offset_tests {
             ncc.Enabled = false
             assert(a:CanCollideWith(b) == true)
 
-            -- Team:GetPlayers filters out Neutral players.
-            local red = Instance.new("Team")
-            red.Name = "Red"
-            red.TeamColor = BrickColor.new("Bright red")
-            red.Parent = teams
-            local p1 = Instance.new("Player")
-            p1.Name = "P1"
-            p1.Neutral = false
-            p1.Team = red
-            p1.Parent = players
-            local p2 = Instance.new("Player")
-            p2.Name = "P2"
-            p2.Neutral = true
-            p2.Team = red
-            p2.Parent = players
+            -- Team:GetPlayers filters out Neutral players (even when Team ref is set in DOM).
+            local red = teams:FindFirstChild("Red")
+            local p1 = players:FindFirstChild("P1")
+            local p2 = players:FindFirstChild("P2")
+            assert(red and p1 and p2)
             local list = red:GetPlayers()
             assert(#list == 1 and list[1] == p1, "Neutral player must not appear in Team:GetPlayers()")
+            p1.Neutral = true
+            assert(#red:GetPlayers() == 0, "Setting Neutral=true must remove player from Team:GetPlayers()")
+            p2.Team = red
+            local list2 = red:GetPlayers()
+            assert(#list2 == 1 and list2[1] == p2, "Setting Team must clear Neutral and include player")
 
             -- Sparse collision group IDs after unregistering an earlier group.
             physics:UnregisterCollisionGroup("Humans")
