@@ -2087,7 +2087,7 @@ pub static STUBS: [Stub; 4723] = [
     Stub { class: "SurfaceGui", member: "Brightness", kind: Kind::Property, read_only: false, default: "1" },
     Stub { class: "SurfaceGui", member: "CanvasSize", kind: Kind::Property, read_only: false, default: "Vector2.new(800, 600)" },
     Stub { class: "SurfaceGui", member: "ClipsDescendants", kind: Kind::Property, read_only: false, default: "true" },
-    Stub { class: "SurfaceGui", member: "LightInfluence", kind: Kind::Property, read_only: false, default: "1" },
+    Stub { class: "SurfaceGui", member: "LightInfluence", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "SurfaceGui", member: "MaxDistance", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "SurfaceGui", member: "PixelsPerStud", kind: Kind::Property, read_only: false, default: "50" },
     Stub { class: "SurfaceGui", member: "SizingMode", kind: Kind::Property, read_only: false, default: "Enum.SurfaceGuiSizingMode.FixedSize" },

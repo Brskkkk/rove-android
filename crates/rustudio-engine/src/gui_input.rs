@@ -3303,10 +3303,10 @@ fn world_gui_light([li, bright]: [f32; 2], scene_light: impl FnOnce() -> f32) ->
 }
 
 /// A world GUI's LightInfluence (0..1) and Brightness (≥ 0).
-/// Roblox defaults LightInfluence to 0 for BillboardGui and 1 for SurfaceGui.
+/// Roblox engine defaults (`Instance.new` / `rbx_reflection_database`) set
+/// LightInfluence to 0 and Brightness to 1 for both BillboardGui and SurfaceGui.
 fn light_props(d: &Document, g: Ref) -> [f32; 2] {
-    let default_li = if d.class_of(g).as_deref() == Some("BillboardGui") { 0.0 } else { 1.0 };
-    [num(d, g, "LightInfluence", default_li).clamp(0.0, 1.0), num(d, g, "Brightness", 1.0).max(0.0)]
+    [num(d, g, "LightInfluence", 0.0).clamp(0.0, 1.0), num(d, g, "Brightness", 1.0).max(0.0)]
 }
 
 /// What a SurfaceGui's placement reads from itself and which part it is on
@@ -4391,6 +4391,12 @@ mod world_gui_tests {
         let bb = d.insert(root, InstanceBuilder::new("BillboardGui"));
         let sg = d.insert(root, InstanceBuilder::new("SurfaceGui"));
         assert_eq!(light_props(&d, bb), [0.0, 1.0]);
+        assert_eq!(light_props(&d, sg), [0.0, 1.0]);
+        d.dom
+            .get_by_ref_mut(sg)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("LightInfluence"), Variant::Float32(1.0));
         assert_eq!(light_props(&d, sg), [1.0, 1.0]);
     }
 

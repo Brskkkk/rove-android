@@ -446,7 +446,8 @@ mod tests {
         assert_eq!(track.sample(t + Duration::from_millis(300), false).unwrap().pos.x, 2.0);
         track.push(t + Duration::from_millis(310), at(2.0), at(50.0));
         assert_eq!(track.sample(t + Duration::from_millis(310), true).unwrap().pos.x, 50.0);
-        assert!(track.sample(t + Duration::from_secs(2), true).is_none());
+        assert_eq!(track.sample(t + Duration::from_secs(2), true).unwrap().pos.x, 50.0);
+        assert!(track.sample(t + Duration::from_millis(310) + IDLE + Duration::from_millis(1), true).is_none());
     }
     #[test]
     fn prediction_is_bounded_and_only_uses_two_real_updates() {
