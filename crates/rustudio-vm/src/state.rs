@@ -596,21 +596,30 @@ impl Lua {
         }
     }
 
-    /// Toggles mlua's JIT. On luaur, `--!native` modules / `@native` functions
-    /// are already AOT-compiled at chunk load (`luaur-rt` `CodeGen_OnlyNativeModules`)
-    /// where native codegen + unwind are supported; there is no separate toggle.
+    /// Toggles JIT compilation of `--!native` / `@native` chunks on load across
+    /// both `mlua` and `luaur` backends (honors `RUSTUDIO_NO_NATIVE=1` and
+    /// `NativeQueue` deferred loading).
     pub fn enable_jit(&self, enable: bool) {
-        if let Lua::Mlua(m) = self {
-            m.enable_jit(enable);
+        match self {
+            Lua::Mlua(m) => m.enable_jit(enable),
+            Lua::Luaur(l) => l.enable_jit(enable),
         }
     }
 
-    /// Queues a single function for mlua native compilation. No-op on luaur
-    /// (native compilation happens at chunk load).
+    /// Compiles `--!native` / `@native` protos of an already-loaded function
+    /// immediately on either backend (used by `NativeQueue` / `native_drain`).
     pub fn compile_native(&self, f: &Function) {
-        if let (Lua::Mlua(m), Function::Mlua(f)) = (self, f) {
-            m.compile_native(f);
+        match (self, f) {
+            (Lua::Mlua(m), Function::Mlua(f)) => m.compile_native(f),
+            (Lua::Luaur(l), Function::Luaur(f)) => l.compile_native(f),
+            _ => {}
         }
+    }
+
+    /// Whether the `luaur` backend has native JIT codegen compiled in and
+    /// supported on the current CPU/OS (including Android `aarch64` & `x86_64`).
+    pub fn luaur_codegen_supported() -> bool {
+        luaur_rt::Lua::codegen_supported()
     }
     /// Sets a Luau fast-flag by name on both backends (see `runtime::luau_flags`).
     pub fn set_fflag(name: &str, enabled: bool) -> std::result::Result<(), ()> {

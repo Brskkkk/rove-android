@@ -1260,3 +1260,34 @@ fn luau_0746_fastpcall_binary_executes_on_both_backends_without_rewriting() {
         assert_eq!(result, "fastpcall-ok", "{backend:?}");
     }
 }
+
+#[test]
+fn luaur_native_jit_toggle_and_deferred_compile() {
+    // Exercises the NativeQueue workflow on both backends: load `--!native`
+    // while JIT is paused (`enable_jit(false)`), restore JIT, run
+    // `compile_native(&f)` on demand, and confirm results match including
+    // pcall/error paths.
+    let src = r#"--!native
+local function sum(n: number): number
+    local acc = 0
+    for i = 1, n do
+        acc += i
+    end
+    return acc
+end
+local ok, err = pcall(function() error("boom") end)
+assert(not ok and string.find(tostring(err), "boom") ~= nil)
+return sum(100)
+"#;
+    for backend in [Backend::Mlua, Backend::Luaur] {
+        let lua = Lua::new_with_backend(backend);
+        lua.enable_jit(false);
+        let f = lua.load(src).set_name("=deferred_native").into_function().unwrap();
+        lua.enable_jit(true);
+        let v_interp: i64 = f.call(()).unwrap();
+        assert_eq!(v_interp, 5050, "{backend:?} interp");
+        lua.compile_native(&f);
+        let v_native: i64 = f.call(()).unwrap();
+        assert_eq!(v_native, 5050, "{backend:?} native");
+    }
+}

@@ -321,16 +321,19 @@ pub fn run(app: AndroidApp) {
             // boundary is a crash, not an ordinary Lua error. Don't touch the
             // exception's raw VM pointer: the VM may have been dropped.
             if let Some((status, origin)) = mlua::luaur_exception_origin(payload.as_ref()) {
-                log::error!("rustudio: uncaught luaur VM exception escaped to editor loop (status={status}, thrown at {origin}); original Lua error may be in Output");
+                let origin_note = origin
+                    .map(|o| format!(", thrown at {o}"))
+                    .unwrap_or_default();
+                log::error!("rustudio: uncaught luaur VM exception escaped to editor loop (status={status}{origin_note}); original Lua error may be in Output");
                 // Lua exceptions are intentionally suppressed by the VM's panic
                 // hook because most are caught normally. Only here do we know
                 // that one escaped all protection and actually terminated Play.
                 // The VM may already have been dropped; never dereference its
                 // state pointer. The location is captured as static metadata at
-                // the throw site; this is not a stack trace.
+                // the throw site when provided; this is not a stack trace.
                 if rustudio_core::crash::last_report().is_none() {
                     let body = format!(
-                        "panic in thread 'editor':\nuncaught luaur VM exception escaped to editor loop (status={status}, thrown at {origin}); see the session log and Output for preceding errors."
+                        "panic in thread 'editor':\nuncaught luaur VM exception escaped to editor loop (status={status}{origin_note}); see the session log and Output for preceding errors."
                     );
                     if let Some(path) = rustudio_core::crash::write_event("uncaught luaur VM exception", &body) {
                         log::error!("rustudio: crash report written to {}", path.display());

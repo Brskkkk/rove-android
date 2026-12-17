@@ -60,6 +60,23 @@ on:
         default: "standard"
         type: choice
         options: [standard, thin-cgu1, fat-cgu1]
+      vm:
+        description: "Default game VM when debug.rustudio.env omits RUSTUDIO_VM (both VMs are compiled in, with luaur JIT enabled)"
+        required: false
+        default: "mlua"
+        type: choice
+        options: [mlua, luaur]
+      pgo:
+        description: "Android PGO mode: off (default), generate (instrumented APK writing /data/local/tmp/rustudio-pgo/*.profraw), or use (apply pgo_profile_url)"
+        required: false
+        default: "off"
+        type: choice
+        options: [off, generate, use]
+      pgo_profile_url:
+        description: "URL to a merged LLVM .profdata file (required when pgo=use)"
+        required: false
+        default: ""
+        type: string
       architecture:
         description: "Build both APK architectures, or just one for a device experiment"
         required: false
@@ -176,7 +193,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust-all-crates
-          key: android-${{ matrix.arch }}-${{ matrix.profile }}-${{ startsWith(github.ref, 'refs/tags/v') && 'public' || github.event.inputs.diagnostics || 'diagnostic' }}-${{ matrix.profile == 'release' && github.event.inputs.release_optimization || 'standard' }}
+          key: android-${{ matrix.arch }}-${{ matrix.profile }}-${{ startsWith(github.ref, 'refs/tags/v') && 'public' || github.event.inputs.diagnostics || 'diagnostic' }}-${{ matrix.profile == 'release' && github.event.inputs.release_optimization || 'standard' }}-${{ github.event.inputs.vm || 'mlua' }}-${{ github.event.inputs.pgo || 'off' }}
           cache-on-failure: true
           cache-all-crates: true
           cache-workspace-crates: true
@@ -253,6 +270,9 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: thin
           RELEASE_OPTIMIZATION: ${{ github.event.inputs.release_optimization || 'standard' }}
           BUILD_KIND: ${{ startsWith(github.ref, 'refs/tags/v') && 'public' || github.event.inputs.diagnostics || 'diagnostic' }}
+          VM_DEFAULT: ${{ github.event.inputs.vm || 'mlua' }}
+          PGO_MODE: ${{ github.event.inputs.pgo || 'off' }}
+          PGO_PROFILE_URL: ${{ github.event.inputs.pgo_profile_url || '' }}
         run: |
           set -euo pipefail
           if [ "${{ matrix.profile }}" = "release" ]; then
@@ -271,18 +291,50 @@ jobs:
             export X_PEM="$SIGNING_PEM"
             echo "Signing the release APK with the provided key"
           fi
-          # `--features live`: the player join (M2c) — rustudio-join's
-          # WebTransport, HTTPS sign in and src/join_window.rs. Off by default
-          # so a source build without it is unchanged.
+          # `--features live,luaur-jit`: the player join (M2c) plus native JIT
+          # codegen for the pure-Rust luaur VM on Android (aarch64 & x86_64,
+          # TouseefX/luaur b4263520).
           case "$BUILD_KIND" in
-            diagnostic) features=live ;;
-            public) features=live,public-release ;;
+            diagnostic) features=live,luaur-jit ;;
+            public) features=live,luaur-jit,public-release ;;
             *) echo "Invalid diagnostics build kind: $BUILD_KIND" >&2; exit 1 ;;
           esac
+          if [ "$VM_DEFAULT" = "luaur" ]; then
+            features="${features},default-luaur"
+          fi
           if [ "$BUILD_KIND" = public ] && [ "${{ matrix.profile }}" != release ]; then
             echo "Public APK requires the release profile" >&2; exit 1
           fi
-          echo "APK kind: $BUILD_KIND; Cargo features: $features"
+          case "${{ matrix.arch }}" in
+            arm64) target_env=CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS ;;
+            x64) target_env=CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS ;;
+            *) echo "Unknown Android arch: ${{ matrix.arch }}" >&2; exit 1 ;;
+          esac
+          case "$PGO_MODE" in
+            off) ;;
+            generate)
+              if [ "${{ matrix.profile }}" != "release" ]; then
+                echo "Android PGO requires the release profile" >&2; exit 1
+              fi
+              export "$target_env=${!target_env:-} -Cprofile-generate=/data/local/tmp/rustudio-pgo"
+              echo "Android PGO: generating raw profiles under /data/local/tmp/rustudio-pgo"
+              ;;
+            use)
+              if [ "${{ matrix.profile }}" != "release" ]; then
+                echo "Android PGO requires the release profile" >&2; exit 1
+              fi
+              if [ -z "$PGO_PROFILE_URL" ]; then
+                echo "Android PGO mode 'use' requires pgo_profile_url" >&2; exit 1
+              fi
+              mkdir -p "$RUNNER_TEMP/pgo"
+              curl -fsSL "$PGO_PROFILE_URL" -o "$RUNNER_TEMP/pgo/merged.profdata"
+              test -s "$RUNNER_TEMP/pgo/merged.profdata"
+              export "$target_env=${!target_env:-} -Cprofile-use=$RUNNER_TEMP/pgo/merged.profdata -Cllvm-args=-pgo-warn-missing-function"
+              echo "Android PGO: using merged profile from $PGO_PROFILE_URL"
+              ;;
+            *) echo "Unknown Android PGO mode: $PGO_MODE" >&2; exit 1 ;;
+          esac
+          echo "APK kind: $BUILD_KIND; default VM: $VM_DEFAULT; PGO: $PGO_MODE; Cargo features: $features"
           args=(build -p rustudio-android --features "$features" --platform android --arch "${{ matrix.arch }}" --format apk)
           if [ "${{ matrix.profile }}" = "release" ]; then
             args+=(--release)
@@ -362,7 +414,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-${{ matrix.arch }}-${{ matrix.profile }}-${{ startsWith(github.ref, 'refs/tags/v') && 'public' || github.event.inputs.diagnostics || 'diagnostic' }}${{ matrix.profile == 'release' && github.event.inputs.release_optimization && github.event.inputs.release_optimization != 'standard' && format('-{0}', github.event.inputs.release_optimization) || '' }}.apk
+          name: rustudio-${{ matrix.arch }}-${{ matrix.profile }}-${{ startsWith(github.ref, 'refs/tags/v') && 'public' || github.event.inputs.diagnostics || 'diagnostic' }}${{ matrix.profile == 'release' && github.event.inputs.release_optimization && github.event.inputs.release_optimization != 'standard' && format('-{0}', github.event.inputs.release_optimization) || '' }}${{ github.event.inputs.vm == 'luaur' && '-luaur' || '' }}${{ github.event.inputs.pgo && github.event.inputs.pgo != 'off' && format('-pgo-{0}', github.event.inputs.pgo) || '' }}.apk
           path: dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk
           if-no-files-found: error
           retention-days: 14
@@ -438,6 +490,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+      - name: luaur JIT and FASTPCALL v14 tests
+        run: |
+          cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-vm --features native-codegen --lib exception_diagnostics_tests -- --test-threads=1
+          cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-vm --features native-codegen --test parity luaur_native_jit_toggle_and_deferred_compile -- --test-threads=1
+          cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-vm --features native-codegen --test parity luau_0746_fastpcall_binary_executes_on_both_backends_without_rewriting -- --test-threads=1
       - name: Prompt tests on luaur
         run: RUSTUDIO_VM=luaur cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --lib gui_prompt_ -- --test-threads=1
       - name: Prompt tests on mlua

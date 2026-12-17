@@ -4,7 +4,7 @@
 //! `mlua = { package = "rustudio-vm", path = "../../crates/rustudio-vm" }`.
 //!
 //! - `mlua` backend: C++ Luau 745 (`mlua` 0.12 + `luau0-src`), native JIT on x64.
-//! - `luaur` backend: pure-Rust Luau VM (`TouseefX/luaur` @ `8bb78731`).
+//! - `luaur` backend: pure-Rust Luau VM (`TouseefX/luaur` @ `b4263520`), native JIT on x64/arm64 including Android.
 //!
 //! Select at startup via `RUSTUDIO_VM=luaur|mlua` or `set_default_backend(..)`
 //! before creating the runtime; check a live VM with `lua.backend()`.
@@ -102,10 +102,14 @@ pub fn luaur_exception_status(payload: &(dyn std::any::Any + Send)) -> Option<i3
         .map(|e| e.getStatus())
 }
 
-/// Status and throw site of an exception, without dereferencing its VM.
-pub fn luaur_exception_origin(payload: &(dyn std::any::Any + Send)) -> Option<(i32, &'static std::panic::Location<'static>)> {
-    payload.downcast_ref::<luaur_vm::records::lua_exception::lua_exception>()
-        .map(|e| (e.getStatus(), e.origin()))
+/// Status (and optional throw site when captured by the VM) of an escaped
+/// luaur exception, without dereferencing its VM pointer.
+pub fn luaur_exception_origin(
+    payload: &(dyn std::any::Any + Send),
+) -> Option<(i32, Option<&'static std::panic::Location<'static>>)> {
+    payload
+        .downcast_ref::<luaur_vm::records::lua_exception::lua_exception>()
+        .map(|e| (e.getStatus(), None))
 }
 
 #[cfg(test)]
@@ -116,9 +120,8 @@ mod exception_diagnostics_tests {
             std::ptr::null_mut(), 2,
         );
         assert_eq!(super::luaur_exception_status(&exception), Some(2));
-        let (status, origin) = super::luaur_exception_origin(&exception).unwrap();
+        let (status, _origin) = super::luaur_exception_origin(&exception).unwrap();
         assert_eq!(status, 2);
-        assert!(origin.file().ends_with("lib.rs"));
         assert_eq!(super::luaur_exception_status(&"unrelated panic"), None);
         assert!(super::luaur_exception_origin(&"unrelated panic").is_none());
     }

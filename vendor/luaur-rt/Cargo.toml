@@ -5,10 +5,10 @@ edition = "2021"
 license = "MIT"
 authors = ["Pawel Jankiewicz <p.jankiewicz@gmail.com>"]
 repository = "https://github.com/TouseefX/luaur"
-description = "Safe, ergonomic, mlua-style API for luaur (pure-Rust Luau), vendored at TouseefX/luaur 33afd7b2 with rustudio host-port fixes."
+description = "Safe, ergonomic, mlua-style API for luaur (pure-Rust Luau), vendored at TouseefX/luaur b4263520 with rustudio host-port fixes."
 
 [features]
-default = []
+default = ["native-codegen"]
 serde = ["dep:serde"]
 async = ["dep:futures-util"]
 send = []
@@ -16,11 +16,11 @@ typecheck = []
 native-codegen = ["luaur-code-gen/native-codegen"]
 
 [dependencies]
-luaur-common = { git = "https://github.com/TouseefX/luaur.git", rev = "dec0368906bf0b6fa5becb4df830eabc1bfe40d5" }
-luaur-compiler = { git = "https://github.com/TouseefX/luaur.git", rev = "dec0368906bf0b6fa5becb4df830eabc1bfe40d5" }
-luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "dec0368906bf0b6fa5becb4df830eabc1bfe40d5" }
-luaur-code-gen = { git = "https://github.com/TouseefX/luaur.git", rev = "dec0368906bf0b6fa5becb4df830eabc1bfe40d5", features = ["native-codegen"] }
-luaur-ast = { git = "https://github.com/TouseefX/luaur.git", rev = "dec0368906bf0b6fa5becb4df830eabc1bfe40d5" }
-luaur-bytecode = { git = "https://github.com/TouseefX/luaur.git", rev = "dec0368906bf0b6fa5becb4df830eabc1bfe40d5" }
+luaur-common = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f" }
+luaur-compiler = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f" }
+luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f" }
+luaur-code-gen = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f" }
+luaur-ast = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f" }
+luaur-bytecode = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f" }
 serde = { version = "1.0", optional = true, default-features = false, features = ["std"] }
 futures-util = { version = "0.3", optional = true }

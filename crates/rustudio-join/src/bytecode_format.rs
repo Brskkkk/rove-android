@@ -583,9 +583,9 @@ pub(crate) fn normalize_for_luaur(data: &[u8]) -> Result<Normalized> {
 }
 
 /// Check authenticated, already-normalized bytecode for the pinned luaur VM.
-/// This is not authentication or a complete verifier. The pinned interpreter
-/// implements FASTPCALL with the ordinary protected-call fallback; it does not
-/// yet implement the optimized LuauFastpcall handler path.
+/// This is not authentication or a complete verifier. As of `b4263520`,
+/// luaur implements the Luau 0.750 FASTPCALL v14 interpreter and native
+/// codegen paths.
 pub fn prepare_luaur_bytecode(data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     let module = parse_bounded(data, 32 * 1024 * 1024)?;
     require(

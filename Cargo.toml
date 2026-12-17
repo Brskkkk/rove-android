@@ -39,6 +39,9 @@ default = []
 live = ["rustudio-join/live"]
 # Make pure-Rust luaur the default game VM when RUSTUDIO_VM is unset.
 default-luaur = ["mlua/default-luaur", "rustudio-engine/default-luaur"]
+# Enable native JIT codegen for the pure-Rust luaur VM (x86_64 and arm64,
+# including Android as of TouseefX/luaur b4263520).
+luaur-jit = ["mlua/native-codegen", "rustudio-engine/luaur-jit"]
 # Opt-in: keep warnings/errors, remove verbose log macros and hot-path tracing.
 public-release = ["rustudio-core/public-release", "rustudio-engine/public-release", "log/max_level_warn"]
 

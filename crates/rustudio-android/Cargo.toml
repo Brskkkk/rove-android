@@ -18,9 +18,14 @@ doctest = false
 
 [features]
 # The player path's transport (WebTransport + HTTPS sign in), and with it
-# src/join_window.rs. The APK is built with `--features live` (the workflow);
-# a build without it carries no QUIC stack.
+# src/join_window.rs. The APK is built with `--features live,luaur-jit` (the
+# workflow); a build without `live` carries no QUIC stack.
 live = ["rustudio/live"]
+# Enable native JIT codegen for the pure-Rust luaur VM on Android
+# (aarch64 & x86_64, TouseefX/luaur b4263520).
+luaur-jit = ["rustudio/luaur-jit"]
+# Make pure-Rust luaur the default game VM when debug.rustudio.env omits RUSTUDIO_VM.
+default-luaur = ["rustudio/default-luaur"]
 # Public APK: compile out diagnostic counters and verbose log calls.
 public-release = ["rustudio/public-release"]
 
