@@ -3556,6 +3556,7 @@ impl Game {
                         ch.last_root = None;
                     }
                     ch.rig = rig;
+                    ch.dynamic.rest_pose = None;
                     ch.live_rig_members = members;
                     ch.root_lift = lift;
                     ch.shape = shape;
@@ -8044,29 +8045,32 @@ impl Game {
                 self.deliver_remotes();
             }
             // Client -> Server Animator replication for the local player's character
-            // (in Studio, the owning client drives its character's Animator and
-            // replicates those tracks back to the server Animator).
-            if let Some((s_anim, c_anim)) = self.play.as_ref().and_then(|s| {
-                let hum = s.character.as_ref()?.humanoid;
-                let sa = self
-                    .doc
-                    .dom
-                    .get_by_ref(hum)?
-                    .children()
-                    .iter()
-                    .copied()
-                    .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"))?;
-                let ca = if live { sa } else { s.map.s2c.get(&sa).copied()? };
-                Some((sa, ca))
-            }) {
-                let snaps = self
-                    .with_side(Side::Client, |rt, _, _| {
-                        rustudio_engine::anim_replicate::collect_client_tracks(&rt.lua, c_anim)
-                    })
-                    .unwrap_or_default();
-                self.with_side(Side::Server, |rt, _, _| {
-                    rustudio_engine::anim_replicate::sync_from_client(&rt.lua, s_anim, &snaps);
-                });
+            // (in Play Solo, the owning client drives its character's Animator and
+            // replicates those tracks back to the local server Animator; live client
+            // sessions have no local Side::Server runtime).
+            if !live {
+                if let Some((s_anim, c_anim)) = self.play.as_ref().and_then(|s| {
+                    let hum = s.character.as_ref()?.humanoid;
+                    let sa = self
+                        .doc
+                        .dom
+                        .get_by_ref(hum)?
+                        .children()
+                        .iter()
+                        .copied()
+                        .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"))?;
+                    let ca = s.map.s2c.get(&sa).copied()?;
+                    Some((sa, ca))
+                }) {
+                    let snaps = self
+                        .with_side(Side::Client, |rt, _, _| {
+                            rustudio_engine::anim_replicate::collect_client_tracks(&rt.lua, c_anim)
+                        })
+                        .unwrap_or_default();
+                    self.with_side(Side::Server, |rt, _, _| {
+                        rustudio_engine::anim_replicate::sync_from_client(&rt.lua, s_anim, &snaps);
+                    });
+                }
             }
             drop(req);
             // Pose only remote rigs with active mirrored tracks, then carry

@@ -700,6 +700,7 @@ impl Game {
         if mine_dirty {
             if let Some(ch) = s.character.as_mut().filter(|c| self.doc.exists(c.model)) {
                 ch.rig.refresh_attached(&self.doc, ch.model);
+                ch.dynamic.rest_pose = None;
                 // A part welded on since spawn joins the character's assembly
                 // (Roblox moves it as one body with it): out of the loose
                 // simulation, as the spawn's parts are. Left there, it was

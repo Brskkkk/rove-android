@@ -16,11 +16,12 @@
 //! draw passes and is restored immediately afterward so input/scripts always see
 //! authoritative coordinates.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Instant;
 
-use glam::Vec3;
+use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustudio_core::doc::{ClassIndex, Document, Reader};
 use rustudio_core::math::Xform;
 use rustudio_render::scene::Scene;
@@ -86,6 +87,14 @@ pub(crate) struct RemotePresentation {
     index: Option<ClassIndex>,
     doc_id: u64,
     motions: HashMap<Ref, Motion>,
+    /// Cached `BasePart` descendants per character model, invalidated only when
+    /// `doc.tree_revision` changes so remote/local presentation never re-walks
+    /// every `Motor6D`, `Attachment`, `Sound`, and `Script` inside each rig.
+    rig_parts: FxHashMap<Ref, Vec<Ref>>,
+    rig_parts_tree_rev: u64,
+    /// Reused batch buffer for `Renderer::move_items_batch` (zero per-frame allocs).
+    move_batch: Vec<(Ref, Xform, Xform)>,
+    applied_batch: Vec<(Ref, Xform, Xform)>,
     pub(crate) external_attachments: crate::live_external_attachments::ExternalAttachments,
     /// Draws offset last frame; restore their authoritative scene transforms
     /// before the incremental renderer sync (also handles removal/ownership).
@@ -100,9 +109,27 @@ impl RemotePresentation {
         self.index = None;
         self.doc_id = 0;
         self.motions.clear();
+        self.rig_parts.clear();
+        self.rig_parts_tree_rev = 0;
+        self.move_batch.clear();
+        self.applied_batch.clear();
         self.offset_parts.clear();
         self.external_attachments.clear();
         self.saved_camera_shift = None;
+    }
+
+    fn parts_of(&mut self, doc: &Document, model: Ref) -> &[Ref] {
+        if self.rig_parts_tree_rev != doc.tree_revision || self.doc_id != doc.id {
+            self.rig_parts.clear();
+            self.rig_parts_tree_rev = doc.tree_revision;
+        }
+        self.rig_parts.entry(model).or_insert_with(|| {
+            doc.dom
+                .descendants_of(model)
+                .filter(|p| rustudio_core::doc::is_a(p.class.as_str(), "BasePart"))
+                .map(|p| p.referent())
+                .collect()
+        })
     }
 
     /// Keep the fallback tween anchored to the exact pose currently displayed
@@ -119,6 +146,16 @@ impl RemotePresentation {
     /// a backwards turn in a received pose is shown immediately. Local or
     /// client-owned bodies and anchored roots are never presentation-driven.
     pub(crate) fn offsets(&mut self, doc: &mut Document, local: Option<Ref>, dt: f32) -> Vec<(Ref, Vec3)> {
+        self.offsets_skipping(doc, local, dt, &FxHashSet::default())
+    }
+
+    pub(crate) fn offsets_skipping(
+        &mut self,
+        doc: &mut Document,
+        local: Option<Ref>,
+        dt: f32,
+        skip_models: &FxHashSet<Ref>,
+    ) -> Vec<(Ref, Vec3)> {
         if self.doc_id != doc.id {
             self.clear();
             self.doc_id = doc.id;
@@ -128,17 +165,23 @@ impl RemotePresentation {
         let humanoids = index.list().to_vec();
         let Some(ws) = doc.workspace() else { self.motions.clear(); return Vec::new() };
         let Some(owner) = doc.owner() else { self.motions.clear(); return Vec::new() };
-        let mut alive = HashSet::new();
+        let mut alive = FxHashSet::default();
         let mut offsets = Vec::new();
+        let cframe_key = rustudio_core::ukey!("CFrame");
+        let anchored_key = rustudio_core::ukey!("Anchored");
         for h in humanoids {
             let Some(instance) = doc.dom.get_by_ref(h) else { continue };
             let model = instance.parent();
             if alive.contains(&model) || Some(model) == local || !doc.is_ancestor(ws, model) || !doc.class_of(model).is_some_and(|c| c == "Model") { continue; }
+            if skip_models.contains(&model) {
+                alive.insert(model);
+                continue;
+            }
             let Some(root) = doc.find_named(model, "HumanoidRootPart").or_else(|| doc.find_named(model, "Torso")) else { continue };
             if !doc.replicated_peer.contains_key(&root) || owner.owns(doc, root, root)
-                || matches!(doc.prop(root, "Anchored"), Some(Variant::Bool(true))) { continue; }
+                || matches!(doc.prop_key(root, anchored_key), Some(Variant::Bool(true))) { continue; }
             // Do not start at an implied/default origin while a root is still streaming.
-            let Some(Variant::CFrame(frame)) = doc.dom.get_by_ref(root).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("CFrame"))) else { continue };
+            let Some(Variant::CFrame(frame)) = doc.dom.get_by_ref(root).and_then(|i| i.properties.get(&cframe_key)) else { continue };
             let target = rustudio_core::math::Xform::from_cframe(frame).pos;
             if !target.is_finite() { continue; }
             let motion = self.motions.entry(model).or_insert_with(|| Motion::new(root, target));
@@ -148,10 +191,9 @@ impl RemotePresentation {
             if delta.length_squared() < 1e-8 { continue; }
             // Move each visible rig part by the same offset; preserve its own
             // replicated/animated rotation and all relative weld offsets.
-            for part in doc.dom.descendants_of(model) {
-                let r = part.referent();
-                if rustudio_core::doc::is_a(part.class.as_str(), "BasePart")
-                    && !matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))) {
+            let parts = self.parts_of(doc, model);
+            for &r in parts {
+                if !matches!(doc.prop_key(r, anchored_key), Some(Variant::Bool(true))) {
                     offsets.push((r, delta));
                 }
             }
@@ -163,16 +205,27 @@ impl RemotePresentation {
 
 /// Move a part from the current root pose to the displayed buffered root pose,
 /// retaining its animated pose relative to that root. Render transforms only.
+#[inline]
+fn rigid_presentation_with_turn(
+    part: Xform,
+    root_pos: Vec3,
+    desired_pos: Vec3,
+    turn: Mat3,
+) -> Xform {
+    Xform {
+        pos: desired_pos + turn * (part.pos - root_pos),
+        rot: turn * part.rot,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn rigid_presentation(
     part: Xform,
     root: Xform,
     desired: Xform,
 ) -> Xform {
     let turn = desired.rot * root.rot.transpose();
-    Xform {
-        pos: desired.pos + turn * (part.pos - root.pos),
-        rot: turn * part.rot,
-    }
+    rigid_presentation_with_turn(part, root.pos, desired.pos, turn)
 }
 
 /// Resolve the `BasePart` currently tracked by `Workspace.CurrentCamera.CameraSubject`
@@ -239,13 +292,26 @@ impl crate::game::Game {
     pub fn restore_remote_presentation(&mut self) {
         self.restore_remote_camera();
         let parts = std::mem::take(&mut self.remote_presentation.offset_parts);
+        if parts.is_empty() {
+            return;
+        }
         let Some(renderer) = self.renderer.as_mut() else { return };
+        let mut batch = std::mem::take(&mut self.remote_presentation.move_batch);
+        let mut applied = std::mem::take(&mut self.remote_presentation.applied_batch);
+        batch.clear();
+        applied.clear();
         for r in parts {
             let (Some(sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
-            if renderer.move_item(r, old, sp.xf) {
-                self.draw_cache.xf.insert(r, sp.xf);
-            }
+            batch.push((r, old, sp.xf));
         }
+        renderer.move_items_batch(&batch, Some(&mut applied));
+        for &(r, _, new) in &applied {
+            self.draw_cache.xf.insert(r, new);
+        }
+        batch.clear();
+        applied.clear();
+        self.remote_presentation.move_batch = batch;
+        self.remote_presentation.applied_batch = applied;
     }
 
     /// Apply joined-client render-only character transforms after draw sync.
@@ -279,12 +345,24 @@ impl crate::game::Game {
         let local = local_info.map(|(m, _)| m);
         let local_root = local_info.map(|(_, r)| r);
         let physics = self.physics_presentation.transforms(&self.doc, local, Instant::now());
-        let fallback_offsets = self.remote_presentation.offsets(&mut self.doc, local, dt);
+        let mut buffered_models: FxHashSet<Ref> = FxHashSet::default();
+        for &(_, model, _) in &physics {
+            if let Some(m) = model {
+                buffered_models.insert(m);
+            }
+        }
+        let fallback_offsets =
+            self.remote_presentation
+                .offsets_skipping(&mut self.doc, local, dt, &buffered_models);
         let local_visual_offset = local
             .map(|m| self.live_prediction.visual_offset_for(m))
             .unwrap_or(Vec3::ZERO);
-        let renderer = self.renderer.as_mut().expect("renderer checked above");
-        let mut buffered_rig_parts = HashSet::new();
+        let anchored_key = rustudio_core::ukey!("Anchored");
+        let mut batch = std::mem::take(&mut self.remote_presentation.move_batch);
+        let mut applied = std::mem::take(&mut self.remote_presentation.applied_batch);
+        batch.clear();
+        applied.clear();
+        let mut buffered_rig_parts: FxHashSet<Ref> = FxHashSet::default();
         for (r, model, desired) in physics {
             if let Some(model) = model {
                 self.remote_presentation.sync_buffered(model, r, desired.pos);
@@ -293,25 +371,25 @@ impl crate::game::Game {
                 let Some(root) = self.scene.get(r) else { continue };
                 let root_xf = root.xf;
                 if !self.doc.exists(model) { continue; }
-                for part in self.doc.dom.descendants_of(model) {
-                    let part_ref = part.referent();
-                    if !rustudio_core::doc::is_a(part.class.as_str(), "BasePart")
-                        || matches!(self.doc.prop(part_ref, "Anchored"), Some(Variant::Bool(true))) { continue; }
-                    buffered_rig_parts.insert(part_ref);
-                    let (Some(sp), Some(old)) = (self.scene.get(part_ref), self.draw_cache.xf.get(&part_ref).copied()) else { continue };
-                    let pose = rigid_presentation(sp.xf, root_xf, desired);
-                    if pose == sp.xf { continue; }
-                    if renderer.move_item(part_ref, old, pose) {
-                        self.draw_cache.xf.insert(part_ref, pose);
-                        self.remote_presentation.offset_parts.push(part_ref);
+                let turn = desired.rot * root_xf.rot.transpose();
+                let parts = self.remote_presentation.parts_of(&self.doc, model);
+                for &part_ref in parts {
+                    if matches!(self.doc.prop_key(part_ref, anchored_key), Some(Variant::Bool(true))) {
+                        continue;
                     }
+                    buffered_rig_parts.insert(part_ref);
+                    let (Some(sp), Some(old)) =
+                        (self.scene.get(part_ref), self.draw_cache.xf.get(&part_ref).copied())
+                    else {
+                        continue;
+                    };
+                    let pose = rigid_presentation_with_turn(sp.xf, root_xf.pos, desired.pos, turn);
+                    if pose == sp.xf { continue; }
+                    batch.push((part_ref, old, pose));
                 }
             } else {
                 let (Some(_sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
-                if renderer.move_item(r, old, desired) {
-                    self.draw_cache.xf.insert(r, desired);
-                    self.remote_presentation.offset_parts.push(r);
-                }
+                batch.push((r, old, desired));
             }
         }
         // When no physics-buffer sample is available, retain the short
@@ -320,10 +398,7 @@ impl crate::game::Game {
             if buffered_rig_parts.contains(&r) { continue; }
             let (Some(sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
             let pose = Xform { pos: sp.xf.pos + delta, rot: sp.xf.rot };
-            if renderer.move_item(r, old, pose) {
-                self.draw_cache.xf.insert(r, pose);
-                self.remote_presentation.offset_parts.push(r);
-            }
+            batch.push((r, old, pose));
         }
         // Apply decaying prediction-rewind visual offset to the local character
         // rig (render-only; DataModel keeps the authoritative reconciled pose).
@@ -332,11 +407,9 @@ impl crate::game::Game {
                 && local_visual_offset.is_finite()
                 && self.doc.exists(model)
             {
-                for part in self.doc.dom.descendants_of(model) {
-                    let part_ref = part.referent();
-                    if !rustudio_core::doc::is_a(part.class.as_str(), "BasePart")
-                        || matches!(self.doc.prop(part_ref, "Anchored"), Some(Variant::Bool(true)))
-                    {
+                let parts = self.remote_presentation.parts_of(&self.doc, model);
+                for &part_ref in parts {
+                    if matches!(self.doc.prop_key(part_ref, anchored_key), Some(Variant::Bool(true))) {
                         continue;
                     }
                     let (Some(sp), Some(old)) =
@@ -345,12 +418,19 @@ impl crate::game::Game {
                         continue;
                     };
                     let pose = Xform { pos: sp.xf.pos + local_visual_offset, rot: sp.xf.rot };
-                    if renderer.move_item(part_ref, old, pose) {
-                        self.draw_cache.xf.insert(part_ref, pose);
-                        self.remote_presentation.offset_parts.push(part_ref);
-                    }
+                    batch.push((part_ref, old, pose));
                 }
             }
+        }
+        let renderer = self.renderer.as_mut().expect("renderer checked above");
+        if !batch.is_empty() {
+            renderer.move_items_batch(&batch, Some(&mut applied));
+            for &(r, _, new) in &applied {
+                self.draw_cache.xf.insert(r, new);
+                self.remote_presentation.offset_parts.push(r);
+            }
+            batch.clear();
+            applied.clear();
         }
         // Use the character's displayed limb, after smoothing, not its raw
         // network pose. These corrections are restored before the next sync.
@@ -358,13 +438,25 @@ impl crate::game::Game {
             .remote_presentation
             .external_attachments
             .poses(&mut self.doc, |r| self.draw_cache.xf.get(&r).copied());
-        for (r, desired) in attached {
-            let (Some(_sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
-            if desired != old && renderer.move_item(r, old, desired) {
-                self.draw_cache.xf.insert(r, desired);
-                self.remote_presentation.offset_parts.push(r);
+        if !attached.is_empty() {
+            for (r, desired) in attached {
+                let (Some(_sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
+                if desired != old {
+                    batch.push((r, old, desired));
+                }
+            }
+            if !batch.is_empty() {
+                renderer.move_items_batch(&batch, Some(&mut applied));
+                for &(r, _, new) in &applied {
+                    self.draw_cache.xf.insert(r, new);
+                    self.remote_presentation.offset_parts.push(r);
+                }
+                batch.clear();
+                applied.clear();
             }
         }
+        self.remote_presentation.move_batch = batch;
+        self.remote_presentation.applied_batch = applied;
         // Shift the render camera to follow the displayed (interpolated or
         // prediction-smoothed) CameraSubject root, restored right after draw.
         if let Some(delta) =
@@ -381,7 +473,6 @@ impl crate::game::Game {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Mat3;
 
     fn xf(x: f32, rot: Mat3) -> Xform {
         Xform { pos: Vec3::new(x, 0.0, 0.0), rot }

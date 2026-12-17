@@ -819,11 +819,19 @@ fn input_object(lua: &Lua, fields: Table) -> mlua::Result<Value> {
 type PromptCell = [i32; 3];
 type PromptRefs = rustc_hash::FxHashSet<Ref>;
 
+struct PromptEntry {
+    cell: Option<PromptCell>,
+    ancestry: Vec<Ref>,
+    pos: glam::Vec3,
+    max_dist: f32,
+    enabled: bool,
+}
+
 #[derive(Default)]
 struct PromptGrid {
     doc_id: u64,
     workspace: Option<Ref>,
-    entries: rustc_hash::FxHashMap<Ref, (Option<PromptCell>, Vec<Ref>)>,
+    entries: rustc_hash::FxHashMap<Ref, PromptEntry>,
     dependents: rustc_hash::FxHashMap<Ref, PromptRefs>,
     cells: rustc_hash::FxHashMap<PromptCell, PromptRefs>,
     fallback: PromptRefs,
@@ -832,10 +840,14 @@ struct PromptGrid {
     /// Cached candidates for `last_cell`. When `!changed && last_cell == cell`:
     /// - if empty, there are genuinely zero nearby prompts in this 3×3×3 cell
     ///   neighborhood and the Lua selection can skip entirely;
-    /// - if non-empty, we return these cached candidates without re-walking the
-    ///   grid so the Lua side still re-evaluates exact distance, viewport
-    ///   visibility, and line-of-sight as the player moves inside the 32-stud cell.
+    /// - if non-empty, we filter these cached cell candidates in Rust by
+    ///   `Enabled` and exact `MaxActivationDistance` without re-walking the
+    ///   spatial grid or entering Luau for out-of-range prompts.
     last_candidates: Vec<Ref>,
+    /// Last set of prompts that passed the Rust-side range/enabled pre-filter,
+    /// so entering or leaving activation range within the same 32-stud cell
+    /// always signals a change to Luau selection.
+    last_in_range: Vec<Ref>,
 }
 
 impl PromptGrid {
@@ -849,14 +861,14 @@ impl PromptGrid {
     fn refresh(&mut self, d: &rustudio_core::doc::Document, ws: Ref, r: Ref) {
         use rustudio_core::{attachment, doc::is_a};
 
-        if let Some((cell, ancestry)) = self.entries.remove(&r) {
-            for ancestor in ancestry {
+        if let Some(entry) = self.entries.remove(&r) {
+            for ancestor in entry.ancestry {
                 if let std::collections::hash_map::Entry::Occupied(mut e) = self.dependents.entry(ancestor) {
                     e.get_mut().remove(&r);
                     if e.get().is_empty() { e.remove(); }
                 }
             }
-            if let Some(cell) = cell {
+            if let Some(cell) = entry.cell {
                 if let std::collections::hash_map::Entry::Occupied(mut e) = self.cells.entry(cell) {
                     e.get_mut().remove(&r);
                     if e.get().is_empty() { e.remove(); }
@@ -897,7 +909,9 @@ impl PromptGrid {
             ancestor = inst.parent();
         }
         let range = rustudio_render::scene::f32_of(d.prop(r, "MaxActivationDistance"));
-        let cell = (pos.is_finite() && range.unwrap_or(10.0) <= rustudio_core::mech::PROMPT_CELL_STUDS)
+        let max_dist = range.unwrap_or(10.0);
+        let enabled = !matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false)));
+        let cell = (pos.is_finite() && max_dist <= rustudio_core::mech::PROMPT_CELL_STUDS)
             .then(|| Self::cell(pos));
         if let Some(cell) = cell {
             self.cells.entry(cell).or_default().insert(r);
@@ -907,7 +921,16 @@ impl PromptGrid {
         for &ancestor in &ancestry {
             self.dependents.entry(ancestor).or_default().insert(r);
         }
-        self.entries.insert(r, (cell, ancestry));
+        self.entries.insert(
+            r,
+            PromptEntry {
+                cell,
+                ancestry,
+                pos,
+                max_dist,
+                enabled,
+            },
+        );
     }
 
     /// Brings the grid up to date with the document's prompt-relevant marks.
@@ -996,8 +1019,10 @@ impl PromptGrid {
                     }
                 }
                 Mark::Prop(r, _) => {
-                    if let Some(prompts) = self.dependents.get(&r) {
-                        dirty.extend(prompts);
+                    if !self.dependents.is_empty() {
+                        if let Some(prompts) = self.dependents.get(&r) {
+                            dirty.extend(prompts);
+                        }
                     }
                 }
             }
@@ -1027,6 +1052,27 @@ impl PromptGrid {
         // property reads, so it belongs beside the grid's own timings.
         rustudio_core::bench::add("prompt_grid_candidates", out.len() as f64, 1);
         out
+    }
+
+    /// Filters cell-neighborhood candidates in Rust by `Enabled` and exact
+    /// `MaxActivationDistance` so out-of-range or disabled prompts never enter
+    /// Luau `__index` / `WorldToViewportPoint` loops.
+    fn filter_in_range(&self, candidates: &[Ref], origin: glam::Vec3) -> Vec<Ref> {
+        if !origin.is_finite() || candidates.is_empty() {
+            return Vec::new();
+        }
+        candidates
+            .iter()
+            .copied()
+            .filter(|r| {
+                self.entries.get(r).is_some_and(|e| {
+                    e.enabled
+                        && e.pos.is_finite()
+                        && e.max_dist >= 0.0
+                        && (e.pos - origin).length_squared() <= e.max_dist * e.max_dist + 1e-3
+                })
+            })
+            .collect()
     }
 }
 
@@ -1387,29 +1433,47 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "prompt_candidates",
         lua.create_function(move |lua, (workspace, origin): (Value, LVector3)| -> mlua::Result<(Value, bool)> {
-            // Only return `nil` (allowing the caller to skip distance/LOS checks
-            // entirely) when no prompt changed, the character is in the same
-            // 32-stud cell, AND that cell neighborhood has zero prompts. When
-            // candidates exist in the cell, return the cached list without
-            // re-walking the spatial grid so walking closer to a prompt within
-            // the same 32-stud cell always triggers PromptShown.
+            // Return `nil` whenever zero enabled prompts are within
+            // `MaxActivationDistance` of `origin` (skipping Luau table creation
+            // and per-prompt `__index` / `WorldToViewportPoint` loops completely).
+            // When `last_cell == cell` and no prompt mark fired, we reuse
+            // `grid.last_candidates` and only run the O(candidates) Rust range
+            // check so walking into or out of range inside the same 32-stud cell
+            // always updates immediately.
             let finite = origin.0.is_finite();
             let cell = finite.then(|| PromptGrid::cell(origin.0));
             let (found, changed) = {
                 let mut w = world(lua)?;
                 let mut grid = prompt_grid.borrow_mut();
-                let changed = grid.sync(w.dm(), opt_inst(&workspace));
-                if !changed && cell.is_some() && grid.last_cell == cell {
+                let sync_changed = grid.sync(w.dm(), opt_inst(&workspace));
+                if !sync_changed && cell.is_some() && grid.last_cell == cell {
                     rustudio_core::bench::add("prompt_grid_skips", 1.0, 1);
                     if grid.last_candidates.is_empty() {
+                        grid.last_in_range.clear();
                         return Ok((Value::Nil, false));
                     }
-                    (grid.last_candidates.clone(), false)
+                    let in_range = grid.filter_in_range(&grid.last_candidates, origin.0);
+                    if in_range.is_empty() {
+                        let was_non_empty = !grid.last_in_range.is_empty();
+                        grid.last_in_range.clear();
+                        return Ok((Value::Nil, was_non_empty));
+                    }
+                    let set_changed = in_range != grid.last_in_range;
+                    if set_changed {
+                        grid.last_in_range = in_range.clone();
+                    }
+                    (in_range, set_changed)
                 } else {
                     grid.last_cell = cell;
                     let near = grid.nearby(origin.0);
-                    grid.last_candidates = near.clone();
-                    (near, true)
+                    grid.last_candidates = near;
+                    let in_range = grid.filter_in_range(&grid.last_candidates, origin.0);
+                    if in_range.is_empty() {
+                        grid.last_in_range.clear();
+                        return Ok((Value::Nil, true));
+                    }
+                    grid.last_in_range = in_range.clone();
+                    (in_range, true)
                 }
             };
             let out = lua.create_table_with_capacity(found.len(), 0)?;

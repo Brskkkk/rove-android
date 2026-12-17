@@ -454,7 +454,6 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("UnbindAction", "ContextActionService"),
     ("BindToRenderStep", "RunService"),
     ("UnbindFromRenderStep", "RunService"),
-    ("BulkMoveTo", "WorldRoot"),
     ("IsUserFeatureEnabled", "UserSettings"),
     ("GetService", "UserSettings"),
     ("FindService", "UserSettings"),

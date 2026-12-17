@@ -36,8 +36,45 @@ fn joint_class(class: &str) -> bool {
 /// traversal visits only the edges incident to the part it is posing.
 struct RigEdge {
     parts: [Ref; 2],
+    /// Raw joint `(C0, C1)` frames before `Transform` / `CurrentAngle` motion.
     frames: [Xform; 2],
+    joint: Ref,
+    has_motion: bool,
+    has_angle: bool,
     next: [usize; 2],
+}
+
+/// One pre-compiled forward-kinematics step in topological BFS order from a
+/// rig's root part outward. Built once per rig topology and reused across every
+/// animation frame without rebuilding adjacency maps, queues, or re-reading
+/// `Part0`/`Part1`/`C0`/`C1`/`Enabled`/`Anchored`.
+#[derive(Clone, Copy)]
+struct CompiledStep {
+    parent_slot: u16,
+    child_slot: u16,
+    part: Ref,
+    joint: Ref,
+    /// When `has_motion` is true: `C0` (forward) or `C1` (reverse).
+    /// When `has_motion` is false (static weld/attachment): pre-baked
+    /// `frame_from · frame_to⁻¹` so steady-state solving needs zero DOM reads.
+    c0: Xform,
+    /// When `has_motion` is true: `C1⁻¹` (forward) or `C0⁻¹` (reverse).
+    c1_inv: Xform,
+    forward: bool,
+    has_motion: bool,
+    has_angle: bool,
+}
+
+struct CompiledRig {
+    root: Ref,
+    restrict: bool,
+    slot_count: usize,
+    joint_count: u64,
+    steps: Vec<CompiledStep>,
+    /// All instances whose structural edit (anything other than `Transform`,
+    /// `CurrentAngle`, or non-Attachment `CFrame`/velocity) invalidates this
+    /// compiled topology.
+    deps: Vec<Ref>,
 }
 
 #[derive(Default)]
@@ -45,8 +82,9 @@ struct RigPoseScratch {
     joints: Vec<Ref>,
     edges: Vec<RigEdge>,
     heads: rustc_hash::FxHashMap<Ref, usize>,
-    placed: rustc_hash::FxHashSet<Ref>,
-    queue: VecDeque<(Ref, Xform)>,
+    placed: rustc_hash::FxHashMap<Ref, u16>,
+    queue: VecDeque<(Ref, u16)>,
+    poses: Vec<Xform>,
     writes: Vec<(Ref, Xform)>,
     /// Per write: from a rig kept as posed (RUSTUDIO_CJ_CHECK only).
     kept: Vec<bool>,
@@ -99,6 +137,13 @@ pub struct ClientJoints {
     /// poses in a row it is posed untracked (every frame, as before) for a
     /// while, then tried again.
     tracks: rustc_hash::FxHashMap<Ref, RigTrack>,
+    /// Pre-compiled topological forward-kinematics plans keyed by rig model.
+    /// Reused across every animation frame so animating rigs read only
+    /// `Motor6D.Transform` / `CurrentAngle` in a flat slice loop.
+    compiled_rigs: rustc_hash::FxHashMap<Ref, CompiledRig>,
+    /// Reverse index from structural dependency Ref → compiled rig models that
+    /// must be invalidated if that dependency's structural properties change.
+    compiled_dep_by: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -440,25 +485,66 @@ impl ClientJoints {
                 moved.insert(other);
             }
         }
-        for p in moved {
-            let xf = placed[&p];
-            let old = cframe(cd, p, ukey!("CFrame"));
-            let same = old.is_some_and(|o| {
-                (o.pos - xf.pos).length() < 1e-4 && o.rot.abs_diff_eq(xf.rot, 1e-5)
-            });
-            if same {
-                continue;
-            }
-            if let Some(inst) = cd.dom.get_by_ref_mut(p) {
-                inst.properties
-                    .insert(ukey!("CFrame"), Variant::CFrame(xf.to_cframe()));
-            }
-            cd.mark_prop(p, ukey!("CFrame"));
+        if !moved.is_empty() {
+            let writes: Vec<(Ref, Xform)> = moved.into_iter().map(|p| (p, placed[&p])).collect();
+            cd.batch_set_cframes(&writes);
         }
     }
 }
 
+/// Property marks that NEVER change a rig's compiled joint topology,
+/// anchor flags, or static `C0`/`C1`/attachment offsets.
+fn is_non_structural_rig_prop(cd: &Document, r: Ref, name: Ustr) -> bool {
+    match name.as_str() {
+        "Transform"
+        | "CurrentAngle"
+        | "DesiredAngle"
+        | "MaxVelocity"
+        | "AssemblyLinearVelocity"
+        | "AssemblyAngularVelocity"
+        | "Velocity"
+        | "RotVelocity" => true,
+        "CFrame" | "Position" | "Orientation" => {
+            // Attachment.CFrame changes RigidConstraint frames, whereas
+            // BasePart.CFrame moves never change a rig's joint topology.
+            cd.dom.get_by_ref(r).is_some_and(|i| i.class != "Attachment")
+        }
+        _ => false,
+    }
+}
+
+fn joint_motion_compiled(joint: &Instance, has_angle: bool, ident: Xform) -> Xform {
+    let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+    if has_angle {
+        let angle = match joint.properties.get(&ukey!("CurrentAngle")) {
+            Some(Variant::Float32(a)) => *a,
+            Some(Variant::Float64(a)) => *a as f32,
+            _ => 0.0,
+        };
+        if angle.is_finite() && angle.abs() > 1e-7 {
+            let rz = Xform {
+                pos: glam::Vec3::ZERO,
+                rot: glam::Mat3::from_rotation_z(angle),
+            };
+            return compose(&rz, &t);
+        }
+    }
+    t
+}
+
 impl ClientJoints {
+    fn drop_compiled(&mut self, model: Ref) {
+        if let Some(compiled) = self.compiled_rigs.remove(&model) {
+            for dep in compiled.deps {
+                if let Some(v) = self.compiled_dep_by.get_mut(&dep) {
+                    v.retain(|m| *m != model);
+                    if v.is_empty() {
+                        self.compiled_dep_by.remove(&dep);
+                    }
+                }
+            }
+        }
+    }
     /// A joint's (Part0, Part1, C0, C1), or None when it is off or not
     /// between two parts.
     fn frames(&mut self, cd: &Document, joint: &Instance) -> Option<(Ref, Ref, Xform, Xform)> {
@@ -505,24 +591,42 @@ impl ClientJoints {
                 self.posed.clear();
                 self.read_by.clear();
                 self.reads_of.clear();
+                self.compiled_rigs.clear();
+                self.compiled_dep_by.clear();
                 return;
             }
         };
-        if self.rig_joints.is_empty() {
+        if self.rig_joints.is_empty() && self.compiled_rigs.is_empty() {
             return;
         }
-        if !self.posed.is_empty() {
+        if !self.posed.is_empty() || !self.compiled_dep_by.is_empty() {
             for m in list {
-                let (doc::Mark::Prop(r, _) | doc::Mark::Tree(r)) = *m;
+                let r = match *m {
+                    doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => r,
+                };
                 if let Some(models) = self.read_by.get(&r) {
                     for model in models.clone() {
                         self.unpose(model);
+                    }
+                }
+                if !self.compiled_dep_by.is_empty() {
+                    let structural = match *m {
+                        doc::Mark::Tree(_) => true,
+                        doc::Mark::Prop(r, prop) => !is_non_structural_rig_prop(cd, r, prop),
+                    };
+                    if structural {
+                        if let Some(models) = self.compiled_dep_by.get(&r) {
+                            for model in models.clone() {
+                                self.drop_compiled(model);
+                            }
+                        }
                     }
                 }
             }
         }
         let drop_rig = |me: &mut Self, model: Ref| {
             me.unpose(model);
+            me.drop_compiled(model);
             if let Some(js) = me.rig_joints.remove(&model) {
                 for j in js {
                     me.joint_rig.remove(&j);
@@ -550,6 +654,165 @@ impl ClientJoints {
             for m in gone {
                 drop_rig(self, m);
             }
+        }
+    }
+
+    /// Compiles a rig's topological forward-kinematics plan once so steady-state
+    /// animation frames solve all `Motor6D`/weld joints in one flat slice pass
+    /// without rebuilding adjacency graphs, queues, or reading `C0`/`C1`/`Part0`/`Part1`.
+    fn compile_rig(
+        &mut self,
+        cd: &Document,
+        model: Ref,
+        root: Ref,
+        restrict: bool,
+        scratch: &mut RigPoseScratch,
+    ) -> CompiledRig {
+        scratch.joints.clear();
+        if let Some(list) = self.rig_joints.get(&model) {
+            scratch.joints.extend_from_slice(list);
+        } else {
+            let list: Vec<Ref> = cd
+                .dom
+                .descendants_of(model)
+                .filter(|i| joint_class(i.class.as_str()))
+                .map(|i| i.referent())
+                .collect();
+            for &j in &list {
+                self.joint_rig.insert(j, model);
+            }
+            scratch.joints.extend_from_slice(&list);
+            self.rig_joints.insert(model, list);
+        }
+        scratch.edges.clear();
+        let joint_count = scratch.joints.len() as u64;
+        let mut deps: Vec<Ref> = Vec::with_capacity(scratch.joints.len() * 3 + 1);
+        deps.push(root);
+        for &j in &scratch.joints {
+            deps.push(j);
+            let Some(joint) = cd.dom.get_by_ref(j) else { continue };
+            if restrict {
+                let supported = matches!(
+                    joint.class.as_str(),
+                    "Motor6D"
+                        | "Motor"
+                        | "AnimationConstraint"
+                        | "Weld"
+                        | "ManualWeld"
+                        | "Snap"
+                        | "Glue"
+                        | "RigidConstraint"
+                ) || (joint.class == "WeldConstraint"
+                    && rustudio_core::body::weld_offset(cd, j).is_some());
+                if !supported {
+                    continue;
+                }
+            }
+            for k in [
+                ukey!("Part0"),
+                ukey!("Part1"),
+                ukey!("Part0Internal"),
+                ukey!("Part1Internal"),
+                ukey!("Attachment0"),
+                ukey!("Attachment1"),
+            ] {
+                if let Some(Variant::Ref(r)) = joint.properties.get(&k) {
+                    if r.is_some() {
+                        deps.push(*r);
+                    }
+                }
+            }
+            let Some((p0, p1, c0, c1)) = self.frames(cd, joint) else {
+                continue;
+            };
+            if restrict && (!cd.is_ancestor(model, p0) || !cd.is_ancestor(model, p1)) {
+                continue;
+            }
+            deps.extend([p0, p1]);
+            let has_motion = matches!(
+                joint.class.as_str(),
+                "Motor6D" | "Motor" | "AnimationConstraint"
+            );
+            let has_angle = matches!(joint.class.as_str(), "Motor" | "Motor6D");
+            scratch.edges.push(RigEdge {
+                parts: [p0, p1],
+                frames: [c0, c1],
+                joint: j,
+                has_motion,
+                has_angle,
+                next: [usize::MAX; 2],
+            });
+        }
+        scratch.heads.clear();
+        for (edge_index, edge) in scratch.edges.iter_mut().enumerate().rev() {
+            for side in 0..=usize::from(edge.parts[0] != edge.parts[1]) {
+                edge.next[side] = scratch
+                    .heads
+                    .insert(edge.parts[side], edge_index * 2 + side)
+                    .unwrap_or(usize::MAX);
+            }
+        }
+        scratch.placed.clear();
+        scratch.queue.clear();
+        scratch.placed.insert(root, 0);
+        scratch.queue.push_back((root, 0));
+        let mut next_slot: u16 = 1;
+        let mut steps = Vec::with_capacity(scratch.edges.len());
+        while let Some((p, parent_slot)) = scratch.queue.pop_front() {
+            let mut link = *scratch.heads.get(&p).unwrap_or(&usize::MAX);
+            while link != usize::MAX {
+                let edge = &scratch.edges[link / 2];
+                let side = link % 2;
+                link = edge.next[side];
+                let other_side = 1 - side;
+                let other = edge.parts[other_side];
+                if scratch.placed.contains_key(&other) {
+                    continue;
+                }
+                if anchored(cd, other) {
+                    // Mark anchored endpoints visited so no later edge visits them,
+                    // matching the original BFS semantics.
+                    scratch.placed.insert(other, u16::MAX);
+                    continue;
+                }
+                if next_slot == u16::MAX {
+                    continue;
+                }
+                let child_slot = next_slot;
+                next_slot += 1;
+                scratch.placed.insert(other, child_slot);
+                scratch.queue.push_back((other, child_slot));
+                let forward = side == 0;
+                let (c0, c1_inv) = if edge.has_motion {
+                    (edge.frames[side], edge.frames[other_side].inverse())
+                } else {
+                    (
+                        compose(&edge.frames[side], &edge.frames[other_side].inverse()),
+                        Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity()),
+                    )
+                };
+                steps.push(CompiledStep {
+                    parent_slot,
+                    child_slot,
+                    part: other,
+                    joint: edge.joint,
+                    c0,
+                    c1_inv,
+                    forward,
+                    has_motion: edge.has_motion,
+                    has_angle: edge.has_angle,
+                });
+            }
+        }
+        deps.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        deps.dedup();
+        CompiledRig {
+            root,
+            restrict,
+            slot_count: next_slot as usize,
+            joint_count,
+            steps,
+            deps,
         }
     }
 
@@ -628,143 +891,89 @@ impl ClientJoints {
                     }
                 }
             };
-            scratch.joints.clear();
-            if let Some(list) = self.rig_joints.get(&model) {
-                scratch.joints.extend_from_slice(list);
-            } else {
-                let list: Vec<Ref> = cd
-                    .dom
-                    .descendants_of(model)
-                    .filter(|i| joint_class(i.class.as_str()))
-                    .map(|i| i.referent())
-                    .collect();
-                for &j in &list {
-                    self.joint_rig.insert(j, model);
-                }
-                scratch.joints.extend_from_slice(&list);
-                self.rig_joints.insert(model, list);
-            }
-            scratch.edges.clear();
-            joint_count += scratch.joints.len() as u64;
-            let mut reads: Vec<Ref> = Vec::with_capacity(if track { scratch.joints.len() * 3 + 1 } else { 0 });
-            if track {
-                reads.push(root);
-            }
             let restrict = live_internal_only && !in_world_model(cd, root);
-            for &j in &scratch.joints {
-                if track {
-                    reads.push(j);
+            let needs_compile = !self
+                .compiled_rigs
+                .get(&model)
+                .is_some_and(|c| c.root == root && c.restrict == restrict);
+            if needs_compile {
+                self.drop_compiled(model);
+                let compiled = self.compile_rig(cd, model, root, restrict, &mut scratch);
+                for &dep in &compiled.deps {
+                    self.compiled_dep_by.entry(dep).or_default().push(model);
                 }
-                let Some(joint) = cd.dom.get_by_ref(j) else { continue };
-                // Only frame-defined links inside the animated rig can affect
-                // its live presentation. WeldConstraint is usable when an
-                // activated saved offset arrived; never infer one from two
-                // independently streamed poses. The server owns the physics.
-                if restrict {
-                    let supported = matches!(joint.class.as_str(),
-                        "Motor6D" | "Motor" | "AnimationConstraint" | "Weld" | "ManualWeld" | "Snap" | "Glue" | "RigidConstraint")
-                        || (joint.class == "WeldConstraint" && rustudio_core::body::weld_offset(cd, j).is_some());
-                    if !supported { continue; }
-                }
-                if track {
-                    for k in [
-                        ukey!("Part0"),
-                        ukey!("Part1"),
-                        ukey!("Part0Internal"),
-                        ukey!("Part1Internal"),
-                        ukey!("Attachment0"),
-                        ukey!("Attachment1"),
-                    ] {
-                        if let Some(Variant::Ref(r)) = joint.properties.get(&k) {
-                            if r.is_some() {
-                                reads.push(*r);
-                            }
-                        }
-                    }
-                }
-                let Some((p0, p1, c0, c1)) = self.frames(cd, joint) else {
-                    continue;
-                };
-                if restrict && (!cd.is_ancestor(model, p0) || !cd.is_ancestor(model, p1)) {
-                    continue;
-                }
-                if track {
-                    reads.extend([p0, p1]);
-                }
-                let t = joint_motion(joint, ident);
-                scratch.edges.push(RigEdge {
-                    parts: [p0, p1],
-                    frames: [compose(&c0, &t), c1],
-                    next: [usize::MAX; 2],
-                });
+                self.compiled_rigs.insert(model, compiled);
             }
-            scratch.heads.clear();
-            for (edge_index, edge) in scratch.edges.iter_mut().enumerate().rev() {
-                // Encoding the side in the link also handles joints authored
-                // in reverse order. Keep one link for a self-joint.
-                for side in 0..=usize::from(edge.parts[0] != edge.parts[1]) {
-                    edge.next[side] = scratch.heads
-                        .insert(edge.parts[side], edge_index * 2 + side)
-                        .unwrap_or(usize::MAX);
-                }
-            }
+            let compiled = &self.compiled_rigs[&model];
+            joint_count += compiled.joint_count;
             if track {
+                let reads = compiled.deps.clone();
                 for &r in &reads {
                     self.read_by.entry(r).or_default().push(model);
                 }
                 self.reads_of.insert(model, reads);
                 self.posed.insert(model, root);
             }
-            scratch.placed.clear();
-            scratch.placed.insert(root);
-            scratch.queue.push_back((root, at));
-            while let Some((p, at)) = scratch.queue.pop_front() {
-                let mut link = *scratch.heads.get(&p).unwrap_or(&usize::MAX);
-                while link != usize::MAX {
-                    let edge = &scratch.edges[link / 2];
-                    let side = link % 2;
-                    link = edge.next[side];
-                    let other_side = 1 - side;
-                    let other = edge.parts[other_side];
-                    // Anchored parts stay anchored for the whole read-only
-                    // traversal, so an already tested endpoint needs no revisit.
-                    if !scratch.placed.insert(other) || anchored(cd, other) {
-                        continue;
+            scratch.poses.clear();
+            scratch.poses.resize(compiled.slot_count, ident);
+            scratch.poses[0] = at;
+            for step in &compiled.steps {
+                let parent_xf = scratch.poses[step.parent_slot as usize];
+                let xf = if !step.has_motion {
+                    compose(&parent_xf, &step.c0)
+                } else {
+                    let motion = cd
+                        .dom
+                        .get_by_ref(step.joint)
+                        .map(|j| joint_motion_compiled(j, step.has_angle, ident))
+                        .unwrap_or(ident);
+                    if step.forward {
+                        compose(&compose(&compose(&parent_xf, &step.c0), &motion), &step.c1_inv)
+                    } else {
+                        compose(
+                            &compose(&compose(&parent_xf, &step.c0), &motion.inverse()),
+                            &step.c1_inv,
+                        )
                     }
-                    let xf = compose(&compose(&at, &edge.frames[side]), &edge.frames[other_side].inverse());
-                    scratch.queue.push_back((other, xf));
-                    scratch.writes.push((other, xf));
-                    if check {
-                        scratch.kept.push(kept);
-                    }
+                };
+                scratch.poses[step.child_slot as usize] = xf;
+                scratch.writes.push((step.part, xf));
+                if check {
+                    scratch.kept.push(kept);
                 }
             }
         }
         rustudio_core::bench::add("cj_rigs_kept", 0.0, kept_count);
         rustudio_core::bench::add("cj_rig_joints", 0.0, joint_count);
         rustudio_core::bench::add("cj_rig_writes", 0.0, scratch.writes.len() as u64);
-        let mut kept = std::mem::take(&mut scratch.kept).into_iter();
-        for (p, xf) in scratch.writes.drain(..) {
-            let cframe = ukey!("CFrame");
-            let part = cd.dom.get_by_ref_mut(p);
-            let same = part.as_deref().and_then(|i| cframe_for(i, cframe)).is_some_and(|o| {
-                (o.pos - xf.pos).length() < 1e-4 && o.rot.abs_diff_eq(xf.rot, 1e-5)
-            });
-            if check && kept.next() == Some(true) {
-                if !same {
-                    rustudio_core::bench::add("cj_check_moved", 0.0, 1);
-                    let name = cd.dom.get_by_ref(p).map(|i| i.name.clone()).unwrap_or_default();
-                    eprintln!("CJ_CHECK kept rig part would move: {name} {p:?} frame {}", self.frame);
+        if check {
+            let mut kept = std::mem::take(&mut scratch.kept).into_iter();
+            for (p, xf) in scratch.writes.drain(..) {
+                let cframe = ukey!("CFrame");
+                let part = cd.dom.get_by_ref_mut(p);
+                let same = part.as_deref().and_then(|i| cframe_for(i, cframe)).is_some_and(|o| {
+                    (o.pos - xf.pos).length() < 1e-4 && o.rot.abs_diff_eq(xf.rot, 1e-5)
+                });
+                if kept.next() == Some(true) {
+                    if !same {
+                        rustudio_core::bench::add("cj_check_moved", 0.0, 1);
+                        let name = cd.dom.get_by_ref(p).map(|i| i.name.clone()).unwrap_or_default();
+                        eprintln!("CJ_CHECK kept rig part would move: {name} {p:?} frame {}", self.frame);
+                    }
+                    continue;
                 }
-                continue;
+                if same {
+                    continue;
+                }
+                if let Some(inst) = part {
+                    inst.properties.insert(cframe, Variant::CFrame(xf.to_cframe()));
+                }
+                cd.mark_prop(p, cframe);
             }
-            if same {
-                continue;
-            }
-            if let Some(inst) = part {
-                inst.properties.insert(cframe, Variant::CFrame(xf.to_cframe()));
-            }
-            cd.mark_prop(p, cframe);
+        } else {
+            cd.batch_set_cframes(&scratch.writes);
+            scratch.writes.clear();
+            scratch.kept.clear();
         }
         self.pose_scratch = scratch;
         self.rigs = rigs;
@@ -1314,5 +1523,78 @@ mod tests {
         cj.solve_live(&mut d, &Default::default(), None);
         let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
         assert!((pos(&d, head) - Vec3::new(5.0, 5.5, 0.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn compiled_rig_reuses_plan_for_transform_and_invalidates_on_structural_edits() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("AnimChar"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("CFrame", at(0.0, 3.0, 0.0)),
+        );
+        let limb = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("UpperTorso")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let hat = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let motor = d.dom.insert(
+            root,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Waist")
+                .with_property("Part0", root)
+                .with_property("Part1", limb)
+                .with_property("C0", at(0.0, 1.0, 0.0))
+                .with_property("Transform", at(0.0, 0.5, 0.0)),
+        );
+        let weld = d.dom.insert(
+            limb,
+            InstanceBuilder::new("Weld")
+                .with_name("HatWeld")
+                .with_property("Part0", limb)
+                .with_property("Part1", hat)
+                .with_property("C0", at(0.0, 2.0, 0.0)),
+        );
+        for r in [model, root, limb, hat, motor, weld] {
+            d.replicated_peer.insert(r, 1);
+        }
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        cj.solve_live(&mut d, &Default::default(), None);
+        let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
+        assert!((pos(&d, limb) - Vec3::new(0.0, 4.5, 0.0)).length() < 1e-4);
+        assert!((pos(&d, hat) - Vec3::new(0.0, 6.5, 0.0)).length() < 1e-4);
+        assert!(cj.compiled_rigs.contains_key(&model));
+
+        // Transform-only update keeps the compiled rig cached and updates both limb & static weld child.
+        d.set_prop_live(motor, ustr("Transform"), Variant::CFrame(at(2.0, 1.0, 0.0)));
+        cj.solve_live(&mut d, &Default::default(), None);
+        assert!(cj.compiled_rigs.contains_key(&model));
+        assert!((pos(&d, limb) - Vec3::new(2.0, 5.0, 0.0)).length() < 1e-4);
+        assert!((pos(&d, hat) - Vec3::new(2.0, 7.0, 0.0)).length() < 1e-4);
+
+        // Structural edit to C0 invalidates and recompiles cleanly.
+        d.set_prop_live(motor, ustr("C0"), Variant::CFrame(at(0.0, 3.0, 0.0)));
+        cj.solve_live(&mut d, &Default::default(), None);
+        assert!((pos(&d, limb) - Vec3::new(2.0, 7.0, 0.0)).length() < 1e-4);
+        assert!((pos(&d, hat) - Vec3::new(2.0, 9.0, 0.0)).length() < 1e-4);
+
+        // Structural edit to Anchored prevents moving the anchored limb on recompile.
+        d.set_prop_live(hat, ustr("Anchored"), Variant::Bool(true));
+        d.set_prop_live(motor, ustr("Transform"), Variant::CFrame(at(5.0, 1.0, 0.0)));
+        cj.solve_live(&mut d, &Default::default(), None);
+        assert!((pos(&d, limb) - Vec3::new(5.0, 7.0, 0.0)).length() < 1e-4);
+        assert!((pos(&d, hat) - Vec3::new(2.0, 9.0, 0.0)).length() < 1e-4);
     }
 }

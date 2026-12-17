@@ -73,6 +73,10 @@ pub(crate) struct HumDyn {
     /// A server CFrame / PivotTo of the root waiting for the next frame's
     /// Humanoid step (`hum_server_root`): the server copy holds it meanwhile.
     deferred_server_root: Option<Xform>,
+    /// Cached rest pose (`rig.solve(ident, &empty)`), cleared whenever `ch.rig`
+    /// is rebuilt or refreshed so `hum_pose` does not re-solve the constant
+    /// rest pose every frame.
+    pub(crate) rest_pose: Option<Vec<(Ref, Xform)>>,
 }
 
 /// Frames from a character part entering a Seat to the Humanoid being
@@ -87,7 +91,7 @@ impl Default for HumDyn {
     /// A new character is in the air (it spawns above its SpawnLocation).
     fn default() -> Self {
         let hum = Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() };
-        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), swim_vy: None, seat_wait: None, seat_left: None, roots_seen: None, script_root: None, deferred_server_root: None }
+        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), swim_vy: None, seat_wait: None, seat_left: None, roots_seen: None, script_root: None, deferred_server_root: None, rest_pose: None }
     }
 }
 
@@ -1014,6 +1018,7 @@ impl Game {
             if let Some(ch) = s.character.as_mut() {
                 ch.carried.extend(late.iter().copied());
                 ch.rig.refresh_attached(&self.doc, model);
+                ch.dynamic.rest_pose = None;
             }
             s.physics.refresh(late);
         }
@@ -1096,14 +1101,20 @@ impl Game {
         // colliders follow it relative to the root like the rig's, at rest too,
         // so the assembly's mass and centre of mass count the tool where it is
         // held, not where its parts were before it was equipped.
-        let (local, rest) = {
-            let Some(ch) = self.play.as_ref().and_then(|s| s.character.as_ref()) else { return };
-            let mut local = ch.rig.solve(ident, &transforms);
-            let mut rest = ch.rig.solve(ident, &HashMap::new());
-            local.extend(self.tool_pose(&local));
-            rest.extend(self.tool_pose(&rest));
-            (local.into_iter().collect::<HashMap<Ref, Xform>>(), rest.into_iter().collect::<HashMap<Ref, Xform>>())
+        let (mut local, mut rest) = {
+            let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) else { return };
+            let local = ch.rig.solve(ident, &transforms);
+            let rest = ch
+                .dynamic
+                .rest_pose
+                .get_or_insert_with(|| ch.rig.solve(ident, &HashMap::new()))
+                .clone();
+            (local, rest)
         };
+        local.extend(self.tool_pose(&local));
+        rest.extend(self.tool_pose(&rest));
+        let local: HashMap<Ref, Xform> = local.into_iter().collect();
+        let rest: HashMap<Ref, Xform> = rest.into_iter().collect();
         let Some(s) = self.play.as_mut() else { return };
         let Some(ch) = s.character.as_mut() else { return };
         s.physics.set_humanoid_pose(ch.model, &local, &rest);
@@ -1122,13 +1133,31 @@ impl Game {
         {
             return;
         }
-        let Some((model, rig_snapshot)) = self.play.as_ref()
-            .and_then(|s| s.character.as_ref().map(|ch| (ch.model, ch.rig.clone())))
-        else { return };
-        let Some(root) = rustudio_render::scene::xform_of(&self.doc, rig_snapshot.root) else { return };
         let transforms = self.joint_transforms();
-        let mut pose = rig_snapshot.solve(root, &transforms);
-        rig_snapshot.place_loose(&self.doc, &mut pose);
+        let Some((model, mut pose)) = (|| {
+            let ch = self.play.as_ref()?.character.as_ref()?;
+            let root = rustudio_render::scene::xform_of(&self.doc, ch.rig.root)?;
+            let root_same = ch.last_root.is_some_and(|prev| {
+                (prev.pos - root.pos).length_squared() <= 1e-10
+                    && prev.rot.abs_diff_eq(root.rot, 1e-5)
+            });
+            let transforms_same = transforms.len() == ch.dynamic.transforms.len()
+                && transforms.iter().all(|(k, v)| {
+                    ch.dynamic.transforms.get(k).is_some_and(|o| {
+                        (o.pos - v.pos).length_squared() <= 1e-10
+                            && o.rot.abs_diff_eq(v.rot, 1e-5)
+                    })
+                });
+            let has_loose = ch.rig.attached.iter().any(|a| a.loose);
+            if root_same && transforms_same && !has_loose {
+                return None;
+            }
+            let mut pose = ch.rig.solve(root, &transforms);
+            ch.rig.place_loose(&self.doc, &mut pose);
+            Some((ch.model, pose))
+        })() else {
+            return;
+        };
         pose.extend(self.tool_pose(&pose));
         pose.extend(self.client_tool_pose(&pose));
         rig::write_pose(&mut self.doc, &pose, None);

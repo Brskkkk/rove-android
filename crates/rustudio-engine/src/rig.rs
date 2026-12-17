@@ -2001,23 +2001,19 @@ pub fn character_pool(rigs: usize) -> Option<&'static rapier3d::rayon::ThreadPoo
     }).as_ref()
 }
 
-/// Writes solved part CFrames into a document.
+/// Writes solved part CFrames into a document in one batched journal pass,
+/// skipping parts whose CFrame is already equal within solver tolerance.
 pub fn write_pose(doc: &mut Document, pose: &[(Ref, Xform)], map: Option<&rustudio_core::RefMap>) {
-    let key = ustr("CFrame");
-    for (r, xf) in pose {
-        let target = match map {
-            Some(m) => match m.get(r) {
-                Some(t) => *t,
-                None => continue,
-            },
-            None => *r,
-        };
-        if let Some(inst) = doc.dom.get_by_ref_mut(target) {
-            let value = Variant::CFrame(xf.to_cframe());
-            if inst.properties.get(&key) != Some(&value) {
-                inst.properties.insert(key, value);
-                doc.mark_prop(target, key);
-            }
+    match map {
+        None => {
+            doc.batch_set_cframes(pose);
+        }
+        Some(m) => {
+            let mapped: Vec<(Ref, Xform)> = pose
+                .iter()
+                .filter_map(|(r, xf)| m.get(r).copied().map(|t| (t, *xf)))
+                .collect();
+            doc.batch_set_cframes(&mapped);
         }
     }
 }

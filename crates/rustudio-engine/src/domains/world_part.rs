@@ -1580,6 +1580,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             world(lua).and_then(|w| one(Value::Boolean(crate::replicate_streaming::enabled(w.d()))))
         }
         "ArePartsTouchingOthers" if doc::is_a(class, "WorldRoot") => touching_others(lua, args),
+        "BulkMoveTo" if doc::is_a(class, "WorldRoot") => bulk_move_to(lua, args),
         "IsRegion3Empty" | "IsRegion3EmptyWithIgnoreList" if doc::is_a(class, "WorldRoot") => (|| {
             let reg = match arg(args, 1) {
                 Value::Nil => return Err(missing(1)),
@@ -1860,6 +1861,227 @@ fn parts_overlapping_box(d: &Document, lo: Vec3, hi: Vec3, ignore: &HashSet<Ref>
 
 /// WorldRoot:ArePartsTouchingOthers(parts, overlapIgnored = 0.000001):
 /// whether any of `parts` overlaps a part that isn't in the list.
+/// Native batched `WorldRoot:BulkMoveTo(parts, cframes, bulkMoveMode)` matching
+/// Roblox 0.735 `RBX::WorldRoot::bulkMoveTo`: validates inputs up front, writes
+/// all `CFrame` updates in one batched journal pass, skips redundant
+/// `carry_assembly` moves for parts already in the batch, and honors
+/// `Enum.BulkMoveMode.FireCFrameChanged` vs `FireAllEvents`.
+fn bulk_move_to(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
+    let parts = match arg(args, 1) {
+        Value::Table(t) => t,
+        _ => return Err(rt_err("BulkMoveTo: tables of parts and CFrames expected")),
+    };
+    let cframes = match arg(args, 2) {
+        Value::Table(t) => t,
+        _ => return Err(rt_err("BulkMoveTo: tables of parts and CFrames expected")),
+    };
+    let fire_cframe_only = match arg(args, 3) {
+        Value::Nil => false,
+        Value::Integer(n) => n == 1,
+        Value::Number(n) => n as i64 == 1,
+        v => {
+            if let Some(e) = ud::<LEnumItem>(&v) {
+                e.value == 1 || e.name == "FireCFrameChanged"
+            } else {
+                return Err(rt_err("Unable to cast value to Enum.BulkMoveMode"));
+            }
+        }
+    };
+
+    let mut writes: Vec<(Ref, Xform)> = Vec::with_capacity(parts.raw_len());
+    for pair in parts.pairs::<Value, Value>() {
+        let (k, p_val) = pair?;
+        let cf_val: Value = cframes.get(k)?;
+        if matches!(cf_val, Value::Nil) {
+            continue;
+        }
+        let r = opt_inst(&p_val).ok_or_else(|| {
+            rt_err(format!(
+                "BulkMoveTo: BasePart expected, got {}",
+                p_val.type_name()
+            ))
+        })?;
+        let cf = ud::<LCFrame>(&cf_val).ok_or_else(|| {
+            rt_err(format!(
+                "BulkMoveTo: CFrame expected, got {}",
+                cf_val.type_name()
+            ))
+        })?;
+        writes.push((r, cf.0));
+    }
+    if writes.is_empty() {
+        return none();
+    }
+
+    let mut changed: Vec<Ref> = Vec::with_capacity(writes.len());
+    let mut notify: Vec<(Ref, bool, bool)> = Vec::new();
+    {
+        let mut w = world(lua)?;
+        // Validate every target is a BasePart before mutating any state.
+        let mut before_poses: Vec<(Ref, Xform, Xform)> = Vec::with_capacity(writes.len());
+        let mut batch_set: rustc_hash::FxHashSet<Ref> =
+            rustc_hash::FxHashSet::with_capacity_and_hasher(writes.len(), Default::default());
+        let cframe_key = rustudio_core::ukey!("CFrame");
+        {
+            let d = w.d();
+            for &(r, new_xf) in &writes {
+                if !is_part(d, r) {
+                    let what = d
+                        .class_of(r)
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "Instance".to_string());
+                    return Err(rt_err(format!(
+                        "BulkMoveTo: BasePart expected, got {what}"
+                    )));
+                }
+                let old_xf = d
+                    .dom
+                    .get_by_ref(r)
+                    .and_then(|i| match i.properties.get(&cframe_key) {
+                        Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(cf)),
+                        _ => None,
+                    })
+                    .unwrap_or(Xform {
+                        pos: Vec3::ZERO,
+                        rot: Mat3::IDENTITY,
+                    });
+                before_poses.push((r, old_xf, new_xf));
+                batch_set.insert(r);
+            }
+        }
+
+        w.dm().batch_set_cframes_collecting(&writes, Some(&mut changed));
+
+        if !changed.is_empty() {
+            let record_rep = w.side == Side::Server && w.has_peer;
+            if record_rep {
+                for &r in &changed {
+                    w.record(RepOp::Prop(r, "CFrame".to_string()));
+                }
+            }
+            // Carry external welded assembly members (skipping parts already moved
+            // directly by this batch so welded sub-assemblies are never moved twice).
+            if w.mode != RunMode::Edit {
+                let mut carried_writes: Vec<(Ref, Xform)> = Vec::new();
+                let mut carried_seen = batch_set;
+                {
+                    let d = w.d();
+                    with_graph(d, |g| {
+                        for &(r, old_xf, new_xf) in &before_poses {
+                            if (old_xf.pos - new_xf.pos).length_squared() <= 1e-10
+                                && old_xf.rot.abs_diff_eq(new_xf.rot, 1e-5)
+                            {
+                                continue;
+                            }
+                            let carried = g.carried_by_move(d, r);
+                            if carried.is_empty() {
+                                continue;
+                            }
+                            let old_inv = old_xf.inverse();
+                            let delta = Xform {
+                                pos: new_xf.apply(old_inv.pos),
+                                rot: new_xf.rot * old_inv.rot,
+                            };
+                            for q in carried {
+                                if !carried_seen.insert(q) {
+                                    continue;
+                                }
+                                if let Some(Variant::CFrame(cf)) = d
+                                    .dom
+                                    .get_by_ref(q)
+                                    .and_then(|i| i.properties.get(&cframe_key))
+                                {
+                                    let q_xf = Xform::from_cframe(cf);
+                                    let moved = Xform {
+                                        pos: delta.apply(q_xf.pos),
+                                        rot: delta.rot * q_xf.rot,
+                                    }
+                                    .orthonormalized();
+                                    carried_writes.push((q, moved));
+                                }
+                            }
+                        }
+                    });
+                }
+                if !carried_writes.is_empty() {
+                    let mut carried_changed = Vec::new();
+                    w.dm()
+                        .batch_set_cframes_collecting(&carried_writes, Some(&mut carried_changed));
+                    if record_rep {
+                        for r in carried_changed {
+                            w.record(RepOp::Prop(r, "CFrame".to_string()));
+                        }
+                    }
+                }
+            }
+
+            let telemetry_on = rustudio_core::telemetry::on();
+            if w.item_changed || telemetry_on || !w.listening.is_empty() {
+                let changed_set: rustc_hash::FxHashSet<Ref> = changed.iter().copied().collect();
+                for &(r, old_xf, new_xf) in &before_poses {
+                    if !changed_set.contains(&r) {
+                        continue;
+                    }
+                    if !w.listening.contains(&r) && !w.item_changed && !telemetry_on {
+                        continue;
+                    }
+                    let pos_changed = (old_xf.pos - new_xf.pos).length_squared() > 1e-10;
+                    let rot_changed = !old_xf.rot.abs_diff_eq(new_xf.rot, 1e-5);
+                    notify.push((r, pos_changed, rot_changed));
+                }
+            }
+        }
+    }
+
+    if !notify.is_empty() {
+        let s_cf = Value::String(lua.create_string("CFrame")?);
+        let s_pos = if !fire_cframe_only {
+            Some(Value::String(lua.create_string("Position")?))
+        } else {
+            None
+        };
+        let s_ori = if !fire_cframe_only {
+            Some(Value::String(lua.create_string("Orientation")?))
+        } else {
+            None
+        };
+        let telemetry_on = rustudio_core::telemetry::on();
+        let mut w = world(lua)?;
+        for (r, pos_changed, rot_changed) in notify {
+            let want_changed = w.item_changed || telemetry_on || w.hears(r, "Changed");
+            if want_changed {
+                w.fire(r, "Changed", vec![s_cf.clone()]);
+            }
+            if telemetry_on || w.hears_suffixed(r, "Changed:", "CFrame") {
+                w.fire(r, "Changed:CFrame", vec![]);
+            }
+            if !fire_cframe_only {
+                if pos_changed {
+                    if want_changed {
+                        if let Some(ref sp) = s_pos {
+                            w.fire(r, "Changed", vec![sp.clone()]);
+                        }
+                    }
+                    if telemetry_on || w.hears_suffixed(r, "Changed:", "Position") {
+                        w.fire(r, "Changed:Position", vec![]);
+                    }
+                }
+                if rot_changed {
+                    if want_changed {
+                        if let Some(ref so) = s_ori {
+                            w.fire(r, "Changed", vec![so.clone()]);
+                        }
+                    }
+                    if telemetry_on || w.hears_suffixed(r, "Changed:", "Orientation") {
+                        w.fire(r, "Changed:Orientation", vec![]);
+                    }
+                }
+            }
+        }
+    }
+    none()
+}
+
 fn touching_others(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
     let t = match arg(args, 1) {
         Value::Table(t) => t,

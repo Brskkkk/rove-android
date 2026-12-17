@@ -165,6 +165,9 @@ pub struct Tracks {
     retargeters: HashMap<(usize, Ref), Rc<super::anim_retarget::Retargeter>>,
     /// Last written Transform and previous Transform per joint, plus dt, for ApplyJointVelocities.
     prev_transforms: rustc_hash::FxHashMap<Ref, (Xform, Xform, f64)>,
+    /// Per-rig AnimationLodControllerV2 frame-skip counters for distant or
+    /// off-screen non-local rigs during automatic frame stepping.
+    lod_skip_counts: rustc_hash::FxHashMap<Ref, u8>,
     steps: u64,
 }
 
@@ -1050,19 +1053,31 @@ fn write_transforms(lua: &Lua, dt: f64, pose: impl IntoIterator<Item = (Ref, Xfo
     {
         let mut w = world(lua)?;
         let d = w.dm();
-        let key = rbx_dom_weak::ustr("Transform");
+        let key = rustudio_core::ukey!("Transform");
         for (motor, xf) in pose {
             let Some(i) = d.dom.get_by_ref_mut(motor) else { continue };
+            let existing = match i.properties.get(&key) {
+                Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
+                _ => None,
+            };
             if track_dt {
-                let prev = match i.properties.get(&key) {
-                    Some(Variant::CFrame(c)) => Xform::from_cframe(c),
-                    _ => super::anim_ik::ident(),
-                };
+                let prev = existing.unwrap_or_else(super::anim_ik::ident);
                 history.push((motor, prev, xf));
             }
-            let value = Variant::CFrame(xf.to_cframe());
-            if i.parent().is_some() && i.properties.get(&key) != Some(&value) {
-                i.properties.insert(key, value);
+            if !i.parent().is_some() {
+                continue;
+            }
+            let same = existing.is_some_and(|prev| {
+                (prev.pos - xf.pos).length_squared() <= 1e-10
+                    && prev.rot.abs_diff_eq(xf.rot, 1e-5)
+            });
+            if !same {
+                let value = Variant::CFrame(xf.to_cframe());
+                if let Some(slot) = i.properties.get_mut(&key) {
+                    *slot = value;
+                } else {
+                    i.properties.insert(key, value);
+                }
                 d.mark_prop(motor, key);
             }
         }
@@ -1358,12 +1373,93 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         t.retargeters.retain(|(_, r), _| !dirty.contains(r));
     }
     let mut retarget_on: Option<bool> = None;
+    // Roblox AnimationLodControllerV2-style distance/frustum pose throttling
+    // during automatic stepping: track clocks, markers and events still ran in
+    // `step_track` above, while distant or behind-camera non-local rigs skip
+    // redundant pose evaluations and Motor6D.Transform writes.
+    let lod_ctx: Option<(Ref, glam::Vec3, glam::Vec3, Option<Ref>)> = if only_owner.is_none() && by_rig.len() > 1 {
+        let w = world(lua)?;
+        let d = w.d();
+        let ws = d.workspace();
+        ws.and_then(|ws| {
+            let cam = match d.prop(ws, "CurrentCamera") {
+                Some(Variant::Ref(c)) if c.is_some() => c,
+                _ => return None,
+            };
+            let cam_xf = match d.prop(cam, "CFrame") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => return None,
+            };
+            let cam_look = -cam_xf.rot.z_axis;
+            let local_char = d
+                .find_child(d.dom.root_ref(), "Players")
+                .and_then(|pl| match d.prop(pl, "LocalPlayer") {
+                    Some(Variant::Ref(p)) if p.is_some() => Some(p),
+                    _ => None,
+                })
+                .and_then(|p| match d.prop(p, "Character") {
+                    Some(Variant::Ref(c)) if c.is_some() => Some(c),
+                    _ => None,
+                });
+            Some((ws, cam_xf.pos, cam_look, local_char))
+        })
+    } else {
+        None
+    };
     let mut rigs = Vec::with_capacity(by_rig.len());
     for (rig, list) in &by_rig {
         let cached = {
             let t = tracks(lua);
             t.animated.get(rig).map(|b| (b.joints.clone(), b.face_controls.clone()))
         };
+        if let Some((ws, cam_pos, cam_look, local_char)) = lod_ctx {
+            if cached.is_some() && !dirty.contains(rig) && Some(*rig) != local_char {
+                let skip_target: u8 = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    if !d.is_ancestor(ws, *rig) {
+                        0
+                    } else {
+                        let root = d
+                            .find_named(*rig, "HumanoidRootPart")
+                            .or_else(|| d.find_named(*rig, "Torso"))
+                            .or_else(|| match d.prop(*rig, "PrimaryPart") {
+                                Some(Variant::Ref(p)) if p.is_some() => Some(p),
+                                _ => None,
+                            });
+                        match root.and_then(|r| match d.prop(r, "CFrame") {
+                            Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf).pos),
+                            _ => None,
+                        }) {
+                            Some(pos) if pos.is_finite() => {
+                                let delta = pos - cam_pos;
+                                let dist_sq = delta.length_squared();
+                                let in_front = delta.dot(cam_look) >= -6.0;
+                                if in_front && dist_sq <= 80.0 * 80.0 {
+                                    0
+                                } else if (in_front && dist_sq <= 160.0 * 160.0)
+                                    || (!in_front && dist_sq <= 100.0 * 100.0)
+                                {
+                                    1
+                                } else {
+                                    2
+                                }
+                            }
+                            _ => 0,
+                        }
+                    }
+                };
+                if skip_target > 0 {
+                    let mut t = tracks(lua);
+                    let count = t.lod_skip_counts.entry(*rig).or_insert(0);
+                    if *count < skip_target {
+                        *count += 1;
+                        continue;
+                    }
+                    *count = 0;
+                }
+            }
+        }
         let (joints, face_controls) = match cached {
             Some(c) if !dirty.contains(rig) => c,
             previous => {
@@ -1507,6 +1603,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             t.animated.remove(r);
             t.rebuild_dep_rigs();
             t.char_rigs.remove(r);
+            t.lod_skip_counts.remove(r);
             t.retargeters.retain(|k, _| k.1 != *r);
             false
         });

@@ -7640,11 +7640,15 @@ impl Renderer {
     /// Apply the host transform to draws whose geometry and materials are
     /// already resolved.
     pub fn move_item(&mut self, r: Ref, old: Xform, new: Xform) -> bool {
+        if near_xf(&old, &new) {
+            return self.vf.layer_of.contains_key(&r) || self.items.contains_key(&r);
+        }
         self.items_generation = self.items_generation.wrapping_add(1);
         let inv = old.rot.transpose();
+        let delta_rot = new.rot * inv;
         let transform = |xf: Xform| Xform {
-            pos: new.pos + new.rot * (inv * (xf.pos - old.pos)),
-            rot: new.rot * (inv * xf.rot),
+            pos: new.pos + delta_rot * (xf.pos - old.pos),
+            rot: delta_rot * xf.rot,
         };
         if self.vf.layer_of.contains_key(&r) {
             let Some(draws) = self.item_draws(r) else {
@@ -7671,6 +7675,7 @@ impl Renderer {
             r, item, &mut self.st, &mut self.per_frame, &mut self.pending, same_place, true,
         );
         if !matches!(item.state, ItemState::Static(_))
+            && !self.dyn_occluders.contains(&r)
             && item.draws.iter().any(|d| {
                 shows(d)
                     && pass_of(d) == Some(Pass::Opaque)
@@ -7682,6 +7687,88 @@ impl Renderer {
             self.dyn_occluders.insert(r);
         }
         true
+    }
+
+    /// Batched version of [`Self::move_item`] for render-only live presentation
+    /// (remote character smoothing, physics buffer draws, external attachments):
+    /// skips no-op moves, takes `Instant::now()` once, fast-paths already-dynamic
+    /// items, and increments `items_generation` once for the entire batch.
+    /// If `applied_out` is `Some`, each `(r, old, new)` that actually moved an
+    /// existing render item is pushed into it so the caller can restore it next frame.
+    pub fn move_items_batch(
+        &mut self,
+        moves: &[(Ref, Xform, Xform)],
+        mut applied_out: Option<&mut Vec<(Ref, Xform, Xform)>>,
+    ) -> usize {
+        if moves.is_empty() {
+            return 0;
+        }
+        let now = Instant::now();
+        let mut moved_any = 0usize;
+        for &(r, old, new) in moves {
+            if near_xf(&old, &new) {
+                continue;
+            }
+            let delta_rot = new.rot * old.rot.transpose();
+            let transform = |xf: Xform| Xform {
+                pos: new.pos + delta_rot * (xf.pos - old.pos),
+                rot: delta_rot * xf.rot,
+            };
+            if self.vf.layer_of.contains_key(&r) {
+                let Some(draws) = self.item_draws(r) else {
+                    continue;
+                };
+                let draws = draws
+                    .iter()
+                    .map(|d| PartDraw { xf: transform(d.xf), ..*d })
+                    .collect();
+                self.set_item(r, draws);
+                moved_any += 1;
+                if let Some(out) = applied_out.as_deref_mut() {
+                    out.push((r, old, new));
+                }
+                continue;
+            }
+            let Some(item) = self.items.get_mut(&r) else {
+                continue;
+            };
+            let mut same_place = true;
+            for draw in &mut item.draws {
+                let xf = transform(draw.xf);
+                same_place &= near_xf(&draw.xf, &xf);
+                draw.xf = xf;
+            }
+            if !same_place {
+                if matches!(item.state, ItemState::Dynamic) {
+                    item.moved = now;
+                } else {
+                    update_item_slots(
+                        r, item, &mut self.st, &mut self.per_frame, &mut self.pending, false, true,
+                    );
+                    item.moved = now;
+                    if !matches!(item.state, ItemState::Static(_))
+                        && !self.dyn_occluders.contains(&r)
+                        && item.draws.iter().any(|d| {
+                            shows(d)
+                                && pass_of(d) == Some(Pass::Opaque)
+                                && d.alpha >= 0.999
+                                && d.size.max_element() >= 5.0
+                                && d.size.min_element() >= 0.4
+                        })
+                    {
+                        self.dyn_occluders.insert(r);
+                    }
+                }
+                moved_any += 1;
+                if let Some(out) = applied_out.as_deref_mut() {
+                    out.push((r, old, new));
+                }
+            }
+        }
+        if moved_any > 0 {
+            self.items_generation = self.items_generation.wrapping_add(1);
+        }
+        moved_any
     }
 
     /// Dynamic parts that stopped changing go back to Pending, so the next

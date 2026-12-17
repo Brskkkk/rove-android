@@ -7,7 +7,8 @@
 //! server poses, ownership, physics and replication are untouched.
 use std::collections::{HashMap, HashSet, VecDeque};
 use rbx_dom_weak::types::{Ref, Variant};
-use rustudio_core::doc::{self, ClassIndex, Document, Reader};
+use rustc_hash::FxHashSet;
+use rustudio_core::doc::{self, Document, Mark, Marks, Reader};
 use rustudio_core::math::Xform;
 use rustudio_core::body;
 
@@ -19,29 +20,41 @@ fn compose(a: Xform, b: Xform) -> Xform {
 fn part(doc: &Document, r: Ref) -> bool {
     doc.class_of(r).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
 }
-fn character_of(doc: &Document, p: Ref, ws: Ref) -> Option<Ref> {
+fn is_character_model(doc: &Document, model: Ref, ws: Ref) -> bool {
+    if !doc.is_ancestor(ws, model) {
+        return false;
+    }
+    let Some(node) = doc.dom.get_by_ref(model) else {
+        return false;
+    };
+    node.class == "Model"
+        && node
+            .children()
+            .iter()
+            .any(|r| doc.class_of(*r).is_some_and(|c| c == "Humanoid"))
+}
+fn character_of_cached(doc: &Document, p: Ref, ws: Ref, characters: &FxHashSet<Ref>) -> Option<Ref> {
+    if characters.is_empty() {
+        return None;
+    }
     let mut current = p;
     while current != ws {
-        let node = doc.dom.get_by_ref(current)?;
-        if node.class == "Model" && node.children().iter().any(|r| doc.class_of(*r).is_some_and(|c| c == "Humanoid")) {
+        if characters.contains(&current) {
             return Some(current);
         }
+        let node = doc.dom.get_by_ref(current)?;
         current = node.parent();
     }
     None
 }
 /// Nearest non-Workspace, non-character `Model` holding `target`, falling back
 /// to `target` itself when the part sits directly under a Folder or Workspace.
-fn display_root_of(doc: &Document, target: Ref, ws: Ref) -> Ref {
+fn display_root_of(doc: &Document, target: Ref, ws: Ref, characters: &FxHashSet<Ref>) -> Ref {
     let mut cur = doc.dom.get_by_ref(target).map(|i| i.parent());
     while let Some(p) = cur.filter(|&p| p.is_some() && p != ws) {
         if let Some(node) = doc.dom.get_by_ref(p) {
             if node.class == "Model" {
-                let is_character = node
-                    .children()
-                    .iter()
-                    .any(|r| doc.class_of(*r).is_some_and(|c| c == "Humanoid"));
-                if !is_character {
+                if !characters.contains(&p) {
                     return p;
                 }
                 break;
@@ -76,31 +89,163 @@ fn movable(doc: &Document, p: Ref) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct ExternalAttachments { index: Option<ClassIndex> }
+pub(crate) struct ExternalAttachments {
+    doc_id: u64,
+    initialized: bool,
+    all_joints: FxHashSet<Ref>,
+    character_models: FxHashSet<Ref>,
+    /// Subset of `all_joints` that actually bridge one character endpoint and
+    /// one external movable endpoint; rebuilt only on structural tree/joint edits.
+    bridge_joints: Vec<Ref>,
+    bridges_dirty: bool,
+}
 
 impl ExternalAttachments {
-    pub(crate) fn clear(&mut self) { self.index = None; }
+    pub(crate) fn clear(&mut self) {
+        self.doc_id = 0;
+        self.initialized = false;
+        self.all_joints.clear();
+        self.character_models.clear();
+        self.bridge_joints.clear();
+        self.bridges_dirty = true;
+    }
+
+    fn sync_index(&mut self, doc: &mut Document, ws: Ref) {
+        let marks = doc.marks_for(Reader::LiveExternalAttachments);
+        if !self.initialized || self.doc_id != doc.id || matches!(marks, Marks::All) {
+            self.doc_id = doc.id;
+            self.initialized = true;
+            self.all_joints.clear();
+            self.character_models.clear();
+            for node in doc.dom.descendants_of(ws) {
+                let c = node.class.as_str();
+                if body::is_rigid_joint(c) {
+                    self.all_joints.insert(node.referent());
+                } else if c == "Humanoid" {
+                    let parent = node.parent();
+                    if doc.class_of(parent).is_some_and(|k| k == "Model") {
+                        self.character_models.insert(parent);
+                    }
+                }
+            }
+            self.bridges_dirty = true;
+        } else if let Marks::Some(list) = marks {
+            let mut saw_tree = false;
+            for mark in list {
+                match mark {
+                    Mark::Tree(t) => {
+                        saw_tree = true;
+                        for r in doc.subtree(t) {
+                            match doc.dom.get_by_ref(r) {
+                                Some(node) if doc.is_ancestor(ws, r) => {
+                                    let c = node.class.as_str();
+                                    if body::is_rigid_joint(c) {
+                                        self.all_joints.insert(r);
+                                    } else {
+                                        self.all_joints.remove(&r);
+                                    }
+                                    if c == "Humanoid" {
+                                        let parent = node.parent();
+                                        if doc.class_of(parent).is_some_and(|k| k == "Model") {
+                                            self.character_models.insert(parent);
+                                        }
+                                    } else if c == "Model" && is_character_model(doc, r, ws) {
+                                        self.character_models.insert(r);
+                                    }
+                                }
+                                _ => {
+                                    self.all_joints.remove(&r);
+                                    self.character_models.remove(&r);
+                                }
+                            }
+                        }
+                    }
+                    Mark::Prop(r, prop) => {
+                        let s = prop.as_str();
+                        if s == "Anchored"
+                            || (self.all_joints.contains(&r)
+                                && matches!(
+                                    s,
+                                    "Part0"
+                                        | "Part1"
+                                        | "Part0Internal"
+                                        | "Part1Internal"
+                                        | "Attachment0"
+                                        | "Attachment1"
+                                        | "Enabled"
+                                        | "State"
+                                        | "CFrame0"
+                                        | "C0"
+                                        | "C1"
+                                ))
+                        {
+                            self.bridges_dirty = true;
+                        }
+                    }
+                }
+            }
+            if saw_tree {
+                self.all_joints.retain(|&j| doc.exists(j) && doc.is_ancestor(ws, j));
+                self.character_models.retain(|&m| is_character_model(doc, m, ws));
+                self.bridges_dirty = true;
+            }
+        }
+
+        if self.bridges_dirty {
+            self.bridge_joints.clear();
+            if !self.character_models.is_empty() {
+                for &j in &self.all_joints {
+                    if !doc.replicated_peer.contains_key(&j) || !doc.is_ancestor(ws, j) {
+                        continue;
+                    }
+                    let Some((p0, p1, _, _)) = joint_edge(doc, j) else {
+                        continue;
+                    };
+                    if !doc.is_ancestor(ws, p0) || !doc.is_ancestor(ws, p1) {
+                        continue;
+                    }
+                    let target = match (
+                        character_of_cached(doc, p0, ws, &self.character_models),
+                        character_of_cached(doc, p1, ws, &self.character_models),
+                    ) {
+                        (Some(_), None) => p1,
+                        (None, Some(_)) => p0,
+                        _ => continue,
+                    };
+                    if movable(doc, target) {
+                        self.bridge_joints.push(j);
+                    }
+                }
+            }
+            self.bridges_dirty = false;
+        }
+    }
 
     /// Compute displayed transforms from already presented character draws.
     /// Only one character endpoint and one external endpoint are accepted;
     /// ambiguous links, missing nodes and oversized assemblies are ignored.
     pub(crate) fn poses(&mut self, doc: &mut Document, displayed: impl Fn(Ref) -> Option<Xform>) -> Vec<(Ref, Xform)> {
         let Some(ws) = doc.workspace() else { return Vec::new() };
-        let index = self.index.get_or_insert_with(|| ClassIndex::new(Reader::LiveExternalAttachments));
-        index.update(doc, body::is_rigid_joint);
+        self.sync_index(doc, ws);
+        if self.bridge_joints.is_empty() {
+            return Vec::new();
+        }
         let mut proposals: HashMap<Ref, Xform> = HashMap::new();
         let mut conflicts = HashSet::new();
-        for &j in index.list() {
+        for &j in &self.bridge_joints {
             if !doc.replicated_peer.contains_key(&j) || !doc.is_ancestor(ws, j) { continue; }
             let Some((p0, p1, c0, c1)) = joint_edge(doc, j) else { continue };
             if !doc.is_ancestor(ws, p0) || !doc.is_ancestor(ws, p1) { continue; }
-            let (source_char, source, source_frame, target, target_frame) = match (character_of(doc, p0, ws), character_of(doc, p1, ws)) {
+            let (source_char, source, source_frame, target, target_frame) = match (
+                character_of_cached(doc, p0, ws, &self.character_models),
+                character_of_cached(doc, p1, ws, &self.character_models),
+            ) {
                 (Some(ch), None) => (ch, p0, c0, p1, c1),
                 (None, Some(ch)) => (ch, p1, c1, p0, c0),
                 _ => continue,
             };
             if !movable(doc, target) { continue; }
-            let mut root = display_root_of(doc, target, ws);
+            let mut root = display_root_of(doc, target, ws, &self.character_models);
             let mut nodes: Vec<_> = doc.dom.descendants_of(root).take(MAX_DISPLAY_JOINTS + 1).collect();
             if nodes.len() > MAX_DISPLAY_JOINTS && root != target {
                 root = target;

@@ -1156,6 +1156,77 @@ impl Document {
         self.push_mark(mark);
     }
 
+    /// Applies a batch of `BasePart.CFrame` updates in one pass, skipping
+    /// transforms that are already equal within floating-point solver tolerance
+    /// and emitting all journal marks in a single bulk append. Returns the
+    /// number of parts whose `CFrame` actually changed.
+    pub fn batch_set_cframes(&mut self, writes: &[(Ref, Xform)]) -> usize {
+        self.batch_set_cframes_collecting(writes, None)
+    }
+
+    /// Like [`Self::batch_set_cframes`], optionally appending each `Ref` whose
+    /// `CFrame` actually changed into `changed_out`.
+    pub fn batch_set_cframes_collecting(
+        &mut self,
+        writes: &[(Ref, Xform)],
+        mut changed_out: Option<&mut Vec<Ref>>,
+    ) -> usize {
+        if writes.is_empty() {
+            return 0;
+        }
+        let cframe_key = crate::ukey!("CFrame");
+        let mut marks: Vec<Mark> = Vec::with_capacity(writes.len());
+        for &(r, xf) in writes {
+            let Some(inst) = self.dom.get_by_ref_mut(r) else {
+                continue;
+            };
+            if let Some(Variant::CFrame(old_cf)) = inst.properties.get(&cframe_key) {
+                let old = Xform::from_cframe(old_cf);
+                if (old.pos - xf.pos).length_squared() <= 1e-10
+                    && old.rot.abs_diff_eq(xf.rot, 1e-5)
+                {
+                    continue;
+                }
+            }
+            let new_val = Variant::CFrame(xf.to_cframe());
+            if let Some(slot) = inst.properties.get_mut(&cframe_key) {
+                *slot = new_val;
+            } else {
+                inst.properties.insert(cframe_key, new_val);
+            }
+            marks.push(Mark::Prop(r, cframe_key));
+            if let Some(out) = changed_out.as_deref_mut() {
+                out.push(r);
+            }
+        }
+        let count = marks.len();
+        if count == 0 {
+            return 0;
+        }
+        self.revision += 1;
+        let j = &mut self.journal;
+        if let Some(query) = &mut j.query {
+            if query.len() + count > mech::JOURNAL_READER_LAG {
+                j.query = None;
+            } else {
+                query.extend_from_slice(&marks);
+            }
+        }
+        if let Some(prompts) = &mut j.prompts {
+            if prompts.len() + count > mech::JOURNAL_READER_LAG {
+                j.prompts = None;
+            } else {
+                prompts.extend_from_slice(&marks);
+            }
+        }
+        if j.marks.len() + count > mech::JOURNAL_LIMIT {
+            self.reset_general_marks();
+        } else {
+            j.marks.extend_from_slice(&marks);
+        }
+        count
+    }
+
     /// Notes that `r`'s subtree was created, moved or removed.
     pub fn mark_tree(&mut self, r: Ref) {
         self.revision += 1;
@@ -3889,6 +3960,53 @@ mod implied_default_tests {
         assert_eq!(implied_default("Weld", "Part0"), None);
         // A plain default is left out.
         assert_eq!(implied_default("Part", "Transparency"), Some(Variant::Float32(0.0)));
+    }
+
+    #[test]
+    fn batch_set_cframes_updates_changed_and_skips_unchanged() {
+        use glam::{Mat3, Vec3};
+        let mut doc = Document::empty();
+        let ws = doc.dom.insert(doc.dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("Workspace"));
+        let p1 = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part"));
+        let p2 = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part"));
+        let xf1 = Xform { pos: Vec3::new(1.0, 2.0, 3.0), rot: Mat3::IDENTITY };
+        let xf2 = Xform { pos: Vec3::new(4.0, 5.0, 6.0), rot: Mat3::IDENTITY };
+        let _ = doc.marks_for(Reader::Scene);
+        let _ = doc.marks_for(Reader::Query);
+        let _ = doc.marks_for(Reader::Prompts);
+
+        let rev0 = doc.revision;
+        let mut changed = Vec::new();
+        let n = doc.batch_set_cframes_collecting(&[(p1, xf1), (p2, xf2)], Some(&mut changed));
+        assert_eq!(n, 2);
+        assert_eq!(changed, vec![p1, p2]);
+        assert_eq!(doc.revision, rev0 + 1);
+        assert_eq!(xform_of(&doc, p1), Some(xf1));
+        assert_eq!(xform_of(&doc, p2), Some(xf2));
+        match doc.marks_for(Reader::Scene) {
+            Marks::Some(m) => assert_eq!(m.len(), 2),
+            Marks::All => panic!("expected incremental scene marks"),
+        }
+        match doc.marks_for(Reader::Query) {
+            Marks::Some(m) => assert_eq!(m.len(), 2),
+            Marks::All => panic!("expected incremental query marks"),
+        }
+        match doc.marks_for(Reader::Prompts) {
+            Marks::Some(m) => assert_eq!(m.len(), 2),
+            Marks::All => panic!("expected incremental prompt marks"),
+        }
+
+        // Re-writing identical/epsilon-equal transforms emits zero marks and does not bump revision.
+        let xf1_tiny = Xform { pos: Vec3::new(1.0 + 1e-6, 2.0, 3.0), rot: Mat3::IDENTITY };
+        let xf2_moved = Xform { pos: Vec3::new(9.0, 5.0, 6.0), rot: Mat3::IDENTITY };
+        changed.clear();
+        let n2 = doc.batch_set_cframes_collecting(&[(p1, xf1_tiny), (p2, xf2_moved)], Some(&mut changed));
+        assert_eq!(n2, 1);
+        assert_eq!(changed, vec![p2]);
+        match doc.marks_for(Reader::Scene) {
+            Marks::Some(m) => assert_eq!(m.len(), 1),
+            Marks::All => panic!("expected single scene mark"),
+        }
     }
 
     /// RUSTUDIO_TEST_PLACE=<a .rbxl>: the same check over a real place

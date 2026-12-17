@@ -569,25 +569,36 @@ fn video_call(lua: &Lua, r: Ref, class: &str, name: &str) -> mlua::Result<MultiV
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // VideoFrames playing from the file or by replication (no script call).
-    let nodes = misc(lua)?.nodes.clone();
-    for (r, c) in &nodes {
-        if c != "VideoFrame" {
-            continue;
+    let video_frames = {
+        let m = misc(lua)?;
+        if m.video_frames.is_empty() {
+            Vec::new()
+        } else {
+            m.video_frames.clone()
         }
-        let want = pb(world(lua)?.d(), *r, "Playing", false);
+    };
+    for r in video_frames {
+        let want = pb(world(lua)?.d(), r, "Playing", false);
         let (have, failed) = {
             let m = misc(lua)?;
-            let v = m.misc.videos.get(r);
+            let v = m.misc.videos.get(&r);
             (v.is_some_and(|v| v.playing), v.is_some_and(|v| v.info.is_none() && v.tried))
         };
         if want != have && !(want && failed) {
-            video_call(lua, *r, c, if want { "Play" } else { "Pause" })?;
+            video_call(lua, r, "VideoFrame", if want { "Play" } else { "Pause" })?;
             if want {
-                misc(lua)?.misc.videos.entry(*r).or_default().tried = true;
+                misc(lua)?.misc.videos.entry(r).or_default().tried = true;
             }
         }
     }
-    let refs: Vec<Ref> = misc(lua)?.misc.videos.keys().copied().collect();
+    let refs: Vec<Ref> = {
+        let m = misc(lua)?;
+        if m.misc.videos.is_empty() {
+            Vec::new()
+        } else {
+            m.misc.videos.keys().copied().collect()
+        }
+    };
     for r in refs {
         let (class, looped, speed) = {
             let w = world(lua)?;
@@ -637,7 +648,14 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             None => {}
         }
     }
-    show_frames(lua)
+    let has_video_work = {
+        let m = misc(lua)?;
+        !m.misc.videos.is_empty() || !m.video_displays.is_empty()
+    };
+    if has_video_work {
+        show_frames(lua)?;
+    }
+    Ok(())
 }
 
 /// Keeps every loaded video's frame current and tells the GUI which
@@ -670,7 +688,7 @@ fn show_frames(lua: &Lua) -> mlua::Result<()> {
         }
     }
     // VideoDisplay: the VideoPlayer wired into its Input.
-    let displays: Vec<Ref> = misc(lua)?.nodes.iter().filter(|(_, c)| c == "VideoDisplay").map(|(r, _)| *r).collect();
+    let displays: Vec<Ref> = misc(lua)?.video_displays.clone();
     for d in displays {
         let src = super::wired_source(lua, d, "Input")?;
         vid::set_surface(d, src.and_then(|s| keys.get(&s).copied()));

@@ -1522,18 +1522,6 @@ function M.Move(self, dir, relative)
     __rs_set_raw(h, "MoveDirection", dir)
 end
 
--- WorldRoot:BulkMoveTo: each part to its CFrame (the mode only changes which
--- events Roblox fires; Changed fires here either way).
-function M.BulkMoveTo(self, parts, cframes, _mode)
-    if type(parts) ~= "table" or type(cframes) ~= "table" then
-        error("BulkMoveTo: tables of parts and CFrames expected", 2)
-    end
-    for i, p in parts do
-        local cf = cframes[i]
-        if cf ~= nil then p.CFrame = cf end
-    end
-end
-
 -- The Content datatype (asset references): kept as its URI string here;
 -- Content properties take strings.
 Content = {
