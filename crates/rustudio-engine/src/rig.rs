@@ -1287,6 +1287,36 @@ fn holder_of(doc: &Document, r: Ref) -> Ref {
     Ref::none()
 }
 
+fn is_local_player_character(doc: &Document, model: Ref) -> bool {
+    let root = doc.dom.root_ref();
+    let players = doc.find_child(root, "Players");
+    match players.and_then(|ps| match doc.prop(ps, "LocalPlayer") {
+        Some(Variant::Ref(lp)) if doc.exists(lp) => Some(lp),
+        _ => None,
+    }) {
+        Some(lp) => matches!(doc.prop(lp, "Character"), Some(Variant::Ref(c)) if c == model),
+        None => players.is_some_and(|ps| {
+            doc.dom.get_by_ref(ps).is_some_and(|pinst| {
+                pinst.children().iter().any(|&pl| {
+                    doc.class_of(pl).is_some_and(|c| c == "Player")
+                        && matches!(doc.prop(pl, "Character"), Some(Variant::Ref(c)) if c == model)
+                })
+            })
+        }),
+    }
+}
+
+fn part_in_tool(doc: &Document, model: Ref, r: Ref) -> bool {
+    let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
+    while let Some(p) = cur.filter(|p| *p != model && p.is_some()) {
+        if doc.class_of(p).is_some_and(|k| doc::is_a(&k, "BackpackItem")) {
+            return true;
+        }
+        cur = doc.dom.get_by_ref(p).map(|i| i.parent());
+    }
+    false
+}
+
 impl Rig {
     /// Reads the Motor6Ds of a character, ordered from the root outward,
     /// and attaches accessories by matching attachment names.
@@ -1303,6 +1333,12 @@ impl Rig {
             .find_named(model, "HumanoidRootPart")
             .or_else(|| doc.find_named(model, "Torso"))
             .unwrap_or_else(Ref::none);
+        // On the local player's character, `tool_pose` reads `RightGrip`'s
+        // live `Part0`/`C0`/`C1` every frame. Including `RightGrip` here would
+        // snapshot stale `C0`/`C1` into `Rig::joints` and double-write `Handle`
+        // each frame (while custom `Motor6D` weapon joints are still kept so
+        // `Animator` transforms animate them).
+        let skip_local_right_grip = is_local_player_character(doc, model);
         let mut motors: Vec<Joint> = doc
             .dom
             .descendants_of(model)
@@ -1318,6 +1354,13 @@ impl Rig {
                     return None;
                 }
                 let (part0, part1, c0, c1) = joint_frames(doc, r)?;
+                if skip_local_right_grip
+                    && i.name == "RightGrip"
+                    && doc::is_a(i.class.as_str(), "Weld")
+                    && part_in_tool(doc, model, part1)
+                {
+                    return None;
+                }
                 Some(Joint { motor: r, name: i.name.clone(), part0, part1, c0, c1 })
             })
             .collect();
@@ -1381,37 +1424,8 @@ impl Rig {
         // grip (`play_game::tool_pose`). Remote players and NPCs have no
         // `tool_pose`, so their equipped Tools must ride their replicated
         // `RightGrip` weld and internal rigid joints through this rig.
-        let skip_tools = {
-            let root = doc.dom.root_ref();
-            let players = doc.find_child(root, "Players");
-            match players.and_then(|ps| match doc.prop(ps, "LocalPlayer") {
-                Some(Variant::Ref(lp)) if doc.exists(lp) => Some(lp),
-                _ => None,
-            }) {
-                Some(lp) => matches!(doc.prop(lp, "Character"), Some(Variant::Ref(c)) if c == model),
-                None => players.is_some_and(|ps| {
-                    doc.dom.get_by_ref(ps).is_some_and(|pinst| {
-                        pinst.children().iter().any(|&pl| {
-                            doc.class_of(pl).is_some_and(|c| c == "Player")
-                                && matches!(doc.prop(pl, "Character"), Some(Variant::Ref(c)) if c == model)
-                        })
-                    })
-                }),
-            }
-        };
-        let in_tool = |r: Ref| {
-            if !skip_tools {
-                return false;
-            }
-            let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
-            while let Some(p) = cur.filter(|p| *p != model && p.is_some()) {
-                if doc.class_of(p).is_some_and(|k| doc::is_a(&k, "BackpackItem")) {
-                    return true;
-                }
-                cur = doc.dom.get_by_ref(p).map(|i| i.parent());
-            }
-            false
-        };
+        let skip_tools = is_local_player_character(doc, model);
+        let in_tool = |r: Ref| skip_tools && part_in_tool(doc, model, r);
         // A Motor6D or AnimationConstraint between a body part and a part filed
         // outside the model is that part's own drive: a game clones its saw into
         // the Workspace and Motor6Ds it to the hand, and the rest of the saw is

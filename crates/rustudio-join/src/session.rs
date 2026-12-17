@@ -583,6 +583,16 @@ pub struct Session {
     /// Outgoing ISR (`161`) owned-part packets written/failed on `(4, 5)` wire 10.
     pub isr_packets_sent: u64,
     pub isr_packets_failed: u64,
+    /// Client-created `RightGrip` Welds currently active on the server, keyed
+    /// by session-scoped wire GUID (`"{scope}:{index}"`).
+    pub(crate) active_right_grips: std::collections::HashMap<String, ActiveRightGrip>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveRightGrip {
+    pub tool_id: String,
+    pub hand_id: String,
+    pub handle_id: String,
 }
 
 impl Session {
@@ -704,7 +714,14 @@ impl Session {
             physics_frames_failed: 0,
             isr_packets_sent: 0,
             isr_packets_failed: 0,
+            active_right_grips: std::collections::HashMap::new(),
         }
+    }
+
+    pub(crate) fn prune_right_grip_on_remove(&mut self, id: &str) {
+        self.active_right_grips.retain(|gid, g| {
+            gid != id && g.hand_id != id && g.handle_id != id && g.tool_id != id
+        });
     }
 
     pub fn document(&self) -> &Document {
@@ -2085,7 +2102,13 @@ impl Session {
             for action in &actions {
                 match action.get("kind").and_then(|k| k.as_str()) {
                     Some("create") => self.worker_timing.creates += 1,
-                    Some("remove") => { self.worker_timing.removes += 1; continue; }
+                    Some("remove") => {
+                        self.worker_timing.removes += 1;
+                        if let Some(id) = action.get("id").and_then(|v| v.as_str()) {
+                            self.prune_right_grip_on_remove(id);
+                        }
+                        continue;
+                    }
                     _ => continue,
                 }
                 let (Some(id), Some(class)) = (
@@ -3283,6 +3306,127 @@ async fn flush_remote_events(
                     Err(reason) => { refused += 1; log::warn!("session: tool parent change refused: {reason}"); },
                 }
             }
+            crate::live_world::ClientRemote::RightGripCreate { guid, tool, hand, handle, c0, c1 } => {
+                let prepared = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    if session.active_right_grips.contains_key(&guid) {
+                        return Ok(RightGripCreatePlan::Skip);
+                    }
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()).is_some_and(|v| v as u64 == uid)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    let scope = session.core.scope().ok_or("session scope unavailable")?;
+                    if !validate_right_grip_create(&view, player, scope, &guid, &tool, &hand, &handle)? {
+                        return Ok(RightGripCreatePlan::Skip);
+                    }
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let payload = rove_client_core::client_properties::encode_right_grip_new(
+                        schema, &view, &guid, &hand, &handle, &c0, &c1,
+                    ).map_err(|_| "right grip create encoding failed")?;
+                    let stale: Vec<(String, Vec<u8>)> = session.active_right_grips.iter()
+                        .filter(|(_, g)| g.hand_id == hand || g.tool_id == tool)
+                        .filter_map(|(old_id, _)| {
+                            rove_client_core::client_properties::encode_removal(old_id)
+                                .ok()
+                                .map(|bytes| (old_id.clone(), bytes))
+                        })
+                        .collect();
+                    Ok(RightGripCreatePlan::Send { stale, payload })
+                })();
+                match prepared {
+                    Ok(RightGripCreatePlan::Skip) => {}
+                    Ok(RightGripCreatePlan::Send { stale, payload }) => {
+                        for (old_id, remove_bytes) in stale {
+                            if send_bounded(session, sender, 4, 1, &remove_bytes).await.is_ok() {
+                                session.active_right_grips.remove(&old_id);
+                                sent += 1;
+                            } else {
+                                refused += 1;
+                                log::warn!("session: stale RightGrip removal write failed");
+                            }
+                        }
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            session.active_right_grips.insert(
+                                guid,
+                                ActiveRightGrip { tool_id: tool, hand_id: hand, handle_id: handle },
+                            );
+                            sent += 1;
+                            log::info!("session: RightGrip NewInstance written; server acceptance unconfirmed");
+                        } else {
+                            refused += 1;
+                            log::warn!("session: RightGrip NewInstance write failed");
+                        }
+                    }
+                    Err(reason) => {
+                        refused += 1;
+                        log::warn!("session: RightGrip NewInstance refused: {reason}");
+                    }
+                }
+            }
+            crate::live_world::ClientRemote::RightGripChange { guid, property, value } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let active = session.active_right_grips.get(&guid).cloned()
+                        .ok_or("right grip not active")?;
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()).is_some_and(|v| v as u64 == uid)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    validate_right_grip_change(&view, player, &active, &property, &value)?;
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let version = session.client_property_versions.pending(&guid, &property);
+                    rove_client_core::client_properties::encode_right_grip_change(
+                        schema, &view, &guid, &property, &value, version,
+                    ).map(|payload| (payload, version)).map_err(|_| "right grip change encoding failed")
+                })();
+                match encoded {
+                    Ok((payload, version)) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            session.client_property_versions.mark_written(&guid, &property, version);
+                            sent += 1;
+                        } else {
+                            refused += 1;
+                            log::warn!("session: RightGrip property write failed");
+                        }
+                    }
+                    Err(reason) => {
+                        refused += 1;
+                        log::warn!("session: RightGrip property change refused: {reason}");
+                    }
+                }
+            }
+            crate::live_world::ClientRemote::RightGripRemove { guid } => {
+                if !handover.pinned_session_code() {
+                    refused += 1;
+                    log::warn!("session: RightGrip removal refused: session not authorized");
+                } else if session.active_right_grips.contains_key(&guid) {
+                    match rove_client_core::client_properties::encode_removal(&guid) {
+                        Ok(payload) => {
+                            if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                                session.active_right_grips.remove(&guid);
+                                sent += 1;
+                                log::info!("session: RightGrip removal written");
+                            } else {
+                                refused += 1;
+                                log::warn!("session: RightGrip removal write failed");
+                            }
+                        }
+                        Err(_) => {
+                            refused += 1;
+                            log::warn!("session: RightGrip removal encoding failed");
+                        }
+                    }
+                }
+            }
             crate::live_world::ClientRemote::CharacterAnimation(updates) => {
                 for update in updates {
                     let encoded = (|| {
@@ -4359,6 +4503,148 @@ fn validate_tool_parent(view: &rove_client_core::world::WorldView, player: &str,
     Ok(())
 }
 
+#[cfg(feature = "transport")]
+enum RightGripCreatePlan {
+    Skip,
+    Send { stale: Vec<(String, Vec<u8>)>, payload: Vec<u8> },
+}
+
+#[allow(dead_code)]
+fn view_node_name(view: &rove_client_core::world::WorldView, id: &str) -> Option<String> {
+    if let Some(name) = view.name(id) {
+        return Some(name.to_owned());
+    }
+    view.get_property(id, "Name")
+        .and_then(|v| v.as_str().map(str::to_owned))
+}
+
+#[allow(dead_code)]
+fn view_is_descendant(view: &rove_client_core::world::WorldView, ancestor: &str, id: &str) -> bool {
+    let mut cur = Some(id);
+    for _ in 0..128 {
+        let Some(node) = cur else { return false; };
+        if node == ancestor {
+            return true;
+        }
+        cur = view.parent(node);
+    }
+    false
+}
+
+#[allow(dead_code)]
+fn guid_scope_matches(guid: &str, expected_scope: u64) -> bool {
+    let Ok(expected) = u32::try_from(expected_scope) else { return false; };
+    if expected == 0 {
+        return false;
+    }
+    let mut parts = guid.split(':');
+    let scope = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let index = parts.next().and_then(|s| s.parse::<u32>().ok());
+    parts.next().is_none() && scope == Some(expected) && index.is_some_and(|i| i > 0)
+}
+
+/// Validates a client-created `RightGrip` against the canonical server world.
+/// Returns `Ok(false)` when the server already replicated a `RightGrip` weld
+/// holding `handle` on `hand` so the caller skips sending a duplicate.
+#[allow(dead_code)]
+fn validate_right_grip_create(
+    view: &rove_client_core::world::WorldView,
+    player: &str,
+    scope: u64,
+    guid: &str,
+    tool: &str,
+    hand: &str,
+    handle: &str,
+) -> Result<bool, &'static str> {
+    if !guid_scope_matches(guid, scope) || view.contains(guid) {
+        return Err("invalid or colliding RightGrip GUID");
+    }
+    if view.class_name(player) != Some("Player") || view.class_name(tool) != Some("Tool") {
+        return Err("player or received Tool unavailable");
+    }
+    let character = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|v| v.as_str()).map(str::to_owned))
+        .ok_or("character unavailable")?;
+    if view.class_name(&character) != Some("Model") {
+        return Err("character unavailable");
+    }
+    // Note: when client equips a tool from Backpack, `ToolParent` was just
+    // sent on the same frame and the server has not echoed it back into `view`
+    // yet, so `tool` may still reside in Backpack or already be in Character.
+    let tool_owned = view.parent(tool).is_some_and(|p| {
+        p == character || (view.class_name(p) == Some("Backpack") && view.parent(p) == Some(player))
+    });
+    if !tool_owned {
+        return Err("tool is not in local character or Backpack");
+    }
+    if view.parent(hand) != Some(character.as_str())
+        || !view.class_name(hand).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+    {
+        return Err("hand is not a local character limb");
+    }
+    if view.parent(handle) != Some(tool)
+        || view_node_name(view, handle).as_deref() != Some("Handle")
+        || !view.class_name(handle).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+    {
+        return Err("handle is not a received Tool Handle");
+    }
+    let server_has_grip = view.children_of(hand).iter().any(|child| {
+        rustudio_core::doc::is_a(child.class_name(), "Weld")
+            && view_node_name(view, child.id()).as_deref() == Some("RightGrip")
+            && view.get_property(child.id(), "Part1")
+                .and_then(|v| v.get("$ref").and_then(|r| r.as_str()).map(str::to_owned))
+                .as_deref() == Some(handle)
+    });
+    if server_has_grip {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[allow(dead_code)]
+fn validate_right_grip_change(
+    view: &rove_client_core::world::WorldView,
+    player: &str,
+    active: &ActiveRightGrip,
+    property: &str,
+    value: &serde_json::Value,
+) -> Result<(), &'static str> {
+    let character = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|v| v.as_str()).map(str::to_owned))
+        .ok_or("character unavailable")?;
+    if view.class_name(&character) != Some("Model") {
+        return Err("character unavailable");
+    }
+    match property {
+        "C0" | "C1" => {
+            if value.get("$cframe").is_none() {
+                return Err("RightGrip C0/C1 requires a CFrame");
+            }
+        }
+        "Enabled" => {
+            if !value.is_boolean() {
+                return Err("RightGrip Enabled requires a bool");
+            }
+        }
+        "Part0" | "Part1" => {
+            if !value.is_null() {
+                let target = value.get("$ref").and_then(|v| v.as_str())
+                    .ok_or("RightGrip endpoint requires a $ref")?;
+                if !view.class_name(target).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart")) {
+                    return Err("RightGrip endpoint is not a BasePart");
+                }
+                if !view_is_descendant(view, &character, target)
+                    && !view_is_descendant(view, &active.tool_id, target)
+                {
+                    return Err("RightGrip endpoint is outside local character and tool");
+                }
+            }
+        }
+        _ => return Err("unsupported RightGrip property"),
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 struct MenuResetPayloads {
     primary: Vec<u8>,
@@ -4921,5 +5207,70 @@ mod worker_timing_tests {
         assert_eq!(timing.reliable_count, 2);
         assert_eq!(timing.reliable_backlog_max, 7);
         assert!(timing.reliable_age >= timing.reliable_age_max);
+    }
+
+    #[test]
+    fn right_grip_validation_and_pruning_enforce_ownership_and_dedup() {
+        use super::{
+            validate_right_grip_change, validate_right_grip_create, ActiveRightGrip, Session,
+        };
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
+            "version": 1, "sequence": 0, "nodes": [
+                {"id":"1:1", "class_name":"Player", "name":"Me", "parent":null, "properties":{"Character":{"$ref":"1:2"}}},
+                {"id":"1:2", "class_name":"Model", "name":"Char", "parent":null, "properties":{}},
+                {"id":"1:3", "class_name":"Part", "name":"Right Arm", "parent":"1:2", "properties":{}},
+                {"id":"1:4", "class_name":"Backpack", "name":"Backpack", "parent":"1:1", "properties":{}},
+                {"id":"1:5", "class_name":"Tool", "name":"Gun", "parent":"1:4", "properties":{}},
+                {"id":"1:6", "class_name":"Part", "name":"Handle", "parent":"1:5", "properties":{}},
+                {"id":"1:7", "class_name":"Part", "name":"OtherPart", "parent":null, "properties":{}},
+                {"id":"1:8", "class_name":"Tool", "name":"ForeignTool", "parent":null, "properties":{}},
+                {"id":"1:9", "class_name":"Part", "name":"Handle", "parent":"1:8", "properties":{}}
+            ]
+        })).unwrap();
+        let view = store.view();
+
+        // Pre-echo: Tool is still in Backpack in canonical server view.
+        assert_eq!(validate_right_grip_create(&view, "1:1", 7, "7:1", "1:5", "1:3", "1:6"), Ok(true));
+        // Wrong scope or colliding GUID rejected.
+        assert!(validate_right_grip_create(&view, "1:1", 7, "8:1", "1:5", "1:3", "1:6").is_err());
+        assert!(validate_right_grip_create(&view, "1:1", 7, "1:3", "1:5", "1:3", "1:6").is_err());
+        // Foreign tool rejected.
+        assert!(validate_right_grip_create(&view, "1:1", 7, "7:1", "1:8", "1:3", "1:9").is_err());
+
+        let active = ActiveRightGrip {
+            tool_id: "1:5".into(),
+            hand_id: "1:3".into(),
+            handle_id: "1:6".into(),
+        };
+        let cf = serde_json::json!({"$cframe":{"position":[0.0,0.0,0.0],"rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}});
+        assert!(validate_right_grip_change(&view, "1:1", &active, "C1", &cf).is_ok());
+        assert!(validate_right_grip_change(&view, "1:1", &active, "Enabled", &serde_json::json!(false)).is_ok());
+        assert!(validate_right_grip_change(&view, "1:1", &active, "Part0", &serde_json::json!({"$ref":"1:3"})).is_ok());
+        assert!(validate_right_grip_change(&view, "1:1", &active, "Part0", &serde_json::Value::Null).is_ok());
+        assert!(validate_right_grip_change(&view, "1:1", &active, "Part0", &serde_json::json!({"$ref":"1:7"})).is_err());
+        assert!(validate_right_grip_change(&view, "1:1", &active, "Name", &serde_json::json!("X")).is_err());
+
+        // Server already has a RightGrip holding the same handle -> Ok(false) (skip).
+        let mut with_server_grip = store.clone();
+        with_server_grip.apply_delta(&serde_json::json!({
+            "version": 1, "delta": true, "sequence": 1, "actions": [
+                {"sequence": 1, "kind": "create", "id": "1:10", "node": {
+                    "id": "1:10", "class_name": "Weld", "name": "RightGrip", "parent": "1:3",
+                    "properties": {"Part0": {"$ref": "1:3"}, "Part1": {"$ref": "1:6"}}
+                }}
+            ]
+        })).unwrap();
+        assert_eq!(
+            validate_right_grip_create(&with_server_grip.view(), "1:1", 7, "7:1", "1:5", "1:3", "1:6"),
+            Ok(false)
+        );
+
+        let mut session = Session::with_focus_enabled(false);
+        session.active_right_grips.insert("7:1".into(), active.clone());
+        session.prune_right_grip_on_remove("1:6");
+        assert!(session.active_right_grips.is_empty());
+        session.active_right_grips.insert("7:2".into(), active);
+        session.prune_right_grip_on_remove("1:3");
+        assert!(session.active_right_grips.is_empty());
     }
 }

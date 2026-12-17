@@ -1588,6 +1588,9 @@ impl Game {
                 client_told: false,
             });
         }
+        if live {
+            self.place_live_held_tools_now();
+        }
         self.with_side(Side::Server, |rt, _, _| {
             rt.fire(tool, "Equipped", vec![Value::Nil])
         });
@@ -1837,58 +1840,121 @@ impl Game {
         }
     }
 
-    /// Pose held tools from the current document hand frame (for live clients
-    /// whose limb poses come from the server rather than the local solve).
-    pub(super) fn place_live_held_tools_now(&mut self) {
+    /// Pose held tools from the current document limb frames (for live clients
+    /// whose limb poses come from the server or after a live delta drain).
+    pub fn place_live_held_tools_now(&mut self) {
         if !self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) { return; }
         let Some(model) = self.character_model() else { return };
-        let Some(hand) = self.doc.find_named(model, "RightHand").or_else(|| self.doc.find_named(model, "Right Arm")) else { return };
-        let Some(hx) = rustudio_render::scene::xform_of(&self.doc, hand) else { return; };
-        let body = [(hand, hx)];
+        let body: Vec<(Ref, Xform)> = self.doc.dom.get_by_ref(model)
+            .map(|m| {
+                m.children()
+                    .iter()
+                    .copied()
+                    .filter(|c| self.doc.class_of(*c).is_some_and(|k| doc::is_a(&k, "BasePart")))
+                    .filter_map(|c| rustudio_render::scene::xform_of(&self.doc, c).map(|xf| (c, xf)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if body.is_empty() { return; }
         let server_tool = self.tool_pose(&body);
         let client_tool = self.client_tool_pose(&body);
         rustudio_engine::rig::write_pose(&mut self.doc, &server_tool, None);
         rustudio_engine::rig::write_pose(&mut self.doc, &client_tool, None);
     }
 
+    /// Resolve an equipped Tool's `Handle` world frame for this frame's body
+    /// pose: honor an active `RightGrip` weld (`Part0 * C0 * C1⁻¹`), else a
+    /// custom `Motor6D`-posed `Handle` already in `pose`, else the rig's
+    /// canonical `tool_grip::{grip_c0_for, grip_c1_for}`.
+    fn resolve_tool_handle_frame(
+        d: &Document,
+        model: Ref,
+        tool: Ref,
+        lookup_pose: impl Fn(Ref) -> Option<Xform>,
+    ) -> Option<Xform> {
+        use rustudio_engine::ltypes::{cf_inv, cf_mul};
+        let handle = d.find_child_named_where(tool, "Handle", |r| {
+            d.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart"))
+        });
+        if let Some(weld) = rustudio_engine::tool_grip::right_grip_of(d, tool) {
+            if !rustudio_core::body::joint_enabled(d, weld) {
+                return handle.and_then(&lookup_pose);
+            }
+            let part0 = match d.prop(weld, "Part0") {
+                Some(Variant::Ref(p)) if p.is_some() => Some(p),
+                _ => None,
+            }
+            .or_else(|| d.dom.get_by_ref(weld).map(|i| i.parent()).filter(|p| p.is_some()));
+            if let Some(p0_xf) = part0.and_then(|p0| {
+                lookup_pose(p0).or_else(|| rustudio_render::scene::xform_of(d, p0))
+            }) {
+                let c0 = match d.prop(weld, "C0") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => {
+                        let cf = rustudio_engine::tool_grip::grip_c0_for(d, model);
+                        Xform::from_cframe(&cf)
+                    }
+                };
+                let c1 = match d.prop(weld, "C1") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => {
+                        let cf = rustudio_engine::tool_grip::grip_c1_for(d, tool);
+                        Xform::from_cframe(&cf)
+                    }
+                };
+                return Some(cf_mul(&cf_mul(&p0_xf, &c0), &cf_inv(&c1)));
+            }
+        }
+        // A game that destroys `RightGrip` and drives `Handle` with a custom
+        // `Motor6D` already posed `Handle` through `Rig::solve`.
+        if let Some(h_xf) = handle.and_then(&lookup_pose) {
+            return Some(h_xf);
+        }
+        if let Some(h) = handle {
+            let has_custom_motor = d.dom.descendants_of(model).any(|i| {
+                matches!(i.class.as_str(), "Motor6D" | "Motor" | "AnimationConstraint")
+                    && rustudio_core::body::joint_enabled(d, i.referent())
+                    && matches!(d.prop(i.referent(), "Part1"), Some(Variant::Ref(p1)) if p1 == h)
+            });
+            if has_custom_motor {
+                return rustudio_render::scene::xform_of(d, h);
+            }
+        }
+        let hand = d
+            .find_named(model, "RightHand")
+            .or_else(|| d.find_named(model, "Right Arm"))?;
+        let hand_xf = lookup_pose(hand).or_else(|| rustudio_render::scene::xform_of(d, hand))?;
+        let c0_cf = rustudio_engine::tool_grip::grip_c0_for(d, model);
+        let c1_cf = rustudio_engine::tool_grip::grip_c1_for(d, tool);
+        let c0 = Xform::from_cframe(&c0_cf);
+        let c1 = Xform::from_cframe(&c1_cf);
+        Some(cf_mul(&cf_mul(&hand_xf, &c0), &cf_inv(&c1)))
+    }
+
     /// The client-only Tool's parts (client refs) for this frame's body pose.
     pub(super) fn client_tool_pose(&self, pose: &[(Ref, Xform)]) -> Vec<(Ref, Xform)> {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
-        let cd = if s.mode == RunMode::Client { Some(&self.doc) } else { s.other_doc.as_ref() };
-        let (Some(e), Some(cd)) = (s.game.client_tool.as_ref(), cd) else { return Vec::new() };
-        let grip = rustudio_engine::tool_grip::right_grip_of(cd, e.tool)
-            .and_then(|w| match cd.prop(w, "C1") {
-                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
-                _ => None,
-            })
-            .or_else(|| match cd.prop(e.tool, "Grip") {
-                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
-                _ => None,
-            })
-            .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-        let Some(hand) = self.grip_frame(pose) else { return Vec::new() };
-        use rustudio_engine::ltypes::{cf_inv, cf_mul};
-        let handle_xf = cf_mul(&hand, &cf_inv(&grip));
-        e.offsets.iter().map(|(r, off)| (*r, cf_mul(&handle_xf, off))).collect()
-    }
-
-    /// The right hand's grip frame this frame (hand · RightGripAttachment, turned to point
-    /// forward when it is the identity), from the body pose.
-    fn grip_frame(&self, pose: &[(Ref, Xform)]) -> Option<Xform> {
-        let s = self.play.as_ref()?;
-        let ch = s.character.as_ref()?;
-        let d = &self.doc;
-        let hand = d.find_named(ch.model, "RightHand").or_else(|| d.find_named(ch.model, "Right Arm"))?;
-        let hand_xf = pose.iter().find(|(r, _)| *r == hand).map(|(_, x)| *x)?;
-        let att = d.find_named(hand, "RightGripAttachment").and_then(|a| match d.prop(a, "CFrame") {
-            Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
-            _ => None,
+        let Some(ch) = s.character.as_ref() else { return Vec::new() };
+        let (cd, c_model) = if s.mode == RunMode::Client {
+            (&self.doc, ch.model)
+        } else {
+            let (Some(cd), Some(cm)) = (s.other_doc.as_ref(), self.client_of(ch.model)) else {
+                return Vec::new();
+            };
+            (cd, cm)
+        };
+        let Some(e) = s.game.client_tool.as_ref() else { return Vec::new() };
+        let handle_xf = Self::resolve_tool_handle_frame(cd, c_model, e.tool, |r| {
+            let pose_ref = if s.mode == RunMode::Client {
+                Some(r)
+            } else {
+                s.map.c2s.get(&r).copied()
+            }?;
+            pose.iter().find(|(pr, _)| *pr == pose_ref).map(|(_, x)| *x)
         });
-        let mut c0 = att.unwrap_or(Xform { pos: Vec3::new(0.0, -1.0, 0.0), rot: Mat3::IDENTITY });
-        if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
-            c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-        }
-        Some(rustudio_engine::ltypes::cf_mul(&hand_xf, &c0))
+        let Some(handle_xf) = handle_xf else { return Vec::new() };
+        use rustudio_engine::ltypes::cf_mul;
+        e.offsets.iter().map(|(r, off)| (*r, cf_mul(&handle_xf, off))).collect()
     }
 
     /// Forgets the equipped tool without putting it back in the Backpack
@@ -1932,40 +1998,12 @@ impl Game {
         let (Some(e), Some(ch)) = (s.game.equipped.as_ref(), s.character.as_ref()) else {
             return Vec::new();
         };
-        let d = &self.doc;
-        let hand = d
-            .find_named(ch.model, "RightHand")
-            .or_else(|| d.find_named(ch.model, "Right Arm"));
-        let Some(hand) = hand else { return Vec::new() };
-        let Some(hand_xf) = pose.iter().find(|(r, _)| *r == hand).map(|(_, x)| *x) else {
+        let Some(handle_xf) = Self::resolve_tool_handle_frame(&self.doc, ch.model, e.tool, |r| {
+            pose.iter().find(|(pr, _)| *pr == r).map(|(_, x)| *x)
+        }) else {
             return Vec::new();
         };
-        // RightGrip: hand * grip attachment (turned to point forward) * Tool.Grip⁻¹.
-        let att =
-            d.find_named(hand, "RightGripAttachment")
-                .and_then(|a| match d.prop(a, "CFrame") {
-                    Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
-                    _ => None,
-                });
-        let mut c0 = att.unwrap_or(Xform {
-            pos: Vec3::new(0.0, -1.0, 0.0),
-            rot: Mat3::IDENTITY,
-        });
-        if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
-            c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-        }
-        let grip = rustudio_engine::tool_grip::right_grip_of(d, e.tool)
-            .and_then(|w| match d.prop(w, "C1") {
-                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
-                _ => None,
-            })
-            .or_else(|| match d.prop(e.tool, "Grip") {
-                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
-                _ => None,
-            })
-            .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-        use rustudio_engine::ltypes::{cf_inv, cf_mul};
-        let handle_xf = cf_mul(&cf_mul(&hand_xf, &c0), &cf_inv(&grip));
+        use rustudio_engine::ltypes::cf_mul;
         e.offsets
             .iter()
             .map(|(r, off)| (*r, cf_mul(&handle_xf, off)))

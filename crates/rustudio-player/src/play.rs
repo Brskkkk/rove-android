@@ -4700,7 +4700,14 @@ impl Game {
                             RemoteKind::Invoke(id) => {
                                 rt.serve_invoke(remote, player, id, &msg.args, &c2s)
                             }
-                            RemoteKind::Reply(..) | RemoteKind::ClientReply(..) | RemoteKind::ToolParent(..) | RemoteKind::ServerEquipTool(..) | RemoteKind::ToolSignal(..) => {}
+                            RemoteKind::Reply(..)
+                            | RemoteKind::ClientReply(..)
+                            | RemoteKind::ToolParent(..)
+                            | RemoteKind::ServerEquipTool(..)
+                            | RemoteKind::ToolSignal(..)
+                            | RemoteKind::RightGripCreate { .. }
+                            | RemoteKind::RightGripProp(..)
+                            | RemoteKind::RightGripRemove => {}
                         }
                     }
                     rt.dispatch();
@@ -4739,7 +4746,13 @@ impl Game {
                             }
                         }
                         RemoteKind::Reply(id, ok) => rt.finish_invoke(id, ok, &msg.args, &s2c),
-                        RemoteKind::ClientReply(..) | RemoteKind::ToolParent(..) | RemoteKind::ServerEquipTool(..) | RemoteKind::ToolSignal(..) => {}
+                        RemoteKind::ClientReply(..)
+                        | RemoteKind::ToolParent(..)
+                        | RemoteKind::ServerEquipTool(..)
+                        | RemoteKind::ToolSignal(..)
+                        | RemoteKind::RightGripCreate { .. }
+                        | RemoteKind::RightGripProp(..)
+                        | RemoteKind::RightGripRemove => {}
                         RemoteKind::Invoke(id) => {
                             if let Some(remote) = m.s2c.get(&msg.inst).copied() {
                                 rt.serve_client_invoke(remote, id, &msg.args, &s2c);

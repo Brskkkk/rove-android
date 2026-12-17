@@ -72,6 +72,9 @@ pub(crate) enum ClientRemote {
     NativeInteraction { target: String, action: String, coords: Vec<i32> },
     CharacterAnimation(Vec<CharacterAnimation>),
     ToolParent { tool: String, parent: String },
+    RightGripCreate { guid: String, tool: String, hand: String, handle: String, c0: J, c1: J },
+    RightGripChange { guid: String, property: String, value: J },
+    RightGripRemove { guid: String },
     WorkspaceToolEquip { humanoid: String, tool: String },
     HumanoidState { humanoid: String, root: String, state: u32 },
 }
@@ -707,6 +710,31 @@ impl LiveWorld {
                 if tool.len() > 32 || parent.len() > 32 { return Err("invalid tool reference"); }
                 tool.len() + parent.len()
             }
+            ClientRemote::RightGripCreate { guid, tool, hand, handle, c0, c1 } => {
+                if guid.is_empty() || guid.len() > 32
+                    || tool.is_empty() || tool.len() > 32
+                    || hand.is_empty() || hand.len() > 32
+                    || handle.is_empty() || handle.len() > 32
+                {
+                    return Err("invalid right grip reference");
+                }
+                let c0_len = serde_json::to_vec(c0).map_err(|_| "invalid right grip c0")?.len();
+                let c1_len = serde_json::to_vec(c1).map_err(|_| "invalid right grip c1")?.len();
+                guid.len() + tool.len() + hand.len() + handle.len() + c0_len + c1_len
+            }
+            ClientRemote::RightGripChange { guid, property, value } => {
+                if guid.is_empty() || guid.len() > 32
+                    || !matches!(property.as_str(), "C0" | "C1" | "Part0" | "Part1" | "Enabled")
+                {
+                    return Err("invalid right grip change");
+                }
+                let val_len = serde_json::to_vec(value).map_err(|_| "invalid right grip value")?.len();
+                guid.len() + property.len() + val_len
+            }
+            ClientRemote::RightGripRemove { guid } => {
+                if guid.is_empty() || guid.len() > 32 { return Err("invalid right grip reference"); }
+                guid.len()
+            }
             ClientRemote::ResetCharacter(character) => {
                 if character.len() > 32 { return Err("invalid character reference"); }
                 character.len()
@@ -758,6 +786,31 @@ impl LiveWorld {
 
     pub fn queue_tool_parent(&self, tool: String, parent: String) -> Result<(), &'static str> {
         self.queue_remote(ClientRemote::ToolParent { tool, parent })
+    }
+
+    pub fn queue_right_grip_create(
+        &self,
+        guid: String,
+        tool: String,
+        hand: String,
+        handle: String,
+        c0: J,
+        c1: J,
+    ) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::RightGripCreate { guid, tool, hand, handle, c0, c1 })
+    }
+
+    pub fn queue_right_grip_change(
+        &self,
+        guid: String,
+        property: String,
+        value: J,
+    ) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::RightGripChange { guid, property, value })
+    }
+
+    pub fn queue_right_grip_remove(&self, guid: String) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::RightGripRemove { guid })
     }
 
     pub fn queue_remote_event(&self, event: ServerEvent) -> Result<(), &'static str> {
@@ -819,6 +872,23 @@ impl LiveWorld {
 
     pub fn pending_client_replies(&self) -> usize {
         self.inner.remote_outgoing.lock().map(|q| q.iter().filter(|(m, _)| matches!(m, ClientRemote::Reply(_))).count()).unwrap_or(0)
+    }
+
+    pub fn pending_right_grip_ops(&self) -> (usize, usize, usize) {
+        self.inner.remote_outgoing.lock().map(|q| {
+            let mut creates = 0;
+            let mut changes = 0;
+            let mut removes = 0;
+            for (m, _) in q.iter() {
+                match m {
+                    ClientRemote::RightGripCreate { .. } => creates += 1,
+                    ClientRemote::RightGripChange { .. } => changes += 1,
+                    ClientRemote::RightGripRemove { .. } => removes += 1,
+                    _ => {}
+                }
+            }
+            (creates, changes, removes)
+        }).unwrap_or((0, 0, 0))
     }
 
     pub(crate) fn take_client_remotes(&self) -> Vec<ClientRemote> {

@@ -254,6 +254,9 @@ pub struct Live {
     /// The network peer these deltas came from (the server's session id), stamped
     /// onto every instance created here (`Document::replicated_peer`).
     peer: u64,
+    /// Next session-local index allocated for client-created replicated
+    /// instances (such as `RightGrip`), formatted as `"{scope}:{index}"`.
+    next_local_id: u32,
 }
 
 /// Classes the renderer simulates as world effects (rustudio-render's
@@ -283,6 +286,7 @@ impl Live {
             teams_dirty: true,
             retain_removed: false,
             peer: SERVER_PEER,
+            next_local_id: 1,
         }
     }
 
@@ -309,6 +313,7 @@ impl Live {
             teams_dirty: true,
             retain_removed: false,
             peer: SERVER_PEER,
+            next_local_id: 1,
         }
     }
 
@@ -326,6 +331,34 @@ impl Live {
     /// The rove id a `Ref` means (`$ref`, remotes and physics read this way).
     pub fn id_of(&self, r: Ref) -> Option<&str> {
         self.refs.get(&r).map(String::as_str)
+    }
+
+    /// Allocate and register a session-scoped wire GUID (`"{scope}:{index}"`)
+    /// for a client-created replicated instance (such as a local `RightGrip`),
+    /// without marking it server-owned in `Document::replicated_peer`.
+    pub fn register_local_replicated(&mut self, scope: u64, r: Ref) -> Option<String> {
+        let scope = u32::try_from(scope).ok().filter(|&s| s != 0)?;
+        if let Some(existing) = self.refs.get(&r) {
+            return Some(existing.clone());
+        }
+        loop {
+            let idx = self.next_local_id;
+            self.next_local_id = self.next_local_id.checked_add(1)?;
+            let id = format!("{scope}:{idx}");
+            if !self.ids.contains_key(&id) {
+                self.ids.insert(id.clone(), r);
+                self.refs.insert(r, id.clone());
+                return Some(id);
+            }
+        }
+    }
+
+    /// Forget a client-created replicated instance's wire GUID when it leaves
+    /// the local character or is destroyed.
+    pub fn unregister_local_replicated(&mut self, r: Ref) -> Option<String> {
+        let id = self.refs.remove(&r)?;
+        self.ids.remove(&id);
+        Some(id)
     }
 
     /// Whether every `Ref` this half holds still means an instance in `doc`.
@@ -2661,6 +2694,29 @@ mod tests {
         assert!(!rustudio_core::body::joint_enabled(&doc, w));
         assert!(doc.dom.get_by_ref(w).unwrap().properties.get(&ustr("Part1")).is_none());
         assert!(doc.dom.get_by_ref(w).unwrap().properties.get(&ustr("Enabled")).is_none());
+    }
+
+    #[test]
+    fn register_and_unregister_local_replicated_guid() {
+        let (mut doc, mut live) = empty_world();
+        let root = doc.dom.root_ref();
+        let r1 = doc.dom.insert(root, InstanceBuilder::new("Weld").with_name("RightGrip"));
+        let r2 = doc.dom.insert(root, InstanceBuilder::new("Weld").with_name("RightGrip"));
+
+        assert_eq!(live.register_local_replicated(0, r1), None);
+        let id1 = live.register_local_replicated(7, r1).expect("allocates first scoped GUID");
+        assert_eq!(id1, "7:1");
+        assert_eq!(live.register_local_replicated(7, r1).as_deref(), Some("7:1"));
+        let id2 = live.register_local_replicated(7, r2).expect("allocates second scoped GUID");
+        assert_eq!(id2, "7:2");
+        assert_eq!(live.id_of(r1), Some("7:1"));
+        assert_eq!(live.referent("7:1"), Some(r1));
+        assert!(!doc.replicated_peer.contains_key(&r1), "client-created GUID is not server-owned");
+
+        assert_eq!(live.unregister_local_replicated(r1).as_deref(), Some("7:1"));
+        assert_eq!(live.id_of(r1), None);
+        assert_eq!(live.referent("7:1"), None);
+        assert_eq!(live.unregister_local_replicated(r1), None);
     }
 }
 

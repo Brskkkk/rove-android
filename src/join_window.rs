@@ -1062,7 +1062,7 @@ impl Editor {
             }
         }
         if !rpc_unavailable {
-            if let Some(local) = self.join_win.live_local.as_ref() {
+            if let Some(local) = self.join_win.live_local.as_mut() {
                 crate::live_remote::flush_outgoing_events(&mut self.game, local, &live);
                 crate::live_remote::flush_character_animations(&mut self.game, local, &live, &mut self.join_win.live_animation_sent);
             }
@@ -1183,6 +1183,19 @@ impl Editor {
         }
         self.join_win.live_local = Some(live_local);
         self.join_win.live_converter = converter;
+        if drained_actions > 0 && self.game.play.is_some() {
+            // Re-pose locally held Tools after applying server deltas so an
+            // incoming Handle CFrame never flickers for a frame before the next
+            // play_tick(), and flush any RightGrip/remote messages triggered by
+            // replayed changes (e.g. server-initiated equip or Handle arrival)
+            // on the same frame.
+            self.game.place_live_held_tools_now();
+            if !rpc_unavailable {
+                if let Some(local) = self.join_win.live_local.as_mut() {
+                    crate::live_remote::flush_outgoing_events(&mut self.game, local, &live);
+                }
+            }
+        }
         // A disconnected worker can leave ordered RPC results in the queue.
         // Deliver them before failing any remaining waiters.
         if !self.join_win.running() && live.pending() == 0 {

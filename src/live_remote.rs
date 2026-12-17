@@ -97,10 +97,40 @@ fn replicated_ancestor(
     live.id_of(r).map(str::to_owned)
 }
 
+/// Serialize a DOM `CFrame` to rove's row-major wire JSON (`{"$cframe": ...}`),
+/// re-orthonormalizing the rotation matrix so `validate_and_select_cframe`
+/// never rejects minor floating-point drift from Luau `CFrame.Angles` chains.
+fn cframe_to_wire_json(cf: rbx_dom_weak::types::CFrame) -> Result<Value> {
+    let x = Xform::from_cframe(&cf);
+    if !x.pos.is_finite()
+        || !x.rot.x_axis.is_finite()
+        || !x.rot.y_axis.is_finite()
+        || !x.rot.z_axis.is_finite()
+    {
+        return Err("non-finite RightGrip CFrame");
+    }
+    let q = glam::Quat::from_mat3(&x.rot);
+    if !q.is_finite() || q.length_squared() <= 1e-12 {
+        return Err("degenerate RightGrip rotation");
+    }
+    let r = glam::Mat3::from_quat(q.normalize());
+    let (rx, ry, rz) = (r.x_axis, r.y_axis, r.z_axis);
+    Ok(serde_json::json!({
+        "$cframe": {
+            "position": [x.pos.x, x.pos.y, x.pos.z],
+            "rotation": [rx.x, ry.x, rz.x, rx.y, ry.y, rz.y, rx.z, ry.z, rz.z],
+        }
+    }))
+}
+
 /// Transfer client events and invocations to the session worker in VM order.
 /// A call stays yielded until a correlated server reply or an explicit failure.
-pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudio_live::live::Live, handover: &rustudio_join::live_world::LiveWorld) {
-    use rustudio_engine::runtime::RemoteKind;
+pub(crate) fn flush_outgoing_events(
+    game: &mut crate::game::Game,
+    live: &mut rustudio_live::live::Live,
+    handover: &rustudio_join::live_world::LiveWorld,
+) {
+    use rustudio_engine::runtime::{RemoteKind, RightGripProp};
     let (messages, active) = game.with_live_client(|rt| {
         let messages = rt.world_mut().map(|mut w| std::mem::take(&mut w.outbox)).unwrap_or_default();
         (messages, rt.active_invoke_ids())
@@ -110,7 +140,7 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
     let mut failed_invokes = Vec::new();
     let mut rejected = 0usize;
     for message in messages {
-        let send = || -> Result<()> {
+        let mut send = || -> Result<()> {
             // Translate the local Play Solo message into a restricted native
             // prompt action. The private marker itself never goes on the wire.
             if matches!(&message.kind, RemoteKind::Event)
@@ -143,6 +173,54 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
                 let tool = live.id_of(message.inst).ok_or("tool is not replicated")?;
                 let parent = live.id_of(*parent).ok_or("tool parent is not replicated")?;
                 return handover.queue_tool_parent(tool.to_owned(), parent.to_owned());
+            }
+            if let RemoteKind::RightGripCreate { tool, hand, handle, c0, c1 } = &message.kind {
+                let scope = handover.self_peer().ok_or("session scope not available")?;
+                let tool = live.id_of(*tool).ok_or("tool is not replicated")?.to_owned();
+                let hand = live.id_of(*hand).ok_or("hand is not replicated")?.to_owned();
+                let handle = live.id_of(*handle).ok_or("handle is not replicated")?.to_owned();
+                let c0 = cframe_to_wire_json(*c0)?;
+                let c1 = cframe_to_wire_json(*c1)?;
+                let guid = live.register_local_replicated(scope, message.inst)
+                    .ok_or("failed to allocate RightGrip GUID")?;
+                if let Err(reason) = handover.queue_right_grip_create(guid, tool, hand, handle, c0, c1) {
+                    live.unregister_local_replicated(message.inst);
+                    return Err(reason);
+                }
+                return Ok(());
+            }
+            if let RemoteKind::RightGripProp(prop) = &message.kind {
+                let guid = live.id_of(message.inst).ok_or("RightGrip is not registered")?.to_owned();
+                let (property, value) = match prop {
+                    RightGripProp::C0(cf) => ("C0", cframe_to_wire_json(*cf)?),
+                    RightGripProp::C1(cf) => ("C1", cframe_to_wire_json(*cf)?),
+                    RightGripProp::Part0(r) => {
+                        let v = if r.is_none() {
+                            Value::Null
+                        } else {
+                            let id = live.id_of(*r).ok_or("RightGrip Part0 is not replicated")?;
+                            serde_json::json!({"$ref": id})
+                        };
+                        ("Part0", v)
+                    }
+                    RightGripProp::Part1(r) => {
+                        let v = if r.is_none() {
+                            Value::Null
+                        } else {
+                            let id = live.id_of(*r).ok_or("RightGrip Part1 is not replicated")?;
+                            serde_json::json!({"$ref": id})
+                        };
+                        ("Part1", v)
+                    }
+                    RightGripProp::Enabled(b) => ("Enabled", serde_json::json!(*b)),
+                };
+                return handover.queue_right_grip_change(guid, property.to_owned(), value);
+            }
+            if matches!(&message.kind, RemoteKind::RightGripRemove) {
+                if let Some(guid) = live.unregister_local_replicated(message.inst) {
+                    return handover.queue_right_grip_remove(guid);
+                }
+                return Ok(());
             }
             let node = replicated_ancestor(message.inst, live, doc).ok_or("remote receiver is not received")?;
             if message.args.len() > MAX_ARGS { return Err("remote tuple limit"); }
@@ -183,7 +261,13 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
                         node, request_id: *request_id, ok: *ok, values, error,
                     })
                 }
-                RemoteKind::Reply(..) | RemoteKind::ToolParent(..) | RemoteKind::ServerEquipTool(..) | RemoteKind::ToolSignal(..) => Err("unexpected local message in remote encoder"),
+                RemoteKind::Reply(..)
+                | RemoteKind::ToolParent(..)
+                | RemoteKind::ServerEquipTool(..)
+                | RemoteKind::ToolSignal(..)
+                | RemoteKind::RightGripCreate { .. }
+                | RemoteKind::RightGripProp(..)
+                | RemoteKind::RightGripRemove => Err("unexpected local message in remote encoder"),
             }
         };
         if let Err(reason) = send() {
@@ -1073,7 +1157,7 @@ mod tests {
             assert(workspace.ServerRenamed.ClassName == "Part")
         "#).exec().unwrap()).unwrap();
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_remote_events(), 0, "local construction is not a RemoteEvent");
     }
 
@@ -1311,9 +1395,9 @@ mod tests {
         // The Play Solo delivery loop used to drain and lose this in a live tick.
         game.play_tick_hidden(1.0 / 60.0, &mut (), false);
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_remote_events(), 1);
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_remote_events(), 1, "the VM outbox was drained only once");
     }
 
@@ -1346,7 +1430,7 @@ mod tests {
         game.play.as_mut().unwrap().game.gui_events.push(GuiEvent::Fire(button, "MouseButton1Click", vec![]));
         game.play_tick_hidden(1.0 / 60.0, &mut (), false);
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_remote_events(), 1);
 
         let mut pending = Pending::default();
@@ -1529,7 +1613,7 @@ mod tests {
         game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
         let id = game.with_live_client(|rt| *rt.active_invoke_ids().iter().next().unwrap()).unwrap();
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_server_calls(), 1);
         assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("waiting".into())));
         // A result for a different token must not resume this coroutine.
@@ -1564,7 +1648,7 @@ mod tests {
         "#));
         game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &rustudio_live::live::Live::new(), &handover);
+        flush_outgoing_events(&mut game, &mut rustudio_live::live::Live::new(), &handover);
         assert_eq!(handover.pending_server_calls(), 0);
         assert!(matches!(game.doc.prop(observed, "Value"), Some(Variant::String(s)) if s.contains("not received")));
         assert!(game.with_live_client(|rt| rt.active_invoke_ids().is_empty()).unwrap());
@@ -1720,7 +1804,7 @@ mod tests {
         ]);
         assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("AD".into())));
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_remote_events(), 0);
     }
 
@@ -2095,9 +2179,9 @@ mod tests {
         game.play_tick_hidden(1.0 / 60.0, &mut (), false);
 
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_client_replies(), 1, "OnClientInvoke queued one reply");
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_client_replies(), 1, "reply was not emitted twice");
         // Also verify the exact values `queue_client_reply` received.
         let neon = LEnumItem::from_value("Material", 288).unwrap();
@@ -2224,7 +2308,7 @@ mod tests {
             rt.dispatch();
         }).unwrap();
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_remote_events(), 1, "gear activation handler queues its RemoteEvent");
         // The server can correct a locally equipped Tool back to Backpack.
         // This must release the local weld and must not echo another parent
@@ -2284,5 +2368,76 @@ mod tests {
                 assert(game:GetService("RunService"):IsClient() == true)
             "#).exec().unwrap();
         }).unwrap();
+    }
+
+    #[test]
+    fn live_right_grip_flushes_create_prop_and_remove_with_session_scope() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"Players","parent":null,"properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"Player","name":"Me","parent":"1:1","properties":{"UserId":42}}}),
+            json!({"kind":"create","id":"1:3","node":{"id":"1:3","class_name":"Backpack","parent":"1:2","properties":{}}}),
+            json!({"kind":"create","id":"1:4","node":{"id":"1:4","class_name":"Workspace","parent":null,"properties":{}}}),
+            json!({"kind":"create","id":"1:5","node":{"id":"1:5","class_name":"Model","name":"Me","parent":"1:4","properties":{}}}),
+            json!({"kind":"create","id":"1:6","node":{"id":"1:6","class_name":"Humanoid","parent":"1:5","properties":{}}}),
+            json!({"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"Part","name":"Right Arm","parent":"1:5","properties":{}}}),
+            json!({"kind":"create","id":"1:8","node":{"id":"1:8","class_name":"Tool","name":"Sword","parent":"1:3","properties":{}}}),
+            json!({"kind":"create","id":"1:9","node":{"id":"1:9","class_name":"Part","name":"Handle","parent":"1:8","properties":{}}}),
+            json!({"kind":"set","id":"1:1","fields":{"LocalPlayer":{"$ref":"1:2"}}}),
+            json!({"kind":"set","id":"1:2","fields":{"Character":{"$ref":"1:5"}}}),
+        ]);
+        let ws = game.doc.workspace().unwrap();
+        let model = live.referent("1:5").unwrap();
+        if game.doc.dom.get_by_ref(model).unwrap().parent() != ws {
+            game.doc.dom.transfer_within(model, ws);
+        }
+        crate::live_bridge::replay(&mut game, &changes);
+
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        handover.set_counters(rustudio_join::live_world::Counters { self_peer: 7, ..Default::default() });
+
+        // Equip tool -> queues RightGripCreate and registers "7:1" in Live.
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"
+                local lp = game:GetService("Players").LocalPlayer
+                lp.Backpack.Sword.Parent = lp.Character
+            "#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+        flush_outgoing_events(&mut game, &mut live, &handover);
+        assert_eq!(handover.pending_right_grip_ops(), (1, 0, 0));
+        let tool = live.referent("1:8").unwrap();
+        let weld = rustudio_engine::tool_grip::right_grip_of(&game.doc, tool).expect("RightGrip created");
+        assert_eq!(live.id_of(weld), Some("7:1"));
+        assert!(!game.doc.replicated_peer.contains_key(&weld));
+
+        // Animate Tool.Grip -> queues RightGripChange.
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"
+                local lp = game:GetService("Players").LocalPlayer
+                lp.Character.Sword.Grip = CFrame.new(0, 0.5, -1) * CFrame.Angles(0, math.rad(45), 0)
+            "#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+        flush_outgoing_events(&mut game, &mut live, &handover);
+        assert_eq!(handover.pending_right_grip_ops(), (1, 1, 0));
+
+        // Unequip tool -> queues RightGripRemove and unregisters "7:1".
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"
+                local lp = game:GetService("Players").LocalPlayer
+                lp.Character.Sword.Parent = lp.Backpack
+            "#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+        flush_outgoing_events(&mut game, &mut live, &handover);
+        assert_eq!(handover.pending_right_grip_ops(), (1, 1, 1));
+        assert_eq!(live.id_of(weld), None);
     }
 }

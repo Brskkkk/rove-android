@@ -146,6 +146,9 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                         rt.notify_created_refs(child);
                         rt.notify_live_sound(child, false);
                         rt.notify_parent(child, Ref::none(), parent, vec![child]);
+                        rt.reconcile_received_tool_parent(child, Ref::none(), parent);
+                        rt.reconcile_received_tool_handle(child);
+                        rt.reconcile_received_right_grip(child);
                         // Every create has its own record, even if its parent
                         // arrived in this batch. Queue just this instance; a
                         // reparent of an existing subtree below still walks it.
@@ -157,6 +160,8 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                         rt.pose_streamed_enter(child, old);
                         rt.notify_parent(child, old, new, vec![child]);
                         rt.reconcile_received_tool_parent(child, old, new);
+                        rt.reconcile_received_tool_handle(child);
+                        rt.reconcile_received_right_grip(child);
                         rt.start_scripts_in(child);
                     }
                 }
@@ -192,6 +197,11 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                         let hidden_anim_slot = rustudio_engine::anim_replicate::is_slot_prop(name.as_str())
                             .is_some_and(|slot| animation_slots.contains(&(instance, slot)));
                         if !hidden_anim_slot { rt.notify_prop(instance, name.as_str()); }
+                        match name.as_str() {
+                            "Grip" => rt.reconcile_received_tool_grip(instance),
+                            "Part1" => rt.reconcile_received_right_grip(instance),
+                            _ => {}
+                        }
                     }
                 }
                 LiveChange::Attribute { instance, name } => {

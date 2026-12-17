@@ -1127,6 +1127,7 @@ impl Game {
         let mut pose = rig_snapshot.solve(root, &transforms);
         rig_snapshot.place_loose(&self.doc, &mut pose);
         pose.extend(self.tool_pose(&pose));
+        pose.extend(self.client_tool_pose(&pose));
         rig::write_pose(&mut self.doc, &pose, None);
         if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
             if ch.model == model {

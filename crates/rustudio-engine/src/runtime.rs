@@ -132,6 +132,15 @@ pub enum Xfer {
 }
 
 #[derive(Debug, Clone)]
+pub enum RightGripProp {
+    C0(rbx_dom_weak::types::CFrame),
+    C1(rbx_dom_weak::types::CFrame),
+    Part0(Ref),
+    Part1(Ref),
+    Enabled(bool),
+}
+
+#[derive(Debug, Clone)]
 pub enum RemoteKind {
     /// FireServer (→ OnServerEvent) or FireClient/FireAllClients (→ OnClientEvent).
     Event,
@@ -148,6 +157,20 @@ pub enum RemoteKind {
     ServerEquipTool(Ref),
     /// Native Tool Activated / Deactivated for the locally equipped Tool.
     ToolSignal(bool),
+    /// Client-created `RightGrip` Weld for the local live character; replicated
+    /// via `ID_DATA` NewInstance so the server welds `Handle` to the hand.
+    RightGripCreate {
+        tool: Ref,
+        hand: Ref,
+        handle: Ref,
+        c0: rbx_dom_weak::types::CFrame,
+        c1: rbx_dom_weak::types::CFrame,
+    },
+    /// Property edit (`C0`, `C1`, `Part0`, `Part1`, `Enabled`) on a client-created
+    /// replicated `RightGrip` Weld.
+    RightGripProp(RightGripProp),
+    /// Removal of a client-created replicated `RightGrip` Weld.
+    RightGripRemove,
 }
 
 /// A remote call waiting to be delivered to the other side.
@@ -178,6 +201,9 @@ pub struct World {
     pub persistent_players: HashMap<Ref, HashSet<Ref>>,
     /// Remote calls waiting to cross to the other side.
     pub outbox: Vec<RemoteMsg>,
+    /// Client-created `RightGrip` Welds on the local live character whose
+    /// lifecycle and property changes replicate over `ID_DATA`.
+    pub replicated_right_grips: HashSet<Ref>,
     pub time: f64,
     /// Waits and delays also come due by wall time, as Roblox's scheduler
     /// counts them: Roblox caps the game's frame step at 1/15 s (time(),
@@ -894,6 +920,7 @@ impl World {
             stream_requests: Vec::new(),
             persistent_players: HashMap::new(),
             outbox: Vec::new(),
+            replicated_right_grips: HashSet::new(),
             time: 0.0,
             realtime: false,
             events: Vec::new(),
@@ -3233,6 +3260,17 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
                 w.outbox.push(RemoteMsg { inst: r, kind: RemoteKind::ToolParent(new_parent), args: Vec::new() });
             }
         }
+        // When a client-replicated RightGrip leaves the local character (or is
+        // unparented / destroyed), remove it from the server too (or cancel its
+        // unsent create if it was torn down on the same frame).
+        if w.mode == RunMode::Client && w.replicated_right_grips.contains(&r) {
+            let stays_in_local_character = new_parent.is_some()
+                && local_player_character(w.d())
+                    .is_some_and(|c| new_parent == c || w.d().is_ancestor(c, new_parent));
+            if !stays_in_local_character {
+                queue_or_cancel_right_grip_remove(&mut w, r);
+            }
+        }
         w.dm().dom.transfer_within(r, new_parent);
         if new_parent.is_none() {
             w.orphans.insert(r);
@@ -3317,57 +3355,156 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
         }
     }
     for candidate in gripped {
-        // Immediate hierarchy listeners can move the Tool or replace its Handle
-        // before this deferred grip work runs. Re-read the current hierarchy;
-        // never weld a stale Handle to a character the Tool has already left.
-        let current = {
-            let w = world(lua)?;
-            crate::tool_grip::gripped_tools(w.d(), candidate.tool, false)
-                .into_iter()
-                .find(|g| g.hand == candidate.hand && g.handle == candidate.handle)
-        };
-        let Some(g) = current else { continue };
-        if g.turn_off_collide {
-            store_prop(lua, g.handle, "CanCollide", Variant::Bool(false))?;
-        }
-        let existing = {
-            let w = world(lua)?;
-            let d = w.d();
-            d.dom.get_by_ref(g.hand).and_then(|h| {
-                h.children().iter().copied().find(|c| {
-                    d.dom.get_by_ref(*c).is_some_and(|i| {
-                        i.name == "RightGrip"
-                            && doc::is_a(&i.class, "Weld")
-                            && matches!(d.prop(*c, "Part1"), Some(Variant::Ref(p1)) if p1 == g.handle)
-                    })
-                })
-            })
-        };
-        if let Some(weld) = existing {
-            store_prop(lua, weld, "Part0", Variant::Ref(g.hand))?;
-            store_prop(lua, weld, "C0", Variant::CFrame(g.c0))?;
-            store_prop(lua, weld, "C1", Variant::CFrame(g.c1))?;
-        } else {
-            let weld = {
-                let mut w = world(lua)?;
-                let b = rbx_dom_weak::InstanceBuilder::new("Weld")
-                    .with_name("RightGrip")
-                    .with_property("Part0", Variant::Ref(g.hand))
-                    .with_property("Part1", Variant::Ref(g.handle))
-                    .with_property("C0", Variant::CFrame(g.c0))
-                    .with_property("C1", Variant::CFrame(g.c1));
-                let root = w.d().dom.root_ref();
-                let wref = w.dm().dom.insert(root, b);
-                w.dm().dom.transfer_within(wref, Ref::none());
-                w.orphans.insert(wref);
-                wref
-            };
-            set_parent_opts(lua, weld, g.hand, replicate, false, domains::world::part::EnterPose::Full)?;
-        }
+        ensure_grip_for_candidate(lua, candidate, replicate)?;
     }
     if !stopped.is_empty() {
         signal_timing::flush_immediate(lua);
         stop_code_of(lua, &stopped);
+    }
+    Ok(())
+}
+
+fn local_player_character(d: &Document) -> Option<Ref> {
+    let players = d.find_child(d.dom.root_ref(), "Players")?;
+    let player = match d.prop(players, "LocalPlayer") {
+        Some(Variant::Ref(p)) if d.exists(p) => p,
+        _ => return None,
+    };
+    match d.prop(player, "Character") {
+        Some(Variant::Ref(c)) if d.exists(c) => Some(c),
+        _ => None,
+    }
+}
+
+fn is_local_live_character_grip(w: &World, g: &crate::tool_grip::GrippedTool) -> bool {
+    if w.mode != RunMode::Client {
+        return false;
+    }
+    let d = w.d();
+    let Some(character) = local_player_character(d) else {
+        return false;
+    };
+    d.dom.get_by_ref(g.tool).is_some_and(|i| i.parent() == character)
+        && d.is_ancestor(character, g.hand)
+        && d.replicated_peer.contains_key(&g.tool)
+        && d.replicated_peer.contains_key(&g.hand)
+        && d.replicated_peer.contains_key(&g.handle)
+}
+
+fn queue_or_cancel_right_grip_remove(w: &mut World, weld: Ref) {
+    if !w.replicated_right_grips.remove(&weld) {
+        return;
+    }
+    let mut had_unsent_create = false;
+    w.outbox.retain(|m| {
+        if m.inst != weld {
+            return true;
+        }
+        match m.kind {
+            RemoteKind::RightGripCreate { .. } => {
+                had_unsent_create = true;
+                false
+            }
+            RemoteKind::RightGripProp(_) => false,
+            _ => true,
+        }
+    });
+    if !had_unsent_create {
+        w.outbox.push(RemoteMsg {
+            inst: weld,
+            kind: RemoteKind::RightGripRemove,
+            args: Vec::new(),
+        });
+    }
+}
+
+fn cframe_nearly_eq(a: rbx_dom_weak::types::CFrame, b: rbx_dom_weak::types::CFrame) -> bool {
+    const EPS: f32 = 1e-5;
+    (a.position.x - b.position.x).abs() <= EPS
+        && (a.position.y - b.position.y).abs() <= EPS
+        && (a.position.z - b.position.z).abs() <= EPS
+        && (a.orientation.x.x - b.orientation.x.x).abs() <= EPS
+        && (a.orientation.x.y - b.orientation.x.y).abs() <= EPS
+        && (a.orientation.x.z - b.orientation.x.z).abs() <= EPS
+        && (a.orientation.y.x - b.orientation.y.x).abs() <= EPS
+        && (a.orientation.y.y - b.orientation.y.y).abs() <= EPS
+        && (a.orientation.y.z - b.orientation.y.z).abs() <= EPS
+        && (a.orientation.z.x - b.orientation.z.x).abs() <= EPS
+        && (a.orientation.z.y - b.orientation.z.y).abs() <= EPS
+        && (a.orientation.z.z - b.orientation.z.z).abs() <= EPS
+}
+
+fn ensure_grip_for_candidate(
+    lua: &Lua,
+    candidate: crate::tool_grip::GrippedTool,
+    replicate: bool,
+) -> mlua::Result<()> {
+    // Immediate hierarchy listeners can move the Tool or replace its Handle
+    // before this deferred grip work runs. Re-read the current hierarchy;
+    // never weld a stale Handle to a character the Tool has already left.
+    let current = {
+        let w = world(lua)?;
+        crate::tool_grip::gripped_tools(w.d(), candidate.tool, false)
+            .into_iter()
+            .find(|g| g.hand == candidate.hand && g.handle == candidate.handle)
+    };
+    let Some(g) = current else { return Ok(()); };
+    if g.turn_off_collide {
+        store_prop(lua, g.handle, "CanCollide", Variant::Bool(false))?;
+    }
+    let existing = {
+        let w = world(lua)?;
+        let d = w.d();
+        d.dom.get_by_ref(g.hand).and_then(|h| {
+            h.children().iter().copied().find(|c| {
+                d.dom.get_by_ref(*c).is_some_and(|i| {
+                    i.name == "RightGrip"
+                        && doc::is_a(&i.class, "Weld")
+                        && matches!(d.prop(*c, "Part1"), Some(Variant::Ref(p1)) if p1 == g.handle)
+                })
+            })
+        })
+    };
+    if let Some(weld) = existing {
+        let is_server_owned = world(lua)?.d().replicated_peer.contains_key(&weld);
+        if !is_server_owned {
+            store_prop(lua, weld, "Part0", Variant::Ref(g.hand))?;
+            store_prop(lua, weld, "C0", Variant::CFrame(g.c0))?;
+            store_prop(lua, weld, "C1", Variant::CFrame(g.c1))?;
+        }
+    } else {
+        let weld = {
+            let mut w = world(lua)?;
+            let b = rbx_dom_weak::InstanceBuilder::new("Weld")
+                .with_name("RightGrip")
+                .with_property("Part0", Variant::Ref(g.hand))
+                .with_property("Part1", Variant::Ref(g.handle))
+                .with_property("C0", Variant::CFrame(g.c0))
+                .with_property("C1", Variant::CFrame(g.c1));
+            let root = w.d().dom.root_ref();
+            let wref = w.dm().dom.insert(root, b);
+            w.dm().dom.transfer_within(wref, Ref::none());
+            w.orphans.insert(wref);
+            // Queue wire creation BEFORE parenting so Immediate ChildAdded
+            // handlers that edit C1 or destroy RightGrip stay ordered after
+            // RightGripCreate (or cancel it before flush).
+            if is_local_live_character_grip(&w, &g) {
+                w.replicated_right_grips.insert(wref);
+                w.outbox.push(RemoteMsg {
+                    inst: wref,
+                    kind: RemoteKind::RightGripCreate {
+                        tool: g.tool,
+                        hand: g.hand,
+                        handle: g.handle,
+                        c0: g.c0,
+                        c1: g.c1,
+                    },
+                    args: Vec::new(),
+                });
+            }
+            wref
+        };
+        set_parent_opts(lua, weld, g.hand, replicate, false, domains::world::part::EnterPose::Full)?;
     }
     Ok(())
 }
@@ -4267,6 +4404,32 @@ fn store_prop_in_world(
         // `store_prop_wire`).
         if !wire && matches!(name, "Part0" | "Part1" | "Enabled") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
             weld_rejoined(&mut w, r);
+        }
+        // Replicate local edits to client-created RightGrip welds over ID_DATA.
+        if w.mode == RunMode::Client && !wire && w.replicated_right_grips.contains(&r) {
+            let prop = match (name, &v) {
+                ("C0", Variant::CFrame(cf))
+                    if !matches!(&old_frame, Some(Variant::CFrame(prev)) if cframe_nearly_eq(*prev, *cf)) =>
+                {
+                    Some(RightGripProp::C0(*cf))
+                }
+                ("C1", Variant::CFrame(cf))
+                    if !matches!(&old_frame, Some(Variant::CFrame(prev)) if cframe_nearly_eq(*prev, *cf)) =>
+                {
+                    Some(RightGripProp::C1(*cf))
+                }
+                ("Part0", Variant::Ref(p)) => Some(RightGripProp::Part0(*p)),
+                ("Part1", Variant::Ref(p)) => Some(RightGripProp::Part1(*p)),
+                ("Enabled", Variant::Bool(b)) => Some(RightGripProp::Enabled(*b)),
+                _ => None,
+            };
+            if let Some(prop) = prop {
+                w.outbox.push(RemoteMsg {
+                    inst: r,
+                    kind: RemoteKind::RightGripProp(prop),
+                    args: Vec::new(),
+                });
+            }
         }
         if pose_joints
             && w.mode != RunMode::Edit
@@ -5651,6 +5814,16 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     };
     // A destroyed MeshPart made from an EditableMesh leaves the link table.
     editable::forget_parts(std::iter::once(r).chain(order.iter().map(|x| x.0)));
+    // Any client-replicated RightGrip inside a bulk-destroyed subtree (such as
+    // Right Arm or Character) must leave the active set and replicate removal.
+    {
+        let mut w = world(lua)?;
+        if w.mode == RunMode::Client && !w.replicated_right_grips.is_empty() {
+            for d in std::iter::once(r).chain(order.iter().map(|x| x.0)) {
+                queue_or_cancel_right_grip_remove(&mut w, d);
+            }
+        }
+    }
     // The GUI domain drops its references to exactly these (input_prune).
     domains::gui_input::note_destroyed(lua, std::iter::once(r).chain(order.iter().map(|x| x.0)));
     // Connections go only when something in the subtree has any (a walk of
@@ -10328,13 +10501,27 @@ impl Runtime {
     /// A received parent correction was already applied to the shared document.
     /// Detach only client-created grips left on the old hand: server-owned
     /// welds remain under server authority and must await their own removal.
+    /// When the server equips a Tool directly into `LocalPlayer.Character`
+    /// without supplying its own `RightGrip` (e.g. `ServerEquipTool` or server
+    /// `Humanoid:EquipTool`), create and replicate the local `RightGrip` so the
+    /// server welds `Handle` to the hand.
     pub fn reconcile_received_tool_parent(&self, tool: Ref, old: Ref, new: Ref) {
         if old == new { return; }
-        let grips = match world(&self.lua) {
+        let (grips, equip_candidates) = match world(&self.lua) {
             Ok(w) if w.d().dom.get_by_ref(tool).is_some_and(|i| i.parent() == new) => {
-                crate::tool_grip::ungripped_welds(w.d(), tool, old).into_iter()
-                    .filter(|weld| !w.d().replicated_peer.contains_key(weld))
-                    .collect::<Vec<_>>()
+                let d = w.d();
+                let grips = crate::tool_grip::ungripped_welds(d, tool, old).into_iter()
+                    .filter(|weld| !d.replicated_peer.contains_key(weld))
+                    .collect::<Vec<_>>();
+                let equip_candidates = if w.mode == RunMode::Client
+                    && local_player_character(d) == Some(new)
+                    && d.class_of(tool).is_some_and(|class| doc::is_a(&class, "Tool"))
+                {
+                    crate::tool_grip::gripped_tools(d, tool, false)
+                } else {
+                    Vec::new()
+                };
+                (grips, equip_candidates)
             }
             _ => return,
         };
@@ -10359,6 +10546,119 @@ impl Runtime {
                 report(&self.lua, &error);
             }
         }
+        for candidate in equip_candidates {
+            if let Err(error) = ensure_grip_for_candidate(&self.lua, candidate, false) {
+                report(&self.lua, &error);
+            }
+        }
+    }
+
+    /// When a Tool's `Handle` streams in or reparents into a Tool that is
+    /// already equipped on `LocalPlayer.Character`, create and replicate the
+    /// local `RightGrip` if no weld for that `Handle` exists yet.
+    pub fn reconcile_received_tool_handle(&self, handle: Ref) {
+        let candidates = match world(&self.lua) {
+            Ok(w) if w.mode == RunMode::Client => {
+                let d = w.d();
+                let Some(inst) = d.dom.get_by_ref(handle) else { return; };
+                if inst.name != "Handle" || !doc::is_a(&inst.class, "BasePart") {
+                    return;
+                }
+                let tool = inst.parent();
+                if !d.class_of(tool).is_some_and(|c| doc::is_a(&c, "Tool")) {
+                    return;
+                }
+                let Some(character) = local_player_character(d) else { return; };
+                if d.dom.get_by_ref(tool).map(|t| t.parent()) != Some(character) {
+                    return;
+                }
+                crate::tool_grip::gripped_tools(d, tool, false)
+                    .into_iter()
+                    .filter(|g| g.handle == handle)
+                    .collect::<Vec<_>>()
+            }
+            _ => return,
+        };
+        for candidate in candidates {
+            if let Err(error) = ensure_grip_for_candidate(&self.lua, candidate, false) {
+                report(&self.lua, &error);
+            }
+        }
+    }
+
+    /// When the server replicates its own `RightGrip` Weld onto the local
+    /// character, detach any duplicate client-created `RightGrip` holding the
+    /// same `Part1` (cancelling its unsent create or replicating removal).
+    pub fn reconcile_received_right_grip(&self, weld: Ref) {
+        let duplicates = match world(&self.lua) {
+            Ok(w) if w.mode == RunMode::Client => {
+                let d = w.d();
+                if !d.replicated_peer.contains_key(&weld) {
+                    return;
+                }
+                let Some(inst) = d.dom.get_by_ref(weld) else { return; };
+                if inst.name != "RightGrip" || !doc::is_a(&inst.class, "Weld") {
+                    return;
+                }
+                let hand = inst.parent();
+                let Some(character) = local_player_character(d) else { return; };
+                if hand.is_none() || (hand != character && !d.is_ancestor(character, hand)) {
+                    return;
+                }
+                let handle = match d.prop(weld, "Part1") {
+                    Some(Variant::Ref(p)) if p.is_some() => p,
+                    _ => return,
+                };
+                let Some(hand_inst) = d.dom.get_by_ref(hand) else { return; };
+                hand_inst
+                    .children()
+                    .iter()
+                    .copied()
+                    .filter(|&c| {
+                        c != weld
+                            && !d.replicated_peer.contains_key(&c)
+                            && d.dom.get_by_ref(c).is_some_and(|i| {
+                                i.name == "RightGrip" && doc::is_a(&i.class, "Weld")
+                            })
+                            && matches!(d.prop(c, "Part1"), Some(Variant::Ref(p)) if p == handle)
+                    })
+                    .collect::<Vec<_>>()
+            }
+            _ => return,
+        };
+        for dup in duplicates {
+            if let Err(error) = set_parent_opts(&self.lua, dup, Ref::none(), false, false, domains::world::part::EnterPose::Replicated) {
+                report(&self.lua, &error);
+            }
+        }
+    }
+
+    /// When the server replicates a `Tool.Grip` change on an equipped Tool,
+    /// mirror it onto a client-owned `RightGrip.C1` without echoing back.
+    pub fn reconcile_received_tool_grip(&self, tool: Ref) {
+        let update = match world(&self.lua) {
+            Ok(w) if w.mode == RunMode::Client => {
+                let d = w.d();
+                if !d.class_of(tool).is_some_and(|c| doc::is_a(&c, "Tool")) {
+                    return;
+                }
+                let cf = match d.prop(tool, "Grip") {
+                    Some(Variant::CFrame(cf)) => cf,
+                    _ => return,
+                };
+                let Some(weld) = crate::tool_grip::right_grip_of(d, tool) else { return; };
+                if d.replicated_peer.contains_key(&weld) {
+                    return;
+                }
+                Some((weld, cf))
+            }
+            _ => return,
+        };
+        if let Some((weld, cf)) = update {
+            if let Err(error) = store_prop_wire(&self.lua, weld, "C1", Variant::CFrame(cf)) {
+                report(&self.lua, &error);
+            }
+        }
     }
 
     /// Replay a streamed-out subtree already detached by the live bridge.
@@ -10368,6 +10668,9 @@ impl Runtime {
         let (descendants, stopped) = match world(&self.lua) {
             Ok(mut w) if w.d().exists(r) => {
                 let descendants: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
+                for d in &descendants {
+                    w.replicated_right_grips.remove(d);
+                }
                 let stopped: HashSet<Ref> = descendants.iter().copied()
                     .filter(|d| w.started.contains(d) && !w.runs_here(*d)).collect();
                 w.structure_changed = true;
@@ -10511,6 +10814,136 @@ mod tests {
         set_parent(&rt.lua, local_tool, character).unwrap();
         set_parent(&rt.lua, tool, other).unwrap();
         assert!(rt.world_mut().unwrap().outbox.is_empty(), "only owned replicated tools may be sent");
+    }
+
+    #[test]
+    fn live_right_grip_outbox_create_prop_remove_and_dedup() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let ws = d.workspace().unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player"));
+        let backpack = d.dom.insert(player, InstanceBuilder::new("Backpack"));
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let _hum = d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        let hand = d.dom.insert(character, InstanceBuilder::new("Part").with_name("Right Arm"));
+        let tool = d.dom.insert(backpack, InstanceBuilder::new("Tool"));
+        let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.set_prop_live(player, ustr("Character"), Variant::Ref(character));
+        for r in [player, backpack, character, hand, tool, handle] {
+            d.replicated_peer.insert(r, 1);
+        }
+
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+
+        // 1. Equipping emits ToolParent(character) followed by RightGripCreate.
+        set_parent(&rt.lua, tool, character).unwrap();
+        let weld = {
+            let mut w = rt.world_mut().unwrap();
+            assert_eq!(w.outbox.len(), 2);
+            assert!(matches!(&w.outbox[0].kind, RemoteKind::ToolParent(p) if *p == character));
+            assert!(matches!(
+                &w.outbox[1].kind,
+                RemoteKind::RightGripCreate { tool: t, hand: h, handle: hd, .. }
+                    if *t == tool && *h == hand && *hd == handle
+            ));
+            let weld = w.outbox[1].inst;
+            assert!(w.replicated_right_grips.contains(&weld));
+            w.outbox.clear();
+            weld
+        };
+
+        // 2. Local Tool.Grip edit updates RightGrip.C1 and queues RightGripProp.
+        let new_cf = Xform { pos: glam::Vec3::new(1.0, 2.0, 3.0), rot: glam::Mat3::IDENTITY }.to_cframe();
+        store_prop(&rt.lua, tool, "Grip", Variant::CFrame(new_cf)).unwrap();
+        {
+            let mut w = rt.world_mut().unwrap();
+            assert_eq!(w.outbox.len(), 1);
+            assert_eq!(w.outbox[0].inst, weld);
+            assert!(matches!(&w.outbox[0].kind, RemoteKind::RightGripProp(RightGripProp::C1(_))));
+            w.outbox.clear();
+        }
+
+        // 3. Server Tool.Grip update mirrors onto local RightGrip.C1 without echoing.
+        let srv_cf = Xform { pos: glam::Vec3::new(4.0, 5.0, 6.0), rot: glam::Mat3::IDENTITY }.to_cframe();
+        {
+            let mut w = rt.world_mut().unwrap();
+            w.dm().set_prop_live(tool, ustr("Grip"), Variant::CFrame(srv_cf));
+        }
+        rt.reconcile_received_tool_grip(tool);
+        {
+            let w = rt.world_mut().unwrap();
+            assert!(w.outbox.is_empty(), "server Tool.Grip sync must not echo");
+            assert_eq!(w.d().prop(weld, "C1"), Some(Variant::CFrame(srv_cf)));
+        }
+
+        // 4. Unequipping emits ToolParent(backpack) followed by RightGripRemove.
+        set_parent(&rt.lua, tool, backpack).unwrap();
+        {
+            let mut w = rt.world_mut().unwrap();
+            assert_eq!(w.outbox.len(), 2);
+            assert!(matches!(&w.outbox[0].kind, RemoteKind::ToolParent(p) if *p == backpack));
+            assert_eq!(w.outbox[1].inst, weld);
+            assert!(matches!(&w.outbox[1].kind, RemoteKind::RightGripRemove));
+            assert!(w.replicated_right_grips.is_empty());
+            w.outbox.clear();
+        }
+
+        // 5. Same-frame RightGrip destruction cancels its unsent RightGripCreate.
+        set_parent(&rt.lua, tool, character).unwrap();
+        let weld2 = {
+            let w = rt.world_mut().unwrap();
+            crate::tool_grip::right_grip_of(w.d(), tool).unwrap()
+        };
+        destroy_inst(&rt.lua, weld2).unwrap();
+        {
+            let mut w = rt.world_mut().unwrap();
+            assert!(!w.outbox.iter().any(|m| matches!(
+                m.kind,
+                RemoteKind::RightGripCreate { .. }
+                    | RemoteKind::RightGripProp(_)
+                    | RemoteKind::RightGripRemove
+            )));
+            assert!(w.replicated_right_grips.is_empty());
+            w.outbox.clear();
+        }
+
+        // 6. Server-initiated equip creates local RightGrip; if a server RightGrip
+        // arrives in the same batch, the local duplicate is detached and cancelled.
+        {
+            let mut w = rt.world_mut().unwrap();
+            w.dm().dom.transfer_within(tool, backpack);
+            w.dm().dom.transfer_within(tool, character);
+        }
+        rt.reconcile_received_tool_parent(tool, backpack, character);
+        let local_weld = {
+            let w = rt.world_mut().unwrap();
+            assert_eq!(w.outbox.len(), 1);
+            assert!(matches!(&w.outbox[0].kind, RemoteKind::RightGripCreate { .. }));
+            w.outbox[0].inst
+        };
+        let server_weld = {
+            let mut w = rt.world_mut().unwrap();
+            let sw = w.dm().dom.insert(
+                hand,
+                InstanceBuilder::new("Weld")
+                    .with_name("RightGrip")
+                    .with_property("Part0", Variant::Ref(hand))
+                    .with_property("Part1", Variant::Ref(handle)),
+            );
+            w.dm().replicated_peer.insert(sw, 1);
+            sw
+        };
+        rt.reconcile_received_right_grip(server_weld);
+        {
+            let w = rt.world_mut().unwrap();
+            assert_ne!(w.d().dom.get_by_ref(local_weld).map(|i| i.parent()), Some(hand));
+            assert_eq!(w.d().dom.get_by_ref(server_weld).map(|i| i.parent()), Some(hand));
+            assert!(w.outbox.is_empty(), "unsent local RightGripCreate must cancel when server sends RightGrip");
+        }
     }
 
     #[test]
