@@ -592,11 +592,41 @@ impl SessionCore {
             property_changes,
         });
         let estimate = estimate_record(&record);
-        // Check and prune journal capacity BEFORE mutating WorldStore so a
-        // backpressure refusal leaves WorldStore untouched without cloning it.
-        self.journal
-            .ensure_capacity(packet_sequence, estimate)
-            .map_err(SessionError::Journal)?;
+        // Check and prune journal capacity BEFORE mutating `self.world` in place.
+        // If the journal is under backpressure, still validate the delta against
+        // a staged copy so malformed packets report `InvalidWorld` ahead of
+        // `Journal(Backpressure)` while leaving `self.world` untouched either way.
+        if let Err(journal_error) = self.journal.ensure_capacity(packet_sequence, estimate) {
+            let mut staged_world = self
+                .world
+                .as_ref()
+                .ok_or(SessionError::GlobalsRequired)?
+                .clone();
+            let decoder = self.decoder.as_ref().ok_or(SessionError::SchemaRequired)?;
+            let needs_shared_resolver =
+                decoder.shared_string_count() > 0 || !transaction.shared_additions.is_empty();
+            if needs_shared_resolver {
+                let shared_resolver = decoder.shared_payload_resolver(&transaction);
+                staged_world
+                    .apply_compact_delta_with_creates(
+                        &record.world_delta.compact,
+                        Some(&shared_resolver),
+                        &record.world_delta.shared,
+                        &record.world_delta.creates,
+                    )
+                    .map_err(SessionError::InvalidWorld)?;
+            } else {
+                staged_world
+                    .apply_compact_delta_with_creates(
+                        &record.world_delta.compact,
+                        None,
+                        &record.world_delta.shared,
+                        &record.world_delta.creates,
+                    )
+                    .map_err(SessionError::InvalidWorld)?;
+            }
+            return Err(SessionError::Journal(journal_error));
+        }
         // Apply directly onto `self.world` (atomic on error). For pure-set ISR
         // 161 packets when `WorldData` is uniquely owned, this mutates in place
         // with zero WorldData/shard CoW clones.
@@ -1011,6 +1041,16 @@ mod tests {
             full,
             SessionError::Journal(JournalError::Backpressure { .. })
         ));
+        assert_eq!(session.snapshot().unwrap(), before);
+        // World validation remains deterministic even while the journal is
+        // full: malformed input should not be hidden by backpressure.
+        let invalid_while_full = session
+            .ingest(&different_class_create_packet())
+            .unwrap_err();
+        assert!(
+            matches!(invalid_while_full, SessionError::InvalidWorld(_)),
+            "expected invalid world transaction ahead of backpressure, got {invalid_while_full:?}"
+        );
         assert_eq!(session.snapshot().unwrap(), before);
         assert_eq!(session.world_sequence(), Some(1));
         session.acknowledge(reader, 2).unwrap();

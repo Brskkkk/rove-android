@@ -484,6 +484,7 @@ pub struct Session {
     pub datagrams_fed: u64,
     /// Highest unreliable datagram sequence accepted per `wire_id`, used to
     /// drop out-of-order / duplicate world datagrams before they reach ISR.
+    #[cfg_attr(not(feature = "transport"), allow(dead_code))]
     datagram_sequences: std::collections::BTreeMap<u32, u64>,
     /// Out-of-order or duplicate world datagrams dropped by sequence fencing.
     pub stale_datagrams: u64,
