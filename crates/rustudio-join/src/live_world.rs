@@ -39,7 +39,7 @@
 //! and `mark_all()` is never called, because a full rebuild every frame is the
 //! opposite of a live session.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value as J;
@@ -372,6 +372,9 @@ struct LiveWorldInner {
     /// Set by the editor to end the session.
     stop: AtomicBool,
     dropped_batches: AtomicU64,
+    /// Next queue length at which `coalesce_spatial_sets` should run (amortizes
+    /// scans to O(N) on large non-spatial bursts instead of O(N^2) every 8 pushes).
+    next_coalesce_at: AtomicUsize,
     /// How many stop requests were honoured, for the overlay.
     stopped: AtomicBool,
     /// Set only after the allocated server's certificate pin and bytecode
@@ -584,10 +587,17 @@ impl LiveWorld {
                 initial_world_tag,
                 published_at: std::time::Instant::now(),
             });
-            if queue.len() >= COALESCE_BACKLOG_THRESHOLD
-                && (queue.len() % 8 == 0 || queue.len() > BATCH_BACKLOG)
-            {
+            let next_at = self
+                .inner
+                .next_coalesce_at
+                .load(Ordering::Relaxed)
+                .max(COALESCE_BACKLOG_THRESHOLD);
+            if queue.len() >= next_at || queue.len() > BATCH_BACKLOG {
                 coalesce_spatial_sets(&mut queue);
+                let stride = (queue.len() / 4).max(8);
+                self.inner
+                    .next_coalesce_at
+                    .store(queue.len().saturating_add(stride), Ordering::Relaxed);
             }
             while queue.len() > BATCH_BACKLOG {
                 // Prefer shedding stale state-only sets before lifecycle or
@@ -633,6 +643,9 @@ impl LiveWorld {
             initial_world_tag: batch.initial_world_tag,
             published_at: Some(batch.published_at),
         }).collect();
+        self.inner
+            .next_coalesce_at
+            .store(COALESCE_BACKLOG_THRESHOLD, Ordering::Relaxed);
         if queue.capacity() > 64 {
             queue.shrink_to(64);
         }
@@ -660,6 +673,11 @@ impl LiveWorld {
         } else {
             None
         };
+        if queue.len() < COALESCE_BACKLOG_THRESHOLD {
+            self.inner
+                .next_coalesce_at
+                .store(COALESCE_BACKLOG_THRESHOLD, Ordering::Relaxed);
+        }
         if queue.is_empty() && queue.capacity() > 64 {
             queue.shrink_to(64);
         }
@@ -679,6 +697,11 @@ impl LiveWorld {
         let completed = if batch.actions.is_empty() {
             queue.pop_front().map(|batch| (batch.counters, batch.initial_world_tag))
         } else { None };
+        if queue.len() < COALESCE_BACKLOG_THRESHOLD {
+            self.inner
+                .next_coalesce_at
+                .store(COALESCE_BACKLOG_THRESHOLD, Ordering::Relaxed);
+        }
         if queue.is_empty() && queue.capacity() > 64 {
             queue.shrink_to(64);
         }
@@ -1181,7 +1204,9 @@ mod tests {
     fn backlog_sheds_pure_set_batches_before_dropping_creates() {
         let live = LiveWorld::new();
         live.publish(vec![create("hero")], counters(0));
-        let set_action = serde_json::json!({"kind": "set", "id": "hero", "fields": {}});
+        // Use a non-spatial field so `coalesce_spatial_sets` does not drop
+        // empty/superseded spatial batches before the backlog cap is reached.
+        let set_action = serde_json::json!({"kind": "set", "id": "hero", "fields": {"Transparency": 0.5}});
         for i in 1..BATCH_BACKLOG {
             live.publish(vec![set_action.clone()], counters(i));
         }
