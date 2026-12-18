@@ -8695,23 +8695,35 @@ impl Runtime {
         if self.gc_pressure_epoch.swap(pressure_epoch, std::sync::atomic::Ordering::Relaxed)
             != pressure_epoch
         {
-            self.gc_pressure_collect();
+            let _ = lua.gc_collect();
+            rustudio_core::heap::trim();
             return;
         }
-        let Some(busy) = lua
+        let low_ram = matches!(
+            rustudio_core::heap::memory_tier(),
+            rustudio_core::heap::MemoryTier::UltraLow | rustudio_core::heap::MemoryTier::Low
+        );
+        let Some((has_orphans, busy)) = lua
             .app_data_ref::<World>()
-            .filter(|w| w.doc.is_some() && !w.orphans.is_empty())
-            .map(|w| w.gc_busy)
+            .filter(|w| w.doc.is_some())
+            .map(|w| (!w.orphans.is_empty(), w.gc_busy))
         else {
             return;
         };
+        if !has_orphans && !low_ram {
+            return;
+        }
         let heap_kb = (lua.used_memory() / 1024) as f64;
-        let kb = if busy {
+        let kb = if has_orphans && busy {
             let pass_kb = (heap_kb / mech::GC_CYCLE_PASSES as f64)
                 .clamp(mech::GC_STEP_MIN_KB as f64, mech::GC_STEP_MAX_KB as f64);
             pass_kb * (dt / mech::GC_INTERVAL).clamp(0.0, 1.0)
-        } else {
+        } else if has_orphans {
             heap_kb * (dt / mech::GC_IDLE_CYCLE_S).clamp(0.0, 1.0)
+        } else {
+            // Low-RAM idle sweep: keep pure-Luau garbage (strings/tables) bounded
+            // even when no unparented Instances are pending collection.
+            heap_kb * (dt / (mech::GC_IDLE_CYCLE_S * 1.5)).clamp(0.0, 1.0)
         };
         let kb = kb.ceil().clamp(1.0, mech::GC_FRAME_MAX_KB);
         let _ = unsafe {
