@@ -1956,19 +1956,241 @@ impl Document {
                 _ => None,
             })
             .and_then(|character| {
-                let humanoid = self.dom.descendants_of(character).find(|i| i.class == "Humanoid").map(|i| i.referent());
-                let root = humanoid.and_then(|h| match self.prop(h, "RootPart") {
-                    Some(Variant::Ref(r)) if self.exists(r) && self.is_ancestor(character, r) => Some(r),
-                    _ => None,
-                }).or_else(|| self.find_named(character, "HumanoidRootPart"))
-                  .or_else(|| self.find_named(character, "Torso"))?;
-                let assembly = match self.prop(root, "AssemblyRootPart") {
-                    Some(Variant::Ref(r)) if self.exists(r) && self.is_ancestor(character, r) => r,
-                    _ => root,
-                };
+                let root = self.character_root(character)?;
+                let assembly = self.character_assembly_root(character, root);
                 self.replicated_peer.contains_key(&assembly).then_some(assembly)
             });
         Some(Owner { self_peer: self.self_peer, local_character_root, server_owner })
+    }
+
+    /// Finds the `Humanoid` belonging to a character model (preferring a direct
+    /// child, falling back to any descendant).
+    pub fn character_humanoid(&self, model: Ref) -> Option<Ref> {
+        let inst = self.dom.get_by_ref(model)?;
+        inst.children()
+            .iter()
+            .copied()
+            .find(|&c| self.class_of(c).is_some_and(|k| k == "Humanoid"))
+            .or_else(|| {
+                self.dom
+                    .descendants_of(model)
+                    .find(|i| i.referent() != model && i.class == "Humanoid")
+                    .map(|i| i.referent())
+            })
+    }
+
+    /// Finds a `BasePart` named `name` inside `model` (direct child first, then
+    /// descendant).
+    fn find_named_part(&self, model: Ref, name: &str) -> Option<Ref> {
+        let inst = self.dom.get_by_ref(model)?;
+        inst.children()
+            .iter()
+            .copied()
+            .find(|&c| {
+                self.dom
+                    .get_by_ref(c)
+                    .is_some_and(|i| i.name == name && is_a(&i.class, "BasePart"))
+            })
+            .or_else(|| {
+                self.dom
+                    .descendants_of(model)
+                    .find(|i| i.referent() != model && i.name == name && is_a(&i.class, "BasePart"))
+                    .map(|i| i.referent())
+            })
+    }
+
+    /// Whether `model` is an R15 character rig.
+    ///
+    /// Honors an explicitly set `Humanoid.RigType` property first (so custom
+    /// R15 rigs without `UpperTorso` stay R15 and custom R6 rigs stay R6), and
+    /// falls back to the presence of `UpperTorso` / `LowerTorso` when `RigType`
+    /// was omitted.
+    pub fn character_is_r15(&self, model: Ref) -> bool {
+        if let Some(h) = self.character_humanoid(model) {
+            if let Some(Variant::Enum(e)) = self
+                .dom
+                .get_by_ref(h)
+                .and_then(|i| i.properties.get(&ustr("RigType")))
+            {
+                return e.to_u32() != 0;
+            }
+        }
+        self.find_named_part(model, "UpperTorso").is_some()
+            || self.find_named_part(model, "LowerTorso").is_some()
+    }
+
+    /// Resolves the root `BasePart` of a character model, supporting standard
+    /// R6/R15 rigs as well as custom rigs:
+    /// 1. Explicit `Humanoid.RootPart` inside `model`
+    /// 2. `HumanoidRootPart` inside `model`
+    /// 3. `UpperTorso` / `LowerTorso` (only when `Humanoid.RigType` is
+    ///    explicitly `R15`), otherwise `Torso`
+    /// 4. `Model.PrimaryPart` inside `model`
+    pub fn character_root(&self, model: Ref) -> Option<Ref> {
+        let valid_part = |r: Ref| -> Option<Ref> {
+            (self.exists(r)
+                && self.is_ancestor(model, r)
+                && self.class_of(r).is_some_and(|c| is_a(&c, "BasePart")))
+            .then_some(r)
+        };
+        let humanoid = self.character_humanoid(model);
+        if let Some(h) = humanoid {
+            if let Some(Variant::Ref(r)) = self.prop(h, "RootPart") {
+                if let Some(part) = valid_part(r) {
+                    return Some(part);
+                }
+            }
+        }
+        if let Some(hrp) = self.find_named_part(model, "HumanoidRootPart") {
+            return Some(hrp);
+        }
+        let explicit_r15 = humanoid
+            .and_then(|h| self.dom.get_by_ref(h)?.properties.get(&ustr("RigType")))
+            .and_then(|v| match v {
+                Variant::Enum(e) => Some(e.to_u32() != 0),
+                _ => None,
+            })
+            .unwrap_or(false);
+        if explicit_r15 {
+            if let Some(ut) = self
+                .find_named_part(model, "UpperTorso")
+                .or_else(|| self.find_named_part(model, "LowerTorso"))
+            {
+                return Some(ut);
+            }
+        } else if let Some(torso) = self.find_named_part(model, "Torso") {
+            return Some(torso);
+        }
+        if let Some(Variant::Ref(primary)) = self.prop(model, "PrimaryPart") {
+            if let Some(part) = valid_part(primary) {
+                return Some(part);
+            }
+        }
+        None
+    }
+
+    /// Resolves the physics assembly root for a character's `root` part (the
+    /// part carrying `NetworkOwnerV3` on live servers).
+    ///
+    /// On live Roblox servers `AssemblyRootPart` is `NotReplicated`, so custom
+    /// rigs whose largest/highest-`RootPriority` welded part is not
+    /// `HumanoidRootPart` carry their ownership grant on that welded part.
+    pub fn character_assembly_root(&self, model: Ref, root: Ref) -> Ref {
+        if let Some(Variant::Ref(a)) = self.prop(root, "AssemblyRootPart") {
+            if self.exists(a) && self.class_of(a).is_some_and(|c| is_a(&c, "BasePart")) {
+                return a;
+            }
+        }
+        if !self.exists(model) || !self.exists(root) {
+            return root;
+        }
+        // Collect enabled rigid/motor joints inside `model` to find the
+        // connected welded assembly containing `root`.
+        let mut edges: Vec<(Ref, Ref)> = Vec::new();
+        for inst in self.dom.descendants_of(model) {
+            let jr = inst.referent();
+            if crate::body::joint_enabled(self, jr) {
+                if let Some((a, b)) = crate::body::joint_parts(self, jr) {
+                    if self.exists(a) && self.exists(b) {
+                        edges.push((a, b));
+                    }
+                }
+            }
+        }
+        let mut component: Vec<Ref> = vec![root];
+        let mut cursor = 0usize;
+        while cursor < component.len() {
+            let cur = component[cursor];
+            cursor += 1;
+            for &(a, b) in &edges {
+                let next = if a == cur {
+                    Some(b)
+                } else if b == cur {
+                    Some(a)
+                } else {
+                    None
+                };
+                if let Some(n) = next {
+                    if !component.contains(&n)
+                        && self.class_of(n).is_some_and(|c| is_a(&c, "BasePart"))
+                    {
+                        component.push(n);
+                    }
+                }
+            }
+        }
+        if component.len() <= 1 {
+            return root;
+        }
+        // Any anchored part anchors the entire welded assembly.
+        if let Some(&anchored) = component
+            .iter()
+            .find(|&&p| matches!(self.prop(p, "Anchored"), Some(Variant::Bool(true))))
+        {
+            return anchored;
+        }
+        let has_explicit_owner = |p: Ref| -> bool {
+            self.dom
+                .get_by_ref(p)
+                .and_then(|i| i.properties.get(&ustr("NetworkOwnerV3")))
+                .and_then(|v| peer_of(Some(v.clone())))
+                .is_some()
+        };
+        // In a replicated session, the server stamps `NetworkOwnerV3` on its
+        // chosen assembly root. Prefer `root` if it carries an explicit owner,
+        // otherwise pick the highest-priority welded part carrying one.
+        let candidates: Vec<Ref> = if !self.replicated_peer.is_empty() {
+            if has_explicit_owner(root) {
+                return root;
+            }
+            let owned: Vec<Ref> = component
+                .iter()
+                .copied()
+                .filter(|&p| has_explicit_owner(p))
+                .collect();
+            if owned.is_empty() {
+                component
+            } else {
+                owned
+            }
+        } else {
+            component
+        };
+        let rank = |p: Ref| -> (bool, i32, bool, f32, f32) {
+            let massless = matches!(self.prop(p, "Massless"), Some(Variant::Bool(true)));
+            let priority = match self.prop(p, "RootPriority") {
+                Some(Variant::Int32(n)) => n,
+                Some(Variant::Int64(n)) => n as i32,
+                Some(Variant::Float32(f)) => f as i32,
+                Some(Variant::Float64(f)) => f as i32,
+                _ => 0,
+            };
+            let size = match self.prop(p, "Size") {
+                Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                _ => Vec3::ONE,
+            };
+            (
+                !massless,
+                priority,
+                p == root,
+                size.x * size.y * size.z,
+                size.max_element(),
+            )
+        };
+        let mut best = candidates[0];
+        let mut best_rank = rank(best);
+        for &p in &candidates[1..] {
+            let r = rank(p);
+            let better = (r.0, r.1, r.2) > (best_rank.0, best_rank.1, best_rank.2)
+                || ((r.0, r.1, r.2) == (best_rank.0, best_rank.1, best_rank.2)
+                    && (r.3 > best_rank.3 + 1e-6
+                        || ((r.3 - best_rank.3).abs() <= 1e-6 && r.4 > best_rank.4)));
+            if better {
+                best = p;
+                best_rank = r;
+            }
+        }
+        best
     }
 
     /// Whether physics should integrate `r` (with `root` its assembly root):

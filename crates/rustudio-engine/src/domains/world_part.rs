@@ -321,7 +321,12 @@ fn pick_root(d: &Document, members: &[Ref]) -> (Ref, bool) {
     }
     let key = |r: Ref| {
         let s = v3p(d, r, "Size").unwrap_or(Vec3::ONE);
-        let hrp = d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart");
+        let hrp = d.dom.get_by_ref(r).is_some_and(|i| {
+            i.name == "HumanoidRootPart"
+                || (i.parent().is_some()
+                    && d.character_humanoid(i.parent()).is_some()
+                    && d.character_root(i.parent()) == Some(r))
+        });
         (
             !boolp(d, r, "Massless", false),
             rustudio_render::scene::f32_of(d.prop(r, "RootPriority")).unwrap_or(0.0) as i32,
@@ -1279,7 +1284,7 @@ fn auto_owner(w: &World, d: &Document, root: Ref) -> Option<Ref> {
     let mut best: Option<(f32, Ref)> = None;
     for p in d.dom.get_by_ref(players)?.children() {
         let Some(c) = refp(d, *p, "Character") else { continue };
-        let Some(hrp) = d.dom.get_by_ref(c).and_then(|i| i.children().iter().copied().find(|k| d.dom.get_by_ref(*k).is_some_and(|x| x.name == "HumanoidRootPart"))) else { continue };
+        let Some(hrp) = d.character_root(c) else { continue };
         let Some(hx) = xf(d, hrp, "CFrame") else { continue };
         let since = JOINED.with(|j| *j.borrow_mut().entry((d.id, *p)).or_insert(now));
         let radius = ((now - since) * 4.0).min(1000.0) as f32;

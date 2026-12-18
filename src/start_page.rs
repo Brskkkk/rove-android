@@ -124,6 +124,30 @@ impl StartPage {
         self.loaded_signed_in = false;
         self.gen += 1;
     }
+
+    /// Clears lists or group metadata that failed due to an earlier network
+    /// error so the Start Page reloads them once connectivity recovers.
+    pub fn retry_failed_lists(&mut self) {
+        let groups_failed = matches!(self.groups, Some(Err(_)));
+        let lists_failed = self
+            .lists
+            .values()
+            .any(|p| matches!(p.list, Some(Err(_))));
+        if groups_failed || lists_failed {
+            self.lists.retain(|_, p| !matches!(p.list, Some(Err(_))));
+            if groups_failed {
+                self.groups = None;
+            }
+            self.loaded_signed_in = false;
+            self.gen += 1;
+        }
+    }
+
+    /// Retries Player UniversalApp content preparation if it failed while offline.
+    #[cfg(feature = "live")]
+    pub fn retry_failed_player_app(&mut self) {
+        self.player_app_loading.retry_if_failed();
+    }
 }
 
 impl Default for StartPage {

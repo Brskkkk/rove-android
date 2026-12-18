@@ -94,8 +94,7 @@ fn live_terrain_owner(doc: &Document) -> Option<Variant> {
 /// A received root pose, rather than the reflection database's default at the
 /// origin. A character can arrive before its parts or their CFrames.
 fn live_character_root_pose(doc: &Document, model: Ref) -> Option<Xform> {
-    let root = rustudio_core::default_scripts::child_named(doc, model, "HumanoidRootPart")
-        .or_else(|| rustudio_core::default_scripts::child_named(doc, model, "Torso"))?;
+    let root = doc.character_root(model)?;
     let instance = doc.dom.get_by_ref(root)?;
     if !doc::is_a(&instance.class, "BasePart") { return None; }
     let Variant::CFrame(frame) = instance.properties.get(&ustr("CFrame"))? else { return None };
@@ -2983,9 +2982,7 @@ impl Game {
             return;
         }
         // **The rig the server made**, not the one the setting asks for.
-        let rig_type = if self.doc.find_named(character, "UpperTorso").is_some()
-            || self.doc.find_named(character, "LowerTorso").is_some()
-        {
+        let rig_type = if self.doc.character_is_r15(character) {
             RigType::R15
         } else {
             RigType::R6
@@ -3034,17 +3031,8 @@ impl Game {
         };
         // Lifecycle events were delivered as soon as the model arrived, above;
         // they do not wait for this Humanoid/physics binding to become ready.
-        let owner_root = self.doc.prop(humanoid, "RootPart")
-            .and_then(|v| match v {
-                Variant::Ref(r) if !r.is_none() && self.doc.exists(r) => Some(r),
-                _ => None,
-            })
-            .or_else(|| self.doc.find_named(character, "HumanoidRootPart"))
-            .or_else(|| self.doc.find_named(character, "Torso"));
-        let assembly_root = owner_root.and_then(|r| match self.doc.prop(r, "AssemblyRootPart") {
-            Some(Variant::Ref(a)) if !a.is_none() && self.doc.exists(a) => Some(a),
-            _ => Some(r),
-        });
+        let owner_root = self.doc.character_root(character);
+        let assembly_root = owner_root.map(|r| self.doc.character_assembly_root(character, r));
         log::info!(
             "Live: character ownership: peer={:?} root={owner_root:?} root_owner={:?} assembly={assembly_root:?} assembly_owner={:?} locally_owned={}",
             self.doc.self_peer,
@@ -3508,6 +3496,7 @@ impl Game {
                     }
                     doc::Mark::Prop(r, name) => {
                         let key = name.as_str();
+                        let character_member = ch.live_rig_members.contains(&r) || self.doc.is_ancestor(model, r);
                         (matches!(key, "Name" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
                             | "Attachment0" | "Attachment1" | "Enabled" | "State" | "C0" | "C1" | "CFrame0" | "CFrame1" | "CFrame")
                             && (key == "Name" || self.doc.class_of(r).is_some_and(|class| {
@@ -3515,7 +3504,11 @@ impl Game {
                                     && key != "CFrame"
                                 || class == "Attachment" && key == "CFrame"
                             }))
-                            && (ch.live_rig_members.contains(&r) || self.doc.is_ancestor(model, r)))
+                            && character_member)
+                            || (matches!(
+                                key,
+                                "RigType" | "HipHeight" | "RootPart" | "PrimaryPart" | "Size" | "RootPriority" | "Massless"
+                            ) && (r == model || character_member))
                             || (matches!(key, "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
                                 | "Enabled" | "State" | "C0" | "C1" | "CFrame0" | "CFrame1")
                                 && touch(r))
@@ -3572,10 +3565,11 @@ impl Game {
                     ch.live_rig_members = members;
                     ch.root_lift = lift;
                     ch.shape = shape;
-                    if self.doc.find_named(model, "UpperTorso").is_some()
-                        || self.doc.find_named(model, "LowerTorso").is_some() {
-                        ch.rig_type = RigType::R15;
-                    }
+                    ch.rig_type = if self.doc.character_is_r15(model) {
+                        RigType::R15
+                    } else {
+                        RigType::R6
+                    };
                     // A part welded to the body since the last read — a gear
                     // handle, a gown, a tool the server equipped — rides the
                     // character at its weld offset: out of the loose
@@ -3808,13 +3802,7 @@ impl Game {
         let Some(ch) = s.character.as_ref() else { return false };
         let root = self
             .doc
-            .prop(ch.humanoid, "RootPart")
-            .and_then(|v| match v {
-                Variant::Ref(r) if !r.is_none() && self.doc.exists(r) => Some(r),
-                _ => None,
-            })
-            .or_else(|| self.doc.find_named(ch.model, "HumanoidRootPart"))
-            .or_else(|| self.doc.find_named(ch.model, "Torso"))
+            .character_root(ch.model)
             .unwrap_or(ch.rig.root);
         // The rig solver and uplink must use the very root whose authority we
         // checked, not an absent/stale or different cached root.
@@ -3823,10 +3811,7 @@ impl Game {
         }
         // Ownership belongs to the assembly root, which can differ from the
         // humanoid root (and is also what the physics solver checks).
-        let assembly_root = match self.doc.prop(root, "AssemblyRootPart") {
-            Some(Variant::Ref(r)) if !r.is_none() && self.doc.exists(r) => r,
-            _ => root,
-        };
+        let assembly_root = self.doc.character_assembly_root(ch.model, root);
         live_root_is_owned(&self.doc, root, assembly_root)
     }
 
@@ -5464,17 +5449,16 @@ impl Game {
                     .find(|c| self.doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
             })
             .unwrap_or_else(Ref::none);
-        let root = self.doc.find_named(m, "HumanoidRootPart");
+        let root = self.doc.character_root(m);
         let root_xf = root.and_then(|r| rustudio_render::scene::xform_of(&self.doc, r));
         let name = self.doc.dom.get_by_ref(m).map(|i| i.name.clone()).unwrap_or_default();
         match (humanoid.is_some(), root_xf) {
             (true, Some(root_xf)) => {
                 // R15 by its Humanoid.RigType, else by its torso.
-                let rig_type = match rustudio_render::scene::enum_u32(self.doc.prop(humanoid, "RigType")) {
-                    Some(0) => RigType::R6,
-                    Some(1) => RigType::R15,
-                    _ if self.doc.find_named(m, "UpperTorso").is_some() => RigType::R15,
-                    _ => RigType::R6,
+                let rig_type = if self.doc.character_is_r15(m) {
+                    RigType::R15
+                } else {
+                    RigType::R6
                 };
                 // Studio's limb collisions for the parts of its rigs; a custom
                 // rig's other parts keep what they were saved with.
@@ -5633,7 +5617,7 @@ impl Game {
             self.doc.dom.get_by_ref(*c).is_some_and(|i| i.name == "StarterCharacter" && i.class == "Model")
         })?;
         self.doc.dom.descendants_of(sc).find(|i| i.class == "Humanoid")?;
-        let r15 = self.doc.find_named(sc, "UpperTorso").is_some();
+        let r15 = self.doc.character_is_r15(sc);
         Some((sc, if r15 { RigType::R15 } else { RigType::R6 }))
     }
 
@@ -8649,7 +8633,7 @@ fn character_pose(ch: &Character, transforms: &HashMap<Ref, Xform>) -> Vec<(Ref,
 /// root fill in the root's frame, from the root's bottom up (Studio's limbs
 /// don't collide; anything under the root's bottom is the floor rays' job).
 fn hum_shape(doc: &Document, model: Ref, root_lift: f32) -> rustudio_physics::physics::HumShape {
-    let root = doc.find_named(model, "HumanoidRootPart");
+    let root = doc.character_root(model);
     let root_xf = root.and_then(|r| rustudio_render::scene::xform_of(doc, r));
     let size = root.and_then(|r| rustudio_render::scene::vec3_of(doc.prop(r, "Size"))).unwrap_or(Vec3::new(2.0, 2.0, 1.0));
     let hip = rig::root_height(doc, model) - size.y * 0.5;
@@ -8690,7 +8674,7 @@ fn hum_shape(doc: &Document, model: Ref, root_lift: f32) -> rustudio_physics::ph
             }
         }
     }
-    let r6 = doc.find_named(model, "UpperTorso").is_none() && doc.find_named(model, "Torso").is_some();
+    let r6 = !doc.character_is_r15(model);
     rustudio_physics::physics::HumShape { hip, root_size: size, box_lo: lo, box_hi: hi, root_lift, mass, parts, r6 }
 }
 
@@ -10644,6 +10628,83 @@ mod character_set_tests {
                 assert(s.humanoid, "the handler's character has no Humanoid")
             "#),
             None
+        );
+    }
+
+    #[test]
+    fn live_custom_rig_welded_assembly_owner_and_rig_type_resync() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        if let Some(session) = game.play.as_mut() {
+            session.player = player;
+            session.live_bound = true;
+        }
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Mech"));
+        let hum = game.doc.dom.insert(
+            model,
+            InstanceBuilder::new("Humanoid")
+                .with_property("RigType", rbx_dom_weak::types::Enum::from_u32(0))
+                .with_property("HipHeight", 1.5f32),
+        );
+        let frame = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let hrp = game.doc.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
+                .with_property("CFrame", frame.to_cframe()),
+        );
+        // Giant welded hull receives the server's NetworkOwnerV3 (AssemblyRootPart is NotReplicated).
+        let hull = game.doc.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Hull")
+                .with_property("Size", Vector3::new(6.0, 6.0, 6.0))
+                .with_property("CFrame", frame.to_cframe()),
+        );
+        let weld = game.doc.dom.insert(
+            model,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", hrp)
+                .with_property("Part1", hull),
+        );
+        for r in [model, hum, hrp, hull, weld] {
+            game.doc.replicated_peer.insert(r, 1);
+            game.doc.mark_tree(r);
+        }
+        game.doc.self_peer = Some(42);
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(model));
+        game.bind_live_character();
+        assert!(!game.live_character_owned(), "no grant on either root or welded hull yet");
+
+        // Grant ownership on the larger welded Hull, not on HumanoidRootPart.
+        game.doc.set_prop_live(hull, ustr("NetworkOwnerV3"), Variant::Int64(42));
+        game.bind_live_character();
+        assert!(
+            game.live_character_owned(),
+            "welded assembly root carrying NetworkOwnerV3 must grant local character ownership"
+        );
+
+        // Revoking NetworkOwnerV3 on the Hull must revoke local ownership.
+        game.doc.set_prop_live(hull, ustr("NetworkOwnerV3"), Variant::Int64(7));
+        assert!(!game.live_character_owned(), "revoking Hull owner must stop local ownership");
+
+        // RigType / HipHeight property updates resync rig_type and shape without a tree mark.
+        assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().rig_type, RigType::R6);
+        let before_lift = game.play.as_ref().unwrap().character.as_ref().unwrap().root_lift;
+        game.doc.set_prop_live(hum, ustr("RigType"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)));
+        game.doc.set_prop_live(hum, ustr("HipHeight"), Variant::Float32(4.0));
+        game.bind_live_character();
+        let ch = game.play.as_ref().unwrap().character.as_ref().unwrap();
+        assert_eq!(ch.rig_type, RigType::R15, "explicit RigType=R15 update must resync ch.rig_type");
+        assert!(
+            (ch.root_lift - before_lift - 2.5).abs() < 1e-3,
+            "HipHeight 1.5 -> 4.0 must update root_lift by +2.5 (before={before_lift}, after={})",
+            ch.root_lift
         );
     }
 }

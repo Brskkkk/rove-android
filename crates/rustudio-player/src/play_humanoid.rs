@@ -365,7 +365,7 @@ impl Game {
     /// count (a server character that is a Torso and a root; the client
     /// adds the limbs): read on the server, there were none, the full hip
     /// came out 2 studs short and the character sank to its torso.
-    fn owned_r6_legs(&self, model: Ref) -> f32 {
+    fn owned_r6_legs(&self, model: Ref, explicit_hip: f32, rig_joints_empty: bool) -> f32 {
         let live = self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client);
         let legs = |d: &Document, m: Ref| {
             let mut found = false;
@@ -382,7 +382,19 @@ impl Game {
                     max_y = max_y.max(y);
                 }
             }
-            if found { max_y } else if live { 2.0 } else { 0.0 }
+            if found {
+                max_y
+            } else if live
+                && explicit_hip <= 0.0
+                && (d.find_named(m, "Torso").is_some() || rig_joints_empty)
+            {
+                // Live standard R6 rig whose legs have not streamed in yet:
+                // keep the 2-stud placeholder only when no custom HipHeight was
+                // authored and the model still looks like a streaming R6 rig.
+                2.0
+            } else {
+                0.0
+            }
         };
         let client = self
             .play
@@ -657,7 +669,16 @@ impl Game {
                 && seat_root.is_none()
                 && rustudio_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.grounded(&self.doc, root)));
         let hip_height = self.owned_humanoid_f32(humanoid, "HipHeight", 0.0);
-        let legs = if rig_type == RigType::R6 { self.owned_r6_legs(model) } else { 0.0 };
+        let rig_joints_empty = self
+            .play
+            .as_ref()
+            .and_then(|s| s.character.as_ref())
+            .is_none_or(|ch| ch.rig.joints.is_empty());
+        let legs = if rig_type == RigType::R6 {
+            self.owned_r6_legs(model, hip_height, rig_joints_empty)
+        } else {
+            0.0
+        };
         let s = self.play.as_mut().expect("playing");
         s.physics.sync_gravity(&self.doc);
         let doc = &self.doc;
@@ -1017,7 +1038,8 @@ impl Game {
             s.physics.skip.extend(late.iter().copied());
             if let Some(ch) = s.character.as_mut() {
                 ch.carried.extend(late.iter().copied());
-                ch.rig.refresh_attached(&self.doc, model);
+                let outside = ch.live_outside_joints.clone();
+                ch.rig.refresh_attached_with(&self.doc, model, &outside);
                 ch.dynamic.rest_pose = None;
             }
             s.physics.refresh(late);

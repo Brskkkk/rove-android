@@ -3360,9 +3360,7 @@ fn character_root(d: &Document, player: Ref) -> Option<Vec3> {
         Some(Variant::Ref(c)) if c.is_some() => c,
         _ => return None,
     };
-    let root = d
-        .find_named(ch, "HumanoidRootPart")
-        .or_else(|| d.find_named(ch, "Torso"))?;
+    let root = d.character_root(ch)?;
     rustudio_render::scene::xform_of(d, root).map(|x| x.pos)
 }
 
@@ -5004,19 +5002,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                     .get_by_ref(r)
                     .map(|i| i.parent())
                     .unwrap_or_else(Ref::none);
-                // RigType: R6 0, R15 1.
-                let r15 = rustudio_render::scene::enum_u32(d.prop(r, "RigType")).unwrap_or(0) != 0;
-                let fallback = if r15 { mech::ROOT_PART_FALLBACK_R15 } else { mech::ROOT_PART_FALLBACK_R6 };
-                let part_named = |name: &str| {
-                    d.dom.get_by_ref(parent).and_then(|p| {
-                        p.children().iter().copied().find(|c| {
-                            d.dom
-                                .get_by_ref(*c)
-                                .is_some_and(|i| i.name == name && doc::is_a(&i.class, "BasePart"))
-                        })
-                    })
-                };
-                part_named("HumanoidRootPart").or_else(|| part_named(fallback))
+                d.character_root(parent)
             };
             Ok(Some(match root {
                 Some(x) => inst_value(lua, x)?,

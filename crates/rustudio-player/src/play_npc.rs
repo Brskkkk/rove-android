@@ -139,12 +139,13 @@ impl Game {
             if Some(model) == mine || !doc.class_of(model).is_some_and(|c| c == "Model") {
                 return None;
             }
-            let root = doc.find_named(model, "HumanoidRootPart")?;
+            let root = doc.character_root(model)?;
             if !doc.class_of(root).is_some_and(|c| doc::is_a(&c, "BasePart")) {
                 return None;
             }
             if let Some(owner) = owner {
-                if !owner.owns(doc, root, root) {
+                let assembly = doc.character_assembly_root(model, root);
+                if !owner.owns(doc, root, assembly) {
                     return None;
                 }
             }
@@ -238,7 +239,7 @@ impl Game {
                 continue;
             }
             let rig = rig::Rig::read(&self.doc, model);
-            let r6 = self.doc.find_named(model, "UpperTorso").is_none();
+            let r6 = !self.doc.character_is_r15(model);
             let shape = hum_shape(&self.doc, model, 0.0);
             let npc = Npc {
                 humanoid,

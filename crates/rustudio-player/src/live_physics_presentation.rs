@@ -287,11 +287,19 @@ fn eligible(doc: &Document, part: Ref, local: Option<Ref>, ws: Ref, owner: doc::
     for _ in 0..128 {
         if ancestor == ws || ancestor.is_none() { return Some(None); }
         if doc.class_of(ancestor).is_some_and(|c| c == "Model")
-            && doc.find_child(ancestor, "Humanoid").is_some() {
-            if inst.name != "HumanoidRootPart" && inst.name != "Torso" { return None; }
-            let humanoid_root = doc.find_named(ancestor, "HumanoidRootPart")
-                .or_else(|| doc.find_named(ancestor, "Torso"));
-            return (humanoid_root == Some(part)).then_some(Some(ancestor));
+            && doc.character_humanoid(ancestor).is_some()
+        {
+            let humanoid_root = doc.character_root(ancestor);
+            if humanoid_root != Some(part) {
+                return None;
+            }
+            let assembly_root = doc.character_assembly_root(ancestor, part);
+            if owner.local_character_root == Some(assembly_root)
+                || owner.owns(doc, part, assembly_root)
+            {
+                return None;
+            }
+            return Some(Some(ancestor));
         }
         ancestor = doc.dom.get_by_ref(ancestor)?.parent();
     }

@@ -561,8 +561,29 @@ impl Live {
                 stats.duplicate_creates += 1;
                 if same_class {
                     if let Some(node) = action.get("node") {
+                        if let Some(name) = node
+                            .get("properties")
+                            .and_then(|p| p.get("Name"))
+                            .and_then(name_of)
+                            .or_else(|| node.get("name").and_then(name_of))
+                        {
+                            if let Some(inst) = doc.dom.get_by_ref_mut(old) {
+                                if inst.name != name {
+                                    inst.name = name;
+                                    doc.mark_prop(old, ustr("Name"));
+                                    stats.changes.push(LiveChange::Property {
+                                        instance: old,
+                                        name: ustr("Name"),
+                                    });
+                                    stats.properties += 1;
+                                }
+                            }
+                        }
                         self.apply_node_properties(doc, id, old, &existing_class, node, true, conv, stats);
                         self.attribute_snapshot(doc, old, node, conv, stats);
+                        if let Some(parent) = node.get("parent").and_then(parent_id) {
+                            self.reparent(doc, id, &parent, stats);
+                        }
                     }
                 }
                 return;
@@ -3067,6 +3088,44 @@ mod tests {
         let parent_ref = live.referent("3:1").unwrap();
         assert_eq!(live.waiting(), 0);
         assert_eq!(doc.dom.get_by_ref(child_ref).unwrap().parent(), parent_ref);
+    }
+
+    #[test]
+    fn duplicate_same_class_create_updates_name_and_parent() {
+        let mut doc = Document::new_place();
+        let mut live = Live::default();
+        let mut conv = ValueConverter::default();
+        let ws_create = serde_json::json!({
+            "kind": "create", "id": "1:1",
+            "node": { "class_name": "Workspace", "name": "Workspace", "parent": null, "properties": {} }
+        });
+        let folder_create = serde_json::json!({
+            "kind": "create", "id": "1:2",
+            "node": { "class_name": "Folder", "name": "Target", "parent": "1:1", "properties": {} }
+        });
+        let first = serde_json::json!({
+            "kind": "create", "id": "1:3",
+            "node": { "class_name": "Part", "name": "Placeholder", "parent": "1:1", "properties": {} }
+        });
+        let second = serde_json::json!({
+            "kind": "create", "id": "1:3",
+            "node": {
+                "class_name": "Part",
+                "name": "HumanoidRootPart",
+                "parent": "1:2",
+                "properties": { "Name": "HumanoidRootPart" }
+            }
+        });
+        live.apply(&mut doc, &[ws_create, folder_create, first], &mut conv);
+        let part_ref = live.referent("1:3").unwrap();
+        let folder_ref = live.referent("1:2").unwrap();
+        assert_eq!(doc.dom.get_by_ref(part_ref).unwrap().name, "Placeholder");
+        assert_ne!(doc.dom.get_by_ref(part_ref).unwrap().parent(), folder_ref);
+
+        let stats = live.apply(&mut doc, &[second], &mut conv);
+        assert_eq!(stats.duplicate_creates, 1);
+        assert_eq!(doc.dom.get_by_ref(part_ref).unwrap().name, "HumanoidRootPart");
+        assert_eq!(doc.dom.get_by_ref(part_ref).unwrap().parent(), folder_ref);
     }
 }
 

@@ -26,6 +26,7 @@
 //! Ported from `rove/rust-client/src/allocation.rs`, which is the reference for
 //! the current wire shape. The differences are noted at each site.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -54,26 +55,32 @@ impl fmt::Debug for Secret {
 
 /// Why an allocation was refused, or a request could not be made.
 ///
-/// A `&'static str` like rove's, because every message is a fixed decision the
-/// caller acts on; the interesting part of a failure is which stage it was.
+/// Fixed decisions use borrowed static strings; OS/transport failures preserve
+/// the non-secret error reason so callers and logs can tell a network outage
+/// from a refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AllocationError(&'static str);
+pub struct AllocationError(Cow<'static, str>);
 
 impl AllocationError {
     pub(crate) fn new(message: &'static str) -> Self {
-        Self(message)
+        Self(Cow::Borrowed(message))
+    }
+
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
+    pub(crate) fn owned(message: impl Into<String>) -> Self {
+        Self(Cow::Owned(message.into()))
     }
 
     /// The reason, for a log or a diagnostics overlay. Never contains a value
     /// from the response.
-    pub fn message(&self) -> &'static str {
-        self.0
+    pub fn message(&self) -> &str {
+        &self.0
     }
 }
 
 impl fmt::Display for AllocationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -288,6 +295,10 @@ pub struct IssuedJoinAllocation {
     pub has_verified_badge: bool,
     /// Where to dial, if the response carried a usable address and port.
     pub endpoint: Option<SocketAddr>,
+    /// Additional dialable addresses from `UdmuxEndpoints` (and a global
+    /// `MachineAddress` fallback), tried in order if the primary endpoint
+    /// rejects or fails WebTransport connect.
+    pub alternate_endpoints: Vec<SocketAddr>,
     /// The machine the server says it is, which goes into the routing header.
     pub backend: Option<Ipv4Addr>,
     /// The SHA-256 of each certificate the server may present.
@@ -357,6 +368,7 @@ impl fmt::Debug for IssuedJoinAllocation {
             .field("display_name", &"[REDACTED]")
             .field("has_verified_badge", &self.has_verified_badge)
             .field("endpoint", &self.endpoint)
+            .field("alternate_endpoints", &self.alternate_endpoints)
             .field("backend", &self.backend)
             .field("session_id", &"[REDACTED]")
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
@@ -583,7 +595,7 @@ pub fn parse_allocation(
     }
     let _ = requested_vip_server_id;
 
-    let address = parse_endpoint(join);
+    let addresses = parse_endpoints(join);
     let backend = parse_backend(join);
     // Current allocations omit the routing token entirely; only an absent or
     // empty field falls back to zeros. A malformed value still fails, because
@@ -605,11 +617,16 @@ pub fn parse_allocation(
                 .and_then(value_u64)
                 .and_then(|p| u16::try_from(p).ok())
         });
-    let endpoint = address.and_then(|ip| {
-        netstack_port
-            .or(direct_port)
-            .map(|port| SocketAddr::new(IpAddr::V4(ip), port))
-    });
+    let dial_port = netstack_port.or(direct_port);
+    let all_endpoints: Vec<SocketAddr> = match dial_port {
+        Some(port) => addresses
+            .into_iter()
+            .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+            .collect(),
+        None => Vec::new(),
+    };
+    let endpoint = all_endpoints.first().copied();
+    let alternate_endpoints = all_endpoints.into_iter().skip(1).collect();
     let tickets = SessionTicketMetadata {
         client_ticket: secret_field(join, "ClientTicket"),
         join_ticket: data
@@ -627,6 +644,7 @@ pub fn parse_allocation(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         endpoint,
+        alternate_endpoints,
         backend,
         certificate_sha256: pins,
         capabilities: 0,
@@ -691,26 +709,38 @@ fn parse_private_routing_id(
     ))
 }
 
-/// The address to dial: the udmux front, else the machine itself.
-fn parse_endpoint(join: &serde_json::Map<String, Value>) -> Option<Ipv4Addr> {
+/// All dialable addresses in priority order: every global IPv4 `UdmuxEndpoints`
+/// entry first, followed by a global `MachineAddress` fallback if distinct.
+fn parse_endpoints(join: &serde_json::Map<String, Value>) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
     if let Some(endpoints) = join.get("UdmuxEndpoints").and_then(Value::as_array) {
-        if let Some(addr) = endpoints
-            .first()
-            .and_then(Value::as_object)
-            .and_then(|first| first.get("Address").or_else(|| first.get("address")))
-            .and_then(Value::as_str)
-            .and_then(|text| text.parse::<Ipv4Addr>().ok())
-            .filter(|addr| is_global_ipv4(*addr))
-        {
-            return Some(addr);
+        for entry in endpoints {
+            if let Some(addr) = entry
+                .as_object()
+                .and_then(|obj| obj.get("Address").or_else(|| obj.get("address")))
+                .and_then(Value::as_str)
+                .and_then(|text| text.parse::<Ipv4Addr>().ok())
+                .filter(|addr| is_global_ipv4(*addr))
+            {
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
         }
     }
-    // Servers without udmux fronting expose the game host directly; the join
-    // is reachable at that address on NetStackPort/ServerPort.
-    join.get("MachineAddress")
+    // Servers without udmux fronting (or when a udmux relay rejects) expose the
+    // game host directly; reachable at that address on NetStackPort/ServerPort.
+    if let Some(addr) = join
+        .get("MachineAddress")
         .and_then(Value::as_str)
         .and_then(|text| text.parse::<Ipv4Addr>().ok())
         .filter(|addr| is_global_ipv4(*addr))
+    {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
 }
 
 /// The machine the server reports, which the routing header names.

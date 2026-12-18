@@ -589,3 +589,49 @@ fn a_refusal_keeps_the_sentence_that_says_which_refusal_it_is() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn parses_all_global_udmux_endpoints_and_machine_fallback_in_order() {
+    use base64::Engine as _;
+    let net_stack = format!(
+        "%7B%22port%22%3A50506%2C%22certHashes%22%3A%5B%22{}%22%5D%7D",
+        base64::engine::general_purpose::STANDARD.encode([9u8; 32])
+    );
+    let reply = Reply {
+        http_status: 200,
+        challenge_present: false,
+        content_type: "application/json".into(),
+        data: Some(serde_json::json!({
+            "status": 2,
+            "joinScript": {
+                "PlaceId": 1818,
+                "UserId": USER,
+                "UserName": "tester",
+                "DisplayName": "Tester",
+                "HasVerifiedBadge": false,
+                "SessionId": "00000000-0000-4000-8000-000000000010",
+                "GameId": "00000000-0000-4000-8000-000000000011",
+                "MachineAddress": "8.8.4.4",
+                "UdmuxEndpoints": [
+                    {"Address": "128.116.1.1"},
+                    {"Address": "10.0.0.1"},
+                    {"Address": "128.116.1.2"},
+                    {"Address": "128.116.1.1"}
+                ],
+                "NetStackPort": 50506,
+                "NetStackConfig": net_stack
+            }
+        })),
+    };
+    let AllocationResult::Ready(issued) = classify(reply, &target(), None, USER).unwrap() else {
+        panic!("expected Ready");
+    };
+    assert_eq!(issued.endpoint, Some("128.116.1.1:50506".parse().unwrap()));
+    assert_eq!(
+        issued.alternate_endpoints,
+        vec![
+            "128.116.1.2:50506".parse().unwrap(),
+            "8.8.4.4:50506".parse().unwrap(),
+        ]
+    );
+}

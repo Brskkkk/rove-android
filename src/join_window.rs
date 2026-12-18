@@ -1112,62 +1112,55 @@ impl Editor {
         let mut converter = std::mem::take(&mut self.join_win.live_converter);
         let mut written = 0usize;
         let mut changes = Vec::new();
+        let mut physics_parts: Vec<rbx_types::Ref> = Vec::new();
         let mut initial_marker = false;
         loop {
-            if self.game.play.is_none() {
-                // `Live::apply` resolves outstanding refs and parents after
-                // every call. Feeding it one action makes initial loading scan
-                // the same pending sets tens of thousands of times. Coalesce a
-                // small prefix while no client runtime can observe intermediate
-                // writes. apply_ordered still flushes at remote-event barriers.
-                let Some(chunk) = live.take_replication_chunk(deadline, 64) else { break };
-                drained_actions += chunk.actions.len();
-                written += crate::live_remote::apply_ordered(
-                    &mut self.game, &mut live_local, &mut converter,
-                    &mut self.join_win.live_remote_pending, &mut changes, &chunk.actions,
-                );
-                changes.clear();
-                if let Some((counters, marker)) = chunk.completed {
-                    drained_batches += 1;
-                    if !cfg!(feature = "public-release") {
-                        self.join_win.live_frame_timing.observe_batch(chunk.published_at, Instant::now());
-                    }
-                    if marker {
-                        self.join_win.live_initial_tag = true;
-                        initial_marker = true;
-                        log::info!("join: initial JoinData tag applied; dropped editor batches={} (later updates may still arrive)", live.dropped());
-                    }
-                    self.join_win.live = Some(counters);
-                }
-                continue;
-            }
-            let Some(step) = live.take_replication_step(deadline) else { break };
-            if let Some(action) = step.action {
-                drained_actions += 1;
-                // Capture a transform before this action overwrites it. Even
-                // across a frame split, use the original publication timestamp.
-                let part = (|| {
-                    if self.game.play.is_none()
-                        || action.get("kind").and_then(|v| v.as_str()) != Some("set")
-                        || action.get("fields")?.get("CFrame").is_none()
+            // Drain bounded chunks of up to 64 actions from one queued batch at
+            // a time both during initial load and during live play. `Live::apply`
+            // resolves waiting parents/refs once per chunk instead of once per
+            // action, while `apply_ordered` flushes at every event/attribute/
+            // sound/value/character barrier and all actions in a chunk share
+            // the same `published_at` batch timestamp.
+            let Some(chunk) = live.take_replication_chunk(deadline, 64) else { break };
+            drained_actions += chunk.actions.len();
+            let before = if self.game.play.is_some() {
+                physics_parts.clear();
+                for action in &chunk.actions {
+                    if action.get("kind").and_then(|v| v.as_str()) == Some("set")
+                        && action.get("fields").and_then(|f| f.get("CFrame")).is_some()
                     {
-                        return None;
+                        if let Some(id) = action.get("id").and_then(|v| v.as_str()) {
+                            if let Some(part) = live_local.referent(id) {
+                                if !physics_parts.contains(&part) {
+                                    physics_parts.push(part);
+                                }
+                            }
+                        }
                     }
-                    live_local.referent(action.get("id")?.as_str()?)
-                })();
-                let before = part.map(|part| self.game.live_physics_before(&[part]));
-                written += crate::live_remote::apply_replication_action(
-                    &mut self.game, &mut live_local, &mut converter,
-                    &mut self.join_win.live_remote_pending, &mut changes, &action,
-                );
-                if let Some(before) = before {
-                    self.game.live_physics_after(&before, step.published_at);
                 }
+                if physics_parts.is_empty() {
+                    None
+                } else {
+                    Some(self.game.live_physics_before(&physics_parts))
+                }
+            } else {
+                None
+            };
+            written += crate::live_remote::apply_ordered(
+                &mut self.game, &mut live_local, &mut converter,
+                &mut self.join_win.live_remote_pending, &mut changes, &chunk.actions,
+            );
+            if !changes.is_empty() && self.game.play.is_some() {
+                crate::live_bridge::replay(&mut self.game, &changes);
             }
-            if let Some((counters, marker)) = step.completed {
+            changes.clear();
+            if let Some(before) = before {
+                self.game.live_physics_after(&before, chunk.published_at);
+            }
+            if let Some((counters, marker)) = chunk.completed {
                 drained_batches += 1;
                 if !cfg!(feature = "public-release") {
-                    self.join_win.live_frame_timing.observe_batch(step.published_at, Instant::now());
+                    self.join_win.live_frame_timing.observe_batch(chunk.published_at, Instant::now());
                 }
                 if marker {
                     self.join_win.live_initial_tag = true;
@@ -1874,7 +1867,20 @@ impl Editor {
         if self.join_win.cover_until_played && session_over {
             self.join_win.cover_until_played = false;
             if self.game.play.is_none() {
-                self.info("join: the session ended before the world arrived");
+                let verdict = self
+                    .join_win
+                    .join
+                    .as_ref()
+                    .and_then(|j| j.report())
+                    .and_then(|r| r.verdict());
+                if let Some(why) = verdict {
+                    self.error(format!("join: {why}"));
+                    // Keep the failure report and Retry button in front of the
+                    // user instead of dropping them onto an empty baseplate.
+                    self.join_win.open = true;
+                } else {
+                    self.info("join: the session ended before the world arrived");
+                }
             } else {
                 self.info("join: the session ended; the world it built is still here");
             }
@@ -2450,6 +2456,15 @@ impl Editor {
                         }
                     }
                     ui.horizontal(|ui| {
+                        if verdict.is_some()
+                            && ui
+                                .button(egui::RichText::new("Retry").strong())
+                                .on_hover_text("Reset network connections and try joining this place again")
+                                .clicked()
+                        {
+                            rustudio_account::api::reset_agent_pool();
+                            start = true;
+                        }
                         if ui
                             .button("Copy the report")
                             .on_hover_text("Puts the report on the system clipboard")

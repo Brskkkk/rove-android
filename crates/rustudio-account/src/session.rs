@@ -571,12 +571,29 @@ impl Session {
     /// Asks Roblox who the cookie belongs to. Err(SIGNED_OUT…) when it isn't
     /// accepted; the cookie never appears in the error.
     pub fn validate(cookie: Cookie) -> Result<Session> {
-        let agent = session_agent();
-        let r = agent
+        // Retry once with a fresh agent pool on transient transport errors so
+        // a brief Wi-Fi handshake or stale interface socket recovers without
+        // leaving the user signed out.
+        let mut agent = session_agent();
+        let r = match agent
             .get(AUTHENTICATED_URL)
             .header("Cookie", &cookie.header())
             .call()
-            .map_err(|e| Error(format!("{SIGNED_OUT} (could not reach Roblox: {e})")))?;
+        {
+            Ok(r) => r,
+            Err(first_err) => {
+                std::thread::sleep(Duration::from_millis(600));
+                agent = session_agent();
+                agent
+                    .get(AUTHENTICATED_URL)
+                    .header("Cookie", &cookie.header())
+                    .call()
+                    .map_err(|e| {
+                        let _ = first_err;
+                        Error(format!("{SIGNED_OUT} (could not reach Roblox: {e})"))
+                    })?
+            }
+        };
         let rotated = rotated_cookie(&r);
         let (status, text) = text_of(r)?;
         if status != 200 {

@@ -43,7 +43,7 @@ use rove_client_core::transport::session::{
 };
 #[cfg(feature = "transport")]
 use rove_client_core::transport::{
-    connect_webtransport_with_delivery, Connection, IssuedAllocation,
+    connect_webtransport_with_delivery_detailed, Connection, IssuedAllocation,
 };
 
 /// The application and channel a join's login packets and replication stream
@@ -2489,6 +2489,49 @@ pub fn transport_allocation(issued: &IssuedJoinAllocation) -> Result<IssuedAlloc
     })
 }
 
+/// All candidate transport allocations for an issued join: primary endpoint
+/// first, followed by any alternate `UdmuxEndpoints` / `MachineAddress`.
+#[cfg(feature = "transport")]
+fn transport_allocations(issued: &IssuedJoinAllocation) -> Result<Vec<IssuedAllocation>, &'static str> {
+    let primary = transport_allocation(issued)?;
+    let mut out = Vec::with_capacity(1 + issued.alternate_endpoints.len());
+    out.push(primary.clone());
+    for &alt in &issued.alternate_endpoints {
+        if alt != primary.endpoint {
+            let mut next = primary.clone();
+            next.endpoint = alt;
+            out.push(next);
+        }
+    }
+    Ok(out)
+}
+
+/// Why [`run`] failed before completing a session, plus whether a fresh
+/// allocation/connect retry is safe to attempt.
+#[cfg(feature = "transport")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunError {
+    pub message: String,
+    pub retryable: bool,
+}
+
+#[cfg(feature = "transport")]
+impl From<&'static str> for RunError {
+    fn from(message: &'static str) -> Self {
+        Self {
+            message: message.to_owned(),
+            retryable: false,
+        }
+    }
+}
+
+#[cfg(feature = "transport")]
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Streams the server may open before this client stops accepting.
 ///
 /// Upstream's `MAX_STREAMS` is 256, and the number is not decorative: place
@@ -2544,8 +2587,8 @@ pub async fn run(
     mut session: &mut Session,
     seconds: u64,
     mut progress: impl FnMut(&Session),
-) -> Result<Stage, &'static str> {
-    let allocation = transport_allocation(issued)?;
+) -> Result<Stage, RunError> {
+    let candidates = transport_allocations(issued)?;
     // **Whose character to look for.** The join allocation names the user; every
     // "our Player", "our character" and "our control" decision in this session
     // is a comparison against it. It was never assigned, so `local_player()`
@@ -2559,18 +2602,67 @@ pub async fn run(
     }
     session.stage = Stage::Allocated;
     let delivery = std::sync::Arc::new(DatagramDelivery::default());
-    let (endpoint, connection, _socket) = tokio::time::timeout(
-        std::time::Duration::from_secs(35),
-        connect_webtransport_with_delivery(&allocation, Some(delivery.clone())),
-    )
-    .await
-    .map_err(|_| "connect timed out")?
-    .map_err(|error| {
-        log::warn!("session: connect failed: {error}");
-        "connect was refused"
-    })?;
+    let mut connected = None;
+    let mut last_connect_err = RunError {
+        message: "connect did not start".to_owned(),
+        retryable: true,
+    };
+    let per_endpoint_timeout = if candidates.len() > 1 {
+        std::time::Duration::from_secs(18)
+    } else {
+        std::time::Duration::from_secs(30)
+    };
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if session.stop_requested() {
+            return Err(RunError {
+                message: "cancelled".to_owned(),
+                retryable: false,
+            });
+        }
+        if idx > 0 {
+            log::info!(
+                "session: trying alternate endpoint {}/{} ({})",
+                idx + 1,
+                candidates.len(),
+                candidate.endpoint
+            );
+        }
+        match tokio::time::timeout(
+            per_endpoint_timeout,
+            connect_webtransport_with_delivery_detailed(candidate, Some(delivery.clone())),
+        )
+        .await
+        {
+            Ok(Ok((ep, conn, sock))) => {
+                connected = Some((candidate.endpoint, ep, conn, sock));
+                break;
+            }
+            Ok(Err(error)) => {
+                log::warn!("session: connect to {} failed: {error}", candidate.endpoint);
+                let retryable = error.is_retryable();
+                last_connect_err = RunError {
+                    message: error.to_string(),
+                    retryable,
+                };
+                if !retryable {
+                    return Err(last_connect_err);
+                }
+            }
+            Err(_) => {
+                log::warn!("session: connect to {} timed out", candidate.endpoint);
+                last_connect_err = RunError {
+                    message: format!("connect to {} timed out", candidate.endpoint),
+                    retryable: true,
+                };
+            }
+        }
+    }
+    let (connected_addr, endpoint, connection, _socket) = match connected {
+        Some(parts) => parts,
+        None => return Err(last_connect_err),
+    };
     session.stage = Stage::Connected;
-    log::info!("session: connected to {}", allocation.endpoint);
+    log::info!("session: connected to {connected_addr}");
     // A caller polls a join from a render loop; `progress` is what makes those
     // polls say "connected" rather than "idle" while the session runs.
     progress(session);
@@ -2596,7 +2688,7 @@ pub async fn run(
         .ok_or("the server negotiated no capabilities")?;
     if negotiated & BYTECODE_RANGE_CAPABILITY == 0 {
         connection.close(0u32.into(), b"bytecode range unsupported");
-        return Err("the server did not negotiate the bytecode range");
+        return Err("the server did not negotiate the bytecode range".into());
     }
     log::info!("session: capabilities negotiated: {negotiated:016x}");
     // The ping responder reads the profile from these bits: on the QUIC profile
@@ -2674,7 +2766,7 @@ pub async fn run(
                 Ok(()) => break,
                 Err(error) if attempt >= 2 => {
                     log::warn!("session: login packet {} was refused: {error}", index + 1);
-                    return Err("a login packet could not be sent");
+                    return Err("a login packet could not be sent".into());
                 }
                 // A torn-down stream from a cancelled write: the next attempt
                 // opens a new one. Anything else has already been logged.

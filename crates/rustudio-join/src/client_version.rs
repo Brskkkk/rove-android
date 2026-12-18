@@ -31,8 +31,9 @@ pub const FALLBACK_VERSION: &str = "0.751.0.7511587";
 
 /// How long a fetched version stays good before another attempt.
 const TTL: Duration = Duration::from_secs(6 * 60 * 60);
-/// A failed fetch is retried sooner than a good one expires.
-const FAILURE_TTL: Duration = Duration::from_secs(60);
+/// A failed fetch is retried sooner than a good one expires so recovering Wi-Fi
+/// refreshes the live client version promptly.
+const FAILURE_TTL: Duration = Duration::from_secs(10);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(6);
 
 struct Cached {
@@ -125,8 +126,10 @@ fn fetch() -> Option<String> {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(FETCH_TIMEOUT))
+        .timeout_resolve(Some(Duration::from_secs(4)))
+        .timeout_connect(Some(Duration::from_secs(4)))
         .build();
-    let agent: ureq::Agent = config.into();
+    let agent = crate::http::v4_first_agent(config);
     let mut response = agent.get(&url).call().ok()?;
     if response.status().as_u16() != 200 {
         return None;

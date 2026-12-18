@@ -73,6 +73,7 @@ impl Editor {
         let mut paste_cookie = false;
         let mut sign_in = false;
         let mut sign_out = false;
+        let mut retry_network = false;
         let mut open_file = false;
         let mut new_place = false;
         let mut recent_clicked: Option<u64> = None;
@@ -81,6 +82,12 @@ impl Editor {
         let mut url_error = self.start.url_error.take();
 
         let signed_in = self.game.account.signed_in();
+        let checking_session = matches!(
+            self.game.account.state,
+            rustudio_player::account::SessionState::Checking(_)
+        );
+        let network_error = self.game.account.network_error().map(str::to_owned);
+        let retry_pending = self.game.account.retry_pending();
         let who = self.game.account.status_short();
 
         egui::Panel::top("home_top")
@@ -175,6 +182,51 @@ impl Editor {
                                             .color(theme::TEXT_DIM),
                                     );
                                 });
+                            } else if checking_session {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Checking your Roblox session…")
+                                            .color(theme::TEXT_DIM),
+                                    );
+                                });
+                            } else if let Some(err) = &network_error {
+                                ui.label(
+                                    RichText::new("Could not reach Roblox (offline or network changed)")
+                                        .strong()
+                                        .color(theme::ERROR),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(err).color(theme::TEXT_DIM));
+                                if retry_pending {
+                                    ui.label(
+                                        RichText::new("Retrying automatically…")
+                                            .color(theme::TEXT_DIM),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(egui::Button::new(RichText::new("Retry connection").strong()).fill(theme::PANEL_ALT))
+                                        .clicked()
+                                    {
+                                        retry_network = true;
+                                    }
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add(egui::Button::new("Sign in with the browser").fill(theme::PANEL_ALT))
+                                        .clicked()
+                                    {
+                                        sign_in = true;
+                                    }
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add(egui::Button::new("Paste a cookie").fill(theme::PANEL_ALT))
+                                        .clicked()
+                                    {
+                                        paste_cookie = true;
+                                    }
+                                });
                             } else {
                                 ui.label(RichText::new("Sign in to play").strong().color(theme::TEXT));
                                 ui.add_space(6.0);
@@ -266,6 +318,10 @@ impl Editor {
         if sign_out {
             self.game.account.open = true;
         }
+        if retry_network {
+            self.on_network_recovered();
+            self.game.account.retry_now();
+        }
         if open_file {
             self.request(crate::app::PendingAction::Open(None));
         }
@@ -275,6 +331,8 @@ impl Editor {
         // The lists behind the cards load on their own thread.
         if self.start.busy() || self.game.account.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        } else if self.game.account.retry_pending() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
     }
 

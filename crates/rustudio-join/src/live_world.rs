@@ -116,6 +116,10 @@ struct QueuedBatch {
     actions: std::collections::VecDeque<J>,
     counters: Counters,
     initial_world_tag: bool,
+    /// True once `take_replication_step` / `take_replication_chunk` has drained
+    /// a prefix of this batch. Coalescing and overflow shedding must never
+    /// mutate or drop a partially applied batch.
+    partial: bool,
     published_at: std::time::Instant,
 }
 
@@ -386,7 +390,8 @@ struct LiveWorldInner {
     next_coalesce_at: AtomicUsize,
     /// Reused scratch allocations for `coalesce_spatial_sets` so sustained
     /// physics bursts do not allocate a fresh `HashMap` + `Vec<bool>` every pass.
-    coalesce_scratch: Mutex<(std::collections::HashMap<String, u8>, Vec<bool>)>,
+    /// Value is `(seen_any, seen_authoritative)` bitmasks per instance id.
+    coalesce_scratch: Mutex<(std::collections::HashMap<String, (u8, u8)>, Vec<bool>)>,
     /// How many stop requests were honoured, for the overlay.
     stopped: AtomicBool,
     /// Set only after the allocated server's certificate pin and bytecode
@@ -499,23 +504,69 @@ fn continuous_spatial_bit(key: &str) -> u8 {
     }
 }
 
+/// Whether a property key is a structural or lifecycle field that should act as
+/// a global ordering barrier for coalescing and be preserved during overflow shedding.
+fn is_structural_field(key: &str) -> bool {
+    matches!(
+        key,
+        "Parent"
+            | "Character"
+            | "PrimaryPart"
+            | "NetworkOwnerV3"
+            | "Part0"
+            | "Part1"
+            | "HumanoidRootPart"
+            | "RigType"
+            | "HipHeight"
+            | "Anchored"
+            | "CanCollide"
+            | "Value"
+            | "Playing"
+            | "SoundId"
+    )
+}
+
+/// Bitmask of continuous spatial fields explicitly tagged as datagram physics
+/// writes in `_physics_fields`.
+fn physics_spatial_mask(obj: &serde_json::Map<String, J>) -> u8 {
+    let Some(arr) = obj.get("_physics_fields").and_then(J::as_array) else {
+        return 0;
+    };
+    let mut mask = 0u8;
+    for item in arr {
+        if let Some(name) = item.as_str() {
+            mask |= continuous_spatial_bit(name);
+        }
+    }
+    mask
+}
+
 /// Drops superseded continuous spatial `"set"` fields across queued batches
 /// while strictly preserving causal ordering across `"event"`, `"create"`,
-/// `"remove"`, `initial_world_tag`, and non-spatial edge-triggered fields
-/// (such as `Playing` or `AnimTrackPlayState*`).
+/// `"remove"`, `initial_world_tag`, partially consumed batches (`partial`),
+/// authoritative reliable `0x83` writes vs datagram `_physics_fields` writes,
+/// and non-spatial edge-triggered fields (such as `Playing` or `Value`).
 ///
-/// Uses a per-instance `u8` bitmask instead of `HashSet<(String, String)>`
-/// so coalescing under sustained live backlog performs zero field-name
-/// allocations and O(1) per-id invalidation on `"create"` / `"remove"`.
+/// Uses a per-instance `(seen_any, seen_authoritative)` `u8` bitmask pair so
+/// coalescing under sustained live backlog performs zero field-name allocations:
+/// - a newer datagram physics write (`_physics_fields`) may supersede an older
+///   datagram physics write, but never drops an older authoritative `0x83` write;
+/// - a newer authoritative `0x83` write supersedes both older datagram and older
+///   authoritative writes for the same field.
 fn coalesce_spatial_sets(
     queue: &mut std::collections::VecDeque<QueuedBatch>,
-    seen: &mut std::collections::HashMap<String, u8>,
+    seen: &mut std::collections::HashMap<String, (u8, u8)>,
     keep: &mut Vec<bool>,
 ) {
     seen.clear();
     let mut removed_any_batch = false;
 
     for batch in queue.iter_mut().rev() {
+        if batch.partial {
+            // Never mutate a batch the editor has already started draining.
+            seen.clear();
+            continue;
+        }
         if batch.initial_world_tag {
             seen.clear();
         }
@@ -527,26 +578,53 @@ fn coalesce_spatial_sets(
             };
             let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             match kind {
-                "event" => {
-                    // Remote/server events can observe world state before them.
+                "event" | "create" | "remove" => {
+                    // Remote/server events, creates (ChildAdded/DescendantAdded),
+                    // and removes (AncestryChanged/Destroying) can observe world
+                    // state before them; keep causal boundaries strict.
                     seen.clear();
                 }
-                "create" | "remove" => {
-                    if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
-                        seen.remove(id);
-                    } else {
-                        seen.clear();
-                    }
-                }
                 "set" => {
-                    let Some(id) = obj.get("id").and_then(|v| v.as_str()) else {
+                    let Some(id_str) = obj.get("id").and_then(|v| v.as_str()) else {
                         continue;
                     };
-                    let has_extra_keys = obj.keys().any(|k| !matches!(k.as_str(), "kind" | "id" | "fields"));
-                    // Look up existing bitmask without allocating `id` unless a new spatial field is seen.
-                    let existing_mask = seen.get(id).copied().unwrap_or(0);
-                    let mut new_bits: u8 = 0;
-                    let id_owned_needed;
+                    let has_extra_keys = obj.keys().any(|k| {
+                        !matches!(k.as_str(), "kind" | "id" | "fields" | "_physics_fields")
+                    });
+                    let mut has_non_spatial = has_extra_keys;
+                    let mut has_structural = has_extra_keys;
+                    if let Some(fields) = obj.get("fields").and_then(|v| v.as_object()) {
+                        for k in fields.keys() {
+                            if continuous_spatial_bit(k) == 0 {
+                                has_non_spatial = true;
+                                if is_structural_field(k) {
+                                    has_structural = true;
+                                }
+                            }
+                        }
+                    } else {
+                        continue;
+                    }
+                    // A `"set"` carrying any non-spatial field or extra key
+                    // (e.g. `attribute_snapshot`) is a causal barrier: scripts
+                    // observing its property change must see the exact spatial
+                    // state at that point, so never strip its fields or
+                    // coalesce older spatial writes across it.
+                    if has_non_spatial {
+                        if has_structural {
+                            seen.clear();
+                        } else {
+                            seen.remove(id_str);
+                        }
+                        continue;
+                    }
+
+                    let phys_mask = physics_spatial_mask(obj);
+                    let (existing_any, existing_auth) = seen.get(id_str).copied().unwrap_or((0, 0));
+                    let mut kept_any: u8 = 0;
+                    let mut kept_auth: u8 = 0;
+                    let mut dropped_bits: u8 = 0;
+
                     let Some(fields) = obj.get_mut("fields").and_then(|v| v.as_object_mut()) else {
                         continue;
                     };
@@ -555,26 +633,54 @@ fn coalesce_spatial_sets(
                         if bit == 0 {
                             return true;
                         }
-                        if (existing_mask | new_bits) & bit != 0 {
+                        let is_phys = (phys_mask & bit) != 0;
+                        let superseded = if is_phys {
+                            ((existing_any | kept_any) & bit) != 0
+                        } else {
+                            ((existing_auth | kept_auth) & bit) != 0
+                        };
+                        if superseded {
+                            dropped_bits |= bit;
                             false
                         } else {
-                            new_bits |= bit;
+                            kept_any |= bit;
+                            if !is_phys {
+                                kept_auth |= bit;
+                            }
                             true
                         }
                     });
-                    if new_bits != 0 {
-                        id_owned_needed = existing_mask == 0;
-                        let id_str = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        if id_owned_needed {
-                            seen.insert(id_str.to_owned(), new_bits);
-                        } else if let Some(entry) = seen.get_mut(id_str) {
-                            *entry |= new_bits;
+                    let fields_empty = fields.is_empty();
+
+                    // Strip coalesced spatial keys from `_physics_fields` (and
+                    // remove the array entirely if empty or no fields remain)
+                    // so empty datagram skeletons collapse cleanly.
+                    if fields_empty {
+                        obj.remove("_physics_fields");
+                    } else if dropped_bits != 0 {
+                        if let Some(arr) = obj.get_mut("_physics_fields").and_then(J::as_array_mut) {
+                            arr.retain(|entry| {
+                                entry
+                                    .as_str()
+                                    .map(|name| (continuous_spatial_bit(name) & dropped_bits) == 0)
+                                    .unwrap_or(true)
+                            });
+                            if arr.is_empty() {
+                                obj.remove("_physics_fields");
+                            }
                         }
                     }
-                    let fields_empty = obj
-                        .get("fields")
-                        .and_then(|v| v.as_object())
-                        .is_some_and(|f| f.is_empty());
+
+                    if kept_any != 0 || kept_auth != 0 {
+                        let id_owned_needed = existing_any == 0 && existing_auth == 0;
+                        let id_ref = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        if id_owned_needed {
+                            seen.insert(id_ref.to_owned(), (kept_any, kept_auth));
+                        } else if let Some(entry) = seen.get_mut(id_ref) {
+                            entry.0 |= kept_any;
+                            entry.1 |= kept_auth;
+                        }
+                    }
                     if fields_empty && !has_extra_keys {
                         if keep.is_empty() {
                             keep.resize(batch_len, true);
@@ -594,7 +700,7 @@ fn coalesce_spatial_sets(
                 i += 1;
                 k
             });
-            if batch.actions.is_empty() && !batch.initial_world_tag {
+            if batch.actions.is_empty() && !batch.initial_world_tag && !batch.partial {
                 removed_any_batch = true;
             }
         }
@@ -604,8 +710,97 @@ fn coalesce_spatial_sets(
     }
 
     if removed_any_batch {
-        queue.retain(|b| !b.actions.is_empty() || b.initial_world_tag);
+        queue.retain(|b| !b.actions.is_empty() || b.initial_world_tag || b.partial);
     }
+}
+
+/// Overflow shedding priority for a queued batch when the FIFO exceeds
+/// `effective_batch_backlog()`. Lower tier numbers are shed first.
+///
+/// Never classifies a `partial` or `initial_world_tag` batch into tiers 1–4.
+fn shed_victim_index(queue: &std::collections::VecDeque<QueuedBatch>) -> usize {
+    let is_pure_spatial_action = |a: &J, require_physics: bool| -> bool {
+        let Some(obj) = a.as_object() else { return false };
+        if obj.get("kind").and_then(J::as_str) != Some("set") {
+            return false;
+        }
+        if obj.keys().any(|k| !matches!(k.as_str(), "kind" | "id" | "fields" | "_physics_fields")) {
+            return false;
+        }
+        if require_physics && obj.get("_physics_fields").and_then(J::as_array).is_none_or(|v| v.is_empty()) {
+            return false;
+        }
+        let Some(fields) = obj.get("fields").and_then(J::as_object) else {
+            return false;
+        };
+        !fields.is_empty() && fields.keys().all(|k| continuous_spatial_bit(k) != 0)
+    };
+    let is_non_structural_set_action = |a: &J| -> bool {
+        let Some(obj) = a.as_object() else { return false };
+        if obj.get("kind").and_then(J::as_str) != Some("set") {
+            return false;
+        }
+        if obj.contains_key("attribute_snapshot") {
+            return false;
+        }
+        let Some(fields) = obj.get("fields").and_then(J::as_object) else {
+            return false;
+        };
+        !fields.keys().any(|k| is_structural_field(k))
+    };
+
+    let mut tier2 = None;
+    let mut tier3 = None;
+    let mut tier4 = None;
+    let mut tier5_non_initial = None;
+    let mut tier5_non_partial = None;
+
+    for (idx, b) in queue.iter().enumerate() {
+        if b.partial {
+            continue;
+        }
+        if tier5_non_partial.is_none() {
+            tier5_non_partial = Some(idx);
+        }
+        if b.initial_world_tag {
+            continue;
+        }
+        if tier5_non_initial.is_none() {
+            tier5_non_initial = Some(idx);
+        }
+        if b.actions.is_empty() {
+            continue;
+        }
+        // Tier 1: pure datagram `_physics_fields` spatial set batch (cheapest to drop).
+        if b.actions.iter().all(|a| is_pure_spatial_action(a, true)) {
+            return idx;
+        }
+        // Tier 2: pure continuous spatial set batch.
+        if tier2.is_none() && b.actions.iter().all(|a| is_pure_spatial_action(a, false)) {
+            tier2 = Some(idx);
+            continue;
+        }
+        // Tier 3: non-structural `"set"` batch (e.g. Transparency, Color).
+        if tier3.is_none() && b.actions.iter().all(is_non_structural_set_action) {
+            tier3 = Some(idx);
+            continue;
+        }
+        // Tier 4: any `"set"`-only batch.
+        if tier4.is_none()
+            && b.actions
+                .iter()
+                .all(|a| a.get("kind").and_then(J::as_str) == Some("set"))
+        {
+            tier4 = Some(idx);
+        }
+    }
+
+    tier2
+        .or(tier3)
+        .or(tier4)
+        .or(tier5_non_initial)
+        .or(tier5_non_partial)
+        .unwrap_or(0)
 }
 
 impl LiveWorld {
@@ -654,6 +849,7 @@ impl LiveWorld {
                 actions: actions.into(),
                 counters: counters.clone(),
                 initial_world_tag,
+                partial: false,
                 published_at: std::time::Instant::now(),
             });
             let backlog_cap = effective_batch_backlog();
@@ -673,21 +869,10 @@ impl LiveWorld {
                     .store(queue.len().saturating_add(stride), Ordering::Relaxed);
             }
             while queue.len() > backlog_cap {
-                // Prefer shedding stale state-only sets before lifecycle or
-                // initial-world boundary batches, then fall back to the oldest
-                // batch only if no pure property batch can be discarded.
-                let drop_idx = queue.iter().position(|b| {
-                    !b.initial_world_tag
-                        && !b.actions.is_empty()
-                        && b.actions
-                            .iter()
-                            .all(|a| a.get("kind").and_then(J::as_str) == Some("set"))
-                });
-                if let Some(idx) = drop_idx {
-                    queue.remove(idx);
-                } else {
-                    queue.pop_front();
-                }
+                // Five-tier shedding: datagram physics spatial -> pure spatial ->
+                // non-structural set -> any set -> oldest non-partial batch.
+                let idx = shed_victim_index(&queue);
+                queue.remove(idx);
                 self.inner.dropped_batches.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -755,6 +940,7 @@ impl LiveWorld {
         let completed = if batch.actions.is_empty() {
             queue.pop_front().map(|batch| (batch.counters, batch.initial_world_tag))
         } else {
+            batch.partial = true;
             None
         };
         let threshold = coalesce_backlog_threshold();
@@ -781,7 +967,10 @@ impl LiveWorld {
         let published_at = batch.published_at;
         let completed = if batch.actions.is_empty() {
             queue.pop_front().map(|batch| (batch.counters, batch.initial_world_tag))
-        } else { None };
+        } else {
+            batch.partial = true;
+            None
+        };
         let threshold = coalesce_backlog_threshold();
         if queue.len() < threshold {
             self.inner
@@ -1569,5 +1758,119 @@ mod tests {
             .collect();
         assert_eq!(playings, vec![false, true], "edge-triggered Playing writes must never coalesce");
         assert!(actions.iter().any(|a| a["kind"] == "event"), "event barrier preserved");
+    }
+
+    #[test]
+    fn coalesces_physics_fields_without_dropping_authoritative_cframe_or_partial_batch() {
+        let live = LiveWorld::new();
+        // Front batch has two actions; partially consume the first so `partial = true`.
+        live.publish(
+            vec![
+                serde_json::json!({"kind": "set", "id": "1:5", "fields": {"CFrame": 100}}),
+                serde_json::json!({"kind": "set", "id": "1:5", "fields": {"CFrame": 101}}),
+            ],
+            counters(0),
+        );
+        let step = live
+            .take_replication_step(std::time::Instant::now() + std::time::Duration::from_secs(1))
+            .expect("first step");
+        assert_eq!(step.action.unwrap()["fields"]["CFrame"], 100);
+        assert!(step.completed.is_none(), "front batch should now be partial");
+
+        // Publish an authoritative reliable 0x83 CFrame (no _physics_fields),
+        // followed by 20 datagram physics CFrames tagged with _physics_fields.
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:5", "fields": {"CFrame": 200}})],
+            counters(1),
+        );
+        for i in 1..=28u32 {
+            live.publish(
+                vec![serde_json::json!({
+                    "kind": "set",
+                    "id": "1:5",
+                    "_physics_fields": ["ReplicationPV", "CFrame"],
+                    "fields": {"CFrame": 300 + i}
+                })],
+                counters(1 + i as usize),
+            );
+        }
+
+        let actions: Vec<J> = live.take().into_iter().flat_map(|b| b.actions).collect();
+        let cframes: Vec<u64> = actions
+            .iter()
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        assert_eq!(cframes.first().copied(), Some(101), "partial front batch preserved: {cframes:?}");
+        assert!(cframes.contains(&200), "authoritative non-physics CFrame never dropped by _physics_fields: {cframes:?}");
+        assert_eq!(cframes.last().copied(), Some(328), "latest datagram CFrame kept: {cframes:?}");
+        assert!(
+            actions.iter().all(|a| !a["fields"].as_object().unwrap().is_empty()),
+            "empty _physics_fields skeletons must be removed: {actions:?}"
+        );
+        assert!(cframes.len() <= 8, "duplicate _physics_fields batches must collapse: {cframes:?}");
+    }
+
+    #[test]
+    fn non_spatial_set_is_barrier_and_shedding_prefers_physics_sets() {
+        let live = LiveWorld::new();
+        // Pre-anchor CFrame (1) -> CFrame (2) -> Anchored=true -> CFrame (3..22)
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:7", "fields": {"CFrame": 1}})],
+            counters(0),
+        );
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:7", "fields": {"CFrame": 2}})],
+            counters(1),
+        );
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:7", "fields": {"Anchored": true}})],
+            counters(2),
+        );
+        for i in 3..25u32 {
+            live.publish(
+                vec![serde_json::json!({"kind": "set", "id": "1:7", "fields": {"CFrame": i}})],
+                counters(i as usize),
+            );
+        }
+        let actions: Vec<J> = live.take().into_iter().flat_map(|b| b.actions).collect();
+        let cframes: Vec<u64> = actions
+            .iter()
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        assert_eq!(cframes.first().copied(), Some(2), "pre-Anchored CFrame preserved: {cframes:?}");
+        assert_eq!(cframes.last().copied(), Some(24), "post-Anchored latest CFrame preserved: {cframes:?}");
+
+        // Shedding tier order: _physics_fields spatial < pure spatial < non-structural set < structural set < create.
+        let mut q = std::collections::VecDeque::new();
+        let push = |q: &mut std::collections::VecDeque<QueuedBatch>, action: J, partial: bool| {
+            q.push_back(QueuedBatch {
+                actions: vec![action].into(),
+                counters: counters(0),
+                initial_world_tag: false,
+                partial,
+                published_at: std::time::Instant::now(),
+            });
+        };
+        push(&mut q, serde_json::json!({"kind": "set", "id": "1:1", "_physics_fields": ["CFrame"], "fields": {"CFrame": 0}}), true);
+        push(&mut q, create("hero"), false);
+        push(&mut q, serde_json::json!({"kind": "set", "id": "1:1", "fields": {"Parent": "1:0"}}), false);
+        push(&mut q, serde_json::json!({"kind": "set", "id": "1:1", "fields": {"Transparency": 0.5}}), false);
+        push(&mut q, serde_json::json!({"kind": "set", "id": "1:1", "fields": {"CFrame": 1}}), false);
+        push(&mut q, serde_json::json!({"kind": "set", "id": "1:1", "_physics_fields": ["CFrame"], "fields": {"CFrame": 2}}), false);
+
+        // Tier 1 picks index 5 (non-partial _physics_fields), never partial index 0.
+        assert_eq!(shed_victim_index(&q), 5);
+        q.remove(5);
+        // Tier 2 picks index 4 (pure spatial).
+        assert_eq!(shed_victim_index(&q), 4);
+        q.remove(4);
+        // Tier 3 picks index 3 (non-structural Transparency).
+        assert_eq!(shed_victim_index(&q), 3);
+        q.remove(3);
+        // Tier 4 picks index 2 (structural Parent set).
+        assert_eq!(shed_victim_index(&q), 2);
+        q.remove(2);
+        // Tier 5 picks index 1 (create), still skipping partial index 0.
+        assert_eq!(shed_victim_index(&q), 1);
     }
 }

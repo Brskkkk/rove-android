@@ -538,19 +538,38 @@ mod quinn_socket {
 
     impl RuppUdpSocket {
         pub async fn bind(allocation: &IssuedAllocation) -> Result<Arc<Self>, TransportError> {
-            let route = RuppTransport::new(allocation)?;
+            Self::bind_detailed(allocation).await.map_err(|(kind, _)| kind)
+        }
+
+        pub(crate) async fn bind_detailed(
+            allocation: &IssuedAllocation,
+        ) -> Result<Arc<Self>, (TransportError, Option<String>)> {
+            let route = RuppTransport::new(allocation).map_err(|kind| (kind, None))?;
             let is_ipv4 = allocation.endpoint.is_ipv4();
             let socket = std::net::UdpSocket::bind(if is_ipv4 {
                 "0.0.0.0:0"
             } else {
                 "[::]:0"
             })
-            .map_err(|_| TransportError::InvalidEndpoint)?;
+            .map_err(|e| {
+                (
+                    TransportError::InvalidEndpoint,
+                    Some(format!("UDP socket bind failed: {e}")),
+                )
+            })?;
             configure_gaming_udp_socket(&socket, is_ipv4);
-            socket
-                .set_nonblocking(true)
-                .map_err(|_| TransportError::InvalidEndpoint)?;
-            let io = UdpSocket::from_std(socket).map_err(|_| TransportError::InvalidEndpoint)?;
+            socket.set_nonblocking(true).map_err(|e| {
+                (
+                    TransportError::InvalidEndpoint,
+                    Some(format!("UDP nonblocking failed: {e}")),
+                )
+            })?;
+            let io = UdpSocket::from_std(socket).map_err(|e| {
+                (
+                    TransportError::InvalidEndpoint,
+                    Some(format!("UDP tokio attach failed: {e}")),
+                )
+            })?;
             Ok(Arc::new(Self {
                 io: Arc::new(io),
                 route: Mutex::new(route),
@@ -701,8 +720,41 @@ pub async fn create_quinn_endpoint(
     Ok((endpoint, socket))
 }
 
+/// A WebTransport connect failure with a non-secret diagnostic detail
+/// (HTTP/3 status code, capability header diagnostic, QUIC close reason,
+/// or UDP socket OS error).
 #[cfg(feature = "transport")]
-async fn build_quinn_endpoint(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectError {
+    pub kind: TransportError,
+    pub detail: Option<String>,
+}
+
+#[cfg(feature = "transport")]
+impl ConnectError {
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self.kind,
+            TransportError::SessionRejected | TransportError::InvalidServerCapabilities
+        ) || (self.kind == TransportError::InvalidEndpoint && self.detail.is_some())
+    }
+}
+
+#[cfg(feature = "transport")]
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(f, "{} ({detail})", self.kind),
+            None => write!(f, "{}", self.kind),
+        }
+    }
+}
+
+#[cfg(feature = "transport")]
+impl std::error::Error for ConnectError {}
+
+#[cfg(feature = "transport")]
+async fn build_quinn_endpoint_detailed(
     allocation: &IssuedAllocation,
     delivery: Option<std::sync::Arc<delivery::DatagramDelivery>>,
 ) -> Result<
@@ -711,10 +763,15 @@ async fn build_quinn_endpoint(
         std::sync::Arc<RuppUdpSocket>,
         std::sync::Arc<std::sync::atomic::AtomicU8>,
     ),
-    TransportError,
+    ConnectError,
 > {
-    allocation.validate()?;
-    let socket = RuppUdpSocket::bind(allocation).await?;
+    allocation.validate().map_err(|kind| ConnectError {
+        kind,
+        detail: None,
+    })?;
+    let socket = RuppUdpSocket::bind_detailed(allocation)
+        .await
+        .map_err(|(kind, detail)| ConnectError { kind, detail })?;
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let certificate_failure = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let verifier = std::sync::Arc::new(PinnedServerVerifier {
@@ -731,13 +788,20 @@ async fn build_quinn_endpoint(
     });
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| TransportError::InvalidCertificatePins)?
+        .map_err(|_| ConnectError {
+            kind: TransportError::InvalidCertificatePins,
+            detail: None,
+        })?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-        .map_err(|_| TransportError::InvalidCertificatePins)?;
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|_| {
+        ConnectError {
+            kind: TransportError::InvalidCertificatePins,
+            detail: None,
+        }
+    })?;
     let mut transport = quinn::TransportConfig::default();
     transport.datagram_observer(delivery.map(|d| d as std::sync::Arc<dyn quinn_proto::DatagramObserver>));
     transport
@@ -760,9 +824,29 @@ async fn build_quinn_endpoint(
         socket.clone(),
         std::sync::Arc::new(quinn::TokioRuntime),
     )
-    .map_err(|_| TransportError::InvalidEndpoint)?;
+    .map_err(|e| ConnectError {
+        kind: TransportError::InvalidEndpoint,
+        detail: Some(format!("QUIC endpoint creation failed: {e}")),
+    })?;
     endpoint.set_default_client_config(client_config);
     Ok((endpoint, socket, certificate_failure))
+}
+
+#[cfg(feature = "transport")]
+async fn build_quinn_endpoint(
+    allocation: &IssuedAllocation,
+    delivery: Option<std::sync::Arc<delivery::DatagramDelivery>>,
+) -> Result<
+    (
+        quinn::Endpoint,
+        std::sync::Arc<RuppUdpSocket>,
+        std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ),
+    TransportError,
+> {
+    build_quinn_endpoint_detailed(allocation, delivery)
+        .await
+        .map_err(|error| error.kind)
 }
 
 /// Create and handshake one raw QUIC connection using the allocation's
@@ -824,7 +908,25 @@ pub async fn connect_webtransport_with_delivery(
     ),
     TransportError,
 > {
-    let (endpoint, socket, certificate_failure) = build_quinn_endpoint(allocation, delivery).await?;
+    connect_webtransport_with_delivery_detailed(allocation, delivery)
+        .await
+        .map_err(|error| error.kind)
+}
+
+#[cfg(feature = "transport")]
+pub async fn connect_webtransport_with_delivery_detailed(
+    allocation: &IssuedAllocation,
+    delivery: Option<std::sync::Arc<delivery::DatagramDelivery>>,
+) -> Result<
+    (
+        quinn::Endpoint,
+        wtransport::Connection,
+        std::sync::Arc<RuppUdpSocket>,
+    ),
+    ConnectError,
+> {
+    let (endpoint, socket, certificate_failure) =
+        build_quinn_endpoint_detailed(allocation, delivery).await?;
     let client = wtransport::Endpoint::from_quinn_endpoint(endpoint.clone());
     let capabilities = format!("{:016x}", allocation.capabilities);
     let url = format!(
@@ -842,13 +944,31 @@ pub async fn connect_webtransport_with_delivery(
         if let Some(failure) = certificate_failure_error(
             certificate_failure.load(std::sync::atomic::Ordering::Acquire),
         ) {
-            failure
+            ConnectError {
+                kind: failure,
+                detail: None,
+            }
         } else {
             match error {
-                wtransport::error::ConnectingError::ServerCapabilitiesMismatch => {
-                    TransportError::InvalidServerCapabilities
-                }
-                _ => TransportError::SessionRejected,
+                wtransport::error::ConnectingError::ServerCapabilitiesMismatch => ConnectError {
+                    kind: TransportError::InvalidServerCapabilities,
+                    detail: None,
+                },
+                wtransport::error::ConnectingError::ServerCapabilitiesInvalid {
+                    status,
+                    reason,
+                } => ConnectError {
+                    kind: TransportError::InvalidServerCapabilities,
+                    detail: Some(format!("HTTP {status}: {reason}")),
+                },
+                wtransport::error::ConnectingError::SessionRejectedStatus(status) => ConnectError {
+                    kind: TransportError::SessionRejected,
+                    detail: Some(format!("HTTP {status}")),
+                },
+                other => ConnectError {
+                    kind: TransportError::SessionRejected,
+                    detail: Some(other.to_string()),
+                },
             }
         }
     })?;
@@ -1467,6 +1587,74 @@ mod tests {
             rejection_fixture(false).await,
             Err(TransportError::InvalidServerCapabilities)
         ));
+    }
+
+    #[tokio::test]
+    async fn loopback_non_200_http3_status_is_not_mislabelled_as_capabilities_mismatch() {
+        use sha2::Digest;
+        use std::net::Ipv4Addr;
+        use tokio::net::UdpSocket;
+        use wtransport::{endpoint::Endpoint as WebTransportEndpoint, Identity, ServerConfig};
+
+        let identity = Identity::self_signed(["127.0.0.1"]).unwrap();
+        let cert = identity.certificate_chain().as_ref()[0].der();
+        let pin: [u8; 32] = sha2::Sha256::digest(cert).into();
+        let server = WebTransportEndpoint::server(
+            ServerConfig::builder()
+                .with_bind_address("127.0.0.1:0".parse().unwrap())
+                .with_identity(identity)
+                .build(),
+        )
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let relay = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay.local_addr().unwrap();
+        let relay_task = {
+            let relay = relay.clone();
+            tokio::spawn(async move {
+                let mut client_addr = None;
+                let mut buffer = vec![0u8; MAX_UDP_DATAGRAM];
+                loop {
+                    let Ok((length, source)) = relay.recv_from(&mut buffer).await else {
+                        return;
+                    };
+                    if source == server_addr {
+                        if let Some(client_addr) = client_addr {
+                            if relay.send_to(&buffer[..length], client_addr).await.is_err() {
+                                return;
+                            }
+                        }
+                    } else if let Ok(Some(routing)) = parse_rupp(&buffer[..length]) {
+                        client_addr = Some(source);
+                        if relay.send_to(routing.payload, server_addr).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            })
+        };
+        let server_task = tokio::spawn(async move {
+            let incoming = server.accept().await;
+            if let Ok(request) = incoming.await {
+                request.forbidden().await;
+            }
+        });
+        let allocation = IssuedAllocation {
+            endpoint: relay_addr,
+            backend: Ipv4Addr::new(10, 0, 0, 1),
+            token: [0x68; 16],
+            certificate_sha256: vec![pin],
+            capabilities: 0x10_0000,
+        };
+        let err = connect_webtransport_with_delivery_detailed(&allocation, None)
+            .await
+            .err()
+            .expect("HTTP 403 must fail connect");
+        relay_task.abort();
+        server_task.abort();
+        assert_eq!(err.kind, TransportError::SessionRejected);
+        assert_eq!(err.detail.as_deref(), Some("HTTP 403"));
+        assert!(err.is_retryable());
     }
 
     #[tokio::test]

@@ -341,6 +341,7 @@ pub(crate) fn fail_active_invokes(game: &mut crate::game::Game, reason: &'static
 /// Finish one replication action, including runtime notifications, before the
 /// editor can yield. Reuse the change buffer, but never carry changes across
 /// actions or frames on this path.
+#[allow(dead_code)]
 pub(crate) fn apply_replication_action(
     game: &mut crate::game::Game,
     live: &mut rustudio_live::live::Live,
@@ -504,6 +505,15 @@ pub(crate) fn apply_ordered(
         // the unprocessed prefix of this same batch.
         let value_state = game.play.is_some() && kind == Some("set")
             && action.get("fields").is_some_and(|fields| fields.get("Value").is_some());
+        // Player.Character / Humanoid.RigType / Humanoid.HipHeight changes
+        // trigger CharacterAdded and character rig rebuilds; keep them ordered
+        // at their exact point in the batch during play.
+        let character_state = game.play.is_some() && kind == Some("set")
+            && action.get("fields").is_some_and(|fields| {
+                fields.get("Character").is_some()
+                    || fields.get("RigType").is_some()
+                    || fields.get("HipHeight").is_some()
+            });
         // Instance events this client does not interpret: a server-side
         // particle emit or an animation signal would land here as some other
         // schema event name. Bounded (first 16, then powers of two) so a
@@ -522,8 +532,8 @@ pub(crate) fn apply_ordered(
                     name.unwrap_or("?"));
             }
         }
-        if !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event && !invoke_result && !attribute && !sound_state && !value_state { continue; }
-        if attribute || sound_state || value_state {
+        if !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event && !invoke_result && !attribute && !sound_state && !value_state && !character_state { continue; }
+        if attribute || sound_state || value_state || character_state {
             if start < index {
                 let stats = live.apply(&mut game.doc, &actions[start..index], converter);
                 written += stats.created + stats.properties + stats.removed;

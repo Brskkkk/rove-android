@@ -1042,6 +1042,31 @@ impl Editor {
     }
 
 
+    /// Drops stale pooled HTTP sockets and retries subsystems that failed while
+    /// offline (saved account check, failed asset downloads, Start Page lists,
+    /// Player content, and Studio content). Called automatically when Android
+    /// connectivity recovers or the activity resumes with network up, and on an
+    /// explicit Retry tap.
+    #[cfg_attr(not(any(target_os = "android", feature = "live")), allow(dead_code))]
+    pub fn on_network_recovered(&mut self) {
+        rustudio_account::api::reset_agent_pool();
+        self.game.account.retry_if_network_failed();
+        rustudio_core::assets::forget_refusals();
+        self.game.assets.retry_failed();
+        self.start.retry_failed_lists();
+        #[cfg(feature = "live")]
+        {
+            self.start.retry_failed_player_app();
+            if matches!(
+                rustudio_engine::player_experience::status(),
+                rustudio_engine::player_experience::Status::Failed(_)
+            ) {
+                rustudio_engine::player_experience::start();
+            }
+        }
+        rustudio_core::studio_content::spawn_background_install_if_missing();
+    }
+
     pub fn open_path(&mut self, path: PathBuf) {
         // (the start counts as settled 20 s after this: android/storage.rs)
         #[cfg(target_os = "android")]
@@ -2841,6 +2866,10 @@ impl RustudioApp {
                 ed.request(PendingAction::Open(Some(p)));
             }
             crate::android::storage::settle();
+            let resumed = crate::android::lifecycle::take_resumed();
+            if crate::android::poll_network_recovery(resumed) {
+                ed.on_network_recovered();
+            }
         }
         // The first frames after the activity's surface came up are drawn
         // whatever the event loop says: a redraw request that arrives while
@@ -3115,6 +3144,8 @@ impl RustudioApp {
             }
             if ed.game.account.busy() || ed.game.assets.busy() {
                 ctx.request_repaint();
+            } else if ed.game.account.retry_pending() {
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
             }
             // The start page returns before finish_frame and the regular
             // Android IME finalization. Without this, egui-winit controls the
@@ -3474,6 +3505,8 @@ impl RustudioApp {
             || ed.game.account.busy()
         {
             ctx.request_repaint();
+        } else if ed.game.account.retry_pending() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         // Text copied this frame goes to the system clipboard too; a long
         // press on a text field has its Cut / Copy / Paste menu.

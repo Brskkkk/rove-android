@@ -574,23 +574,119 @@ pub mod touch {
     }
 }
 
+/// Set once `network_check` succeeds after an earlier failure, or when Android
+/// reports the active network transitioned from unavailable to available.
+static NETWORK_RECOVERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LAST_NETWORK_UP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Polled from the editor's frame loop on Android. Returns true whenever the
+/// background network probe recovered after an outage, when Android's
+/// `ConnectivityManager` transitions from offline to online, or when the
+/// activity just resumed with a working network (e.g. after fixing Wi-Fi in
+/// Android Settings).
+pub fn poll_network_recovery(resumed: bool) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static LAST_POLL: Mutex<Option<Instant>> = Mutex::new(None);
+
+    let mut recovered = NETWORK_RECOVERED.swap(false, Ordering::AcqRel);
+    let should_poll = resumed || {
+        let mut last = LAST_POLL.lock().unwrap_or_else(|e| e.into_inner());
+        match *last {
+            Some(at) if at.elapsed() < Duration::from_secs(2) => false,
+            _ => {
+                *last = Some(Instant::now());
+                true
+            }
+        }
+    };
+    if should_poll {
+        if let Some(up) = jni::network_available() {
+            let was_up = LAST_NETWORK_UP.swap(up, Ordering::AcqRel);
+            if up && (!was_up || resumed) {
+                if !was_up {
+                    log::info!("network: Android ConnectivityManager reports network is back online");
+                }
+                recovered = true;
+            }
+        }
+    }
+    recovered
+}
+
 /// Roblox's small client-version page and its asset CDN, reached phase by
 /// phase (`rustudio_account::http::probe`) on a thread of its own; the
 /// lines go to Output (through the Studio content messages) and to logcat.
-/// `adb logcat -s rustudio` after a start shows where a slow network's
-/// time goes.
+/// If the initial startup probe fails (e.g. Wi-Fi offline at launch), keeps
+/// watching in the background until both probes succeed and then signals
+/// [`poll_network_recovery`] so sign-in, assets, and Start Page recover
+/// automatically.
 fn network_check() {
+    use std::sync::atomic::Ordering;
+    if let Some(up) = jni::network_available() {
+        LAST_NETWORK_UP.store(up, Ordering::Release);
+    }
     let _ = std::thread::Builder::new().name("network-check".into()).spawn(|| {
-        for url in [
+        const URLS: [&str; 2] = [
             "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64",
             "https://assetdelivery.roblox.com/v1/asset/?id=1",
-        ] {
-            let (err, line) = match rustudio_account::http::probe(url) {
-                Ok(s) => (false, format!("network check: {s}")),
-                Err(e) => (true, format!("network check: {e}; nothing from Roblox — sign-in, assets, Studio content — can work until this does")),
-            };
-            if err { log::warn!("{line}") } else { log::info!("{line}") }
-            rustudio_core::studio_content::note(err, line);
+        ];
+        let mut had_failure = false;
+        for attempt in 0..180u32 {
+            if attempt > 0 {
+                let delay_secs = match attempt {
+                    1 => 4,
+                    2 => 8,
+                    3 => 12,
+                    _ => 15,
+                };
+                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                if !jni::network_available().unwrap_or(true) {
+                    LAST_NETWORK_UP.store(false, Ordering::Release);
+                    continue;
+                }
+            }
+            let mut all_ok = true;
+            for url in URLS {
+                let (err, line) = match rustudio_account::http::probe(url) {
+                    Ok(s) => (false, format!("network check: {s}")),
+                    Err(e) => (
+                        true,
+                        format!(
+                            "network check: {e}; retrying automatically once Wi-Fi/network is reachable"
+                        ),
+                    ),
+                };
+                if err {
+                    all_ok = false;
+                    // Log the initial failure and occasional retries so Output/logcat
+                    // stay informative without flooding while offline.
+                    if attempt == 0 || attempt % 6 == 0 {
+                        log::warn!("{line}");
+                        rustudio_core::studio_content::note(true, line);
+                    }
+                } else {
+                    log::info!("{line}");
+                    rustudio_core::studio_content::note(false, line);
+                }
+            }
+            if all_ok {
+                LAST_NETWORK_UP.store(true, Ordering::Release);
+                if had_failure {
+                    rustudio_account::api::reset_agent_pool();
+                    let line = "network check: recovered — Roblox HTTPS is reachable again".to_owned();
+                    log::info!("{line}");
+                    rustudio_core::studio_content::note(false, line);
+                    NETWORK_RECOVERED.store(true, Ordering::Release);
+                    lifecycle::wake();
+                }
+                return;
+            }
+            had_failure = true;
         }
     });
 }

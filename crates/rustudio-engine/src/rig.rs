@@ -1106,13 +1106,8 @@ fn r15_hip_height(dom: &rbx_dom_weak::WeakDom, m: Ref) -> Option<f32> {
 
 /// Distance from the HumanoidRootPart centre down to the floor.
 pub fn root_height(doc: &Document, model: Ref) -> f32 {
-    let humanoid = doc.dom.get_by_ref(model).and_then(|m| {
-        m.children()
-            .iter()
-            .copied()
-            .find(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
-    });
-    let root = doc.find_named(model, "HumanoidRootPart");
+    let humanoid = doc.character_humanoid(model);
+    let root = doc.character_root(model);
     let hip = humanoid
         .and_then(|h| f32_of(doc.prop(h, "HipHeight")))
         .unwrap_or(0.0);
@@ -1120,23 +1115,11 @@ pub fn root_height(doc: &Document, model: Ref) -> f32 {
         .and_then(|r| vec3_of(doc.prop(r, "Size")))
         .map(|s| s.y * 0.5)
         .unwrap_or(1.0);
-    let rig_enum = humanoid.and_then(|h| rustudio_render::scene::enum_u32(doc.prop(h, "RigType")));
-    // On live Roblox servers, Humanoid.RigType defaults to R6 (0) and default
-    // property values are frequently omitted from the wire. Treat an omitted
-    // RigType on a model without UpperTorso/LowerTorso as R6 so its hip height
-    // never collapses to 0 and sinks the character into the floor.
-    let r6 = match rig_enum {
-        Some(0) => true,
-        Some(_) => false,
-        None => {
-            doc.find_named(model, "UpperTorso").is_none()
-                && doc.find_named(model, "LowerTorso").is_none()
-                && (doc.find_named(model, "Torso").is_some()
-                    || doc.find_named(model, "Left Leg").is_some()
-                    || doc.find_named(model, "Right Leg").is_some())
-        }
-    };
+    let r6 = !doc.character_is_r15(model);
     // R6 characters stand on 2-stud legs below a 2-stud torso (plus HipHeight).
+    // For custom R6 rigs without Left Leg / Right Leg, only apply the +2.0
+    // placeholder leg height when HipHeight <= 0 and either a classic Torso
+    // exists or no joints have arrived yet (streaming skeleton).
     if r6 {
         let leg = ["Left Leg", "Right Leg"]
             .iter()
@@ -1144,7 +1127,21 @@ pub fn root_height(doc: &Document, model: Ref) -> f32 {
             .filter_map(|r| vec3_of(doc.prop(r, "Size")))
             .map(|s| s.y)
             .fold(0.0f32, f32::max);
-        let leg = if leg > 1e-3 { leg } else { 2.0 };
+        let leg = if leg > 1e-3 {
+            leg
+        } else if hip <= 0.0
+            && (doc.find_named(model, "Torso").is_some()
+                || !doc.dom.descendants_of(model).any(|i| {
+                    matches!(
+                        i.class.as_str(),
+                        "Motor6D" | "Motor" | "Weld" | "ManualWeld" | "WeldConstraint" | "AnimationConstraint"
+                    ) && rustudio_core::body::joint_enabled(doc, i.referent())
+                }))
+        {
+            2.0
+        } else {
+            0.0
+        };
         half + leg + hip
     } else {
         hip + half
@@ -1162,6 +1159,11 @@ pub struct Joint {
     pub part1: Ref,
     pub c0: Xform,
     pub c1: Xform,
+    /// True when the authored joint had `Part1` closer to the root than `Part0`
+    /// and we reversed `(part0, part1)` and `(c0, c1)` to solve outward from the
+    /// root; `Rig::solve` inverts `Motor6D.Transform` so the relative pose stays
+    /// exact (`Part0 = Part1 · C1 · Transform⁻¹ · C0⁻¹`).
+    pub flipped: bool,
 }
 
 /// Something rigidly attached to a body part (accessory handles).
@@ -1329,10 +1331,7 @@ impl Rig {
     /// from the Workspace is not under the character model, so the scan below
     /// would never see the joint that carries the rest of it.
     pub fn read_with(doc: &Document, model: Ref, outside: &[Ref]) -> Rig {
-        let root = doc
-            .find_named(model, "HumanoidRootPart")
-            .or_else(|| doc.find_named(model, "Torso"))
-            .unwrap_or_else(Ref::none);
+        let root = doc.character_root(model).unwrap_or_else(Ref::none);
         // On the local player's character, `tool_pose` reads `RightGrip`'s
         // live `Part0`/`C0`/`C1` every frame. Including `RightGrip` here would
         // snapshot stale `C0`/`C1` into `Rig::joints` and double-write `Handle`
@@ -1361,20 +1360,36 @@ impl Rig {
                 {
                     return None;
                 }
-                Some(Joint { motor: r, name: i.name.clone(), part0, part1, c0, c1 })
+                Some(Joint { motor: r, name: i.name.clone(), part0, part1, c0, c1, flipped: false })
             })
             .collect();
-        // Order so every joint's Part0 is placed before it is used.
+        // Order outward from `root`. Support custom rigs where a Motor6D/Weld
+        // was wired with `Part1` closer to the root than `Part0` by flipping
+        // `(part0, part1)` and `(c0, c1)` and marking `flipped = true` so
+        // `Rig::solve` inverts `Transform`.
         let mut placed = vec![root];
         let mut ordered = Vec::new();
         while !motors.is_empty() {
             let before = motors.len();
             let mut i = 0;
             while i < motors.len() {
-                if placed.contains(&motors[i].part0) {
+                let p0_placed = placed.contains(&motors[i].part0);
+                let p1_placed = placed.contains(&motors[i].part1);
+                if p0_placed && !p1_placed {
                     let j = motors.swap_remove(i);
                     placed.push(j.part1);
                     ordered.push(j);
+                } else if p1_placed && !p0_placed {
+                    let mut j = motors.swap_remove(i);
+                    std::mem::swap(&mut j.part0, &mut j.part1);
+                    std::mem::swap(&mut j.c0, &mut j.c1);
+                    j.flipped = true;
+                    placed.push(j.part1);
+                    ordered.push(j);
+                } else if p0_placed && p1_placed {
+                    // Redundant cycle edge between two already-placed parts:
+                    // drop so it cannot overwrite the root or an earlier limb.
+                    motors.swap_remove(i);
                 } else {
                     i += 1;
                 }
@@ -1470,7 +1485,8 @@ impl Rig {
                 continue;
             };
             // The chain runs from the body outward, so the body is Part0.
-            if !in_model(p0) {
+            let flipped = !in_model(p0);
+            if flipped {
                 std::mem::swap(&mut p0, &mut p1);
                 std::mem::swap(&mut c0, &mut c1);
             }
@@ -1491,7 +1507,7 @@ impl Rig {
                 {
                     continue;
                 }
-                self.joints.push(Joint { motor: *j, name: i.name.clone(), part0: p0, part1: p1, c0, c1 });
+                self.joints.push(Joint { motor: *j, name: i.name.clone(), part0: p0, part1: p1, c0, c1, flipped });
                 continue;
             }
             if self.joints.iter().any(|x| x.part1 == far)
@@ -1852,6 +1868,7 @@ impl Rig {
                 pos: Vec3::ZERO,
                 rot: Mat3::IDENTITY,
             });
+            let t = if j.flipped { cf_inv(&t) } else { t };
             let xf = cf_mul(&cf_mul(&cf_mul(&p0, &j.c0), &t), &cf_inv(&j.c1));
             world.insert(j.part1, xf);
             out.push((j.part1, xf));
@@ -2780,6 +2797,72 @@ mod hip_tests {
         assert!(sole.abs() < 1e-4, "soles at {sole}");
         let h = dom_class_child(&file, m, "Humanoid").unwrap();
         assert!(matches!(file.get_by_ref(h).unwrap().properties.get(&ustr("HipHeight")), Some(Variant::Float32(v)) if (v - hip).abs() < 1e-6));
+    }
+
+    #[test]
+    fn custom_rig_primary_part_flipped_joint_and_hip_height() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let m = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Spider"));
+        let body = d.dom.insert(
+            m,
+            InstanceBuilder::new("Part")
+                .with_name("Body")
+                .with_property("Size", Vector3::new(3.0, 2.0, 4.0)),
+        );
+        let limb = d.dom.insert(
+            m,
+            InstanceBuilder::new("Part")
+                .with_name("Leg1")
+                .with_property("Size", Vector3::new(1.0, 1.0, 1.0)),
+        );
+        if let Some(model_inst) = d.dom.get_by_ref_mut(m) {
+            model_inst.properties.insert(ustr("PrimaryPart"), Variant::Ref(body));
+        }
+        d.dom.insert(
+            m,
+            InstanceBuilder::new("Humanoid")
+                .with_property("RigType", Enum::from_u32(0))
+                .with_property("HipHeight", 1.5f32),
+        );
+        // Reversed polarity joint: Part1 is the root (`body`), Part0 is `limb`.
+        let c0 = CFrame::new(Vector3::new(0.0, 1.0, 0.0), Matrix3::identity());
+        let c1 = CFrame::new(Vector3::new(2.0, 0.0, 0.0), Matrix3::identity());
+        let motor = d.dom.insert(
+            m,
+            InstanceBuilder::new("Motor6D")
+                .with_name("FlippedHip")
+                .with_property("Part0", limb)
+                .with_property("Part1", body)
+                .with_property("C0", c0)
+                .with_property("C1", c1),
+        );
+        let rig = Rig::read(&d, m);
+        assert_eq!(rig.root, body, "Model.PrimaryPart resolves custom rig root");
+        assert_eq!(rig.joints.len(), 1, "flipped Part1->root joint must be included");
+        assert!(rig.joints[0].flipped, "joint must be marked flipped");
+        assert_eq!(rig.joints[0].part0, body);
+        assert_eq!(rig.joints[0].part1, limb);
+
+        // Solve with a non-identity Transform and verify the exact Motor6D
+        // invariant: `Part1_world * C1 == Part0_world * C0 * Transform`.
+        let root_xf = Xform { pos: Vec3::new(10.0, 5.0, -3.0), rot: Mat3::from_rotation_y(0.7) };
+        let transform = Xform { pos: Vec3::new(0.5, -0.25, 1.0), rot: Mat3::from_rotation_x(0.4) };
+        let mut transforms = HashMap::new();
+        transforms.insert(motor, transform);
+        let posed: HashMap<Ref, Xform> = rig.solve(root_xf, &transforms).into_iter().collect();
+        let limb_xf = posed[&limb];
+        let lhs = cf_mul(&root_xf, &Xform::from_cframe(&c1));
+        let rhs = cf_mul(&cf_mul(&limb_xf, &Xform::from_cframe(&c0)), &transform);
+        assert!((lhs.pos - rhs.pos).length() < 1e-4, "pos mismatch: {:?} vs {:?}", lhs.pos, rhs.pos);
+        assert!((lhs.rot.x_axis - rhs.rot.x_axis).length() < 1e-4);
+        assert!((lhs.rot.y_axis - rhs.rot.y_axis).length() < 1e-4);
+
+        // Custom R6 rig with explicit HipHeight=1.5 and no Torso/Left Leg must
+        // NOT add the +2.0 phantom R6 leg height: root_height = half(1.0) + hip(1.5) = 2.5.
+        let rh = root_height(&d, m);
+        assert!((rh - 2.5).abs() < 1e-4, "expected 2.5 without phantom legs, got {rh}");
     }
 }
 
