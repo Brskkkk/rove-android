@@ -87,6 +87,26 @@ fn movable(doc: &Document, p: Ref) -> bool {
     part(doc, p) && doc.replicated_peer.contains_key(&p)
         && !matches!(doc.prop(p, "Anchored"), Some(Variant::Bool(true)))
 }
+fn is_bridge_joint(doc: &Document, j: Ref, ws: Ref, characters: &FxHashSet<Ref>) -> bool {
+    if characters.is_empty() || !doc.replicated_peer.contains_key(&j) || !doc.is_ancestor(ws, j) {
+        return false;
+    }
+    let Some((p0, p1, _, _)) = joint_edge(doc, j) else {
+        return false;
+    };
+    if !doc.is_ancestor(ws, p0) || !doc.is_ancestor(ws, p1) {
+        return false;
+    }
+    let target = match (
+        character_of_cached(doc, p0, ws, characters),
+        character_of_cached(doc, p1, ws, characters),
+    ) {
+        (Some(_), None) => p1,
+        (None, Some(_)) => p0,
+        _ => return false,
+    };
+    movable(doc, target)
+}
 
 #[derive(Default)]
 pub(crate) struct ExternalAttachments {
@@ -95,8 +115,9 @@ pub(crate) struct ExternalAttachments {
     all_joints: FxHashSet<Ref>,
     character_models: FxHashSet<Ref>,
     /// Subset of `all_joints` that actually bridge one character endpoint and
-    /// one external movable endpoint; rebuilt only on structural tree/joint edits.
-    bridge_joints: Vec<Ref>,
+    /// one external movable endpoint; updated incrementally on joint/tree edits
+    /// and rebuilt only when character membership or `Anchored` state changes.
+    bridge_joints: FxHashSet<Ref>,
     bridges_dirty: bool,
 }
 
@@ -131,89 +152,110 @@ impl ExternalAttachments {
             self.bridges_dirty = true;
         } else if let Marks::Some(list) = marks {
             let mut saw_tree = false;
+            let mut characters_changed = false;
+            let mut touched_joints: Vec<Ref> = Vec::new();
             for mark in list {
                 match mark {
                     Mark::Tree(t) => {
                         saw_tree = true;
+                        let in_char = doc.exists(t)
+                            && doc.is_ancestor(ws, t)
+                            && character_of_cached(doc, t, ws, &self.character_models).is_some();
+                        if in_char {
+                            self.bridges_dirty = true;
+                        }
                         for r in doc.subtree(t) {
                             match doc.dom.get_by_ref(r) {
                                 Some(node) if doc.is_ancestor(ws, r) => {
                                     let c = node.class.as_str();
                                     if body::is_rigid_joint(c) {
                                         self.all_joints.insert(r);
-                                    } else {
-                                        self.all_joints.remove(&r);
+                                        touched_joints.push(r);
+                                    } else if self.all_joints.remove(&r) {
+                                        self.bridge_joints.remove(&r);
                                     }
                                     if c == "Humanoid" {
                                         let parent = node.parent();
-                                        if doc.class_of(parent).is_some_and(|k| k == "Model") {
-                                            self.character_models.insert(parent);
+                                        if doc.class_of(parent).is_some_and(|k| k == "Model")
+                                            && self.character_models.insert(parent)
+                                        {
+                                            characters_changed = true;
                                         }
                                     } else if c == "Model" && is_character_model(doc, r, ws) {
-                                        self.character_models.insert(r);
+                                        if self.character_models.insert(r) {
+                                            characters_changed = true;
+                                        }
                                     }
                                 }
                                 _ => {
-                                    self.all_joints.remove(&r);
-                                    self.character_models.remove(&r);
+                                    if self.all_joints.remove(&r) {
+                                        self.bridge_joints.remove(&r);
+                                    }
+                                    if self.character_models.remove(&r) {
+                                        characters_changed = true;
+                                    } else if doc.class_any(r).is_some_and(|c| c == "Humanoid") {
+                                        characters_changed = true;
+                                    }
                                 }
                             }
                         }
                     }
                     Mark::Prop(r, prop) => {
                         let s = prop.as_str();
-                        if s == "Anchored"
-                            || (self.all_joints.contains(&r)
-                                && matches!(
-                                    s,
-                                    "Part0"
-                                        | "Part1"
-                                        | "Part0Internal"
-                                        | "Part1Internal"
-                                        | "Attachment0"
-                                        | "Attachment1"
-                                        | "Enabled"
-                                        | "State"
-                                        | "CFrame0"
-                                        | "C0"
-                                        | "C1"
-                                ))
-                        {
+                        if s == "Anchored" {
                             self.bridges_dirty = true;
+                        } else if self.all_joints.contains(&r)
+                            && matches!(
+                                s,
+                                "Part0"
+                                    | "Part1"
+                                    | "Part0Internal"
+                                    | "Part1Internal"
+                                    | "Attachment0"
+                                    | "Attachment1"
+                                    | "Enabled"
+                                    | "State"
+                                    | "CFrame0"
+                                    | "C0"
+                                    | "C1"
+                            )
+                        {
+                            touched_joints.push(r);
                         }
                     }
                 }
             }
-            if saw_tree {
-                self.all_joints.retain(|&j| doc.exists(j) && doc.is_ancestor(ws, j));
+            if characters_changed {
                 self.character_models.retain(|&m| is_character_model(doc, m, ws));
                 self.bridges_dirty = true;
+            }
+            if !self.bridges_dirty {
+                if saw_tree && !self.bridge_joints.is_empty() {
+                    let chars = &self.character_models;
+                    self.bridge_joints.retain(|&j| {
+                        self.all_joints.contains(&j) && is_bridge_joint(doc, j, ws, chars)
+                    });
+                }
+                for j in touched_joints {
+                    if self.all_joints.contains(&j)
+                        && is_bridge_joint(doc, j, ws, &self.character_models)
+                    {
+                        self.bridge_joints.insert(j);
+                    } else {
+                        self.bridge_joints.remove(&j);
+                    }
+                }
             }
         }
 
         if self.bridges_dirty {
+            self.all_joints.retain(|&j| doc.exists(j) && doc.is_ancestor(ws, j));
+            self.character_models.retain(|&m| is_character_model(doc, m, ws));
             self.bridge_joints.clear();
             if !self.character_models.is_empty() {
                 for &j in &self.all_joints {
-                    if !doc.replicated_peer.contains_key(&j) || !doc.is_ancestor(ws, j) {
-                        continue;
-                    }
-                    let Some((p0, p1, _, _)) = joint_edge(doc, j) else {
-                        continue;
-                    };
-                    if !doc.is_ancestor(ws, p0) || !doc.is_ancestor(ws, p1) {
-                        continue;
-                    }
-                    let target = match (
-                        character_of_cached(doc, p0, ws, &self.character_models),
-                        character_of_cached(doc, p1, ws, &self.character_models),
-                    ) {
-                        (Some(_), None) => p1,
-                        (None, Some(_)) => p0,
-                        _ => continue,
-                    };
-                    if movable(doc, target) {
-                        self.bridge_joints.push(j);
+                    if is_bridge_joint(doc, j, ws, &self.character_models) {
+                        self.bridge_joints.insert(j);
                     }
                 }
             }

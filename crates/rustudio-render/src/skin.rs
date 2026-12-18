@@ -634,13 +634,25 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
     let mut deps = face_controls(doc, part);
     let any = !deps.is_empty() || !by_name.is_empty() || has_other_part || has_bones(doc, part);
     let mut seen: std::collections::HashSet<Ref> = deps.iter().copied().collect();
+    let mut has_other_host = false;
     for t in bones.iter().flatten() {
         match *t {
             Target::Bone(b) => {
-                // The Bone and the Bones / Attachments above it (its frame's chain).
+                // The Bone and the Bones / Attachments above it (its frame's
+                // chain), plus any cross-part host BasePart whose CFrame moves
+                // this Bone relative to `part`.
                 let mut cur = b;
                 while let Some(i) = doc.dom.get_by_ref(cur) {
-                    if rustudio_core::doc::is_a(&i.class, "BasePart") || !seen.insert(cur) {
+                    if rustudio_core::doc::is_a(&i.class, "BasePart") {
+                        if cur != part {
+                            has_other_host = true;
+                            if seen.insert(cur) {
+                                deps.push(cur);
+                            }
+                        }
+                        break;
+                    }
+                    if !seen.insert(cur) {
                         break;
                     }
                     if i.class == "Bone" || rustudio_core::doc::is_a(&i.class, "Attachment") {
@@ -657,10 +669,11 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
             Target::Part(_) => {}
         }
     }
-    // When another jointed BasePart drives this mesh, moving `part` itself
-    // also changes `part_inv * other_part`, so `part` must re-skin on its own
-    // CFrame change (otherwise scene.rs treats it as a rigid move).
-    if has_other_part && seen.insert(part) {
+    // When another jointed BasePart or cross-part Bone host drives this mesh,
+    // moving `part` itself also changes `part_inv * other_part`, so `part`
+    // must re-skin on its own CFrame change (otherwise scene.rs treats it as a
+    // rigid move).
+    if (has_other_part || has_other_host) && seen.insert(part) {
         deps.push(part);
     }
     let l = Arc::new(Lookup { gen, doc: doc.id, bones, part_rest, deps, any });

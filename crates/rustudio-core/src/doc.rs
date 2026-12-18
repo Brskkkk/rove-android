@@ -383,6 +383,21 @@ pub struct Document {
     /// Empty on an edit document and on Play Solo's server, where every part is
     /// this process's own (see [`Document::is_local_physics`]).
     pub replicated_peer: rustc_hash::FxHashMap<Ref, u64>,
+    /// Monotonic batch counter bumped once per `Live::apply` call so
+    /// multi-part spawn writes share the same batch while later server-driven
+    /// root movement stands out cleanly.
+    pub replicated_batch: u64,
+    /// Monotonic counter bumped on every server-replicated `BasePart.CFrame`
+    /// `"set"` update (never bumped by local physics or client joint solvers).
+    pub replicated_cframe_counter: u64,
+    /// Latest `replicated_batch` that wrote `CFrame` via server `"set"` on each
+    /// `BasePart` (covers both `0x83` script tweens and `0x85` physics).
+    pub replicated_cframe_seq: rustc_hash::FxHashMap<Ref, u64>,
+    /// Latest `replicated_cframe_counter` written specifically by a server
+    /// datagram physics (`_physics_fields`) `CFrame` update on each `BasePart`.
+    /// On live Roblox servers `0x85` physics only ever updates the assembly
+    /// root, so this authoritatively identifies a custom rig's moving root.
+    pub physics_cframe_seq: rustc_hash::FxHashMap<Ref, u64>,
     /// Client-local copies of streamed script templates, whose code may still
     /// arrive. This is script provenance only, not network ownership.
     pub live_template_scripts: rustc_hash::FxHashSet<Ref>,
@@ -1104,6 +1119,10 @@ impl Document {
             tree_revision: 0,
             style_revision: 0,
             replicated_peer: Default::default(),
+            replicated_batch: 0,
+            replicated_cframe_counter: 0,
+            replicated_cframe_seq: Default::default(),
+            physics_cframe_seq: Default::default(),
             live_template_scripts: Default::default(),
             live_received_code: Default::default(),
             pinned_session_code: false,
@@ -2191,6 +2210,211 @@ impl Document {
             }
         }
         best
+    }
+
+    /// Advance the batch counter at the start of a `Live::apply` batch so
+    /// simultaneous spawn writes share a batch id while subsequent server
+    /// movement updates stand out cleanly.
+    pub fn begin_replicated_batch(&mut self) {
+        self.replicated_batch = self.replicated_batch.wrapping_add(1).max(1);
+    }
+
+    /// Record a server-replicated `BasePart.CFrame` write (`physics = true`
+    /// when it arrived via `_physics_fields` / `0x85` physics datagrams).
+    pub fn note_replicated_cframe(&mut self, part: Ref, physics: bool) {
+        self.replicated_cframe_counter = self.replicated_cframe_counter.wrapping_add(1).max(1);
+        let batch = self.replicated_batch.max(1);
+        self.replicated_cframe_seq.insert(part, batch);
+        if physics {
+            self.physics_cframe_seq
+                .insert(part, self.replicated_cframe_counter);
+        }
+    }
+
+    /// Drop replicated `CFrame` tracking for a destroyed or replaced instance.
+    pub fn forget_replicated_cframe(&mut self, part: Ref) {
+        self.replicated_cframe_seq.remove(&part);
+        self.physics_cframe_seq.remove(&part);
+    }
+
+    /// True when `model` is a `Model` directly holding a `Humanoid` or
+    /// `AnimationController` (avatars, NPCs, and animated custom rigs).
+    pub fn is_rig_model(&self, model: Ref) -> bool {
+        let Some(inst) = self.dom.get_by_ref(model) else {
+            return false;
+        };
+        inst.class == "Model"
+            && inst.children().iter().any(|&c| {
+                self.class_of(c)
+                    .is_some_and(|k| k == "Humanoid" || k == "AnimationController")
+            })
+    }
+
+    /// Nominal root `BasePart` of a `Humanoid` or `AnimationController` rig,
+    /// supporting standard R6/R15 rigs and custom rigs (e.g. non-standard part
+    /// names, nested `PrimaryPart`, or single-`MeshPart` skinned rigs).
+    pub fn rig_nominal_root(&self, model: Ref) -> Option<Ref> {
+        if let Some(root) = self.character_root(model) {
+            return Some(root);
+        }
+        if let Some(part) = self
+            .find_named_part(model, "RootPart")
+            .or_else(|| self.find_named_part(model, "Root"))
+        {
+            return Some(part);
+        }
+        let mut jointed: Vec<Ref> = Vec::new();
+        for inst in self.dom.descendants_of(model) {
+            let jr = inst.referent();
+            if crate::body::joint_enabled(self, jr) {
+                if let Some((a, b)) = crate::body::joint_parts(self, jr) {
+                    for p in [a, b] {
+                        if self.exists(p)
+                            && self.is_ancestor(model, p)
+                            && self.class_of(p).is_some_and(|c| is_a(&c, "BasePart"))
+                            && !jointed.contains(&p)
+                        {
+                            jointed.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        let candidates: Vec<Ref> = if !jointed.is_empty() {
+            jointed
+        } else {
+            self.dom
+                .descendants_of(model)
+                .filter(|i| is_a(&i.class, "BasePart") && i.class != "Terrain")
+                .map(|i| i.referent())
+                .collect()
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+        let rank = |p: Ref| -> (bool, bool, i32, f32, f32) {
+            let anchored = matches!(self.prop(p, "Anchored"), Some(Variant::Bool(true)));
+            let massless = matches!(self.prop(p, "Massless"), Some(Variant::Bool(true)));
+            let priority = match self.prop(p, "RootPriority") {
+                Some(Variant::Int32(n)) => n,
+                Some(Variant::Int64(n)) => n as i32,
+                Some(Variant::Float32(f)) => f as i32,
+                Some(Variant::Float64(f)) => f as i32,
+                _ => 0,
+            };
+            let size = match self.prop(p, "Size") {
+                Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                _ => Vec3::ONE,
+            };
+            (
+                anchored,
+                !massless,
+                priority,
+                size.x * size.y * size.z,
+                size.max_element(),
+            )
+        };
+        let mut best = candidates[0];
+        let mut best_rank = rank(best);
+        for &p in &candidates[1..] {
+            let r = rank(p);
+            let better = (r.0, r.1, r.2) > (best_rank.0, best_rank.1, best_rank.2)
+                || ((r.0, r.1, r.2) == (best_rank.0, best_rank.1, best_rank.2)
+                    && (r.3 > best_rank.3 + 1e-6
+                        || ((r.3 - best_rank.3).abs() <= 1e-6 && r.4 > best_rank.4)));
+            if better {
+                best = p;
+                best_rank = r;
+            }
+        }
+        Some(best)
+    }
+
+    /// Selects the live server-driven root among `candidates` (parts belonging
+    /// to one rig) using received `0x85` physics and `0x83` `CFrame` updates.
+    /// Returns `None` when none of `candidates` has received a server `CFrame`
+    /// update yet.
+    pub fn pick_replicated_root(&self, candidates: &[Ref], nominal: Option<Ref>) -> Option<Ref> {
+        let mut best_phys: Option<(u64, bool, Ref)> = None;
+        for &p in candidates {
+            if let Some(&seq) = self.physics_cframe_seq.get(&p) {
+                if seq > 0 && self.exists(p) {
+                    let key = (seq, Some(p) == nominal);
+                    if best_phys.is_none_or(|(bseq, bnom, _)| key > (bseq, bnom)) {
+                        best_phys = Some((seq, Some(p) == nominal, p));
+                    }
+                }
+            }
+        }
+        if let Some((_, _, p)) = best_phys {
+            return Some(p);
+        }
+        let mut best_set: Option<(u64, bool, bool, Ref)> = None;
+        for &p in candidates {
+            if let Some(&batch) = self.replicated_cframe_seq.get(&p) {
+                if batch > 0 && self.exists(p) {
+                    let anchored = matches!(self.prop(p, "Anchored"), Some(Variant::Bool(true)));
+                    let key = (batch, anchored, Some(p) == nominal);
+                    if best_set.is_none_or(|(bb, ba, bn, _)| key > (bb, ba, bn)) {
+                        best_set = Some((batch, anchored, Some(p) == nominal, p));
+                    }
+                }
+            }
+        }
+        best_set.map(|(_, _, _, p)| p)
+    }
+
+    /// Live server-driven root `BasePart` for a replicated `Humanoid` or
+    /// `AnimationController` rig.
+    ///
+    /// On custom rigs (e.g. dragons/creatures/bosses) the server's physics
+    /// `AssemblyRootPart` or script-moved `Anchored` body part is frequently
+    /// NOT `HumanoidRootPart`. Solving joints or interpolating from an
+    /// un-updated `HumanoidRootPart` pins the entire rig at its join/spawn
+    /// position every frame; this resolves the actual part the server moves.
+    pub fn rig_live_root(&self, model: Ref) -> Option<Ref> {
+        let nominal = self.rig_nominal_root(model);
+        if !self.physics_cframe_seq.is_empty() || !self.replicated_cframe_seq.is_empty() {
+            let mut jointed: Vec<Ref> = Vec::new();
+            for inst in self.dom.descendants_of(model) {
+                let jr = inst.referent();
+                if crate::body::joint_enabled(self, jr) {
+                    if let Some((a, b)) = crate::body::joint_parts(self, jr) {
+                        for p in [a, b] {
+                            if self.exists(p)
+                                && self.is_ancestor(model, p)
+                                && self.class_of(p).is_some_and(|c| is_a(&c, "BasePart"))
+                                && !jointed.contains(&p)
+                            {
+                                jointed.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            if !jointed.is_empty() {
+                if let Some(p) = self.pick_replicated_root(&jointed, nominal) {
+                    return Some(p);
+                }
+            } else {
+                let parts: Vec<Ref> = self
+                    .dom
+                    .descendants_of(model)
+                    .filter(|i| is_a(&i.class, "BasePart") && i.class != "Terrain")
+                    .map(|i| i.referent())
+                    .collect();
+                if let Some(p) = self.pick_replicated_root(&parts, nominal) {
+                    return Some(p);
+                }
+            }
+        }
+        if let Some(nom) = nominal {
+            if !self.replicated_peer.is_empty() && self.replicated_peer.contains_key(&nom) {
+                return Some(self.character_assembly_root(model, nom));
+            }
+            return Some(nom);
+        }
+        None
     }
 
     /// Whether physics should integrate `r` (with `root` its assembly root):

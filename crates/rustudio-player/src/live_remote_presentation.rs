@@ -161,15 +161,15 @@ impl RemotePresentation {
             self.doc_id = doc.id;
         }
         let index = self.index.get_or_insert_with(|| ClassIndex::new(Reader::LiveRemotePresentation));
-        index.update(doc, |class| class == "Humanoid");
-        let humanoids = index.list().to_vec();
+        index.update(doc, |class| class == "Humanoid" || class == "AnimationController");
+        let controllers = index.list().to_vec();
         let Some(ws) = doc.workspace() else { self.motions.clear(); return Vec::new() };
         let Some(owner) = doc.owner() else { self.motions.clear(); return Vec::new() };
         let mut alive = FxHashSet::default();
         let mut offsets = Vec::new();
         let cframe_key = rustudio_core::ukey!("CFrame");
         let anchored_key = rustudio_core::ukey!("Anchored");
-        for h in humanoids {
+        for h in controllers {
             let Some(instance) = doc.dom.get_by_ref(h) else { continue };
             let model = instance.parent();
             if alive.contains(&model) || Some(model) == local || !doc.is_ancestor(ws, model) || !doc.class_of(model).is_some_and(|c| c == "Model") { continue; }
@@ -177,8 +177,11 @@ impl RemotePresentation {
                 alive.insert(model);
                 continue;
             }
-            let Some(root) = doc.find_named(model, "HumanoidRootPart").or_else(|| doc.find_named(model, "Torso")) else { continue };
-            if !doc.replicated_peer.contains_key(&root) || owner.owns(doc, root, root)
+            let Some(root) = doc.rig_live_root(model).or_else(|| doc.character_root(model)) else { continue };
+            let assembly_root = doc.character_assembly_root(model, root);
+            if !doc.replicated_peer.contains_key(&root)
+                || owner.local_character_root == Some(assembly_root)
+                || owner.owns(doc, root, assembly_root)
                 || matches!(doc.prop_key(root, anchored_key), Some(Variant::Bool(true))) { continue; }
             // Do not start at an implied/default origin while a root is still streaming.
             let Some(Variant::CFrame(frame)) = doc.dom.get_by_ref(root).and_then(|i| i.properties.get(&cframe_key)) else { continue };
@@ -244,12 +247,12 @@ fn camera_subject_part(doc: &Document, local_root: Option<Ref>) -> Option<Ref> {
     if rustudio_core::doc::is_a(inst.class.as_str(), "BasePart") {
         return Some(subj);
     }
-    if inst.class == "Humanoid" {
+    if inst.class == "Humanoid" || inst.class == "AnimationController" {
         let parent = inst.parent();
         if doc.exists(parent) {
             return doc
-                .find_named(parent, "HumanoidRootPart")
-                .or_else(|| doc.find_named(parent, "Torso"))
+                .rig_live_root(parent)
+                .or_else(|| doc.character_root(parent))
                 .or(local_root);
         }
     }

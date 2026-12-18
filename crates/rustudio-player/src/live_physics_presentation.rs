@@ -265,15 +265,32 @@ impl Track {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RigRootCacheEntry {
+    tree_revision: u64,
+    cframe_counter: u64,
+    live_root: Option<Ref>,
+    assembly_root: Option<Ref>,
+}
+
 #[derive(Default)]
 pub(crate) struct PhysicsPresentation {
     doc_id: u64,
     tracks: HashMap<Ref, Track>,
+    rig_cache: HashMap<Ref, RigRootCacheEntry>,
 }
 
-/// `Some(None)` is a regular part, `Some(Some(model))` is a remote
-/// humanoid root. All other parts of humanoid models use the root's offset.
-fn eligible(doc: &Document, part: Ref, local: Option<Ref>, ws: Ref, owner: doc::Owner) -> Option<Option<Ref>> {
+/// `Some(None)` is a regular part, `Some(Some(model))` is a remote rig root
+/// (`Humanoid` or `AnimationController`). All other parts of rig models use
+/// the root's offset.
+fn eligible(
+    doc: &Document,
+    part: Ref,
+    local: Option<Ref>,
+    ws: Ref,
+    owner: doc::Owner,
+    rig_cache: &mut HashMap<Ref, RigRootCacheEntry>,
+) -> Option<Option<Ref>> {
     if !doc.replicated_peer.contains_key(&part) || !doc.is_ancestor(ws, part)
         || local.is_some_and(|m| m == part || doc.is_ancestor(m, part)) { return None; }
     let inst = doc.dom.get_by_ref(part)?;
@@ -286,14 +303,35 @@ fn eligible(doc: &Document, part: Ref, local: Option<Ref>, ws: Ref, owner: doc::
     let mut ancestor = inst.parent();
     for _ in 0..128 {
         if ancestor == ws || ancestor.is_none() { return Some(None); }
-        if doc.class_of(ancestor).is_some_and(|c| c == "Model")
-            && doc.character_humanoid(ancestor).is_some()
-        {
-            let humanoid_root = doc.character_root(ancestor);
-            if humanoid_root != Some(part) {
+        if doc.is_rig_model(ancestor) {
+            let entry = match rig_cache.get(&ancestor).copied() {
+                Some(e)
+                    if e.tree_revision == doc.tree_revision
+                        && e.cframe_counter == doc.replicated_cframe_counter =>
+                {
+                    e
+                }
+                _ => {
+                    let live_root = doc.rig_live_root(ancestor);
+                    let assembly_root =
+                        live_root.map(|r| doc.character_assembly_root(ancestor, r));
+                    let e = RigRootCacheEntry {
+                        tree_revision: doc.tree_revision,
+                        cframe_counter: doc.replicated_cframe_counter,
+                        live_root,
+                        assembly_root,
+                    };
+                    if rig_cache.len() > 1024 {
+                        rig_cache.clear();
+                    }
+                    rig_cache.insert(ancestor, e);
+                    e
+                }
+            };
+            if entry.live_root != Some(part) {
                 return None;
             }
-            let assembly_root = doc.character_assembly_root(ancestor, part);
+            let assembly_root = entry.assembly_root.unwrap_or(part);
             if owner.local_character_root == Some(assembly_root)
                 || owner.owns(doc, part, assembly_root)
             {
@@ -325,17 +363,17 @@ fn linear_velocity(doc: &Document, part: Ref) -> Option<Vec3> {
 }
 
 impl PhysicsPresentation {
-    pub(crate) fn clear(&mut self) { self.doc_id = 0; self.tracks.clear(); }
+    pub(crate) fn clear(&mut self) { self.doc_id = 0; self.tracks.clear(); self.rig_cache.clear(); }
     pub(crate) fn record(&mut self, doc: &Document, local: Option<Ref>, before: &[(Ref, Xform)], at: Instant) {
         let _scope = rustudio_core::bench::scope("live_buffer_record");
         if self.doc_id != doc.id { self.clear(); self.doc_id = doc.id; }
         if before.is_empty() { return; }
-        let (Some(ws), Some(owner)) = (doc.workspace(), doc.owner()) else { self.tracks.clear(); return };
+        let (Some(ws), Some(owner)) = (doc.workspace(), doc.owner()) else { self.tracks.clear(); self.rig_cache.clear(); return };
         for &(part, old) in before {
-            // Both a loose part and a remote Humanoid's root: the root's
+            // Both a loose part and a remote rig's live root: the root's
             // sample drives its whole rig (live_remote_presentation.rs). A
-            // limb of a humanoid model is posed from the rig, not tracked.
-            if eligible(doc, part, local, ws, owner).is_none() {
+            // limb of a rig model is posed from the rig, not tracked.
+            if eligible(doc, part, local, ws, owner, &mut self.rig_cache).is_none() {
                 self.tracks.remove(&part);
                 continue;
             }
@@ -355,10 +393,11 @@ impl PhysicsPresentation {
     pub(crate) fn transforms(&mut self, doc: &Document, local: Option<Ref>, now: Instant) -> Vec<(Ref, Option<Ref>, Xform)> {
         if self.doc_id != doc.id { self.clear(); return Vec::new(); }
         if self.tracks.is_empty() { return Vec::new(); }
-        let (Some(ws), Some(owner)) = (doc.workspace(), doc.owner()) else { self.tracks.clear(); return Vec::new() };
+        let (Some(ws), Some(owner)) = (doc.workspace(), doc.owner()) else { self.tracks.clear(); self.rig_cache.clear(); return Vec::new() };
         let mut out = Vec::new();
+        let rig_cache = &mut self.rig_cache;
         self.tracks.retain(|&part, track| {
-            let Some(model) = eligible(doc, part, local, ws, owner) else { return false };
+            let Some(model) = eligible(doc, part, local, ws, owner, rig_cache) else { return false };
             let Some(current) = frame(doc, part) else { return false };
             let Some(last) = track.samples.back() else { return false };
             // Only discard the buffer on a genuine client-side override, not on
@@ -366,7 +405,7 @@ impl PhysicsPresentation {
             // dropping a track and ejecting the rig into the fallback tween.
             if !last.xf.pos.abs_diff_eq(current.pos, 0.05) || !last.xf.rot.abs_diff_eq(current.rot, 0.02) { return false; }
             let Some(xf) = track.sample(now, model.is_some()) else { return false };
-            // A humanoid root is always emitted: its sample is what places the
+            // A rig root is always emitted: its sample is what places the
             // rig, even at zero offset at the end of a segment.
             if model.is_some() || xf != current { out.push((part, model, xf)); }
             true
@@ -585,5 +624,53 @@ mod tests {
         }
         assert!(jittery.duration() > Duration::from_millis(120), "jittery stream should expand delay: {:?}", jittery.duration());
         assert!(jittery.duration() <= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn custom_rig_tracks_replicated_body_root_and_animation_controller_rig() {
+        use rbx_dom_weak::{ustr, InstanceBuilder};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.self_peer = Some(42);
+
+        // Custom Humanoid rig where the server drives DragonBody instead of HumanoidRootPart.
+        let dragon = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Dragon"));
+        doc.dom.insert(dragon, InstanceBuilder::new("Humanoid"));
+        let hrp = doc.dom.insert(dragon, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let body = doc.dom.insert(dragon, InstanceBuilder::new("Part").with_name("DragonBody"));
+        doc.dom.insert(
+            hrp,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", hrp)
+                .with_property("Part1", body),
+        );
+        // Custom AnimationController rig with no Humanoid at all.
+        let boss = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("SkyBoss"));
+        doc.dom.insert(boss, InstanceBuilder::new("AnimationController"));
+        let boss_core = doc.dom.insert(boss, InstanceBuilder::new("MeshPart").with_name("BossCore"));
+
+        for r in [hrp, body, boss_core] {
+            doc.replicated_peer.insert(r, 1);
+            doc.set_prop_live(r, ustr("NetworkOwnerV3"), Variant::Int64(1));
+            doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(at(1.0).to_cframe()));
+        }
+        doc.begin_replicated_batch();
+        doc.note_replicated_cframe(body, true);
+        doc.note_replicated_cframe(boss_core, true);
+
+        let t = Instant::now();
+        let mut presentation = PhysicsPresentation::default();
+        presentation.record(
+            &doc,
+            None,
+            &[(hrp, at(0.0)), (body, at(0.0)), (boss_core, at(0.0))],
+            t,
+        );
+        assert!(!presentation.tracks.contains_key(&hrp), "stale HRP must not be tracked when DragonBody is live root");
+        assert!(presentation.tracks.contains_key(&body), "server-driven DragonBody must be tracked");
+        assert!(presentation.tracks.contains_key(&boss_core), "AnimationController rig root must be tracked");
+        let results = presentation.transforms(&doc, None, t + Duration::from_millis(50));
+        assert!(results.iter().any(|&(p, m, _)| p == body && m == Some(dragon)));
+        assert!(results.iter().any(|&(p, m, _)| p == boss_core && m == Some(boss)));
     }
 }

@@ -36,7 +36,7 @@ pub const SERVER_PEER: u64 = 1;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder, Ustr};
 use rustc_hash::{FxHashMap, FxHashSet};
-use rustudio_core::doc::{default_instance_name, Document};
+use rustudio_core::doc::{default_instance_name, is_a, Document};
 use serde_json::Value as J;
 
 use crate::snapshot::ValueConverter;
@@ -507,6 +507,9 @@ impl Live {
         // neither the server's writes nor the client's own pile up as undo
         // (doc_history.rs). Idempotent; frees anything recorded before.
         doc.set_live_replica(true);
+        if !actions.is_empty() {
+            doc.begin_replicated_batch();
+        }
         for action in actions {
             stats.actions += 1;
             // Team is NotReplicated: changes to these instances can change
@@ -597,6 +600,7 @@ impl Live {
             self.forget_pending_owner(id);
             self.clear_waiting_parent(id);
             doc.replicated_peer.remove(&old);
+            doc.forget_replicated_cframe(old);
             for name in ["Source", "Bytecode", "ScriptBytecode"] {
                 doc.live_received_code.remove(&(old, ustr(name)));
             }
@@ -958,6 +962,9 @@ impl Live {
                     // Properties panel that this instance changed. Without it a
                     // moving part is a part that never moves on screen.
                     doc.mark_prop(r, key);
+                    if property == "CFrame" && is_a(&class, "BasePart") {
+                        doc.note_replicated_cframe(r, physics);
+                    }
                     if cg_changed {
                         doc.mark_prop(r, ustr("CollisionGroup"));
                     }
@@ -1192,6 +1199,7 @@ impl Live {
                 // Destroyed below: nothing may keep answering to its ref
                 // (a streaming session made these maps grow without bound).
                 doc.replicated_peer.remove(d);
+                doc.forget_replicated_cframe(*d);
                 doc.live_template_scripts.remove(d);
             }
             for name in ["Source", "Bytecode", "ScriptBytecode"] {

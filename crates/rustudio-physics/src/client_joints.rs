@@ -105,10 +105,10 @@ pub struct ClientJoints {
     /// document's journal (a full scan of Place B's 116k instances on every
     /// tree change was 3 ms a frame).
     joints: HashSet<Ref>,
-    /// Root parts of animated rigs (a Humanoid's HumanoidRootPart, an
-    /// AnimationController model's PrimaryPart) the server owns, found
-    /// every 60 frames.
-    rigs: Vec<Ref>,
+    /// `(model, nominal_root)` pairs for animated rigs (`Humanoid` or
+    /// `AnimationController` models), refreshed every 60 frames or on
+    /// controller tree changes.
+    rigs: Vec<(Ref, Ref)>,
     frame: u64,
     /// Each posed rig's model → its joints (descendant order), kept until
     /// a tree change inside the model; and each listed joint → its model.
@@ -227,10 +227,7 @@ fn is_remote_workspace_rig(cd: &Document, root: Ref, model: Ref, local_model: Op
         return false;
     }
     if let Some(owner) = cd.owner() {
-        let assembly_root = match cd.prop(root, "AssemblyRootPart") {
-            Some(Variant::Ref(r)) if cd.exists(r) => r,
-            _ => root,
-        };
+        let assembly_root = cd.character_assembly_root(model, root);
         if owner.local_character_root == Some(assembly_root)
             || owner.owns(cd, root, assembly_root)
         {
@@ -315,6 +312,7 @@ impl ClientJoints {
             },
             true,
         );
+        self.solve_remote_physics_assemblies(doc, &marks, local_model);
         self.solve_rest(doc, |d, r| d.replicated_peer.contains_key(&r), marks);
         doc.discard_marks_for(doc::Reader::ClientJoints);
     }
@@ -649,7 +647,7 @@ impl ClientJoints {
             }
         }
         if self.rig_joints.len() > self.rigs.len() * 2 + 64 {
-            let live: HashSet<Ref> = self.rigs.iter().filter_map(|r| cd.dom.get_by_ref(*r).map(|i| i.parent())).collect();
+            let live: HashSet<Ref> = self.rigs.iter().map(|&(model, _)| model).collect();
             let gone: Vec<Ref> = self.rig_joints.keys().copied().filter(|m| !live.contains(m)).collect();
             for m in gone {
                 drop_rig(self, m);
@@ -848,16 +846,37 @@ impl ClientJoints {
         let rigs = std::mem::take(&mut self.rigs);
         let (mut kept_count, mut joint_count) = (0u64, 0u64);
         let check = check_kept();
-        for &root in &rigs {
-            let Some(model) = cd.dom.get_by_ref(root).map(|i| i.parent()) else {
-                continue;
-            };
-            if !include_rig(cd, root, model) {
+        let has_replicated_cframes =
+            !cd.physics_cframe_seq.is_empty() || !cd.replicated_cframe_seq.is_empty();
+        let owner = if live_internal_only && has_replicated_cframes {
+            cd.owner()
+        } else {
+            None
+        };
+        for &(model, nominal_root) in &rigs {
+            // (A rig left unparented when its character was destroyed:
+            // the rig list is refreshed only every 60 frames.)
+            if cd.dom.get_by_ref(model).is_none() || cd.dom.get_by_ref(nominal_root).is_none() {
                 continue;
             }
-            // (A root left unparented when its character was destroyed:
-            // the rig list is refreshed only every 60 frames.)
-            if cd.dom.get_by_ref(model).is_none() {
+            let restrict = live_internal_only && !in_world_model(cd, nominal_root);
+            let root = if restrict && has_replicated_cframes {
+                let locally_owned = owner.is_some_and(|o| {
+                    let a = cd.character_assembly_root(model, nominal_root);
+                    o.local_character_root == Some(a) || o.owns(cd, nominal_root, a)
+                });
+                if locally_owned {
+                    nominal_root
+                } else if let Some(compiled) = self.compiled_rigs.get(&model) {
+                    cd.pick_replicated_root(&compiled.deps, Some(nominal_root))
+                        .unwrap_or(nominal_root)
+                } else {
+                    cd.rig_live_root(model).unwrap_or(nominal_root)
+                }
+            } else {
+                nominal_root
+            };
+            if !include_rig(cd, root, model) {
                 continue;
             }
             let Some(at) = cframe(cd, root, ukey!("CFrame")) else { continue };
@@ -891,7 +910,6 @@ impl ClientJoints {
                     }
                 }
             };
-            let restrict = live_internal_only && !in_world_model(cd, root);
             let needs_compile = !self
                 .compiled_rigs
                 .get(&model)
@@ -978,10 +996,255 @@ impl ClientJoints {
         self.pose_scratch = scratch;
         self.rigs = rigs;
     }
+
+    /// Poses non-rig replicated `Model` assemblies (vehicles, mounts, props,
+    /// custom creatures without a `Humanoid` or `AnimationController`) whose
+    /// server-owned root moved via `0x85` physics (`Document::physics_cframe_seq`).
+    ///
+    /// Live servers only replicate `ReplicationPV` for the assembly root, so
+    /// welded/jointed child parts inside a non-rig remote `Model` would stay
+    /// frozen at their spawn position without this restricted internal FK pass.
+    fn solve_remote_physics_assemblies(
+        &mut self,
+        cd: &mut Document,
+        marks: &doc::Marks,
+        local_model: Option<Ref>,
+    ) {
+        if cd.physics_cframe_seq.is_empty() {
+            return;
+        }
+        let Some(ws) = cd.workspace() else {
+            return;
+        };
+        let mut moved_roots: Vec<Ref> = Vec::new();
+        let mut dirty_models: Vec<Ref> = Vec::new();
+        match marks {
+            doc::Marks::All => {
+                moved_roots.extend(cd.physics_cframe_seq.keys().copied());
+            }
+            doc::Marks::Some(list) => {
+                for m in list {
+                    match *m {
+                        doc::Mark::Prop(r, prop) => {
+                            if prop == ukey!("CFrame") && cd.physics_cframe_seq.contains_key(&r) {
+                                moved_roots.push(r);
+                            } else if (prop == ukey!("Transform") || prop == ukey!("CurrentAngle"))
+                                && self.joint_rig.contains_key(&r)
+                            {
+                                if let Some(&model) = self.joint_rig.get(&r) {
+                                    dirty_models.push(model);
+                                }
+                            }
+                        }
+                        doc::Mark::Tree(r) => {
+                            if cd.physics_cframe_seq.contains_key(&r) {
+                                moved_roots.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !dirty_models.is_empty() {
+            dirty_models.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+            dirty_models.dedup();
+            for &r in cd.physics_cframe_seq.keys() {
+                if dirty_models.iter().any(|&m| cd.is_ancestor(m, r)) {
+                    moved_roots.push(r);
+                }
+            }
+        }
+        if moved_roots.is_empty() {
+            return;
+        }
+        moved_roots.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        moved_roots.dedup();
+        let owner = cd.owner();
+        let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
+        let mut scratch = std::mem::take(&mut self.pose_scratch);
+        scratch.writes.clear();
+        for root in moved_roots {
+            if !cd.replicated_peer.contains_key(&root)
+                || !cd.is_ancestor(ws, root)
+                || !cd
+                    .class_of(root)
+                    .is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
+            {
+                continue;
+            }
+            if let Some(o) = owner {
+                if o.local_character_root == Some(root) || o.owns(cd, root, root) {
+                    continue;
+                }
+            }
+            // Find the nearest enclosing non-rig `Model` under Workspace. Any
+            // `Humanoid` or `AnimationController` ancestor is already handled
+            // by `pose_rigs_with` via `rig_live_root`.
+            let mut nearest_model = None;
+            let mut skip_rig = false;
+            let mut cur = cd.dom.get_by_ref(root).map(|i| i.parent());
+            while let Some(a) = cur {
+                if a == ws || !a.is_some() {
+                    break;
+                }
+                if Some(a) == local_model || cd.is_rig_model(a) {
+                    skip_rig = true;
+                    break;
+                }
+                if nearest_model.is_none()
+                    && cd.class_of(a).is_some_and(|c| c == "Model")
+                {
+                    nearest_model = Some(a);
+                }
+                cur = cd.dom.get_by_ref(a).map(|i| i.parent());
+            }
+            if skip_rig {
+                continue;
+            }
+            let Some(model) = nearest_model else {
+                continue;
+            };
+            let Some(at) = cframe(cd, root, ukey!("CFrame")) else {
+                continue;
+            };
+            scratch.joints.clear();
+            if let Some(list) = self.rig_joints.get(&model) {
+                scratch.joints.extend_from_slice(list);
+            } else {
+                let list: Vec<Ref> = cd
+                    .dom
+                    .descendants_of(model)
+                    .filter(|i| joint_class(i.class.as_str()))
+                    .map(|i| i.referent())
+                    .collect();
+                for &j in &list {
+                    self.joint_rig.insert(j, model);
+                }
+                scratch.joints.extend_from_slice(&list);
+                self.rig_joints.insert(model, list);
+            }
+            if scratch.joints.is_empty() {
+                continue;
+            }
+            scratch.edges.clear();
+            for &j in &scratch.joints {
+                let Some(joint) = cd.dom.get_by_ref(j) else {
+                    continue;
+                };
+                let supported = matches!(
+                    joint.class.as_str(),
+                    "Motor6D"
+                        | "Motor"
+                        | "AnimationConstraint"
+                        | "Weld"
+                        | "ManualWeld"
+                        | "Snap"
+                        | "Glue"
+                        | "RigidConstraint"
+                ) || (joint.class == "WeldConstraint"
+                    && rustudio_core::body::weld_offset(cd, j).is_some());
+                if !supported {
+                    continue;
+                }
+                let Some((p0, p1, c0, c1)) = self.frames(cd, joint) else {
+                    continue;
+                };
+                if !cd.is_ancestor(model, p0) || !cd.is_ancestor(model, p1) {
+                    continue;
+                }
+                let has_motion = matches!(
+                    joint.class.as_str(),
+                    "Motor6D" | "Motor" | "AnimationConstraint"
+                );
+                let has_angle = matches!(joint.class.as_str(), "Motor" | "Motor6D");
+                scratch.edges.push(RigEdge {
+                    parts: [p0, p1],
+                    frames: [c0, c1],
+                    joint: j,
+                    has_motion,
+                    has_angle,
+                    next: [usize::MAX; 2],
+                });
+            }
+            if scratch.edges.is_empty() {
+                continue;
+            }
+            scratch.heads.clear();
+            for (edge_index, edge) in scratch.edges.iter_mut().enumerate().rev() {
+                for side in 0..=usize::from(edge.parts[0] != edge.parts[1]) {
+                    edge.next[side] = scratch
+                        .heads
+                        .insert(edge.parts[side], edge_index * 2 + side)
+                        .unwrap_or(usize::MAX);
+                }
+            }
+            scratch.placed.clear();
+            scratch.queue.clear();
+            scratch.poses.clear();
+            scratch.placed.insert(root, 0);
+            scratch.poses.push(at);
+            scratch.queue.push_back((root, 0));
+            let root_seq = cd.physics_cframe_seq.get(&root).copied().unwrap_or(0);
+            while let Some((p, parent_slot)) = scratch.queue.pop_front() {
+                let parent_xf = scratch.poses[parent_slot as usize];
+                let mut link = *scratch.heads.get(&p).unwrap_or(&usize::MAX);
+                while link != usize::MAX {
+                    let edge = &scratch.edges[link / 2];
+                    let side = link % 2;
+                    link = edge.next[side];
+                    let other_side = 1 - side;
+                    let other = edge.parts[other_side];
+                    if scratch.placed.contains_key(&other) {
+                        continue;
+                    }
+                    if anchored(cd, other)
+                        || cd
+                            .physics_cframe_seq
+                            .get(&other)
+                            .is_some_and(|&seq| seq >= root_seq)
+                    {
+                        scratch.placed.insert(other, u16::MAX);
+                        continue;
+                    }
+                    let next_slot = scratch.poses.len();
+                    if next_slot >= u16::MAX as usize {
+                        continue;
+                    }
+                    let xf = if !edge.has_motion {
+                        compose(
+                            &parent_xf,
+                            &compose(&edge.frames[side], &edge.frames[other_side].inverse()),
+                        )
+                    } else {
+                        let motion = cd
+                            .dom
+                            .get_by_ref(edge.joint)
+                            .map(|j| joint_motion_compiled(j, edge.has_angle, ident))
+                            .unwrap_or(ident);
+                        let m = if side == 0 { motion } else { motion.inverse() };
+                        compose(
+                            &compose(&compose(&parent_xf, &edge.frames[side]), &m),
+                            &edge.frames[other_side].inverse(),
+                        )
+                    };
+                    scratch.placed.insert(other, next_slot as u16);
+                    scratch.poses.push(xf);
+                    scratch.queue.push_back((other, next_slot as u16));
+                    scratch.writes.push((other, xf));
+                }
+            }
+        }
+        if !scratch.writes.is_empty() {
+            cd.batch_set_cframes(&scratch.writes);
+            scratch.writes.clear();
+        }
+        self.pose_scratch = scratch;
+    }
 }
 
-/// Root parts of the animated rigs under Workspace.
-fn find_rigs(cd: &Document) -> Vec<Ref> {
+/// `(model, nominal_root)` pairs for animated rigs under Workspace.
+#[allow(dead_code)]
+fn find_rigs(cd: &Document) -> Vec<(Ref, Ref)> {
     rig_roots(cd, &rig_controllers(cd))
 }
 
@@ -1019,24 +1282,19 @@ fn rig_controllers(cd: &Document) -> Vec<Ref> {
     out
 }
 
-/// Each controller's rig root (its model's HumanoidRootPart child, else its
-/// PrimaryPart, else its R6 Torso child), once each, in the controllers' order.
-fn rig_roots(cd: &Document, controllers: &[Ref]) -> Vec<Ref> {
-    let mut out = Vec::new();
+/// Each controller's `(model, nominal_root)` pair, supporting standard R6/R15
+/// rigs as well as custom rigs (custom root names, `Humanoid.RootPart`,
+/// nested `PrimaryPart`, or single-part skinned rigs), once per model.
+fn rig_roots(cd: &Document, controllers: &[Ref]) -> Vec<(Ref, Ref)> {
+    let mut out: Vec<(Ref, Ref)> = Vec::new();
     for &c in controllers {
         let Some(i) = cd.dom.get_by_ref(c) else { continue };
         let model = i.parent();
-        let direct_child = |name: &str| {
-            cd.find_named(model, name)
-                .filter(|r| cd.dom.get_by_ref(*r).is_some_and(|p| p.parent() == model))
-        };
-        let root = direct_child("HumanoidRootPart")
-            .or_else(|| part_ref(cd, model, ukey!("PrimaryPart")))
-            .or_else(|| direct_child("Torso"));
-        if let Some(r) = root {
-            if !out.contains(&r) {
-                out.push(r);
-            }
+        if out.iter().any(|&(m, _)| m == model) {
+            continue;
+        }
+        if let Some(root) = cd.rig_nominal_root(model) {
+            out.push((model, root));
         }
     }
     out
@@ -1596,5 +1854,114 @@ mod tests {
         cj.solve_live(&mut d, &Default::default(), None);
         assert!((pos(&d, limb) - Vec3::new(5.0, 7.0, 0.0)).length() < 1e-4);
         assert!((pos(&d, hat) - Vec3::new(2.0, 9.0, 0.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn custom_rig_moves_from_server_physics_body_root_not_spawn_hrp() {
+        let mut d = Document::new_place();
+        let ws = d.find_child(d.dom.root_ref(), "Workspace").unwrap();
+        let dragon = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Dragon"));
+        d.dom.insert(dragon, InstanceBuilder::new("Humanoid"));
+        // Tiny HumanoidRootPart sits untouched at join/spawn origin while the
+        // server sends 0x85 physics ReplicationPV for the larger DragonBody.
+        let hrp = d.dom.insert(
+            dragon,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let body = d.dom.insert(
+            dragon,
+            InstanceBuilder::new("Part")
+                .with_name("DragonBody")
+                .with_property("Size", Vector3::new(10.0, 8.0, 16.0))
+                .with_property("CFrame", at(50.0, 20.0, -30.0)),
+        );
+        let wing = d.dom.insert(
+            dragon,
+            InstanceBuilder::new("Part")
+                .with_name("Wing")
+                .with_property("Size", Vector3::new(6.0, 1.0, 4.0))
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let root_joint = d.dom.insert(
+            hrp,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", hrp)
+                .with_property("Part1", body)
+                .with_property("C0", at(0.0, 2.0, 0.0)),
+        );
+        let wing_joint = d.dom.insert(
+            body,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", body)
+                .with_property("Part1", wing)
+                .with_property("C0", at(4.0, 1.0, 0.0))
+                .with_property("Transform", at(0.0, 0.5, 0.0)),
+        );
+        for r in [dragon, hrp, body, wing, root_joint, wing_joint] {
+            d.replicated_peer.insert(r, 1);
+        }
+        d.begin_replicated_batch();
+        d.note_replicated_cframe(body, true);
+        d.mark_all();
+
+        let mut cj = ClientJoints::default();
+        cj.solve_live(&mut d, &Default::default(), None);
+        let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
+        assert!(
+            (pos(&d, body) - Vec3::new(50.0, 20.0, -30.0)).length() < 1e-4,
+            "server-driven body root must not snap back to spawn HRP"
+        );
+        assert!(
+            (pos(&d, hrp) - Vec3::new(50.0, 18.0, -30.0)).length() < 1e-4,
+            "HRP must ride with the server-driven body root"
+        );
+        assert!(
+            (pos(&d, wing) - Vec3::new(54.0, 21.5, -30.0)).length() < 1e-4,
+            "animated wing must follow the moving body root plus Motor6D.Transform"
+        );
+    }
+
+    #[test]
+    fn non_rig_remote_physics_assembly_carries_welded_parts() {
+        let mut d = Document::new_place();
+        let ws = d.find_child(d.dom.root_ref(), "Workspace").unwrap();
+        let ship = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("SkyShip"));
+        let hull = d.dom.insert(
+            ship,
+            InstanceBuilder::new("Part")
+                .with_name("Hull")
+                .with_property("CFrame", at(40.0, 10.0, 0.0)),
+        );
+        let mast = d.dom.insert(
+            ship,
+            InstanceBuilder::new("Part")
+                .with_name("Mast")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let weld = d.dom.insert(
+            hull,
+            InstanceBuilder::new("Weld")
+                .with_property("Part0", hull)
+                .with_property("Part1", mast)
+                .with_property("C0", at(0.0, 5.0, 0.0)),
+        );
+        for r in [ship, hull, mast, weld] {
+            d.replicated_peer.insert(r, 1);
+        }
+        d.begin_replicated_batch();
+        d.note_replicated_cframe(hull, true);
+        d.mark_all();
+
+        let mut cj = ClientJoints::default();
+        cj.solve_live(&mut d, &Default::default(), None);
+        let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
+        assert!((pos(&d, hull) - Vec3::new(40.0, 10.0, 0.0)).length() < 1e-4);
+        assert!(
+            (pos(&d, mast) - Vec3::new(40.0, 15.0, 0.0)).length() < 1e-4,
+            "welded child part must follow its non-rig server physics root"
+        );
     }
 }

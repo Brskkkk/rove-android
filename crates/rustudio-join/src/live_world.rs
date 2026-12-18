@@ -479,9 +479,9 @@ fn effective_batch_backlog() -> usize {
 /// duplicate `serde_json::Map`s and triggering Android Scudo OOM.
 fn coalesce_backlog_threshold() -> usize {
     if rustudio_core::heap::memory_tier() == rustudio_core::heap::MemoryTier::UltraLow {
-        8
+        4
     } else {
-        16
+        6
     }
 }
 
@@ -541,18 +541,38 @@ fn physics_spatial_mask(obj: &serde_json::Map<String, J>) -> u8 {
     mask
 }
 
+/// Clears reliable authoritative (`0x83`) coalescing state across a causal
+/// barrier while allowing unreliable unordered `_physics_fields` datagrams for
+/// unrelated instances to keep coalescing. Any barrier targeting `id` also
+/// clears unreliable state for that exact instance.
+fn clear_authoritative_barriers(
+    seen: &mut std::collections::HashMap<String, (u8, u8)>,
+    id: Option<&str>,
+) {
+    if let Some(id) = id {
+        seen.remove(id);
+    }
+    seen.retain(|_, (any, auth)| {
+        *auth = 0;
+        *any != 0
+    });
+}
+
 /// Drops superseded continuous spatial `"set"` fields across queued batches
-/// while strictly preserving causal ordering across `"event"`, `"create"`,
-/// `"remove"`, `initial_world_tag`, partially consumed batches (`partial`),
-/// authoritative reliable `0x83` writes vs datagram `_physics_fields` writes,
-/// and non-spatial edge-triggered fields (such as `Playing` or `Value`).
+/// while strictly preserving causal ordering for reliable authoritative `0x83`
+/// writes across `"event"`, `"create"`, `"remove"`, `initial_world_tag`,
+/// partially consumed batches (`partial`), and non-spatial edge-triggered
+/// fields (such as `Playing` or `Value`).
 ///
 /// Uses a per-instance `(seen_any, seen_authoritative)` `u8` bitmask pair so
 /// coalescing under sustained live backlog performs zero field-name allocations:
 /// - a newer datagram physics write (`_physics_fields`) may supersede an older
-///   datagram physics write, but never drops an older authoritative `0x83` write;
+///   datagram physics write even across unrelated `"event"` / `"create"` /
+///   `"remove"` batches (mirroring Roblox's unreliable physics channel), but
+///   never drops an older authoritative `0x83` write or crosses a same-instance
+///   structural/lifecycle barrier;
 /// - a newer authoritative `0x83` write supersedes both older datagram and older
-///   authoritative writes for the same field.
+///   authoritative writes for the same field within the same causal segment.
 fn coalesce_spatial_sets(
     queue: &mut std::collections::VecDeque<QueuedBatch>,
     seen: &mut std::collections::HashMap<String, (u8, u8)>,
@@ -579,10 +599,14 @@ fn coalesce_spatial_sets(
             let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             match kind {
                 "event" | "create" | "remove" => {
-                    // Remote/server events, creates (ChildAdded/DescendantAdded),
-                    // and removes (AncestryChanged/Destroying) can observe world
-                    // state before them; keep causal boundaries strict.
-                    seen.clear();
+                    // Reliable remote/server events, creates, and removes keep
+                    // strict causal boundaries for authoritative `0x83` writes
+                    // and for the target instance itself, while unreliable
+                    // `_physics_fields` datagrams on unrelated parts continue
+                    // coalescing so frequent VFX/sound events do not stall the
+                    // physics queue.
+                    let barrier_id = obj.get("id").and_then(|v| v.as_str());
+                    clear_authoritative_barriers(seen, barrier_id);
                 }
                 "set" => {
                     let Some(id_str) = obj.get("id").and_then(|v| v.as_str()) else {
@@ -612,7 +636,7 @@ fn coalesce_spatial_sets(
                     // coalesce older spatial writes across it.
                     if has_non_spatial {
                         if has_structural {
-                            seen.clear();
+                            clear_authoritative_barriers(seen, Some(id_str));
                         } else {
                             seen.remove(id_str);
                         }
@@ -863,7 +887,7 @@ impl LiveWorld {
                     let (seen, keep) = &mut *scratch;
                     coalesce_spatial_sets(&mut queue, seen, keep);
                 }
-                let stride = (queue.len() / 4).max(8);
+                let stride = (queue.len() / 4).max(4);
                 self.inner
                     .next_coalesce_at
                     .store(queue.len().saturating_add(stride), Ordering::Relaxed);
@@ -1872,5 +1896,60 @@ mod tests {
         q.remove(2);
         // Tier 5 picks index 1 (create), still skipping partial index 0.
         assert_eq!(shed_victim_index(&q), 1);
+    }
+
+    #[test]
+    fn datagram_physics_coalesces_across_unrelated_events_while_preserving_reliable_barriers() {
+        let live = LiveWorld::new();
+        // Reliable 0x83 CFrame on 1:6 before an event must stay intact across
+        // the event barrier, while interleaved unreliable _physics_fields on
+        // 1:5 collapse across unrelated events/creates.
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:6", "fields": {"CFrame": 10}})],
+            counters(0),
+        );
+        for i in 1..=12u32 {
+            live.publish(
+                vec![serde_json::json!({
+                    "kind": "set",
+                    "id": "1:5",
+                    "_physics_fields": ["ReplicationPV", "CFrame"],
+                    "fields": {"CFrame": i}
+                })],
+                counters(i as usize * 2 - 1),
+            );
+            live.publish(
+                vec![serde_json::json!({
+                    "kind": "event",
+                    "id": format!("1:{}", 20 + i),
+                    "name": "SoundSync",
+                    "arguments": []
+                })],
+                counters(i as usize * 2),
+            );
+        }
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:6", "fields": {"CFrame": 99}})],
+            counters(25),
+        );
+        let actions: Vec<J> = live.take().into_iter().flat_map(|b| b.actions).collect();
+        let phys_cframes: Vec<u64> = actions
+            .iter()
+            .filter(|a| a.get("id").and_then(J::as_str) == Some("1:5"))
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        let reliable_cframes: Vec<u64> = actions
+            .iter()
+            .filter(|a| a.get("id").and_then(J::as_str) == Some("1:6"))
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        let events = actions.iter().filter(|a| a["kind"] == "event").count();
+        assert_eq!(events, 12, "all reliable events must be preserved");
+        assert_eq!(reliable_cframes, vec![10, 99], "reliable 0x83 CFrames must not cross event barriers");
+        assert_eq!(phys_cframes.last().copied(), Some(12), "latest datagram physics CFrame preserved: {phys_cframes:?}");
+        assert!(
+            phys_cframes.len() <= 5,
+            "unreliable _physics_fields should coalesce across unrelated events: {phys_cframes:?}"
+        );
     }
 }

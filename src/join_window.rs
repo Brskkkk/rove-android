@@ -186,16 +186,18 @@ fn live_drain_budget(playing: bool, pending_batches: usize) -> Duration {
             _ => 16,
         }
     } else {
-        // Ramp smoothly once even a small backlog forms so 15–30 FPS mobile
-        // frames keep inbound replication lag under ~100 ms instead of sitting
-        // permanently at a 64-batch (~780 ms) cliff before draining faster.
+        // At 15–30 FPS on mobile, 3–6 replication batches arrive every frame
+        // when RbxTransport is active. Starting at 2x (4 ms cap; unused time
+        // returns immediately when the queue empties) and ramping smoothly
+        // keeps inbound replication latency well below 100 ms instead of
+        // starving behind a 2 ms floor.
         match pending_batches {
-            0..=7 => 1,
-            8..=23 => 2,
-            24..=63 => 3,
-            64..=255 => 5,
-            256..=511 => 8,
-            _ => 12,
+            0..=3 => 2,
+            4..=11 => 3,
+            12..=31 => 5,
+            32..=127 => 7,
+            128..=511 => 10,
+            _ => 14,
         }
     };
     LIVE_DRAIN_BUDGET * multiplier
@@ -2843,17 +2845,14 @@ fn character_root_frame(
         Some(Variant::Ref(r)) if !r.is_none() => r,
         _ => return None,
     };
-    // The root: `PrimaryPart` when it is named, else a child called
-    // `HumanoidRootPart`, else the character's own `CFrame`.
+    // The root: `PrimaryPart` when it is named, else `character_root` /
+    // `rig_nominal_root` (supporting `Humanoid.RootPart`, `HumanoidRootPart`,
+    // `Torso`, and custom rigs), else the character's own `CFrame`.
     let root = match doc.prop(character, "PrimaryPart") {
-        Some(Variant::Ref(r)) if !r.is_none() => Some(r),
-        _ => doc.dom.get_by_ref(character).and_then(|i| {
-            i.children().iter().copied().find(|child| {
-                doc.dom
-                    .get_by_ref(*child)
-                    .is_some_and(|c| c.name.as_str() == "HumanoidRootPart")
-            })
-        }),
+        Some(Variant::Ref(r)) if !r.is_none() && doc.exists(r) => Some(r),
+        _ => doc
+            .character_root(character)
+            .or_else(|| doc.rig_nominal_root(character)),
     };
     let target = root.unwrap_or(character);
     let frame_of = |r| match doc.prop(r, "CFrame") {
@@ -2909,18 +2908,18 @@ mod live_handover_tests {
     fn replication_budget_grows_with_backlog_and_is_bounded() {
         use super::{live_drain_budget, LIVE_DRAIN_BUDGET};
         assert_eq!(live_drain_budget(false, 0), LIVE_DRAIN_BUDGET * 4);
-        assert_eq!(live_drain_budget(true, 0), LIVE_DRAIN_BUDGET);
-        assert_eq!(live_drain_budget(true, 7), LIVE_DRAIN_BUDGET);
-        assert_eq!(live_drain_budget(true, 8), LIVE_DRAIN_BUDGET * 2);
-        assert_eq!(live_drain_budget(true, 24), LIVE_DRAIN_BUDGET * 3);
-        assert_eq!(live_drain_budget(true, 63), LIVE_DRAIN_BUDGET * 3);
+        assert_eq!(live_drain_budget(true, 0), LIVE_DRAIN_BUDGET * 2);
+        assert_eq!(live_drain_budget(true, 3), LIVE_DRAIN_BUDGET * 2);
+        assert_eq!(live_drain_budget(true, 4), LIVE_DRAIN_BUDGET * 3);
+        assert_eq!(live_drain_budget(true, 12), LIVE_DRAIN_BUDGET * 5);
+        assert_eq!(live_drain_budget(true, 31), LIVE_DRAIN_BUDGET * 5);
         assert_eq!(live_drain_budget(false, 64), LIVE_DRAIN_BUDGET * 8);
         assert_eq!(live_drain_budget(false, 256), LIVE_DRAIN_BUDGET * 12);
         assert_eq!(live_drain_budget(false, usize::MAX), LIVE_DRAIN_BUDGET * 16);
-        assert_eq!(live_drain_budget(true, 64), LIVE_DRAIN_BUDGET * 5);
-        assert_eq!(live_drain_budget(true, 256), LIVE_DRAIN_BUDGET * 8);
-        assert_eq!(live_drain_budget(true, 512), LIVE_DRAIN_BUDGET * 12);
-        assert_eq!(live_drain_budget(true, usize::MAX), LIVE_DRAIN_BUDGET * 12);
+        assert_eq!(live_drain_budget(true, 32), LIVE_DRAIN_BUDGET * 7);
+        assert_eq!(live_drain_budget(true, 128), LIVE_DRAIN_BUDGET * 10);
+        assert_eq!(live_drain_budget(true, 512), LIVE_DRAIN_BUDGET * 14);
+        assert_eq!(live_drain_budget(true, usize::MAX), LIVE_DRAIN_BUDGET * 14);
     }
 
     #[test]
