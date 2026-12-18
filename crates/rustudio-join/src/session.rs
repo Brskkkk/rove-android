@@ -5234,6 +5234,7 @@ fn empty_world_view() -> rove_client_core::world::WorldView {
 #[cfg(test)]
 mod worker_timing_tests {
     use super::WorkerTiming;
+    use super::{Session, TransportMode, BYTECODE_RANGE_CAPABILITY};
     use std::time::Duration;
 
     #[test]
