@@ -237,9 +237,11 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                 rt.start_scripts_in(script);
             }
         }
-        if !animation_slots.is_empty() {
-            rustudio_engine::anim_replicate::sync_live(&rt.lua, animation_slots);
-        }
+        // Always invoke `sync_live` even when `animation_slots` is empty:
+        // it also retries deferred `OnCombinedUpdate` / slot mirrors once a
+        // rig finishes parenting into Workspace, releases destroyed animators,
+        // and stops remote mirrors once `LocalPlayer.Character` arrives.
+        rustudio_engine::anim_replicate::sync_live(&rt.lua, animation_slots);
         rt.dispatch();
     });
     // A Sound that is already `Playing = true` when it replicates reports no
