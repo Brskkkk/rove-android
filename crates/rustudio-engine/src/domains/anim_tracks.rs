@@ -1636,7 +1636,7 @@ pub fn step_animator(lua: &Lua, animator: Ref, dt: f64) -> mlua::Result<()> {
 fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()> {
     let _animator = rustudio_core::bench::scope("animator");
     let advance = rustudio_core::bench::scope("anim_tracks_advance");
-    let order = {
+    let order: Vec<Ref> = {
         let mut t = tracks(lua);
         if only_owner.is_none() {
             t.steps += 1;
