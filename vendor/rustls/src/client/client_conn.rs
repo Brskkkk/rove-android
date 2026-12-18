@@ -132,6 +132,47 @@ pub trait ResolvesClientCert: fmt::Debug + Send + Sync {
     fn has_certs(&self) -> bool;
 }
 
+/// Receives the server's optional TLS 1.3 private capability extension
+/// (`0xff00`) from `EncryptedExtensions` during an `RbxTransport` handshake.
+#[derive(Debug, Default)]
+pub struct RbxServerCapabilitiesSlot {
+    received: core::sync::atomic::AtomicBool,
+    lo: core::sync::atomic::AtomicU32,
+    hi: core::sync::atomic::AtomicU32,
+}
+
+impl RbxServerCapabilitiesSlot {
+    /// Creates an empty capability slot.
+    pub const fn new() -> Self {
+        Self {
+            received: core::sync::atomic::AtomicBool::new(false),
+            lo: core::sync::atomic::AtomicU32::new(0),
+            hi: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// Stores the decoded 64-bit capability mask received from the peer.
+    pub fn store(&self, caps: u64) {
+        use core::sync::atomic::Ordering;
+        self.lo.store(caps as u32, Ordering::Relaxed);
+        self.hi.store((caps >> 32) as u32, Ordering::Relaxed);
+        self.received.store(true, Ordering::Release);
+    }
+
+    /// Returns the peer's capability mask if `0xff00` was received in
+    /// `EncryptedExtensions`.
+    pub fn get(&self) -> Option<u64> {
+        use core::sync::atomic::Ordering;
+        if self.received.load(Ordering::Acquire) {
+            let lo = self.lo.load(Ordering::Relaxed) as u64;
+            let hi = self.hi.load(Ordering::Relaxed) as u64;
+            Some(lo | (hi << 32))
+        } else {
+            None
+        }
+    }
+}
+
 /// Common configuration for (typically) all connections made by a program.
 ///
 /// Making one of these is cheap, though one of the inputs may be expensive: gathering trust roots
@@ -165,6 +206,10 @@ pub struct ClientConfig {
     /// Optional RbxTransport capability mask, encoded little-endian in TLS extension 0xff00.
     /// Defaults to None; only the RbxTransport client enables this private extension.
     pub rbx_transport_capabilities: Option<u64>,
+    /// Optional sink receiving the server's TLS 1.3 `0xff00` RbxTransport
+    /// capability mask from `EncryptedExtensions` (little-endian `u64`).
+    /// Defaults to None.
+    pub rbx_transport_server_capabilities: Option<Arc<RbxServerCapabilitiesSlot>>,
     /// Which ALPN protocols we include in our client hello.
     /// If empty, no ALPN extension is sent.
     pub alpn_protocols: Vec<Vec<u8>>,

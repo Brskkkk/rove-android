@@ -61,6 +61,7 @@ pub struct CommonState {
     pub(crate) refresh_traffic_keys_pending: bool,
     pub(crate) fips: bool,
     pub(crate) tls13_tickets_received: u32,
+    pub(crate) rbx_transport_server_capabilities: Option<u64>,
 }
 
 impl CommonState {
@@ -94,6 +95,7 @@ impl CommonState {
             refresh_traffic_keys_pending: false,
             fips: false,
             tls13_tickets_received: 0,
+            rbx_transport_server_capabilities: None,
         }
     }
 
@@ -187,6 +189,12 @@ impl CommonState {
     /// handshake occurred.
     pub fn handshake_kind(&self) -> Option<HandshakeKind> {
         self.handshake_kind
+    }
+
+    /// Returns the server's TLS 1.3 private RbxTransport capability mask
+    /// (`0xff00`) from `EncryptedExtensions`, when present.
+    pub fn rbx_transport_server_capabilities(&self) -> Option<u64> {
+        self.rbx_transport_server_capabilities
     }
 
     pub(crate) fn is_tls13(&self) -> bool {

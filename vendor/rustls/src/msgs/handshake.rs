@@ -1251,6 +1251,10 @@ extension_struct! {
         /// Encrypted inner client hello response (draft-ietf-tls-esni)
         ExtensionType::EncryptedClientHello =>
             pub(crate) encrypted_client_hello_ack: Option<ServerEncryptedClientHello>,
+
+        /// Private RbxTransport server capabilities (8-byte little-endian u64 when present).
+        ExtensionType::RbxTransportCapabilities =>
+            pub(crate) rbx_transport_capabilities: Option<Payload<'a>>,
     } + {
         pub(crate) unknown_extensions: BTreeSet<u16>,
     }
@@ -1276,6 +1280,7 @@ impl ServerExtensions<'_> {
             early_data_ack,
             ticket_request,
             encrypted_client_hello_ack,
+            rbx_transport_capabilities,
             unknown_extensions,
         } = self;
         ServerExtensions {
@@ -1296,6 +1301,7 @@ impl ServerExtensions<'_> {
             early_data_ack,
             ticket_request,
             encrypted_client_hello_ack,
+            rbx_transport_capabilities: rbx_transport_capabilities.map(|x| x.into_owned()),
             unknown_extensions,
         }
     }

@@ -43,7 +43,9 @@ use rove_client_core::transport::session::{
 };
 #[cfg(feature = "transport")]
 use rove_client_core::transport::{
-    connect_webtransport_with_delivery_detailed, Connection, IssuedAllocation,
+    close_endpoint, connect_rbx_transport_with_delivery_detailed,
+    connect_webtransport_with_delivery_detailed, IssuedAllocation, QuicEndpoint,
+    SessionConnection as Connection, TransportKind, RBX_TRANSPORT_CAPABILITY_CANDIDATES,
 };
 
 /// The application and channel a join's login packets and replication stream
@@ -1492,7 +1494,8 @@ impl Session {
     fn ping_telemetry(&self) -> SessionPingTelemetry {
         SessionPingTelemetry {
             clock: self.ping_clock,
-            supported_profile: matches!(self.negotiated, 0 | 0x10_0000),
+            supported_profile: self.negotiated == 0
+                || (self.negotiated & BYTECODE_RANGE_CAPABILITY) != 0,
             extended_family_seen: self.extended_family_seen,
             integrity: self.integrity.clone(),
         }
@@ -2548,6 +2551,247 @@ const MAX_STREAMS: usize = 512;
 #[cfg(feature = "transport")]
 const READER_QUEUE: usize = 8192;
 
+/// Which live transport(s) [`run`] attempts for each candidate endpoint.
+///
+/// Controlled optionally by `RUSTUDIO_TRANSPORT`:
+/// - `auto` (default): try native `RbxTransport` (`ALPN = "rbx-rtcio"`) across
+///   the candidate client capability masks first, falling back to HTTP/3
+///   WebTransport (`h3`) if the endpoint rejects `rbx-rtcio`.
+/// - `rbx-rtcio` / `rtcio` / `native` / `quic`: native `RbxTransport` only.
+/// - `webtransport` / `wt` / `h3`: HTTP/3 WebTransport only.
+#[cfg_attr(not(feature = "transport"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportMode {
+    Auto,
+    RbxTransportOnly,
+    WebTransportOnly,
+}
+
+#[cfg_attr(not(feature = "transport"), allow(dead_code))]
+impl TransportMode {
+    fn from_env_str(raw: Option<&str>) -> Self {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Auto;
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "rbx-rtcio" | "rtcio" | "native" | "quic" | "rbxtransport" => Self::RbxTransportOnly,
+            "webtransport" | "wt" | "h3" => Self::WebTransportOnly,
+            _ => Self::Auto,
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    fn from_env() -> Self {
+        let val = std::env::var("RUSTUDIO_TRANSPORT").ok();
+        Self::from_env_str(val.as_deref())
+    }
+}
+
+#[cfg(feature = "transport")]
+const RBX_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Try connecting to one candidate endpoint using the active [`TransportMode`].
+///
+/// For native `RbxTransport` (`rbx-rtcio`), this tries each candidate client
+/// capability mask in [`RBX_TRANSPORT_CAPABILITY_CANDIDATES`] and verifies that
+/// the negotiated mask includes [`BYTECODE_RANGE_CAPABILITY`]. Unreachable UDP
+/// endpoints (`rx_dgrams == 0` on timeout) fail fast so alternate endpoints are
+/// tried without wasting multiple timeouts; explicit ALPN rejections jump
+/// straight to the WebTransport (`h3`) fallback in `Auto` mode.
+#[cfg(feature = "transport")]
+async fn connect_endpoint_candidate(
+    candidate: &IssuedAllocation,
+    delivery: &std::sync::Arc<DatagramDelivery>,
+    mode: TransportMode,
+    budget: std::time::Duration,
+    handover: Option<&crate::live_world::LiveWorld>,
+) -> Result<
+    (
+        QuicEndpoint,
+        Connection,
+        std::sync::Arc<rove_client_core::transport::RuppUdpSocket>,
+    ),
+    RunError,
+> {
+    let stop_requested = || handover.is_some_and(|h| h.stop_requested());
+    let deadline = std::time::Instant::now() + budget;
+    let mut rbx_had_reply = false;
+    let mut last_err = RunError {
+        message: format!("connect to {} did not start", candidate.endpoint),
+        retryable: true,
+    };
+
+    if matches!(mode, TransportMode::Auto | TransportMode::RbxTransportOnly) {
+        let rupp_modes: &[bool] = if candidate.is_direct_without_token() {
+            &[true, false]
+        } else {
+            &[true]
+        };
+        'rupp: for &use_rupp in rupp_modes {
+            for (mask_idx, &mask) in RBX_TRANSPORT_CAPABILITY_CANDIDATES.iter().enumerate() {
+                if stop_requested() {
+                    return Err(RunError {
+                        message: "cancelled".to_owned(),
+                        retryable: false,
+                    });
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    last_err = RunError {
+                        message: format!("connect to {} timed out", candidate.endpoint),
+                        retryable: true,
+                    };
+                    break 'rupp;
+                }
+                let attempt_timeout = remaining.min(RBX_ATTEMPT_TIMEOUT);
+                let mut attempt_alloc = candidate.clone();
+                attempt_alloc.capabilities = mask;
+                log::info!(
+                    "session: trying native rbx-rtcio to {} (mask {}/{}: {:016x}, rupp={})",
+                    candidate.endpoint,
+                    mask_idx + 1,
+                    RBX_TRANSPORT_CAPABILITY_CANDIDATES.len(),
+                    mask,
+                    use_rupp
+                );
+                match connect_rbx_transport_with_delivery_detailed(
+                    &attempt_alloc,
+                    Some(delivery.clone()),
+                    use_rupp,
+                    Some(attempt_timeout),
+                )
+                .await
+                {
+                    Ok((ep, conn, sock)) => {
+                        let negotiated = conn
+                            .negotiated_capabilities()
+                            .map(|c| c.negotiated)
+                            .unwrap_or(0);
+                        if negotiated & BYTECODE_RANGE_CAPABILITY != 0 {
+                            return Ok((ep, conn, sock));
+                        }
+                        let server_hex = conn
+                            .negotiated_capabilities()
+                            .and_then(|c| c.server_advertised)
+                            .map(|m| format!("{m:016x}"))
+                            .unwrap_or_else(|| "none".to_owned());
+                        log::warn!(
+                            "session: native rbx-rtcio to {} negotiated {:016x} without bytecode range (offered={:016x}, server={server_hex}); trying next mask",
+                            candidate.endpoint,
+                            negotiated,
+                            mask
+                        );
+                        conn.close(0, b"bytecode range unsupported");
+                        close_endpoint(&ep, 0, b"bytecode range unsupported");
+                        last_err = RunError {
+                            message: format!(
+                                "rbx-rtcio server did not negotiate bytecode range (offered={mask:016x}, server={server_hex}, negotiated={negotiated:016x})"
+                            ),
+                            retryable: true,
+                        };
+                    }
+                    Err((error, rx_dgrams)) => {
+                        log::warn!(
+                            "session: native rbx-rtcio to {} failed (mask={:016x}, rupp={}, rx_dgrams={}): {error}",
+                            candidate.endpoint,
+                            mask,
+                            use_rupp,
+                            rx_dgrams
+                        );
+                        let retryable = error.is_retryable();
+                        let alpn_rejected = error.is_alpn_rejected();
+                        last_err = RunError {
+                            message: error.to_string(),
+                            retryable,
+                        };
+                        if !retryable {
+                            return Err(last_err);
+                        }
+                        if alpn_rejected {
+                            log::info!(
+                                "session: {} rejected ALPN rbx-rtcio; skipping remaining native masks",
+                                candidate.endpoint
+                            );
+                            break 'rupp;
+                        }
+                        if rx_dgrams > 0 {
+                            rbx_had_reply = true;
+                        }
+                        if rx_dgrams == 0 {
+                            if use_rupp && rupp_modes.len() > 1 {
+                                log::info!(
+                                    "session: no UDP reply from direct endpoint {} with RUPP; retrying raw QUIC",
+                                    candidate.endpoint
+                                );
+                                continue 'rupp;
+                            }
+                            // No UDP packets returned for rbx-rtcio: skip the remaining
+                            // native masks and allow one bounded WebTransport fallback
+                            // (in case this edge silently drops non-h3 ALPNs).
+                            break 'rupp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if matches!(mode, TransportMode::Auto | TransportMode::WebTransportOnly) {
+        if stop_requested() {
+            return Err(RunError {
+                message: "cancelled".to_owned(),
+                retryable: false,
+            });
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(last_err);
+        }
+        let wt_timeout = if mode == TransportMode::Auto && !rbx_had_reply {
+            remaining.min(RBX_ATTEMPT_TIMEOUT)
+        } else {
+            remaining
+        };
+        if mode == TransportMode::Auto {
+            log::info!(
+                "session: falling back to WebTransport (h3) for {}",
+                candidate.endpoint
+            );
+        }
+        match tokio::time::timeout(
+            wt_timeout,
+            connect_webtransport_with_delivery_detailed(candidate, Some(delivery.clone())),
+        )
+        .await
+        {
+            Ok(Ok((ep, conn, sock))) => return Ok((ep, Connection::WebTransport(conn), sock)),
+            Ok(Err(error)) => {
+                log::warn!(
+                    "session: WebTransport connect to {} failed: {error}",
+                    candidate.endpoint
+                );
+                let retryable = error.is_retryable();
+                last_err = RunError {
+                    message: error.to_string(),
+                    retryable,
+                };
+            }
+            Err(_) => {
+                log::warn!(
+                    "session: WebTransport connect to {} timed out",
+                    candidate.endpoint
+                );
+                last_err = RunError {
+                    message: format!("connect to {} timed out", candidate.endpoint),
+                    retryable: true,
+                };
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
 /// Run one live join against the issued allocation, feeding `session` until the
 /// peer finishes or the deadline passes.
 ///
@@ -2607,6 +2851,7 @@ pub async fn run(
         message: "connect did not start".to_owned(),
         retryable: true,
     };
+    let transport_mode = TransportMode::from_env();
     let per_endpoint_timeout = if candidates.len() > 1 {
         std::time::Duration::from_secs(18)
     } else {
@@ -2627,33 +2872,25 @@ pub async fn run(
                 candidate.endpoint
             );
         }
-        match tokio::time::timeout(
+        match connect_endpoint_candidate(
+            candidate,
+            &delivery,
+            transport_mode,
             per_endpoint_timeout,
-            connect_webtransport_with_delivery_detailed(candidate, Some(delivery.clone())),
+            session.handover.as_ref(),
         )
         .await
         {
-            Ok(Ok((ep, conn, sock))) => {
+            Ok((ep, conn, sock)) => {
                 connected = Some((candidate.endpoint, ep, conn, sock));
                 break;
             }
-            Ok(Err(error)) => {
-                log::warn!("session: connect to {} failed: {error}", candidate.endpoint);
-                let retryable = error.is_retryable();
-                last_connect_err = RunError {
-                    message: error.to_string(),
-                    retryable,
-                };
+            Err(error) => {
+                let retryable = error.retryable;
+                last_connect_err = error;
                 if !retryable {
                     return Err(last_connect_err);
                 }
-            }
-            Err(_) => {
-                log::warn!("session: connect to {} timed out", candidate.endpoint);
-                last_connect_err = RunError {
-                    message: format!("connect to {} timed out", candidate.endpoint),
-                    retryable: true,
-                };
             }
         }
     }
@@ -2662,10 +2899,36 @@ pub async fn run(
         None => return Err(last_connect_err),
     };
     session.stage = Stage::Connected;
-    log::info!("session: connected to {connected_addr}");
+    log::info!(
+        "session: connected to {connected_addr} via {}",
+        connection.kind()
+    );
     // A caller polls a join from a render loop; `progress` is what makes those
     // polls say "connected" rather than "idle" while the session runs.
     progress(session);
+
+    // The capability the login packets ask for has to be the one the handshake
+    // negotiated. Before this check a server that did not advertise it was sent
+    // a range it had refused, and rove's live session closes the connection at
+    // exactly this point rather than continue into a mismatched login.
+    let cap_info = connection
+        .negotiated_capabilities()
+        .ok_or("the server negotiated no capabilities")?;
+    let negotiated = cap_info.negotiated;
+    if negotiated & BYTECODE_RANGE_CAPABILITY == 0 {
+        connection.close(0, b"bytecode range unsupported");
+        return Err("the server did not negotiate the bytecode range".into());
+    }
+    log::info!(
+        "session: capabilities negotiated via {} (offered={:016x}, server={}, negotiated={:016x})",
+        connection.kind(),
+        cap_info.client_offered,
+        cap_info
+            .server_advertised
+            .map(|m| format!("{m:016x}"))
+            .unwrap_or_else(|| "implicit".to_owned()),
+        negotiated
+    );
 
     // The server expects the control applications announced before a login is
     // read. rove's live session sends one empty control-open on each of 0, 4
@@ -2677,20 +2940,18 @@ pub async fn run(
             .await
             .map_err(|_| "control channel could not be opened")?;
     }
-
-    // The capability the login packets ask for has to be the one the handshake
-    // negotiated. Before this check a server that did not advertise it was sent
-    // a range it had refused, and rove's live session closes the connection at
-    // exactly this point rather than continue into a mismatched login.
-    let negotiated = connection
-        .capability_negotiation()
-        .map(|caps| caps.negotiated())
-        .ok_or("the server negotiated no capabilities")?;
-    if negotiated & BYTECODE_RANGE_CAPABILITY == 0 {
-        connection.close(0u32.into(), b"bytecode range unsupported");
-        return Err("the server did not negotiate the bytecode range".into());
+    // Native `rbx-rtcio` opens its reliable replication lanes up front
+    // (matching `rustudio-net/src/live.rs` and `RBX::RbxTransportConnection`).
+    // `ReliableSender` retains each open stream so subsequent writes to `(4, 1)`
+    // or `(4, 7)` reuse the same stream without duplicating headers.
+    if connection.kind() == TransportKind::RbxTransport {
+        for channel in [0u32, 1, 2, 4, 7, 8, 9, 10, 12, 13] {
+            sender
+                .open(REPLICATION_APPLICATION, channel)
+                .await
+                .map_err(|_| "replication channel could not be opened")?;
+        }
     }
-    log::info!("session: capabilities negotiated: {negotiated:016x}");
     // The ping responder reads the profile from these bits: on the QUIC profile
     // the legacy replication statistics are not collected, and the reply says so
     // by blocking that provider rather than sending a zero it never measured.
@@ -2852,8 +3113,8 @@ pub async fn run(
                         // opened one; the first packet path can still work.
                         log::warn!(
                             "session: no further reliable stream: {error} (close={:?}, driver_notes={:?})",
-                            rove_client_core::transport::current_close_metadata(&connection),
-                            rove_client_core::transport::take_driver_notes(),
+                            connection.current_close_metadata(),
+                            connection.driver_notes(),
                         );
                         // Still read what is already queued: a server that
                         // opened its streams and then closed the connection
@@ -3110,8 +3371,8 @@ pub async fn run(
             _ = &mut connection_closed => {
                 log::warn!(
                     "session: the connection ended (close={:?}, driver_notes={:?})",
-                    rove_client_core::transport::current_close_metadata(&connection),
-                    rove_client_core::transport::take_driver_notes(),
+                    connection.current_close_metadata(),
+                    connection.driver_notes(),
                 );
                 end = Some("the connection ended");
                 break;
@@ -3177,7 +3438,7 @@ pub async fn run(
     );
     progress(session);
     // A join's own shutdown must not outlive its deadline either.
-    connection.close(0u32.into(), b"done");
+    connection.close(0, b"done");
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), endpoint.wait_idle()).await;
     Ok(session.stage.clone())
 }
@@ -5453,5 +5714,39 @@ mod worker_timing_tests {
         session.active_right_grips.insert("7:2".into(), active);
         session.prune_right_grip_on_remove("1:3");
         assert!(session.active_right_grips.is_empty());
+    }
+
+    #[test]
+    fn transport_mode_and_rbx_rtcio_ping_profile() {
+        assert_eq!(TransportMode::from_env_str(None), TransportMode::Auto);
+        assert_eq!(TransportMode::from_env_str(Some("")), TransportMode::Auto);
+        assert_eq!(TransportMode::from_env_str(Some("auto")), TransportMode::Auto);
+        assert_eq!(
+            TransportMode::from_env_str(Some("rbx-rtcio")),
+            TransportMode::RbxTransportOnly
+        );
+        assert_eq!(
+            TransportMode::from_env_str(Some("RTCIO")),
+            TransportMode::RbxTransportOnly
+        );
+        assert_eq!(
+            TransportMode::from_env_str(Some("webtransport")),
+            TransportMode::WebTransportOnly
+        );
+        assert_eq!(
+            TransportMode::from_env_str(Some("h3")),
+            TransportMode::WebTransportOnly
+        );
+
+        let mut session = Session::with_focus_enabled(false);
+        assert!(session.ping_telemetry().supported_profile);
+        session.set_negotiated(BYTECODE_RANGE_CAPABILITY);
+        assert!(session.ping_telemetry().supported_profile);
+        session.set_negotiated(0x0220_0100_0050_1001);
+        assert!(session.ping_telemetry().supported_profile);
+        session.set_negotiated(0x000d_d3e7_50f3_0892);
+        assert!(session.ping_telemetry().supported_profile);
+        session.set_negotiated(0x0000_0000_0000_0001);
+        assert!(!session.ping_telemetry().supported_profile);
     }
 }
