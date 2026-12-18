@@ -444,6 +444,7 @@ function M.RegisterKeyframeSequence(self, kfs)
     reg_seq += 1
     local id = "rbxtemp://kfs/" .. reg_seq
     registered[id] = kfs
+    if __rs_anim_note_registered then __rs_anim_note_registered() end
     return id
 end
 function M.RegisterAnimationClip(self, clip)
@@ -453,11 +454,17 @@ function M.RegisterAnimationClip(self, clip)
     reg_seq += 1
     local id = "rbxtemp://clip/" .. reg_seq
     registered[id] = clip
+    if __rs_anim_note_registered then __rs_anim_note_registered() end
     return id
 end
 M.RegisterActiveKeyframeSequence = M.RegisterKeyframeSequence
 -- The anim domain (src/domains/anim_lib.luau) registers and looks up ids too.
-function __rs_anim_register(id, clip) registered[id] = clip; sequences[id] = nil; __rs_anim_forget(id) end
+function __rs_anim_register(id, clip)
+    registered[id] = clip
+    sequences[id] = nil
+    if __rs_anim_note_registered then __rs_anim_note_registered() end
+    __rs_anim_forget(id)
+end
 function __rs_anim_registered(id) return registered[id] end
 
 -- FloatCurve's wire records: u16 mode, f32 value/left/right; a version-1

@@ -1327,6 +1327,39 @@ fn duplicate_timestamps_and_older_time_delta_groups_are_rejected_as_stale() {
 }
 
 #[test]
+fn same_timestamp_distinct_properties_are_merged_not_dropped() {
+    let mixed_schema = wide_schema(&[("ReplicationPV", 57), ("PhysicsRepRootPart", 28)]);
+    let world = world();
+    let mut receiver = Receiver::default();
+    receiver.configure(true);
+
+    // First record at step 200 carries ReplicationPV (bit 0 -> mask 1).
+    let p1 = receiver
+        .prepare(&packet(200, 0, &[(42, 1, vec![0xe1])]), &mixed_schema, &world.view())
+        .unwrap();
+    assert_eq!(p1.records.len(), 1);
+    assert!(p1.records[0].fields.contains_key("ReplicationPV"));
+    receiver.committed(p1);
+
+    // Second record at the EXACT same step 200 carries PhysicsRepRootPart (bit 1 -> mask 2).
+    // Must be accepted instead of dropped as stale, while a duplicate PhysicsRepRootPart at
+    // step 200 is still rejected.
+    let mut ref_body = vec![1u8]; // scope 1
+    ref_body.extend(17u32.to_le_bytes());
+    let p2 = receiver
+        .prepare(&packet(200, 0, &[(42, 2, ref_body.clone())]), &mixed_schema, &world.view())
+        .unwrap();
+    assert_eq!(p2.records.len(), 1);
+    assert!(p2.records[0].fields.contains_key("PhysicsRepRootPart"));
+    receiver.committed(p2);
+
+    let dup = receiver
+        .prepare(&packet(200, 0, &[(42, 2, ref_body)]), &mixed_schema, &world.view())
+        .unwrap();
+    assert!(dup.records.is_empty(), "duplicate same-property same-step record must remain stale");
+}
+
+#[test]
 fn non_pv_decode_failure_does_not_reset_proven_pv_format() {
     let mixed_schema = wide_schema(&[("ReplicationPV", 57), ("BadBool", 9)]);
     let world = world();

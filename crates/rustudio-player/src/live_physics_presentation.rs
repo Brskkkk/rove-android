@@ -268,7 +268,6 @@ impl Track {
 #[derive(Clone, Copy)]
 struct RigRootCacheEntry {
     tree_revision: u64,
-    cframe_counter: u64,
     live_root: Option<Ref>,
     assembly_root: Option<Ref>,
 }
@@ -297,27 +296,52 @@ fn eligible(
     if !doc::is_a(inst.class.as_str(), "BasePart") || inst.class == "Terrain" { return None; }
     let root = match doc.prop(part, "AssemblyRootPart") {
         Some(Variant::Ref(r)) if doc.exists(r) => r,
-        _ => part,
+        _ => doc.physics_rep_root(part).unwrap_or(part),
     };
     if owner.local_character_root == Some(root) || owner.owns(doc, part, root) { return None; }
     let mut ancestor = inst.parent();
     for _ in 0..128 {
         if ancestor == ws || ancestor.is_none() { return Some(None); }
         if doc.is_rig_model(ancestor) {
-            let entry = match rig_cache.get(&ancestor).copied() {
-                Some(e)
-                    if e.tree_revision == doc.tree_revision
-                        && e.cframe_counter == doc.replicated_cframe_counter =>
-                {
-                    e
+            let cached = rig_cache.get(&ancestor).copied().filter(|e| {
+                if e.tree_revision != doc.tree_revision {
+                    return false;
                 }
-                _ => {
+                match e.live_root {
+                    Some(lr) if lr == part => {
+                        // Moving the current live root itself only confirms it;
+                        // re-resolve only if the server reassigned PhysicsRepRootPart.
+                        doc.physics_rep_root(part).is_none_or(|rr| rr == part)
+                    }
+                    Some(lr) => {
+                        // Another part in the same rig arrived: only invalidate
+                        // if this part actually outranks the cached live root in
+                        // replicated CFrame recency or PhysicsRepRootPart.
+                        let part_phys = doc.physics_cframe_seq.get(&part).copied().unwrap_or(0);
+                        let lr_phys = doc.physics_cframe_seq.get(&lr).copied().unwrap_or(0);
+                        if part_phys > lr_phys {
+                            return false;
+                        }
+                        if part_phys == 0 && lr_phys == 0 {
+                            let part_seq = doc.replicated_cframe_seq.get(&part).copied().unwrap_or(0);
+                            let lr_seq = doc.replicated_cframe_seq.get(&lr).copied().unwrap_or(0);
+                            if part_seq > lr_seq {
+                                return false;
+                            }
+                        }
+                        doc.physics_rep_root(part).is_none_or(|rr| rr == lr)
+                    }
+                    None => false,
+                }
+            });
+            let entry = match cached {
+                Some(e) => e,
+                None => {
                     let live_root = doc.rig_live_root(ancestor);
                     let assembly_root =
                         live_root.map(|r| doc.character_assembly_root(ancestor, r));
                     let e = RigRootCacheEntry {
                         tree_revision: doc.tree_revision,
-                        cframe_counter: doc.replicated_cframe_counter,
                         live_root,
                         assembly_root,
                     };

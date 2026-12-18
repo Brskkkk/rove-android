@@ -145,9 +145,12 @@ pub enum Reader {
     /// WeldConstraints whose offset must be taken before the physics step
     /// (crates/rustudio-player/src/play.rs `activate_weld_offsets`).
     WeldActivation = 30,
+    /// Dialog instances under Workspace (crates/rustudio-engine/src/runtime_ext.rs
+    /// `GuiService:GetClosestDialogToPosition`).
+    Dialogs = 31,
 }
 
-const JOURNAL_READERS: usize = Reader::WeldActivation as usize + 1;
+const JOURNAL_READERS: usize = Reader::Dialogs as usize + 1;
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {
@@ -168,6 +171,9 @@ struct Journal {
     styles: Option<Vec<Mark>>,
     prompts: Option<Vec<Mark>>,
     tags: Option<Vec<Mark>>,
+    /// Tree marks for `GuiService:GetClosestDialogToPosition` so per-frame
+    /// CoreScript Heartbeat queries never walk the whole DataModel.
+    dialogs: Option<Vec<Mark>>,
     /// Next sequence number each reader wants; None = hasn't read yet.
     read: [Option<u64>; JOURNAL_READERS],
     /// The joint graph's position (crates/rustudio-engine/src/domains/world_part.rs), read through
@@ -593,6 +599,37 @@ pub fn studio_default(class: &str, name: &str) -> Option<Variant> {
 /// of a record.
 pub fn class_default(class: &str, name: &str) -> Option<Variant> {
     prop_plan(ustr(class), ustr(name)).and_then(|p| p.fixed.clone())
+}
+
+/// Reads a property directly off a standalone `WeakDom`, following the same
+/// serialized-alias and reflection-default rules as `Document::prop` (used on
+/// worker threads decoding animation clips without transferring instances into
+/// the live DataModel).
+pub fn dom_prop(dom: &WeakDom, r: Ref, name: &str) -> Option<Variant> {
+    let key = ustr(name);
+    let inst = dom.get_by_ref(r)?;
+    if let Some(v) = inst.properties.get(&key) {
+        return Some(v.clone());
+    }
+    let plan = prop_plan(inst.class, key)?;
+    if let Some(alt) = plan.stored_as {
+        if let Some(v) = inst.properties.get(&alt) {
+            return Some(v.clone());
+        }
+    }
+    if let Some(v) = &plan.fixed {
+        return Some(v.clone());
+    }
+    if let Some(v) = inst.properties.get(&plan.xml) {
+        return Some(v.clone());
+    }
+    if let Some(v) = &plan.xml_default {
+        return Some(v.clone());
+    }
+    match &plan.upper {
+        Some(u) => dom_prop(dom, r, u),
+        None => None,
+    }
 }
 
 /// What `Instance.new(class)` reads in Studio where the reflection
@@ -1134,6 +1171,7 @@ impl Document {
                 styles: None,
                 prompts: None,
                 tags: None,
+                dialogs: None,
                 read: [None; JOURNAL_READERS],
                 graph_pos: std::sync::atomic::AtomicU64::new(0),
             },
@@ -1263,6 +1301,7 @@ impl Document {
         self.journal.styles = None;
         self.journal.prompts = None;
         self.journal.tags = None;
+        self.journal.dialogs = None;
         self.style_revision += 1;
         self.reset_general_marks();
     }
@@ -1327,7 +1366,15 @@ impl Document {
                 name == "Tags",
             ),
         };
-        for queue in [prompts.then_some(&mut j.prompts), tags.then_some(&mut j.tags)].into_iter().flatten() {
+        let dialogs = matches!(m, Mark::Tree(_));
+        for queue in [
+            prompts.then_some(&mut j.prompts),
+            tags.then_some(&mut j.tags),
+            dialogs.then_some(&mut j.dialogs),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if let Some(marks) = queue {
                 if marks.len() >= mech::JOURNAL_READER_LAG { *queue = None; }
                 else { marks.push(m); }
@@ -1349,6 +1396,7 @@ impl Document {
         let dedicated = match reader {
             Reader::Prompts => Some(&mut j.prompts),
             Reader::Tags => Some(&mut j.tags),
+            Reader::Dialogs => Some(&mut j.dialogs),
             _ => None,
         };
         let out = if let Some(marks) = dedicated {
@@ -2088,16 +2136,41 @@ impl Document {
         None
     }
 
+    /// Returns the server-replicated `BasePart.PhysicsRepRootPart` for `part`
+    /// when set to a live `BasePart` (Roblox 0.735 `WorkspaceSynchHelper` /
+    /// `PhysicsReceiverS2` authoritative assembly replication root).
+    pub fn physics_rep_root(&self, part: Ref) -> Option<Ref> {
+        let rep_key = ustr("PhysicsRepRootPart");
+        match self.dom.get_by_ref(part)?.properties.get(&rep_key) {
+            Some(Variant::Ref(r))
+                if r.is_some()
+                    && self.exists(*r)
+                    && self.class_of(*r).is_some_and(|c| is_a(&c, "BasePart")) =>
+            {
+                Some(*r)
+            }
+            _ => None,
+        }
+    }
+
     /// Resolves the physics assembly root for a character's `root` part (the
     /// part carrying `NetworkOwnerV3` on live servers).
     ///
-    /// On live Roblox servers `AssemblyRootPart` is `NotReplicated`, so custom
-    /// rigs whose largest/highest-`RootPriority` welded part is not
-    /// `HumanoidRootPart` carry their ownership grant on that welded part.
+    /// On live Roblox servers `AssemblyRootPart` is `NotReplicated`, while
+    /// `PhysicsRepRootPart` explicitly identifies the replicated assembly root
+    /// when set. Custom rigs whose largest/highest-`RootPriority` welded part
+    /// is not `HumanoidRootPart` carry their ownership grant on that part.
     pub fn character_assembly_root(&self, model: Ref, root: Ref) -> Ref {
         if let Some(Variant::Ref(a)) = self.prop(root, "AssemblyRootPart") {
             if self.exists(a) && self.class_of(a).is_some_and(|c| is_a(&c, "BasePart")) {
                 return a;
+            }
+        }
+        if let Some(rep_root) = self.physics_rep_root(root) {
+            if self.is_ancestor(model, rep_root)
+                || self.workspace().is_some_and(|ws| self.is_ancestor(ws, rep_root))
+            {
+                return rep_root;
             }
         }
         if !self.exists(model) || !self.exists(root) {
@@ -2374,10 +2447,25 @@ impl Document {
     /// position every frame; this resolves the actual part the server moves.
     pub fn rig_live_root(&self, model: Ref) -> Option<Ref> {
         let nominal = self.rig_nominal_root(model);
+        if let Some(nom) = nominal {
+            if let Some(rep_root) = self.physics_rep_root(nom) {
+                if self.is_ancestor(model, rep_root) {
+                    return Some(rep_root);
+                }
+            }
+        }
         if !self.physics_cframe_seq.is_empty() || !self.replicated_cframe_seq.is_empty() {
             let mut jointed: Vec<Ref> = Vec::new();
+            let mut rep_root_hint: Option<Ref> = None;
             for inst in self.dom.descendants_of(model) {
                 let jr = inst.referent();
+                if rep_root_hint.is_none() && is_a(&inst.class, "BasePart") {
+                    if let Some(rr) = self.physics_rep_root(jr) {
+                        if self.is_ancestor(model, rr) {
+                            rep_root_hint = Some(rr);
+                        }
+                    }
+                }
                 if crate::body::joint_enabled(self, jr) {
                     if let Some((a, b)) = crate::body::joint_parts(self, jr) {
                         for p in [a, b] {
@@ -2393,7 +2481,7 @@ impl Document {
                 }
             }
             if !jointed.is_empty() {
-                if let Some(p) = self.pick_replicated_root(&jointed, nominal) {
+                if let Some(p) = self.pick_replicated_root(&jointed, rep_root_hint.or(nominal)) {
                     return Some(p);
                 }
             } else {
@@ -2403,9 +2491,12 @@ impl Document {
                     .filter(|i| is_a(&i.class, "BasePart") && i.class != "Terrain")
                     .map(|i| i.referent())
                     .collect();
-                if let Some(p) = self.pick_replicated_root(&parts, nominal) {
+                if let Some(p) = self.pick_replicated_root(&parts, rep_root_hint.or(nominal)) {
                     return Some(p);
                 }
+            }
+            if let Some(rr) = rep_root_hint {
+                return Some(rr);
             }
         }
         if let Some(nom) = nominal {
@@ -4453,6 +4544,24 @@ mod implied_default_tests {
             Marks::Some(m) => assert_eq!(m.len(), 1),
             Marks::All => panic!("expected single scene mark"),
         }
+    }
+
+    #[test]
+    fn physics_rep_root_part_is_honored_by_rig_and_assembly_root_resolution() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Dragon"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let hrp = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let body = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("DragonBody"));
+        doc.dom
+            .get_by_ref_mut(hrp)
+            .unwrap()
+            .properties
+            .insert(ustr("PhysicsRepRootPart"), Variant::Ref(body));
+        assert_eq!(doc.physics_rep_root(hrp), Some(body));
+        assert_eq!(doc.rig_live_root(model), Some(body));
+        assert_eq!(doc.character_assembly_root(model, hrp), body);
     }
 
     /// RUSTUDIO_TEST_PLACE=<a .rbxl>: the same check over a real place

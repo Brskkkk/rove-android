@@ -384,6 +384,15 @@ impl ValueConverter {
             self.converted += 1;
             return Ok(Variant::Bool(*b));
         }
+        // Roblox 0.735 ISR internal Motor/Motor6D replication angle property
+        // (`InstanceStateReplicationBridge::nextGenReplicationPropWhiteList`):
+        // absent from `api-dump.json`, replicated as a finite float32 angle.
+        if property == "ReplicateCurrentAngle" && matches!(class, "Motor" | "Motor6D") {
+            if let Some(n) = v.as_f64().filter(|n| n.is_finite() && (*n as f32).is_finite()) {
+                self.converted += 1;
+                return Ok(Variant::Float32(n as f32));
+            }
+        }
         via_place_value(class, property, v)
     }
 

@@ -22,7 +22,7 @@ use std::time::Instant;
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
 use rustc_hash::{FxHashMap, FxHashSet};
-use rustudio_core::doc::{ClassIndex, Document, Reader};
+use rustudio_core::doc::{Document, Mark, Marks, Reader};
 use rustudio_core::math::Xform;
 use rustudio_render::scene::Scene;
 
@@ -80,18 +80,31 @@ impl Motion {
 }
 
 
+#[derive(Clone, Copy)]
+struct CachedRigMeta {
+    root: Option<Ref>,
+    assembly_root: Option<Ref>,
+}
+
 /// Render-only presentation state for remote characters: fallback motion,
 /// external attachments, draw offsets and camera shift.
 #[derive(Default)]
 pub(crate) struct RemotePresentation {
-    index: Option<ClassIndex>,
     doc_id: u64,
+    initialized: bool,
+    controllers: FxHashSet<Ref>,
     motions: HashMap<Ref, Motion>,
-    /// Cached `BasePart` descendants per character model, invalidated only when
-    /// `doc.tree_revision` changes so remote/local presentation never re-walks
-    /// every `Motor6D`, `Attachment`, `Sound`, and `Script` inside each rig.
+    /// Cached `BasePart` descendants per character model, invalidated
+    /// incrementally per model via `Reader::LiveRemotePresentation` marks
+    /// instead of globally on unrelated Workspace `tree_revision` churn.
     rig_parts: FxHashMap<Ref, Vec<Ref>>,
-    rig_parts_tree_rev: u64,
+    /// Reverse index `part -> rig model` for O(1) per-model invalidation on
+    /// property writes and removals.
+    part_to_rig: FxHashMap<Ref, Ref>,
+    /// Cached `(rig_live_root, character_assembly_root)` per rig model,
+    /// avoiding repeated per-frame `descendants_of` + joint BFS scans across
+    /// every `Humanoid` / `AnimationController` in the server.
+    rig_meta: FxHashMap<Ref, CachedRigMeta>,
     /// Reused batch buffer for `Renderer::move_items_batch` (zero per-frame allocs).
     move_batch: Vec<(Ref, Xform, Xform)>,
     applied_batch: Vec<(Ref, Xform, Xform)>,
@@ -106,11 +119,13 @@ pub(crate) struct RemotePresentation {
 
 impl RemotePresentation {
     pub(crate) fn clear(&mut self) {
-        self.index = None;
         self.doc_id = 0;
+        self.initialized = false;
+        self.controllers.clear();
         self.motions.clear();
         self.rig_parts.clear();
-        self.rig_parts_tree_rev = 0;
+        self.part_to_rig.clear();
+        self.rig_meta.clear();
         self.move_batch.clear();
         self.applied_batch.clear();
         self.offset_parts.clear();
@@ -118,18 +133,203 @@ impl RemotePresentation {
         self.saved_camera_shift = None;
     }
 
-    fn parts_of(&mut self, doc: &Document, model: Ref) -> &[Ref] {
-        if self.rig_parts_tree_rev != doc.tree_revision || self.doc_id != doc.id {
-            self.rig_parts.clear();
-            self.rig_parts_tree_rev = doc.tree_revision;
+    fn invalidate_rig_parts(&mut self, model: Ref) {
+        if let Some(old_parts) = self.rig_parts.remove(&model) {
+            for p in old_parts {
+                if self.part_to_rig.get(&p) == Some(&model) {
+                    self.part_to_rig.remove(&p);
+                }
+            }
         }
-        self.rig_parts.entry(model).or_insert_with(|| {
-            doc.dom
+        self.rig_meta.remove(&model);
+    }
+
+    fn invalidate_ancestors(&mut self, doc: &Document, start: Ref) {
+        if self.rig_parts.is_empty() && self.rig_meta.is_empty() {
+            return;
+        }
+        let mut cur = start;
+        for _ in 0..64 {
+            if self.rig_parts.contains_key(&cur) || self.rig_meta.contains_key(&cur) {
+                self.invalidate_rig_parts(cur);
+            }
+            let Some(inst) = doc.dom.get_by_ref(cur) else { break };
+            let parent = inst.parent();
+            if parent.is_none() {
+                break;
+            }
+            cur = parent;
+        }
+    }
+
+    fn sync_marks(&mut self, doc: &mut Document) {
+        let marks = doc.marks_for(Reader::LiveRemotePresentation);
+        if !self.initialized || self.doc_id != doc.id || matches!(marks, Marks::All) {
+            self.doc_id = doc.id;
+            self.initialized = true;
+            self.controllers.clear();
+            self.rig_parts.clear();
+            self.part_to_rig.clear();
+            self.rig_meta.clear();
+            for inst in doc.dom.descendants() {
+                if matches!(inst.class.as_str(), "Humanoid" | "AnimationController") {
+                    self.controllers.insert(inst.referent());
+                }
+            }
+            return;
+        }
+        let Marks::Some(list) = marks else { return };
+        let mut saw_removed = false;
+        for mark in list {
+            match mark {
+                Mark::Tree(t) => {
+                    if let Some(m) = self.part_to_rig.get(&t).copied() {
+                        self.invalidate_rig_parts(m);
+                    }
+                    if self.rig_parts.contains_key(&t) || self.rig_meta.contains_key(&t) {
+                        self.invalidate_rig_parts(t);
+                    }
+                    if doc.dom.get_by_ref(t).is_some() {
+                        self.invalidate_ancestors(doc, t);
+                        for r in doc.subtree(t) {
+                            if let Some(inst) = doc.dom.get_by_ref(r) {
+                                if matches!(inst.class.as_str(), "Humanoid" | "AnimationController")
+                                {
+                                    self.controllers.insert(r);
+                                }
+                            }
+                            if let Some(m) = self.part_to_rig.get(&r).copied() {
+                                self.invalidate_rig_parts(m);
+                            }
+                        }
+                    } else {
+                        self.controllers.remove(&t);
+                        saw_removed = true;
+                    }
+                }
+                Mark::Prop(r, prop) => {
+                    let s = prop.as_str();
+                    match s {
+                        "PhysicsRepRootPart"
+                        | "AssemblyRootPart"
+                        | "NetworkOwnerV3"
+                        | "RootPart"
+                        | "PrimaryPart"
+                        | "RootPriority"
+                        | "Anchored"
+                        | "Part0"
+                        | "Part1"
+                        | "Enabled" => {
+                            if let Some(m) = self.part_to_rig.get(&r).copied() {
+                                self.rig_meta.remove(&m);
+                            } else if self.rig_meta.contains_key(&r) {
+                                self.rig_meta.remove(&r);
+                            } else if let Some(parent) =
+                                doc.dom.get_by_ref(r).map(|i| i.parent())
+                            {
+                                if self.rig_meta.contains_key(&parent) {
+                                    self.rig_meta.remove(&parent);
+                                } else if let Some(gp) =
+                                    doc.dom.get_by_ref(parent).map(|i| i.parent())
+                                {
+                                    if self.rig_meta.contains_key(&gp) {
+                                        self.rig_meta.remove(&gp);
+                                    }
+                                }
+                            }
+                        }
+                        "CFrame" => {
+                            if let Some(&m) = self.part_to_rig.get(&r) {
+                                if let Some(meta) = self.rig_meta.get(&m).copied() {
+                                    if let Some(lr) = meta.root {
+                                        if lr != r {
+                                            let r_phys = doc
+                                                .physics_cframe_seq
+                                                .get(&r)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let lr_phys = doc
+                                                .physics_cframe_seq
+                                                .get(&lr)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let outranks = r_phys > lr_phys
+                                                || (r_phys == 0
+                                                    && lr_phys == 0
+                                                    && doc
+                                                        .replicated_cframe_seq
+                                                        .get(&r)
+                                                        .copied()
+                                                        .unwrap_or(0)
+                                                        > doc
+                                                            .replicated_cframe_seq
+                                                            .get(&lr)
+                                                            .copied()
+                                                            .unwrap_or(0));
+                                            if outranks {
+                                                self.rig_meta.remove(&m);
+                                            }
+                                        }
+                                    } else {
+                                        self.rig_meta.remove(&m);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if saw_removed {
+            self.controllers.retain(|&c| doc.dom.get_by_ref(c).is_some());
+            let dead_models: Vec<Ref> = self
+                .rig_parts
+                .keys()
+                .copied()
+                .filter(|&m| doc.dom.get_by_ref(m).is_none())
+                .collect();
+            for m in dead_models {
+                self.invalidate_rig_parts(m);
+            }
+            self.rig_meta.retain(|&m, _| doc.dom.get_by_ref(m).is_some());
+        }
+    }
+
+    fn parts_of(&mut self, doc: &Document, model: Ref) -> &[Ref] {
+        if self.doc_id != doc.id {
+            self.rig_parts.clear();
+            self.part_to_rig.clear();
+            self.rig_meta.clear();
+            self.doc_id = doc.id;
+        }
+        if !self.rig_parts.contains_key(&model) {
+            let parts: Vec<Ref> = doc
+                .dom
                 .descendants_of(model)
                 .filter(|p| rustudio_core::doc::is_a(p.class.as_str(), "BasePart"))
                 .map(|p| p.referent())
-                .collect()
-        })
+                .collect();
+            for &p in &parts {
+                self.part_to_rig.insert(p, model);
+            }
+            self.rig_parts.insert(model, parts);
+        }
+        self.rig_parts.get(&model).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn rig_roots(&mut self, doc: &Document, model: Ref) -> CachedRigMeta {
+        if let Some(&meta) = self.rig_meta.get(&model) {
+            return meta;
+        }
+        // Populate `part_to_rig` alongside `rig_meta` so future `Mark::Prop` /
+        // `Mark::Tree` events on any part inside `model` invalidate O(1).
+        let _ = self.parts_of(doc, model);
+        let root = doc.rig_live_root(model).or_else(|| doc.character_root(model));
+        let assembly_root = root.map(|r| doc.character_assembly_root(model, r));
+        let meta = CachedRigMeta { root, assembly_root };
+        self.rig_meta.insert(model, meta);
+        meta
     }
 
     /// Keep the fallback tween anchored to the exact pose currently displayed
@@ -158,17 +358,15 @@ impl RemotePresentation {
     ) -> Vec<(Ref, Vec3)> {
         if self.doc_id != doc.id {
             self.clear();
-            self.doc_id = doc.id;
         }
-        let index = self.index.get_or_insert_with(|| ClassIndex::new(Reader::LiveRemotePresentation));
-        index.update(doc, |class| class == "Humanoid" || class == "AnimationController");
-        let controllers = index.list().to_vec();
+        self.sync_marks(doc);
         let Some(ws) = doc.workspace() else { self.motions.clear(); return Vec::new() };
         let Some(owner) = doc.owner() else { self.motions.clear(); return Vec::new() };
         let mut alive = FxHashSet::default();
         let mut offsets = Vec::new();
         let cframe_key = rustudio_core::ukey!("CFrame");
         let anchored_key = rustudio_core::ukey!("Anchored");
+        let controllers: Vec<Ref> = self.controllers.iter().copied().collect();
         for h in controllers {
             let Some(instance) = doc.dom.get_by_ref(h) else { continue };
             let model = instance.parent();
@@ -177,8 +375,9 @@ impl RemotePresentation {
                 alive.insert(model);
                 continue;
             }
-            let Some(root) = doc.rig_live_root(model).or_else(|| doc.character_root(model)) else { continue };
-            let assembly_root = doc.character_assembly_root(model, root);
+            let meta = self.rig_roots(doc, model);
+            let Some(root) = meta.root else { continue };
+            let assembly_root = meta.assembly_root.unwrap_or(root);
             if !doc.replicated_peer.contains_key(&root)
                 || owner.local_character_root == Some(assembly_root)
                 || owner.owns(doc, root, assembly_root)

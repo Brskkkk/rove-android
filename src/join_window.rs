@@ -203,6 +203,38 @@ fn live_drain_budget(playing: bool, pending_batches: usize) -> Duration {
     LIVE_DRAIN_BUDGET * multiplier
 }
 
+/// Escalates `live_drain_budget` when the oldest queued batch has waited past
+/// Roblox 0.735's `ProcessPacketsJob` head-wait-time thresholds (40–120 ms),
+/// preventing mobile frames at 15–25 FPS from hovering indefinitely at
+/// 150–380 ms worker-to-editor queue lag while still keeping a strict wall cap.
+fn live_drain_budget_for_age(
+    playing: bool,
+    pending_batches: usize,
+    oldest_age: Option<Duration>,
+) -> Duration {
+    let base = live_drain_budget(playing, pending_batches);
+    let Some(age) = oldest_age else { return base };
+    let age_ms = age.as_millis();
+    let age_multiplier = if !playing {
+        if age_ms >= 500 {
+            20
+        } else if age_ms >= 200 {
+            14
+        } else {
+            0
+        }
+    } else if age_ms >= 250 {
+        12
+    } else if age_ms >= 120 {
+        8
+    } else if age_ms >= 50 {
+        4
+    } else {
+        0
+    };
+    base.max(LIVE_DRAIN_BUDGET * age_multiplier)
+}
+
 /// Give the default loading script time to animate away before the fallback.
 const LOADING_SCREEN_GRACE: Duration = Duration::from_secs(3);
 
@@ -1097,9 +1129,12 @@ impl Editor {
         let apply_started = Instant::now();
         // Loading must catch up with the server before the bounded FIFO fills.
         // Keep frames responsive, but give the initial document more CPU than
-        // the steady-state play budget; a started chunk always finishes.
-        let budget = live_drain_budget(self.game.play.is_some(), live.pending());
+        // the steady-state play budget and escalate when head-wait age crosses
+        // Roblox 0.735's catch-up thresholds; a started chunk always finishes.
+        let playing = self.game.play.is_some();
+        let budget = live_drain_budget_for_age(playing, live.pending(), live.oldest_batch_age());
         let deadline = apply_started + budget;
+        let chunk_limit = if playing { 128 } else { 256 };
         let new_world = !self.join_win.installed;
         let mut drained_batches = 0usize;
         let mut drained_actions = 0usize;
@@ -1115,25 +1150,28 @@ impl Editor {
         let mut written = 0usize;
         let mut changes = Vec::new();
         let mut physics_parts: Vec<rbx_types::Ref> = Vec::new();
+        let mut physics_parts_seen: std::collections::HashSet<rbx_types::Ref> =
+            std::collections::HashSet::new();
         let mut initial_marker = false;
         loop {
-            // Drain bounded chunks of up to 64 actions from one queued batch at
-            // a time both during initial load and during live play. `Live::apply`
+            // Drain bounded chunks from one queued batch at a time both during
+            // initial load (256) and during live play (128). `Live::apply`
             // resolves waiting parents/refs once per chunk instead of once per
             // action, while `apply_ordered` flushes at every event/attribute/
             // sound/value/character barrier and all actions in a chunk share
             // the same `published_at` batch timestamp.
-            let Some(chunk) = live.take_replication_chunk(deadline, 64) else { break };
+            let Some(chunk) = live.take_replication_chunk(deadline, chunk_limit) else { break };
             drained_actions += chunk.actions.len();
             let before = if self.game.play.is_some() {
                 physics_parts.clear();
+                physics_parts_seen.clear();
                 for action in &chunk.actions {
                     if action.get("kind").and_then(|v| v.as_str()) == Some("set")
                         && action.get("fields").and_then(|f| f.get("CFrame")).is_some()
                     {
                         if let Some(id) = action.get("id").and_then(|v| v.as_str()) {
                             if let Some(part) = live_local.referent(id) {
-                                if !physics_parts.contains(&part) {
+                                if physics_parts_seen.insert(part) {
                                     physics_parts.push(part);
                                 }
                             }

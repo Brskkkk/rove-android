@@ -231,6 +231,10 @@ struct AnimState {
     /// Downloaded animation models being decoded off the gameplay thread.
     /// Kept per VM so a stopped session cannot hand its results to the next.
     clip_decodes: rustudio_core::asset_work::Jobs<Option<rbx_dom_weak::WeakDom>>,
+    /// Downloaded animation clips decoded & converted into `NativeSeq` off the
+    /// gameplay thread (zero live DOM instances, zero Luau pose tables, zero
+    /// `Mark::Tree` journal churn for KeyframeSequences).
+    native_clips: rustudio_core::asset_work::Jobs<anim_tracks::DecodedClip>,
 }
 
 fn state(lua: &Lua) -> mlua::AppDataRefMut<'_, AnimState> {
@@ -238,6 +242,62 @@ fn state(lua: &Lua) -> mlua::AppDataRefMut<'_, AnimState> {
         lua.set_app_data(AnimState::default());
     }
     lua.app_data_mut::<AnimState>().expect("anim state")
+}
+
+pub(super) enum NativeClipPoll {
+    Ready(anim_tracks::DecodedClip),
+    Pending,
+    Unavailable,
+}
+
+/// Starts or polls a worker-thread animation clip decode for `aid`.
+pub(super) fn poll_native_clip(lua: &Lua, aid: u64) -> NativeClipPoll {
+    if rbx_dom_weak::deterministic() {
+        return match rustudio_core::assets::public_ready(aid) {
+            None => NativeClipPoll::Pending,
+            Some(Err(_)) => NativeClipPoll::Unavailable,
+            Some(Ok(())) => {
+                let rustudio_core::assets::Fetch::Ready(bytes) =
+                    rustudio_core::assets::public_prefetch(aid)
+                else {
+                    return NativeClipPoll::Unavailable;
+                };
+                NativeClipPoll::Ready(anim_tracks::decode_clip_from_bytes(&bytes))
+            }
+        };
+    }
+    let key = aid.to_string();
+    {
+        let mut s = state(lua);
+        s.native_clips.poll();
+        if let Some(result) = s.native_clips.take(&key) {
+            return NativeClipPoll::Ready(result);
+        }
+        if s.native_clips.running(&key) {
+            return NativeClipPoll::Pending;
+        }
+    }
+    match rustudio_core::assets::public_ready(aid) {
+        None => NativeClipPoll::Pending,
+        Some(Err(_)) => NativeClipPoll::Unavailable,
+        Some(Ok(())) => {
+            let rustudio_core::assets::Fetch::Ready(bytes) =
+                rustudio_core::assets::public_prefetch(aid)
+            else {
+                return NativeClipPoll::Unavailable;
+            };
+            let mut s = state(lua);
+            s.native_clips
+                .start(&key, move || anim_tracks::decode_clip_from_bytes(&bytes));
+            NativeClipPoll::Pending
+        }
+    }
+}
+
+/// Hands an already-decoded CurveAnimation WeakDom to `__rs_anim_asset_async`
+/// so the Luau fallback does not decode the asset bytes a second time.
+pub(super) fn stash_curve_dom(lua: &Lua, aid: u64, dom: rbx_dom_weak::WeakDom) {
+    state(lua).clip_decodes.put_back(aid.to_string(), Some(dom));
 }
 
 /// Checks whether a clip decode is already finished or in flight without
@@ -532,10 +592,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, id: f64| {
             let aid = id as u64;
             let decoded = if rbx_dom_weak::deterministic() {
-                let rustudio_core::assets::Fetch::Ready(bytes) = rustudio_core::assets::public_prefetch(aid) else {
-                    return Ok((Value::Nil, false));
-                };
-                Some(rustudio_core::doc::Document::decode(&bytes).ok())
+                if let ClipPoll::Ready(res) = poll_clip_decode_existing(lua, aid) {
+                    Some(res)
+                } else {
+                    let rustudio_core::assets::Fetch::Ready(bytes) =
+                        rustudio_core::assets::public_prefetch(aid)
+                    else {
+                        return Ok((Value::Nil, false));
+                    };
+                    Some(rustudio_core::doc::Document::decode(&bytes).ok())
+                }
             } else {
                 // Check existing/finished decode jobs first so retrying frames
                 // do not re-read the cached asset from disk via public_prefetch.
@@ -564,6 +630,22 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok((inst_value(lua, r)?, false))
         })?,
     )?;
+    // Snapshot the default clip-loader globals installed by runtime + library
+    // + anim so `anim_tracks::load` can take its zero-DOM worker-thread fast
+    // path while transparently deferring to Luau whenever a test overrides any
+    // of these globals.
+    {
+        let g = lua.globals();
+        if let Ok(v) = g.get::<Value>("__rs_anim_load") {
+            lua.set_named_registry_value("rs_default_anim_load", v)?;
+        }
+        if let Ok(v) = g.get::<Value>("__rs_anim_asset_async") {
+            lua.set_named_registry_value("rs_default_anim_asset_async", v)?;
+        }
+        if let Ok(v) = g.get::<Value>("__rs_asset_ready") {
+            lua.set_named_registry_value("rs_default_asset_ready", v)?;
+        }
+    }
     // StarterPlayer.AvatarJointUpgrade (rig.rs) and the upgraded joint
     // builder, for BuildRigFromAttachments / ReplaceBodyPartR15.
     lua.globals().set(

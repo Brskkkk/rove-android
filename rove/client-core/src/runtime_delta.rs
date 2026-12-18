@@ -1457,6 +1457,7 @@ fn normalize_set_fields_with_flags(
     let mut has_cframe_key = false;
     let mut has_size_lower = false;
     let mut has_size_upper = false;
+    let mut motor_isr_mask = 0u8;
     for (name, value) in fields.iter_mut() {
         validate_tagged_property_value(name, value)?;
         match name.as_str() {
@@ -1464,6 +1465,9 @@ fn normalize_set_fields_with_flags(
             "CFrame" => has_cframe_key = true,
             "size" => has_size_lower = true,
             "Size" => has_size_upper = true,
+            "ReplicateCurrentOffset6D" => motor_isr_mask |= 1 << 0,
+            "ReplicateCurrentAngle6D" => motor_isr_mask |= 1 << 1,
+            "ReplicateCurrentAngle" => motor_isr_mask |= 1 << 2,
             _ => {}
         }
         if check_cframe && may_need_cframe_wrap(value) {
@@ -1473,11 +1477,22 @@ fn normalize_set_fields_with_flags(
         }
     }
 
-    if class_flags == 0 {
+    if class_flags == 0 && motor_isr_mask == 0 {
         return Ok(());
     }
 
     let mut physics_fields: Vec<Value> = Vec::new();
+    if motor_isr_mask != 0 {
+        for (bit, key) in [
+            (1u8 << 0, "ReplicateCurrentOffset6D"),
+            (1u8 << 1, "ReplicateCurrentAngle6D"),
+            (1u8 << 2, "ReplicateCurrentAngle"),
+        ] {
+            if (motor_isr_mask & bit) != 0 {
+                physics_fields.push(Value::String(key.into()));
+            }
+        }
+    }
     if has_pv_key && (class_flags & CLASS_HAS_PV != 0) {
         if let Some(pv) = fields.get("ReplicationPV") {
             let derived_cframe = (!has_cframe_key).then(|| pv.clone());

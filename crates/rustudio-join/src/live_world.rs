@@ -391,7 +391,7 @@ struct LiveWorldInner {
     /// Reused scratch allocations for `coalesce_spatial_sets` so sustained
     /// physics bursts do not allocate a fresh `HashMap` + `Vec<bool>` every pass.
     /// Value is `(seen_any, seen_authoritative)` bitmasks per instance id.
-    coalesce_scratch: Mutex<(std::collections::HashMap<String, (u8, u8)>, Vec<bool>)>,
+    coalesce_scratch: Mutex<(std::collections::HashMap<String, (u16, u16)>, Vec<bool>)>,
     /// How many stop requests were honoured, for the overlay.
     stopped: AtomicBool,
     /// Set only after the allocated server's certificate pin and bytecode
@@ -485,12 +485,19 @@ fn coalesce_backlog_threshold() -> usize {
     }
 }
 
-/// Continuous spatial fields whose older queued `"set"` values are
+/// Continuous spatial/kinematic fields whose older queued `"set"` values are
 /// completely superseded by a newer `"set"` for the same `(id, field)` when no
 /// causal barrier (`"event"`, `"create"`, `"remove"`, `initial_world_tag`)
-/// intervenes. Mapped to a single `u8` bitmask so coalescing performs zero
+/// intervenes. Mapped to a single `u16` bitmask so coalescing performs zero
 /// field-name allocations under backlog.
-fn continuous_spatial_bit(key: &str) -> u8 {
+///
+/// Includes `ReplicationPV` (emitted on every ISR 161 physics record alongside
+/// its derived `CFrame` and velocities) as well as Roblox 0.735 ISR kinematic
+/// `Motor6D`/`Motor` fields (`ReplicateCurrentOffset6D`,
+/// `ReplicateCurrentAngle6D`, `ReplicateCurrentAngle`). Previously
+/// `ReplicationPV` returned `0`, which forced every ISR 161 movement packet to
+/// look non-spatial and disabled coalescing completely.
+fn continuous_spatial_bit(key: &str) -> u16 {
     match key {
         "CFrame" => 1 << 0,
         "AssemblyLinearVelocity" => 1 << 1,
@@ -500,6 +507,10 @@ fn continuous_spatial_bit(key: &str) -> u8 {
         "Transform" => 1 << 5,
         "Position" => 1 << 6,
         "Orientation" => 1 << 7,
+        "ReplicationPV" => 1 << 8,
+        "ReplicateCurrentOffset6D" => 1 << 9,
+        "ReplicateCurrentAngle6D" => 1 << 10,
+        "ReplicateCurrentAngle" => 1 << 11,
         _ => 0,
     }
 }
@@ -513,6 +524,7 @@ fn is_structural_field(key: &str) -> bool {
             | "Character"
             | "PrimaryPart"
             | "NetworkOwnerV3"
+            | "PhysicsRepRootPart"
             | "Part0"
             | "Part1"
             | "HumanoidRootPart"
@@ -528,11 +540,11 @@ fn is_structural_field(key: &str) -> bool {
 
 /// Bitmask of continuous spatial fields explicitly tagged as datagram physics
 /// writes in `_physics_fields`.
-fn physics_spatial_mask(obj: &serde_json::Map<String, J>) -> u8 {
+fn physics_spatial_mask(obj: &serde_json::Map<String, J>) -> u16 {
     let Some(arr) = obj.get("_physics_fields").and_then(J::as_array) else {
         return 0;
     };
-    let mut mask = 0u8;
+    let mut mask = 0u16;
     for item in arr {
         if let Some(name) = item.as_str() {
             mask |= continuous_spatial_bit(name);
@@ -546,7 +558,7 @@ fn physics_spatial_mask(obj: &serde_json::Map<String, J>) -> u8 {
 /// unrelated instances to keep coalescing. Any barrier targeting `id` also
 /// clears unreliable state for that exact instance.
 fn clear_authoritative_barriers(
-    seen: &mut std::collections::HashMap<String, (u8, u8)>,
+    seen: &mut std::collections::HashMap<String, (u16, u16)>,
     id: Option<&str>,
 ) {
     if let Some(id) = id {
@@ -564,7 +576,7 @@ fn clear_authoritative_barriers(
 /// partially consumed batches (`partial`), and non-spatial edge-triggered
 /// fields (such as `Playing` or `Value`).
 ///
-/// Uses a per-instance `(seen_any, seen_authoritative)` `u8` bitmask pair so
+/// Uses a per-instance `(seen_any, seen_authoritative)` `u16` bitmask pair so
 /// coalescing under sustained live backlog performs zero field-name allocations:
 /// - a newer datagram physics write (`_physics_fields`) may supersede an older
 ///   datagram physics write even across unrelated `"event"` / `"create"` /
@@ -575,7 +587,7 @@ fn clear_authoritative_barriers(
 ///   authoritative writes for the same field within the same causal segment.
 fn coalesce_spatial_sets(
     queue: &mut std::collections::VecDeque<QueuedBatch>,
-    seen: &mut std::collections::HashMap<String, (u8, u8)>,
+    seen: &mut std::collections::HashMap<String, (u16, u16)>,
     keep: &mut Vec<bool>,
 ) {
     seen.clear();
@@ -645,9 +657,9 @@ fn coalesce_spatial_sets(
 
                     let phys_mask = physics_spatial_mask(obj);
                     let (existing_any, existing_auth) = seen.get(id_str).copied().unwrap_or((0, 0));
-                    let mut kept_any: u8 = 0;
-                    let mut kept_auth: u8 = 0;
-                    let mut dropped_bits: u8 = 0;
+                    let mut kept_any: u16 = 0;
+                    let mut kept_auth: u16 = 0;
+                    let mut dropped_bits: u16 = 0;
 
                     let Some(fields) = obj.get_mut("fields").and_then(|v| v.as_object_mut()) else {
                         continue;
@@ -1014,6 +1026,16 @@ impl LiveWorld {
             .lock()
             .map(|queue| queue.len())
             .unwrap_or(0)
+    }
+
+    /// Age of the oldest waiting batch in the queue, mirroring Roblox 0.735
+    /// `ProcessPacketsJob` head-wait-time catch-up escalation.
+    pub fn oldest_batch_age(&self) -> Option<std::time::Duration> {
+        self.inner
+            .pending
+            .lock()
+            .ok()
+            .and_then(|queue| queue.front().map(|b| b.published_at.elapsed()))
     }
 
     /// Queue a remote message for this handover only. The worker validates the
@@ -1950,6 +1972,58 @@ mod tests {
         assert!(
             phys_cframes.len() <= 5,
             "unreliable _physics_fields should coalesce across unrelated events: {phys_cframes:?}"
+        );
+    }
+
+    #[test]
+    fn isr_replication_pv_and_motor6d_kinematics_coalesce_under_backlog() {
+        let live = LiveWorld::new();
+        assert!(live.oldest_batch_age().is_none());
+        for i in 1..=14u32 {
+            live.publish(
+                vec![
+                    serde_json::json!({
+                        "kind": "set",
+                        "id": "1:50",
+                        "_physics_fields": ["ReplicationPV", "CFrame", "AssemblyLinearVelocity"],
+                        "fields": {
+                            "ReplicationPV": {"position": [i, 0, 0]},
+                            "CFrame": i,
+                            "AssemblyLinearVelocity": {"$vector3": [1.0, 0.0, 0.0]}
+                        }
+                    }),
+                    serde_json::json!({
+                        "kind": "set",
+                        "id": "1:51",
+                        "_physics_fields": ["ReplicateCurrentOffset6D", "ReplicateCurrentAngle6D"],
+                        "fields": {
+                            "ReplicateCurrentOffset6D": {"$vector3": [0.0, i as f64, 0.0]},
+                            "ReplicateCurrentAngle6D": {"$vector3": [0.0, 0.1 * i as f64, 0.0]}
+                        }
+                    }),
+                ],
+                counters(i as usize),
+            );
+        }
+        assert!(live.oldest_batch_age().is_some());
+        let actions: Vec<J> = live.take().into_iter().flat_map(|b| b.actions).collect();
+        let pv_writes: Vec<u64> = actions
+            .iter()
+            .filter(|a| a.get("id").and_then(J::as_str) == Some("1:50"))
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        let motor_writes: usize = actions
+            .iter()
+            .filter(|a| a.get("id").and_then(J::as_str) == Some("1:51"))
+            .count();
+        assert_eq!(pv_writes.last().copied(), Some(14));
+        assert!(
+            pv_writes.len() <= 5,
+            "ISR ReplicationPV+CFrame sets must coalesce instead of acting as barriers: {pv_writes:?}"
+        );
+        assert!(
+            motor_writes <= 5,
+            "ISR Motor6D ReplicateCurrent* sets must coalesce under backlog: {motor_writes}"
         );
     }
 }

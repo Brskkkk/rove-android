@@ -1266,6 +1266,45 @@ pub fn read_adaptive_pv(r: &mut Reader<'_>) -> Result<Value, WireError> {
 struct Stamp {
     timestamp: u32,
     creation: Option<u64>,
+    /// Bitset of properties already applied at `(creation, timestamp)` so
+    /// duplicate retransmissions of the same properties are rejected as stale,
+    /// while distinct properties arriving at the same simulation step (e.g.
+    /// `ReplicationPV` + `PhysicsRepRootPart` or `ReplicateCurrentOffset6D` +
+    /// `ReplicateCurrentAngle6D`, matching Roblox 0.735
+    /// `RbxInstanceReplicatorManager::processNextIsrPacketForReplicator`) are
+    /// applied instead of dropped.
+    field_bits: u64,
+}
+
+#[inline]
+fn isr_field_bit(name: &str) -> u64 {
+    match name {
+        "ReplicationPV" => 1u64 << 0,
+        "PhysicsRepRootPart" => 1u64 << 1,
+        "ReplicateCurrentOffset6D" => 1u64 << 2,
+        "ReplicateCurrentAngle6D" => 1u64 << 3,
+        "ReplicateCurrentAngle" => 1u64 << 4,
+        "FacsReplicationData" => 1u64 << 5,
+        "CFrame" => 1u64 << 6,
+        "Color3uint8" => 1u64 << 7,
+        _ => {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for b in name.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            1u64 << (8 + (h % 56))
+        }
+    }
+}
+
+#[inline]
+fn record_field_bits(fields: &Map<String, Value>) -> u64 {
+    let mut mask = 0u64;
+    for key in fields.keys() {
+        mask |= isr_field_bit(key);
+    }
+    mask
 }
 pub(crate) struct Prepared {
     pub records: Vec<Record>,
@@ -1443,7 +1482,7 @@ impl Receiver {
             stamps: Vec::with_capacity(cap),
         };
         let mut packet_stamps: HashMap<Arc<str>, Stamp> = HashMap::new();
-        for record in packet.records {
+        for mut record in packet.records {
             self.lods[record.lod as usize] += 1;
             let Some(node) = record.id.as_deref().and_then(|id| world.read_only_node(id)) else {
                 self.unresolved += 1;
@@ -1455,27 +1494,52 @@ impl Receiver {
                 self.unresolved += 1;
                 continue;
             }
-            let effective_ts = packet.timestamp.wrapping_sub(u32::from(record.time_delta));
-            let stamp = Stamp {
-                timestamp: effective_ts,
-                creation: node.created_sequence(),
-            };
-            let existing = packet_stamps
-                .get(node.id())
-                .or_else(|| self.stamps.get(node.id()));
-            if existing.is_some_and(|old| {
-                let delta = stamp.timestamp.wrapping_sub(old.timestamp);
-                old.creation == stamp.creation && (delta == 0 || delta >= 0x8000_0000)
-            }) {
-                self.stale += 1;
+            if record.fields.is_empty() {
                 continue;
             }
-            if !record.fields.is_empty() {
-                let shared_id = node.shared_id();
-                packet_stamps.insert(Arc::clone(&shared_id), stamp);
-                prepared.stamps.push((shared_id, stamp));
-                prepared.records.push(record);
+            let effective_ts = packet.timestamp.wrapping_sub(u32::from(record.time_delta));
+            let creation = node.created_sequence();
+            let existing = packet_stamps
+                .get(node.id())
+                .or_else(|| self.stamps.get(node.id()))
+                .copied();
+            let mut merged_bits = record_field_bits(&record.fields);
+            if let Some(old) = existing {
+                if old.creation == creation {
+                    let delta = effective_ts.wrapping_sub(old.timestamp);
+                    if delta >= 0x8000_0000 {
+                        self.stale += 1;
+                        continue;
+                    }
+                    if delta == 0 {
+                        if (merged_bits & !old.field_bits) == 0 {
+                            self.stale += 1;
+                            continue;
+                        }
+                        // Same simulation step, distinct properties (for example
+                        // `PhysicsRepRootPart` alongside `ReplicationPV` or
+                        // `ReplicateCurrentOffset6D` alongside `ReplicateCurrentAngle6D`):
+                        // keep only the not-yet-applied properties.
+                        record
+                            .fields
+                            .retain(|k, _| (old.field_bits & isr_field_bit(k)) == 0);
+                        if record.fields.is_empty() {
+                            self.stale += 1;
+                            continue;
+                        }
+                        merged_bits |= old.field_bits;
+                    }
+                }
             }
+            let stamp = Stamp {
+                timestamp: effective_ts,
+                creation,
+                field_bits: merged_bits,
+            };
+            let shared_id = node.shared_id();
+            packet_stamps.insert(Arc::clone(&shared_id), stamp);
+            prepared.stamps.push((shared_id, stamp));
+            prepared.records.push(record);
         }
         Some(prepared)
     }

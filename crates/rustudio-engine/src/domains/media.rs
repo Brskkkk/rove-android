@@ -2376,8 +2376,8 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], n: usize, drop: usize, device: boo
 
 fn local_player(w: &World) -> Option<Ref> {
     let d = w.d();
-    let players = d.dom.descendants().find(|i| i.class.as_str() == "Players")?;
-    match d.prop(players.referent(), "LocalPlayer") {
+    let players = d.find_child(d.dom.root_ref(), "Players")?;
+    match d.prop(players, "LocalPlayer") {
         Some(Variant::Ref(r)) if !r.is_none() => Some(r),
         _ => None,
     }
@@ -2459,7 +2459,7 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
                 let speed = {
                     let w = world(lua)?;
                     let d = w.d();
-                    let ws = d.dom.descendants().find(|i| i.class.as_str() == "Workspace").map(|i| i.referent());
+                    let ws = d.workspace();
                     match ws.and_then(|ws| d.prop(ws, "GlobalWind")) {
                         Some(Variant::Vector3(v)) => (v.x * v.x + v.y * v.y + v.z * v.z).sqrt(),
                         _ => 0.0,

@@ -3791,7 +3791,15 @@ local function step_all(dt)
     if not edit then profile_step(16, step_tools) end
     profile_step(17, step_pages, dt)
     profile_step(18, step_drags)
-    profile_step(19, step_adorns)
+    local adorn_events = G.adorn_events_seen()
+    if adorn_events and (next(tracked.Adorn) ~= nil or hover_a or press) then
+        profile_step(19, step_adorns)
+    elseif hover_a or press then
+        -- If the module retained stale hover state across a session reset,
+        -- do not leave the edit viewport's input marked as owned.
+        G.set_adorn_hot(false)
+        hover_a, hover_part, press = nil, nil, nil
+    end
     profile_step(8, step_mouse)
     if not edit then
         profile_step(7, step_prompts)
@@ -3806,7 +3814,7 @@ local function step_all(dt)
         or press ~= nil
         or mouse_moved
         or focused ~= nil
-        or next(tracked.Adorn) ~= nil
+        or (adorn_events and next(tracked.Adorn) ~= nil)
 end
 
 -- The Play server's plugin widgets (plugin_host/widgets_ui.rs, GUI

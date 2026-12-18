@@ -241,6 +241,10 @@ pub struct Live {
     /// Reverse index of `pending_refs`: missing target id → waiting `(owner, property)`
     /// keys so `bind_pending_refs` resolves newly arrived targets in O(1) amortized time.
     pending_ref_targets: FxHashMap<String, Vec<(String, String)>>,
+    /// Count of pending refs per owner id so the hot `Live::set` / removal
+    /// paths skip `(id.to_string(), property.to_string())` allocations for the
+    /// 99.9% of instances with zero unresolved references.
+    pending_ref_owners: FxHashMap<String, usize>,
     /// Wire IDs newly bound into `self.ids` since the last flush of pending refs/parents.
     dirty_new_ids: Vec<String>,
     /// Names last received from the server; snapshots must not erase unrelated
@@ -288,6 +292,7 @@ impl Live {
             dangling_refs: std::collections::BTreeMap::new(),
             pending_refs: std::collections::BTreeMap::new(),
             pending_ref_targets: FxHashMap::default(),
+            pending_ref_owners: FxHashMap::default(),
             dirty_new_ids: Vec::new(),
             server_attributes: FxHashMap::default(),
             workspace_attribute_reports: 0,
@@ -318,6 +323,7 @@ impl Live {
             dangling_refs: std::collections::BTreeMap::new(),
             pending_refs: std::collections::BTreeMap::new(),
             pending_ref_targets: FxHashMap::default(),
+            pending_ref_owners: FxHashMap::default(),
             dirty_new_ids: Vec::new(),
             server_attributes: world
                 .server_attributes
@@ -755,7 +761,7 @@ impl Live {
             }
             match self.convert(property, class, value, conv) {
                 Ok(v) => {
-                    if notify_changes && !self.pending_refs.is_empty() {
+                    if notify_changes && self.pending_ref_owners.contains_key(id) {
                         self.remove_pending_ref(&(id.to_string(), property.to_string()));
                     }
                     values.push((property.clone(), v));
@@ -771,7 +777,7 @@ impl Live {
                         .copied()
                         .filter(|tr| doc.dom.get_by_ref(*tr).is_some())
                     {
-                        if !self.pending_refs.is_empty() {
+                        if self.pending_ref_owners.contains_key(id) {
                             self.remove_pending_ref(&(id.to_string(), property.to_string()));
                         }
                         values.push((property.clone(), Variant::Ref(target_ref)));
@@ -794,12 +800,24 @@ impl Live {
             }
         }
         let has_explicit_cg = values.iter().any(|(p, _)| p == "CollisionGroup");
+        let has_explicit_angle = values.iter().any(|(p, _)| p == "CurrentAngle");
         let mut derived_cg: Option<String> = None;
+        let mut derived_angle: Option<f32> = None;
         let mut changed_keys: Vec<rbx_dom_weak::Ustr> = Vec::new();
         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
             for (property, value) in values {
                 if !has_explicit_cg && property == "CollisionGroupReplicate" {
                     derived_cg = decode_replicated_collision_group(&value);
+                }
+                if !has_explicit_angle
+                    && property == "ReplicateCurrentAngle"
+                    && matches!(class, "Motor" | "Motor6D")
+                {
+                    if let Variant::Float32(a) = value {
+                        if a.is_finite() {
+                            derived_angle = Some(a);
+                        }
+                    }
                 }
                 let key = ustr(&property);
                 if notify_changes {
@@ -834,6 +852,16 @@ impl Live {
                     changed_keys.push(cg_key);
                 }
             }
+            if let Some(angle) = derived_angle {
+                let ang_key = ustr("CurrentAngle");
+                let ang_val = Variant::Float32(angle);
+                let changed = notify_changes && instance.properties.get(&ang_key) != Some(&ang_val);
+                instance.properties.insert(ang_key, ang_val);
+                if changed {
+                    stats.changes.push(LiveChange::Property { instance: r, name: ang_key });
+                    changed_keys.push(ang_key);
+                }
+            }
         }
         for key in changed_keys {
             doc.mark_prop(r, key);
@@ -853,10 +881,13 @@ impl Live {
             stats.sets += 1;
             return;
         };
-        let Some(class) = doc.dom.get_by_ref(r).map(|i| i.class.to_string()) else {
+        let Some(class_u) = doc.dom.get_by_ref(r).map(|i| i.class) else {
             stats.unknown_ids += 1;
             return;
         };
+        let class = class_u.as_str();
+        let physics_field_names = action.get("_physics_fields").and_then(J::as_array);
+        let owner_has_pending_refs = self.pending_ref_owners.contains_key(id);
         stats.sets += 1;
         for (property, value) in fields {
             // Applied as the attribute map below (normalized actions carry
@@ -864,7 +895,7 @@ impl Live {
             if property == "AttributesReplicate" {
                 continue;
             }
-            if EFFECT_CLASSES.contains(&class.as_str()) && self.effect_reports < 24 {
+            if EFFECT_CLASSES.contains(&class) && self.effect_reports < 24 {
                 self.effect_reports += 1;
                 // The value decides visibility questions (Enabled true or
                 // false, Transparency at which step): scalars only, short
@@ -898,10 +929,10 @@ impl Live {
             }
             // A newer write supersedes any old unresolved reference, including
             // null and references to a different target.
-            if !self.pending_refs.is_empty() {
+            if owner_has_pending_refs && self.pending_ref_owners.contains_key(id) {
                 self.remove_pending_ref(&(id.to_string(), property.to_string()));
             }
-            let physics = action.get("_physics_fields").and_then(J::as_array)
+            let physics = physics_field_names
                 .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(property.as_str())));
             if property == "Name" {
                 if let Some(name) = name_of(value) {
@@ -913,10 +944,10 @@ impl Live {
                         }
                         stats.properties += 1;
                     }
-                } else { self.refuse(&class, property, stats); }
+                } else { self.refuse(class, property, stats); }
                 continue;
             }
-            match self.convert(property, &class, value, conv) {
+            match self.convert(property, class, value, conv) {
                 Ok(v) => {
                     let key = ustr(property);
                     let derived_cg = if property == "CollisionGroupReplicate" {
@@ -924,20 +955,39 @@ impl Live {
                     } else {
                         None
                     };
-                    if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+                    let derived_angle = if property == "ReplicateCurrentAngle"
+                        && matches!(class, "Motor" | "Motor6D")
+                    {
+                        match v {
+                            Variant::Float32(a) if a.is_finite() => Some(a),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if matches!(class, "Script" | "LocalScript" | "ModuleScript")
                         && matches!(property.as_str(), "Source" | "Bytecode" | "ScriptBytecode")
                     {
                         doc.note_received_code(r, key, &v);
                     }
-                    let old = if !physics { doc.prop(r, property) } else { None };
-                    let changed = !physics && old.as_ref() != Some(&v);
-                    let health = match (&old, &v) {
-                        (Some(Variant::Float32(old)), Variant::Float32(new))
-                            if changed && class == "Humanoid" && property == "Health" => Some((*old, *new)),
-                        _ => None,
-                    };
                     let mut cg_changed = false;
+                    let mut angle_changed = false;
                     if let Some(instance) = doc.dom.get_by_ref_mut(r) {
+                        let (changed, health) = if !physics {
+                            let old_ref = instance.properties.get(&key);
+                            let changed = old_ref != Some(&v);
+                            let health = match (old_ref, &v) {
+                                (Some(Variant::Float32(old)), Variant::Float32(new))
+                                    if changed && class == "Humanoid" && property == "Health" =>
+                                {
+                                    Some((*old, *new))
+                                }
+                                _ => None,
+                            };
+                            (changed, health)
+                        } else {
+                            (false, None)
+                        };
                         clear_weld_script_shadow(instance, property);
                         instance.properties.insert(key, v);
                         stats.properties += 1;
@@ -956,19 +1006,31 @@ impl Live {
                                 stats.changes.push(LiveChange::Property { instance: r, name: cg_key });
                             }
                         }
-                        self.count_written(&class, property);
+                        if let Some(angle) = derived_angle {
+                            let ang_key = ustr("CurrentAngle");
+                            let ang_val = Variant::Float32(angle);
+                            angle_changed = instance.properties.get(&ang_key) != Some(&ang_val);
+                            instance.properties.insert(ang_key, ang_val);
+                            if angle_changed && !physics {
+                                stats.changes.push(LiveChange::Property { instance: r, name: ang_key });
+                            }
+                        }
+                        self.count_written(class, property);
                     }
                     // The mark is what tells the scene, the physics and the
                     // Properties panel that this instance changed. Without it a
                     // moving part is a part that never moves on screen.
                     doc.mark_prop(r, key);
-                    if property == "CFrame" && is_a(&class, "BasePart") {
+                    if property == "CFrame" && is_a(class, "BasePart") {
                         doc.note_replicated_cframe(r, physics);
                     }
                     if cg_changed {
                         doc.mark_prop(r, ustr("CollisionGroup"));
                     }
-                    if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+                    if angle_changed {
+                        doc.mark_prop(r, ustr("CurrentAngle"));
+                    }
+                    if matches!(class, "Script" | "LocalScript" | "ModuleScript")
                         && matches!(property.as_str(), "Source" | "Bytecode" | "ScriptBytecode")
                     {
                         stats.changes.push(LiveChange::ScriptCode { script: r });
@@ -981,18 +1043,19 @@ impl Live {
                 Err(ConvertError::Ref(target)) => match self.ids.get(&target).copied() {
                     Some(target_ref) if doc.dom.get_by_ref(target_ref).is_some() => {
                         let key = ustr(property);
-                        let changed = !physics && doc.prop(r, property) != Some(Variant::Ref(target_ref));
                         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
+                            let changed = !physics
+                                && instance.properties.get(&key) != Some(&Variant::Ref(target_ref));
                             clear_weld_script_shadow(instance, property);
                             instance.properties.insert(key, Variant::Ref(target_ref));
                             stats.properties += 1;
-                            if changed && !physics {
+                            if changed {
                                 stats.changes.push(LiveChange::Property { instance: r, name: key });
                             }
                             // A late resolution of something held earlier is a
                             // property written now, and the report's positive
                             // count should say so.
-                            self.count_written(&class, property);
+                            self.count_written(class, property);
                         }
                         doc.mark_prop(r, key);
                     }
@@ -1009,11 +1072,12 @@ impl Live {
                         // follow one) and not nil-as-a-real-target either — it
                         // is what an unset reference is in this DOM.
                         let key = ustr(property);
-                        let changed = !physics && doc.prop(r, property) != Some(Variant::Ref(Ref::none()));
                         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
+                            let changed = !physics
+                                && instance.properties.get(&key) != Some(&Variant::Ref(Ref::none()));
                             clear_weld_script_shadow(instance, property);
                             instance.properties.insert(key, Variant::Ref(Ref::none()));
-                            if changed && !physics {
+                            if changed {
                                 stats.changes.push(LiveChange::Property { instance: r, name: key });
                             }
                         }
@@ -1035,7 +1099,7 @@ impl Live {
                         };
                         log::info!("join: Vector3Value.Value refused, wire shape={shape}");
                     }
-                    self.refuse(&class, property, stats);
+                    self.refuse(class, property, stats);
                 }
             }
         }
@@ -1366,6 +1430,7 @@ impl Live {
 
     fn remove_pending_ref(&mut self, key: &(String, String)) {
         if let Some(old_target) = self.pending_refs.remove(key) {
+            self.dec_pending_ref_owner(&key.0);
             if let Some(waiters) = self.pending_ref_targets.get_mut(&old_target) {
                 waiters.retain(|k| k != key);
                 if waiters.is_empty() {
@@ -1375,11 +1440,23 @@ impl Live {
         }
     }
 
+    fn dec_pending_ref_owner(&mut self, owner: &str) {
+        if let Some(count) = self.pending_ref_owners.get_mut(owner) {
+            if *count <= 1 {
+                self.pending_ref_owners.remove(owner);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
     /// Remove just this owner's pending properties. Scanning the entire map
     /// for every destroyed descendant makes a streamed-out subtree quadratic
     /// when many other instances have unresolved references.
     fn forget_pending_owner(&mut self, owner: &str) {
-        if self.pending_refs.is_empty() { return; }
+        if !self.pending_ref_owners.contains_key(owner) {
+            return;
+        }
         let start = (owner.to_owned(), String::new());
         let keys: Vec<_> = self.pending_refs.range(start..)
             .take_while(|((id, _), _)| id == owner)
@@ -1402,6 +1479,8 @@ impl Live {
                     }
                 }
             }
+        } else {
+            *self.pending_ref_owners.entry(owner.to_string()).or_insert(0) += 1;
         }
         let waiters = self.pending_ref_targets.entry(target.to_string()).or_default();
         if !waiters.iter().any(|k| k == &key) {
@@ -1433,6 +1512,7 @@ impl Live {
                     continue;
                 }
                 self.pending_refs.remove(&key);
+                self.dec_pending_ref_owner(&key.0);
                 let (owner, property) = key;
                 let Some(&owner_ref) = self.ids.get(&owner) else {
                     continue;
@@ -1447,9 +1527,9 @@ impl Live {
                     let class = doc
                         .dom
                         .get_by_ref(owner_ref)
-                        .map(|i| i.class.to_string())
-                        .unwrap_or_else(|| "Instance".to_string());
-                    self.count_written(&class, &property);
+                        .map(|i| i.class)
+                        .unwrap_or_else(|| ustr("Instance"));
+                    self.count_written(class.as_str(), &property);
                     stats.properties += 1;
                     self.refs_bound += 1;
                 }
@@ -1473,6 +1553,7 @@ impl Live {
         // it, and it is a value, not a refusal.
         if value.is_null()
             && ((class == "Player" && property == "PendingRequestedTool")
+                || (property == "PhysicsRepRootPart" && is_a(class, "BasePart"))
                 || rustudio_core::project_values::descriptor(class, property)
                     .is_some_and(|(_, ty)| ty.ty() == rbx_dom_weak::types::VariantType::Ref))
         {
@@ -3134,6 +3215,26 @@ mod tests {
         assert_eq!(stats.duplicate_creates, 1);
         assert_eq!(doc.dom.get_by_ref(part_ref).unwrap().name, "HumanoidRootPart");
         assert_eq!(doc.dom.get_by_ref(part_ref).unwrap().parent(), folder_ref);
+    }
+
+    #[test]
+    fn motor_replicate_current_angle_and_null_physics_rep_root_part_convert_cleanly() {
+        let mut doc = Document::new_place();
+        let mut live = Live::new();
+        let mut conv = ValueConverter::default();
+        let actions = vec![
+            serde_json::json!({"kind": "create", "node": {"id": "1:1", "class": "Workspace", "name": "Workspace", "parent": "0:0", "properties": {}}}),
+            serde_json::json!({"kind": "create", "node": {"id": "1:2", "class": "Part", "name": "Root", "parent": "1:1", "properties": {}}}),
+            serde_json::json!({"kind": "create", "node": {"id": "1:3", "class": "Motor6D", "name": "Neck", "parent": "1:2", "properties": {}}}),
+            serde_json::json!({"kind": "set", "id": "1:3", "fields": {"ReplicateCurrentAngle": 0.75}}),
+            serde_json::json!({"kind": "set", "id": "1:2", "fields": {"PhysicsRepRootPart": null}}),
+        ];
+        let stats = live.apply(&mut doc, &actions, &mut conv);
+        assert_eq!(stats.refused_values, 0, "ISR internal props must not be refused");
+        let neck = live.referent("1:3").unwrap();
+        let root = live.referent("1:2").unwrap();
+        assert_eq!(doc.prop(neck, "CurrentAngle"), Some(Variant::Float32(0.75)));
+        assert_eq!(doc.prop(root, "PhysicsRepRootPart"), Some(Variant::Ref(Ref::none())));
     }
 }
 

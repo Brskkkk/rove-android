@@ -177,17 +177,74 @@ fn cframe_for(i: &Instance, k: Ustr) -> Option<Xform> {
     }
 }
 
+/// Decodes Roblox 0.735 ISR kinematic Motor6D replication properties
+/// (`ReplicateCurrentOffset6D` + `ReplicateCurrentAngle6D` axis-angle vector,
+/// mirroring `RBX::AnimationKinematicJoint::calculateChildInParent`).
+fn replicated_motor6d_transform(joint: &Instance) -> Option<Xform> {
+    let offset = match joint.properties.get(&ukey!("ReplicateCurrentOffset6D")) {
+        Some(Variant::Vector3(v)) => {
+            let p = glam::Vec3::new(v.x, v.y, v.z);
+            p.is_finite().then_some(p)
+        }
+        _ => None,
+    };
+    let angle_vec = match joint.properties.get(&ukey!("ReplicateCurrentAngle6D")) {
+        Some(Variant::Vector3(v)) => {
+            let a = glam::Vec3::new(v.x, v.y, v.z);
+            a.is_finite().then_some(a)
+        }
+        _ => None,
+    };
+    if offset.is_none() && angle_vec.is_none() {
+        return None;
+    }
+    let pos = offset.unwrap_or(glam::Vec3::ZERO);
+    let rot = if let Some(a) = angle_vec {
+        let theta = a.length();
+        if theta > 1e-6 {
+            glam::Mat3::from_axis_angle(a / theta, theta)
+        } else {
+            glam::Mat3::IDENTITY
+        }
+    } else {
+        glam::Mat3::IDENTITY
+    };
+    Some(Xform { pos, rot })
+}
+
+#[inline]
+fn is_identity_xform(xf: &Xform) -> bool {
+    xf.pos.length_squared() <= 1e-10
+        && xf.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-6)
+}
+
+#[inline]
+fn motor_current_angle(joint: &Instance) -> f32 {
+    match joint
+        .properties
+        .get(&ukey!("CurrentAngle"))
+        .or_else(|| joint.properties.get(&ukey!("ReplicateCurrentAngle")))
+    {
+        Some(Variant::Float32(a)) => *a,
+        Some(Variant::Float64(a)) => *a as f32,
+        _ => 0.0,
+    }
+}
+
 /// Motor / Motor6D local motion between C0 and C1: `Rz(CurrentAngle) · Transform`.
 /// Matches Studio's `Motor6D` kinematics so classic R6 `DesiredAngle` / `CurrentAngle`
-/// scripts animate alongside `Animator`-driven `Transform` writes.
+/// scripts and Roblox 0.735 ISR `ReplicateCurrentOffset6D`/`ReplicateCurrentAngle6D`
+/// updates animate alongside `Animator`-driven `Transform` writes.
 fn joint_motion(joint: &Instance, ident: Xform) -> Xform {
-    let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
-    if matches!(joint.class.as_str(), "Motor" | "Motor6D") {
-        let angle = match joint.properties.get(&ukey!("CurrentAngle")) {
-            Some(Variant::Float32(a)) => *a,
-            Some(Variant::Float64(a)) => *a as f32,
-            _ => 0.0,
-        };
+    let mut t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+    let class = joint.class.as_str();
+    if class == "Motor6D" && is_identity_xform(&t) {
+        if let Some(rep) = replicated_motor6d_transform(joint) {
+            t = rep;
+        }
+    }
+    if matches!(class, "Motor" | "Motor6D") {
+        let angle = motor_current_angle(joint);
         if angle.is_finite() && angle.abs() > 1e-7 {
             let rz = Xform {
                 pos: glam::Vec3::ZERO,
@@ -498,6 +555,10 @@ fn is_non_structural_rig_prop(cd: &Document, r: Ref, name: Ustr) -> bool {
         | "CurrentAngle"
         | "DesiredAngle"
         | "MaxVelocity"
+        | "ReplicateCurrentAngle"
+        | "ReplicateCurrentAngle6D"
+        | "ReplicateCurrentOffset6D"
+        | "ReplicationPV"
         | "AssemblyLinearVelocity"
         | "AssemblyAngularVelocity"
         | "Velocity"
@@ -512,13 +573,14 @@ fn is_non_structural_rig_prop(cd: &Document, r: Ref, name: Ustr) -> bool {
 }
 
 fn joint_motion_compiled(joint: &Instance, has_angle: bool, ident: Xform) -> Xform {
-    let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+    let mut t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
     if has_angle {
-        let angle = match joint.properties.get(&ukey!("CurrentAngle")) {
-            Some(Variant::Float32(a)) => *a,
-            Some(Variant::Float64(a)) => *a as f32,
-            _ => 0.0,
-        };
+        if joint.class == "Motor6D" && is_identity_xform(&t) {
+            if let Some(rep) = replicated_motor6d_transform(joint) {
+                t = rep;
+            }
+        }
+        let angle = motor_current_angle(joint);
         if angle.is_finite() && angle.abs() > 1e-7 {
             let rz = Xform {
                 pos: glam::Vec3::ZERO,
@@ -1269,7 +1331,10 @@ fn rig_controllers(cd: &Document) -> Vec<Ref> {
     }
     if let Some(root_inst) = cd.dom.get_by_ref(root) {
         for &service in root_inst.children() {
-            if Some(service) == ws {
+            if Some(service) == ws || cd.class_of(service).as_deref() == Some("CorePackages") {
+                // CorePackages is an engine-owned module tree (Battlegrounds
+                // places can replicate 38k+ CoreScript modules here), not a
+                // game animation scene. It has no Workspace / preview rigs.
                 continue;
             }
             for i in cd.dom.descendants_of(service) {
@@ -1962,6 +2027,58 @@ mod tests {
         assert!(
             (pos(&d, mast) - Vec3::new(40.0, 15.0, 0.0)).length() < 1e-4,
             "welded child part must follow its non-rig server physics root"
+        );
+    }
+
+    #[test]
+    fn motor6d_isr_replicate_offset_and_axis_angle_pose_remote_limb() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("RemoteBot"));
+        let hum = d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let limb = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("RightArm")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        // Roblox 0.735 ISR Motor6D replication: offset=(1, 2, 0), axis-angle = pi/2 around +Y.
+        let m6d = d.dom.insert(
+            root,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", root)
+                .with_property("Part1", limb)
+                .with_property("C0", at(0.0, 0.0, 0.0))
+                .with_property("C1", at(0.0, 0.0, 1.0))
+                .with_property(
+                    "ReplicateCurrentOffset6D",
+                    rbx_dom_weak::types::Vector3::new(1.0, 2.0, 0.0),
+                )
+                .with_property(
+                    "ReplicateCurrentAngle6D",
+                    rbx_dom_weak::types::Vector3::new(0.0, std::f32::consts::FRAC_PI_2, 0.0),
+                ),
+        );
+        for r in [model, hum, root, limb, m6d] {
+            d.replicated_peer.insert(r, 1);
+        }
+        d.mark_all();
+
+        let mut cj = ClientJoints::default();
+        cj.solve_live(&mut d, &Default::default(), None);
+        let limb_xf = cframe(&d, limb, ukey!("CFrame")).unwrap();
+        // C0 * T(offset=(1,2,0), rot=Ry(+pi/2)) * C1^-1(0,0,-1):
+        // Ry(+pi/2) * (0,0,-1) = (-1, 0, 0), + (1, 2, 0) = (0, 2, 0).
+        assert!(
+            (limb_xf.pos - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-4,
+            "expected limb pos (0, 2, 0) from ISR Motor6D offset+axis-angle, got {:?}",
+            limb_xf.pos
         );
     }
 }

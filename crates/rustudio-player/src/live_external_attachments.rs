@@ -108,6 +108,13 @@ fn is_bridge_joint(doc: &Document, j: Ref, ws: Ref, characters: &FxHashSet<Ref>)
     movable(doc, target)
 }
 
+struct CachedBridgePlan {
+    source: Ref,
+    /// Pre-composed `(part, rel_from_source)` transforms for static rigid
+    /// bridges so per-frame `poses()` needs zero DOM/BFS walks.
+    parts: Vec<(Ref, Xform)>,
+}
+
 #[derive(Default)]
 pub(crate) struct ExternalAttachments {
     doc_id: u64,
@@ -119,6 +126,11 @@ pub(crate) struct ExternalAttachments {
     /// and rebuilt only when character membership or `Anchored` state changes.
     bridge_joints: FxHashSet<Ref>,
     bridges_dirty: bool,
+    /// Pre-compiled rigid bridge plans for static bridges (no Motor/Motor6D).
+    static_plans: Vec<CachedBridgePlan>,
+    /// Bridge joints whose assembly contains a dynamic Motor/Motor6D joint.
+    dynamic_bridges: Vec<Ref>,
+    plans_dirty: bool,
 }
 
 impl ExternalAttachments {
@@ -129,6 +141,9 @@ impl ExternalAttachments {
         self.character_models.clear();
         self.bridge_joints.clear();
         self.bridges_dirty = true;
+        self.static_plans.clear();
+        self.dynamic_bridges.clear();
+        self.plans_dirty = true;
     }
 
     fn sync_index(&mut self, doc: &mut Document, ws: Ref) {
@@ -150,6 +165,7 @@ impl ExternalAttachments {
                 }
             }
             self.bridges_dirty = true;
+            self.plans_dirty = true;
         } else if let Marks::Some(list) = marks {
             let mut saw_tree = false;
             let mut characters_changed = false;
@@ -158,6 +174,7 @@ impl ExternalAttachments {
                 match mark {
                     Mark::Tree(t) => {
                         saw_tree = true;
+                        self.plans_dirty = true;
                         let in_char = doc.exists(t)
                             && doc.is_ancestor(ws, t)
                             && character_of_cached(doc, t, ws, &self.character_models).is_some();
@@ -204,6 +221,11 @@ impl ExternalAttachments {
                         let s = prop.as_str();
                         if s == "Anchored" {
                             self.bridges_dirty = true;
+                            self.plans_dirty = true;
+                        } else if s == "CFrame"
+                            && doc.class_of(r).is_some_and(|c| c == "Attachment")
+                        {
+                            self.plans_dirty = true;
                         } else if self.all_joints.contains(&r)
                             && matches!(
                                 s,
@@ -218,9 +240,11 @@ impl ExternalAttachments {
                                     | "CFrame0"
                                     | "C0"
                                     | "C1"
+                                    | "Transform"
                             )
                         {
                             touched_joints.push(r);
+                            self.plans_dirty = true;
                         }
                     }
                 }
@@ -228,6 +252,7 @@ impl ExternalAttachments {
             if characters_changed {
                 self.character_models.retain(|&m| is_character_model(doc, m, ws));
                 self.bridges_dirty = true;
+                self.plans_dirty = true;
             }
             if !self.bridges_dirty {
                 if saw_tree && !self.bridge_joints.is_empty() {
@@ -260,6 +285,78 @@ impl ExternalAttachments {
                 }
             }
             self.bridges_dirty = false;
+            self.plans_dirty = true;
+        }
+    }
+
+    fn rebuild_plans(&mut self, doc: &Document, ws: Ref) {
+        self.static_plans.clear();
+        self.dynamic_bridges.clear();
+        self.plans_dirty = false;
+        let is_dynamic_joint = |r: Ref| {
+            doc.class_of(r)
+                .is_some_and(|c| matches!(c.as_str(), "Motor" | "Motor6D"))
+        };
+        for &j in &self.bridge_joints {
+            if !doc.replicated_peer.contains_key(&j) || !doc.is_ancestor(ws, j) {
+                continue;
+            }
+            let Some((p0, p1, c0, c1)) = joint_edge(doc, j) else { continue };
+            if !doc.is_ancestor(ws, p0) || !doc.is_ancestor(ws, p1) { continue; }
+            let (source_char, source, source_frame, target, target_frame) = match (
+                character_of_cached(doc, p0, ws, &self.character_models),
+                character_of_cached(doc, p1, ws, &self.character_models),
+            ) {
+                (Some(ch), None) => (ch, p0, c0, p1, c1),
+                (None, Some(ch)) => (ch, p1, c1, p0, c0),
+                _ => continue,
+            };
+            if !movable(doc, target) { continue; }
+            let mut root = display_root_of(doc, target, ws, &self.character_models);
+            let mut nodes: Vec<_> = doc.dom.descendants_of(root).take(MAX_DISPLAY_JOINTS + 1).collect();
+            if nodes.len() > MAX_DISPLAY_JOINTS && root != target {
+                root = target;
+                nodes = doc.dom.descendants_of(root).take(MAX_DISPLAY_JOINTS + 1).collect();
+            }
+            if nodes.len() > MAX_DISPLAY_JOINTS { continue; }
+            let joint_in_scope = j == root
+                || doc.is_ancestor(root, j)
+                || doc.is_ancestor(source_char, j);
+            if !joint_in_scope { continue; }
+
+            let mut has_dynamic = is_dynamic_joint(j);
+            let mut edges = Vec::new();
+            for node in nodes {
+                let r = node.referent();
+                if r == j { continue; }
+                let Some((a, b, c0, c1)) = joint_edge(doc, r) else { continue };
+                if !(a == root || doc.is_ancestor(root, a)) || !(b == root || doc.is_ancestor(root, b))
+                    || !movable(doc, a) || !movable(doc, b) { continue; }
+                if is_dynamic_joint(r) {
+                    has_dynamic = true;
+                }
+                edges.push((a, b, c0, c1));
+            }
+            if has_dynamic {
+                self.dynamic_bridges.push(j);
+                continue;
+            }
+            let target_rel = compose(source_frame, target_frame.inverse());
+            let mut seen = HashSet::from([target]);
+            let mut queue = VecDeque::from([(target, target_rel)]);
+            let mut parts = Vec::new();
+            while let Some((p, rel)) = queue.pop_front() {
+                parts.push((p, rel));
+                for &(a, b, c0, c1) in &edges {
+                    let (next, from, to) = if p == a { (b, c0, c1) } else if p == b { (a, c1, c0) } else { continue };
+                    if seen.insert(next) {
+                        queue.push_back((next, compose(compose(rel, from), to.inverse())));
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                self.static_plans.push(CachedBridgePlan { source, parts });
+            }
         }
     }
 
@@ -270,11 +367,26 @@ impl ExternalAttachments {
         let Some(ws) = doc.workspace() else { return Vec::new() };
         self.sync_index(doc, ws);
         if self.bridge_joints.is_empty() {
+            self.static_plans.clear();
+            self.dynamic_bridges.clear();
+            self.plans_dirty = false;
             return Vec::new();
+        }
+        if self.plans_dirty {
+            self.rebuild_plans(doc, ws);
         }
         let mut proposals: HashMap<Ref, Xform> = HashMap::new();
         let mut conflicts = HashSet::new();
-        for &j in &self.bridge_joints {
+        for plan in &self.static_plans {
+            let Some(source_pose) = displayed(plan.source) else { continue };
+            for &(p, rel) in &plan.parts {
+                let pose = compose(source_pose, rel);
+                if proposals.insert(p, pose).is_some() {
+                    conflicts.insert(p);
+                }
+            }
+        }
+        for &j in &self.dynamic_bridges {
             if !doc.replicated_peer.contains_key(&j) || !doc.is_ancestor(ws, j) { continue; }
             let Some((p0, p1, c0, c1)) = joint_edge(doc, j) else { continue };
             if !doc.is_ancestor(ws, p0) || !doc.is_ancestor(ws, p1) { continue; }

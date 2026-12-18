@@ -1195,6 +1195,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(true)
         })?,
     )?;
+    // Fast, conservative guard for the per-frame 3D adornment ray tests.
+    // World records the first HandleAdornment / HandlesBase mouse-event
+    // connection (or waiter); until then no script can observe those hits.
+    g.set(
+        "adorn_events_seen",
+        lua.create_function(|lua, ()| Ok(world(lua)?.adorn_events_seen()))?,
+    )?;
     // A handle adornment is under the mouse or held: the edit viewport's
     // selection tools leave the press to it (Studio's priority).
     g.set(

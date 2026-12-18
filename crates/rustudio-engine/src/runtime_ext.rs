@@ -1125,6 +1125,92 @@ pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
     Ok(c.by_tag.get(tag).map(|refs| refs.values().copied().collect()).unwrap_or_default())
 }
 
+/// Incremental Workspace Dialog index for `GuiService:GetClosestDialogToPosition`.
+/// Roblox's `MainBotChatScript2` CoreScript calls this on every `Heartbeat`;
+/// scanning `dom.descendants()` walked all 250k+ instances (50–65 ms/frame).
+#[derive(Default)]
+struct DialogCache {
+    doc_id: u64,
+    ws: Option<Ref>,
+    valid: bool,
+    dialogs: rustc_hash::FxHashSet<Ref>,
+}
+
+fn closest_dialog(lua: &Lua, pos: Vec3) -> mlua::Result<Option<Ref>> {
+    if lua.app_data_ref::<DialogCache>().is_none() {
+        lua.set_app_data(DialogCache::default());
+    }
+    let mut w = world(lua)?;
+    let d = w.dm();
+    let ws = d.workspace();
+    let marks = d.marks_for(doc::Reader::Dialogs);
+    let mut c = lua
+        .app_data_mut::<DialogCache>()
+        .ok_or_else(|| rt_err("dialog cache missing"))?;
+    let Some(ws) = ws else {
+        c.dialogs.clear();
+        c.doc_id = d.id;
+        c.ws = None;
+        c.valid = true;
+        return Ok(None);
+    };
+    let marks = if c.doc_id != d.id || c.ws != Some(ws) || !c.valid {
+        doc::Marks::All
+    } else {
+        marks
+    };
+    match marks {
+        doc::Marks::All => {
+            c.dialogs.clear();
+            for i in d.dom.descendants_of(ws) {
+                if i.class == "Dialog" {
+                    c.dialogs.insert(i.referent());
+                }
+            }
+            c.doc_id = d.id;
+            c.ws = Some(ws);
+            c.valid = true;
+        }
+        doc::Marks::Some(m) => {
+            let mut maybe_removed = false;
+            for mk in m {
+                if let doc::Mark::Tree(r) = mk {
+                    if d.exists(r) && d.is_ancestor(ws, r) {
+                        for i in d.dom.descendants_of(r) {
+                            if i.class == "Dialog" {
+                                c.dialogs.insert(i.referent());
+                            }
+                        }
+                    } else {
+                        maybe_removed = true;
+                    }
+                }
+            }
+            if maybe_removed && !c.dialogs.is_empty() {
+                c.dialogs.retain(|&r| d.exists(r) && d.is_ancestor(ws, r));
+            }
+        }
+    }
+    if c.dialogs.is_empty() {
+        return Ok(None);
+    }
+    Ok(c.dialogs
+        .iter()
+        .copied()
+        .filter_map(|r| {
+            let i = d.dom.get_by_ref(r)?;
+            let parent = i.parent();
+            let class = d.class_of(parent)?;
+            if !doc::is_a(&class, "BasePart") {
+                return None;
+            }
+            let frame = rustudio_render::scene::xform_of(d, parent)?;
+            Some((r, (frame.pos - pos).length_squared()))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(r, _)| r))
+}
+
 type TerrainQuery = (Ref, std::sync::Arc<rustudio_core::terrain::Voxels>, Option<([f32; 3], [f32; 3])>);
 
 struct CachedTerrain {
@@ -6803,24 +6889,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // is RobloxScriptSecurity; normal game scripts cannot call it.
         "GetClosestDialogToPosition" => {
             let pos = vec3_arg(args, 1, name)?;
-            let nearest = {
-                let w = world(lua)?;
-                let d = w.d();
-                d.workspace().and_then(|ws| {
-                    d.dom.descendants()
-                        .filter(|i| i.class == "Dialog" && d.is_ancestor(ws, i.referent()))
-                        .filter_map(|i| {
-                            let parent = i.parent();
-                            let class = d.class_of(parent)?;
-                            if !doc::is_a(&class, "BasePart") { return None; }
-                            let frame = rustudio_render::scene::xform_of(d, parent)?;
-                            Some((i.referent(), (frame.pos - pos).length_squared()))
-                        })
-                        .min_by(|a, b| a.1.total_cmp(&b.1))
-                        .map(|(r, _)| r)
-                })
-            };
-            match nearest {
+            match closest_dialog(lua, pos)? {
                 Some(r) => one(inst_value(lua, r)?),
                 None => one(Value::Nil),
             }

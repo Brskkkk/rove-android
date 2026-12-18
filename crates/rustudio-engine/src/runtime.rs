@@ -297,6 +297,10 @@ pub struct World {
     /// `is_listened`, including retired `AncestryChanged` handlers); removed
     /// with the instance in `collect`.
     listened_events: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<rbx_dom_weak::Ustr>>,
+    /// A HandleAdornment / HandlesBase mouse event has ever had a connection
+    /// or waiter. Monotonic like `listened_events`: lets GuiInput bypass its
+    /// per-frame 3D adornment hit tests in ordinary places with no such events.
+    adorn_events_seen: bool,
     /// Instances something ever connected to (or waited on) for a touch event
     /// (`TOUCH_EVENTS`): Studio gives such a part a TouchTransmitter and only then
     /// tests its overlaps; a Humanoid here wants its limbs' touches (Humanoid.Touched).
@@ -959,6 +963,7 @@ impl World {
             avatar_descs: HashSet::new(),
             listening: Default::default(),
             listened_events: Default::default(),
+            adorn_events_seen: false,
             touch_refs: Default::default(),
             touch_rev: 0,
             item_changed: false,
@@ -1034,8 +1039,24 @@ impl World {
 
     /// Mirrors `Signals::note_name`: a connection or waiter attached to `(r, name)`.
     pub(crate) fn note_event_name(&mut self, r: Ref, name: &str) {
-        let names = self.listened_events.entry(r).or_default();
-        names.insert(ustr(name));
+        let adorn_event = matches!(
+            name,
+            "MouseEnter" | "MouseLeave" | "MouseButton1Down" | "MouseButton1Up" | "MouseDrag"
+        );
+        let on_adorn = adorn_event
+            && self.d().class_of(r).is_some_and(|class| {
+                doc::is_a(&class, "HandleAdornment") || doc::is_a(&class, "HandlesBase")
+            });
+        self.listened_events
+            .entry(r)
+            .or_default()
+            .insert(ustr(name));
+        self.adorn_events_seen |= on_adorn;
+    }
+
+    /// Whether GuiInput's 3D adornment event path has ever been requested.
+    pub(crate) fn adorn_events_seen(&self) -> bool {
+        self.adorn_events_seen
     }
 
     /// Whether any connection or waiter ever attached to `(r, name)` on this
