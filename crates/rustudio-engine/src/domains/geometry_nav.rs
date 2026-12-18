@@ -1707,6 +1707,11 @@ end
     Ok(())
 }
 
+pub(crate) fn needs_step(lua: &Lua) -> bool {
+    lua.app_data_ref::<Jobs>().is_some_and(|j| !j.live.is_empty())
+        || lua.app_data_ref::<Paths>().is_some_and(|p| !p.0.is_empty())
+}
+
 /// Blocked / Unblocked: computed paths are re-checked (every half second,
 /// when the world changed) and fire on a change of their first obstructed
 /// waypoint.

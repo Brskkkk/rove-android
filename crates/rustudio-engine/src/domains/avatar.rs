@@ -307,6 +307,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
+pub(super) fn needs_step(lua: &Lua) -> bool {
+    lua.app_data_ref::<face::Dirty>().is_some_and(|dirty| !dirty.0.is_empty())
+}
+
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     face::step(lua)?;
     Ok(())

@@ -466,6 +466,7 @@ use crate::{
 pub(super) struct PlayView {
     pub(crate) has_character: bool,
     pub(crate) skip: rustc_hash::FxHashSet<Ref>,
+    pub(crate) owned_root: Option<crate::play::OwnedRoot>,
     pub(crate) chat_on: bool,
     pub(crate) topbar_inset: Option<rustudio_engine::ltypes::LRect>,
     pub(crate) backpack_on: bool,
@@ -803,6 +804,7 @@ impl Publication {
             let view = PlayView {
                 has_character: game.play_has_character(),
                 skip,
+                owned_root: game.play_owned_root(),
                 chat_on,
                 topbar_inset,
                 backpack_on,

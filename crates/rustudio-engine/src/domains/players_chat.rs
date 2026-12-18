@@ -2091,6 +2091,9 @@ mod tests {
             d.dom.destroy(tcs);
             d.dom.insert(root, rbx_dom_weak::InstanceBuilder::new("TextChatService")
                 .with_property("ChatVersion", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(modern))));
+            // Direct WeakDom edits bypass Document's cache and journal hooks.
+            // Announce the bulk replacement just as other direct edits must.
+            d.mark_all();
         }
         step(&rt.lua, 1.0 / 60.0).unwrap();
         assert_eq!(world(&rt.lua).unwrap().d().prop(fallback, "Enabled"), Some(Variant::Bool(false)));

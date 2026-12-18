@@ -18,12 +18,64 @@
 //!    correct, and the WebTransport side's pinning is separate and exact.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde_json::Value;
+use ureq::config::Config;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use crate::allocation::{
     valid_csrf_token, AllocationError, HttpClient, Reply, ALLOWED_HOSTS, MAX_RESPONSE,
 };
+
+#[derive(Debug, Default)]
+struct V4First(DefaultResolver);
+
+impl Resolver for V4First {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut addrs = self.0.resolve(uri, config, timeout)?;
+        addrs.sort_by_key(|a| a.is_ipv6());
+        Ok(addrs)
+    }
+}
+
+/// Build a `ureq::Agent` that tries IPv4 addresses before IPv6 ones, matching
+/// `rustudio-account/src/http.rs` so Android Wi-Fi/mobile networks with
+/// non-routing IPv6 do not stall or fail join requests.
+pub(crate) fn v4_first_agent(config: Config) -> ureq::Agent {
+    ureq::Agent::with_parts(config, DefaultConnector::default(), V4First::default())
+}
+
+fn build_session_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        // A 403 is how roblox.com hands out a CSRF token; it has to be
+        // readable, not thrown.
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(TIMEOUT_SECS)))
+        .timeout_resolve(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(10)))
+        // No redirects: the Cookie header must never follow a 3xx to a host
+        // that is not on the allowlist above.
+        .max_redirects(0)
+        .build();
+    v4_first_agent(config)
+}
+
+fn is_transient_transport_error(err: &ureq::Error) -> bool {
+    matches!(
+        err,
+        ureq::Error::Timeout(_)
+            | ureq::Error::Io(_)
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::HostNotFound
+    )
+}
 
 /// What a join request says it is.
 ///
@@ -144,16 +196,7 @@ impl AccountSession {
                 "Cookie must contain only the .ROBLOSECURITY value",
             ));
         }
-        let config = ureq::Agent::config_builder()
-            // A 403 is how roblox.com hands out a CSRF token; it has to be
-            // readable, not thrown.
-            .http_status_as_error(false)
-            .timeout_global(Some(std::time::Duration::from_secs(TIMEOUT_SECS)))
-            // No redirects: the Cookie header must never follow a 3xx to a host
-            // that is not on the allowlist above.
-            .max_redirects(0)
-            .build();
-        let agent: ureq::Agent = config.into();
+        let agent = build_session_agent();
         Ok(Self {
             cookie: Secret::new(cookie),
             csrf: HashMap::new(),
@@ -218,13 +261,52 @@ impl AccountSession {
             // and sends its own. A POST always carries a body — an empty object
             // when the caller passed none — because the endpoints in play read
             // the content type.
-            let result = if method == "GET" {
-                with_headers(self.agent.get(&url), &headers).call()
-            } else {
-                let bytes = body.clone().unwrap_or_else(|| b"{}".to_vec());
-                with_headers(self.agent.post(&url), &headers).send(bytes.as_slice())
+            //
+            // On transient transport/OS errors (e.g. Wi-Fi reconnect, stale
+            // pooled socket, ENETUNREACH/os error 101, DNS hiccup), drop the
+            // connection pool and retry briefly before failing with the real
+            // non-secret transport reason.
+            const TRANSPORT_RETRIES: u8 = 3;
+            let mut response = None;
+            let mut last_err = None;
+            for net_try in 0..TRANSPORT_RETRIES {
+                let result = if method == "GET" {
+                    with_headers(self.agent.get(&url), &headers).call()
+                } else {
+                    let bytes = body.clone().unwrap_or_else(|| b"{}".to_vec());
+                    with_headers(self.agent.post(&url), &headers).send(bytes.as_slice())
+                };
+                match result {
+                    Ok(resp) => {
+                        response = Some(resp);
+                        break;
+                    }
+                    Err(err) => {
+                        let retryable = is_transient_transport_error(&err);
+                        log::warn!(
+                            "join http: {method} {host}{path} failed (attempt {}/{}): {err}",
+                            net_try + 1,
+                            TRANSPORT_RETRIES
+                        );
+                        last_err = Some(err);
+                        if !retryable || net_try + 1 >= TRANSPORT_RETRIES {
+                            break;
+                        }
+                        self.agent = build_session_agent();
+                        let delay_ms = if net_try == 0 { 500 } else { 1500 };
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                }
+            }
+            let mut response = match response {
+                Some(resp) => resp,
+                None => {
+                    let why = last_err
+                        .map(|e| format!("HTTPS request failed: {e}"))
+                        .unwrap_or_else(|| "HTTPS request failed".to_owned());
+                    return Err(AllocationError::owned(why));
+                }
             };
-            let mut response = result.map_err(|_| AllocationError::new("HTTPS request failed"))?;
             let status = response.status().as_u16();
             let csrf = header(&response, "x-csrf-token");
             let challenge = header(&response, "rblx-challenge-id").is_some();
@@ -232,7 +314,7 @@ impl AccountSession {
             let body_bytes = response
                 .body_mut()
                 .read_to_vec()
-                .map_err(|_| AllocationError::new("HTTPS response could not be read"))?;
+                .map_err(|e| AllocationError::owned(format!("HTTPS response could not be read: {e}")))?;
             if body_bytes.len() > MAX_RESPONSE {
                 return Err(AllocationError::new("Response exceeded the size limit"));
             }

@@ -101,6 +101,8 @@ fn world_delta_value(sequence: u64, actions: Vec<Value>) -> Value {
 pub struct Globals {
     pub scope: u64,
     pub flags: Vec<bool>,
+    /// Native four-byte field following the scope; absent in the legacy layout.
+    pub timestamp: Option<u32>,
     /// Root-store normalized create actions; classes are schema names.
     pub world_delta: Value,
     base_sequence: u64,
@@ -436,7 +438,26 @@ impl ReplicationDecoder {
         Ok(())
     }
 
+    /// Decode the globals packet (129). Servers have shipped two layouts: the
+    /// newer one carries a 32-bit field between the scope and the count
+    /// (`kind, 7 flags, scope, u32, count, entries`), the original one does not
+    /// (`kind, 7 flags, scope, count, entries`). The newer layout is the
+    /// default and is tried first; the original layout is the fallback. Both
+    /// parses must consume the packet exactly (trailing bytes are an error), so
+    /// a packet is not taken for the wrong layout unless it fits that layout
+    /// byte for byte. If neither fits, the error names both attempts.
     pub fn globals(&self, payload: &[u8]) -> Result<Globals, WireError> {
+        match self.globals_layout(payload, true) {
+            Ok(globals) => Ok(globals),
+            Err(newer) => self.globals_layout(payload, false).map_err(|original| {
+                WireError::new(format!(
+                    "{original} (also tried as the layout with a 32-bit field before the count: {newer})"
+                ))
+            }),
+        }
+    }
+
+    fn globals_layout(&self, payload: &[u8], extra_u32: bool) -> Result<Globals, WireError> {
         if payload.len() > MAX_PACKET {
             return Err(WireError::new("Globals packet exceeds limit"));
         }
@@ -453,12 +474,16 @@ impl ReplicationDecoder {
         if scope == 0 {
             return Err(WireError::new("Invalid client scope"));
         }
+        // Native four-byte field following the scope (e.g. timestamp, 966 in the
+        // first capture); absent in the legacy layout.
+        let timestamp = if extra_u32 { Some(r.u32()?) } else { None };
         let count = r.count(1000)?;
         let mut ids = HashSet::with_capacity(count);
+        let mut saw_null_datamodel = false;
         let mut actions = Vec::with_capacity(count);
         // Parsing is all local until the trailing-byte and duplicate checks pass.
-        for _ in 0..count {
-            let key = read_key(&mut r)?.ok_or_else(|| WireError::new("Null top-container reference"))?;
+        for index in 0..count {
+            let key = read_key(&mut r)?;
             let class_id = usize::from(r.u16()?);
             let first = r.u8()?;
             let second = r.u8()?;
@@ -466,8 +491,41 @@ impl ReplicationDecoder {
                 .schema
                 .classes
                 .get(class_id)
-                .ok_or_else(|| WireError::new("Invalid top container class"))?;
-            if !ids.insert(key) || first > 1 || second > 1 {
+                .ok_or_else(|| {
+                    // Where the packet stopped making sense (structure only:
+                    // flags, scope, count, ids), so a server whose globals layout
+                    // changed shows up as an entry index and class id that cannot
+                    // be right instead of a bare "invalid class".
+                    let head: String = payload.iter().take(24).map(|b| format!("{b:02x}")).collect();
+                    WireError::new(format!(
+                        "Invalid top container class {class_id} (entry {index} of {count}, schema has {} classes, scope {scope}, flags {flags:?}, {} bytes, head {head})",
+                        self.schema.classes.len(),
+                        payload.len()
+                    ))
+                })?;
+            if first > 1 || second > 1 {
+                return Err(WireError::new("Invalid top container flags"));
+            }
+            let Some(key) = key else {
+                // Some live servers list the DataModel as a top container with
+                // the protocol's null key: it is the implicit root, not an
+                // instance to create in the client's world. Consume and validate
+                // its record, then keep processing the keyed service roots.
+                // A null key for any other class is still malformed; naming the
+                // class here makes a future wire-format mismatch diagnosable.
+                if class.name == "DataModel" && !saw_null_datamodel {
+                    saw_null_datamodel = true;
+                    continue;
+                }
+                if class.name == "DataModel" {
+                    return Err(WireError::new("Duplicate null DataModel top container"));
+                }
+                return Err(WireError::new(format!(
+                    "Null top-container reference for class {}",
+                    class.name
+                )));
+            };
+            if !ids.insert(key) {
                 return Err(WireError::new("Invalid or duplicate top container"));
             }
             let id = format_key_string(key.0, key.1);
@@ -500,6 +558,7 @@ impl ReplicationDecoder {
         Ok(Globals {
             scope,
             flags,
+            timestamp,
             world_delta: world_delta_value(final_sequence, actions),
             base_sequence: self.sequence,
             next_sequence: final_sequence,
@@ -1850,6 +1909,26 @@ impl PacketParser<'_> {
                 arguments = tuple;
             } else {
                 return Err(WireError::new("Invalid OnClientEvent tuple"));
+            }
+        }
+        // A server that changes a part's network owner after the part was
+        // created (BasePart:SetNetworkOwner, or automatic ownership moving
+        // between clients) sends no NetworkOwnerV3 property change: it fires
+        // NetworkOwnerChanged on the part with the new owner's address. Only
+        // creation carries NetworkOwnerV3. Keep the property current from the
+        // event, or the client keeps its creation owner forever: it would
+        // refuse to move a part the server handed it, and keep sending poses
+        // and touches for a part the server took back (and ignores).
+        if event.name == "NetworkOwnerChanged"
+            && event.arguments.len() == 1
+            && event.arguments[0].type_id == 34
+        {
+            if let Some(owner) = arguments.first().filter(|value| value.is_u64()) {
+                self.push_action(
+                    "set",
+                    &key,
+                    Some(single_key_obj("NetworkOwnerV3", owner.clone())),
+                )?;
             }
         }
         let mut ev = Map::with_capacity(4);
@@ -3489,6 +3568,38 @@ mod tests {
     }
 
     #[test]
+    fn network_owner_changed_keeps_network_owner_v3_current() {
+        let mut packet_schema = schema(false);
+        packet_schema.classes[0].events.push(0);
+        packet_schema.events.push(crate::schema::EventDesc {
+            id: 0,
+            class: 0,
+            name: "NetworkOwnerChanged".into(),
+            arguments: vec![crate::schema::EventArgument {
+                type_id: 34,
+                enum_id: 65535,
+            }],
+        });
+        let decoder = ReplicationDecoder::new(packet_schema);
+        // hand:SetNetworkOwner(player) on a live server, 8 Dec: the only
+        // receipt is this event on the part (owner 5, the player's address
+        // as the creation NetworkOwnerV3 of the player's own character).
+        let mut bytes = vec![131, 7, 1];
+        bytes.extend_from_slice(&13510u32.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&[5, 0]);
+        let transaction = decoder.packet(&bytes).unwrap();
+        let actions = transaction.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["kind"], "set");
+        assert_eq!(actions[0]["id"], actions[1]["id"]);
+        assert_eq!(actions[0]["fields"]["NetworkOwnerV3"], 5);
+        assert_eq!(actions[1]["kind"], "event");
+        assert_eq!(actions[1]["name"], "NetworkOwnerChanged");
+        assert_eq!(transaction.events.len(), 1);
+    }
+
+    #[test]
     fn event_receipts_share_sequence_and_action_order_with_world_mutations() {
         let mut packet_schema = schema(true);
         packet_schema.classes[0].events.push(0);
@@ -3765,16 +3876,189 @@ mod tests {
         assert_eq!(retained.1.raw().as_ref(), staged_raw);
     }
 
+    fn globals_packet(
+        scope: u64,
+        timestamp: Option<u32>,
+        containers: &[(u32, u16, u8, u8)],
+    ) -> Vec<u8> {
+        let mut bytes = vec![129, 0, 1, 0, 1, 0, 1, 0];
+        append_varuint(scope, &mut bytes);
+        if let Some(timestamp) = timestamp {
+            bytes.extend_from_slice(&timestamp.to_le_bytes());
+        }
+        append_varuint(containers.len() as u64, &mut bytes);
+        for &(index, class_id, first, second) in containers {
+            append_instance_key(index, &mut bytes);
+            bytes.extend_from_slice(&class_id.to_le_bytes());
+            bytes.push(first);
+            bytes.push(second);
+        }
+        bytes
+    }
+
     #[test]
     fn globals_are_staged_and_accept_empty_container_set() {
         let mut decoder = ReplicationDecoder::new(schema(false));
         let tx = decoder.globals(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
         assert_eq!(tx.scope, 1);
+        assert_eq!(tx.timestamp, None);
         assert_eq!(tx.world_delta["actions"].as_array().unwrap().len(), 0);
         decoder.commit_globals(&tx).unwrap();
         assert_eq!(decoder.sequence(), 0);
         assert_eq!(decoder.client_scope(), Some(1));
         assert_eq!(decoder.global_flags(), Some(&[false; 7][..]));
+    }
+
+    #[test]
+    fn timestamped_globals_decode_scope_flags_and_multiple_containers() {
+        let decoder = ReplicationDecoder::new(schema(false));
+        let tx = decoder
+            .globals(&globals_packet(
+                0x4001,
+                Some(0x89ab_cdef),
+                &[(7, 0, 1, 0), (8, 0, 0, 1)],
+            ))
+            .unwrap();
+        assert_eq!(tx.scope, 0x4001);
+        assert_eq!(tx.timestamp, Some(0x89ab_cdef));
+        assert_eq!(tx.flags, [false, true, false, true, false, true, false]);
+        let actions = tx.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["id"], "1:7");
+        assert_eq!(actions[0]["node"]["top_container_flags"], json!([true, false]));
+        assert_eq!(actions[1]["id"], "1:8");
+        assert_eq!(actions[1]["node"]["top_container_flags"], json!([false, true]));
+    }
+
+    #[test]
+    fn timestamped_globals_accept_empty_container_set() {
+        let decoder = ReplicationDecoder::new(schema(false));
+        let tx = decoder
+            .globals(&globals_packet(1, Some(0), &[]))
+            .unwrap();
+        assert_eq!(tx.timestamp, Some(0));
+        assert_eq!(tx.world_delta["actions"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn timestamped_globals_ingest_through_session() {
+        let mut session = crate::session::SessionCore::with_schema(schema(false), 32, 1024).unwrap();
+        let outcome = session
+            .ingest(&globals_packet(
+                0x4001,
+                Some(0x89ab_cdef),
+                &[(7, 0, 1, 0)],
+            ))
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::session::IngestOutcome::GlobalsCommitted {
+                packet_sequence: 1,
+                world_sequence: 1,
+            }
+        );
+        assert_eq!(session.scope(), Some(0x4001));
+        assert_eq!(session.world_sequence(), Some(1));
+    }
+
+    #[test]
+    fn timestamped_globals_reject_duplicates_trailing_data_and_wrong_layout() {
+        let decoder = ReplicationDecoder::new(schema(false));
+        assert!(decoder
+            .globals(&globals_packet(
+                1,
+                Some(0),
+                &[(7, 0, 0, 0), (7, 0, 0, 0)],
+            ))
+            .is_err());
+
+        let mut trailing = globals_packet(1, Some(0), &[]);
+        trailing.push(0);
+        assert!(decoder.globals(&trailing).is_err());
+
+        let mut fixed_width_scope = vec![129, 0, 0, 0, 0, 0, 0, 0];
+        fixed_width_scope.extend_from_slice(&1u32.to_le_bytes());
+        fixed_width_scope.extend_from_slice(&0u32.to_le_bytes());
+        fixed_width_scope.push(0);
+        assert!(decoder.globals(&fixed_width_scope).is_err());
+
+        let mut invalid_bool = globals_packet(1, Some(0), &[]);
+        invalid_bool[1] = 2;
+        assert!(decoder.globals(&invalid_bool).is_err());
+    }
+
+    #[test]
+    fn globals_skip_the_implicit_null_key_datamodel_and_keep_services() {
+        let mut wire_schema = schema(false);
+        wire_schema.classes[0].name = "DataModel".into();
+        wire_schema.classes.push(ClassDesc {
+            id: 1,
+            name: "Workspace".into(),
+            properties: vec![],
+            events: vec![],
+            isr_properties: vec![],
+            unknown_u16: 0,
+        });
+        let mut decoder = ReplicationDecoder::new(wire_schema);
+        // Flags, client scope 1, count 2. The first entry is the implicit
+        // DataModel root (null ref); the next is keyed Workspace 1:3.
+        let wire = [
+            129, 0, 0, 0, 0, 0, 0, 0, 1, 2,
+            0, 0, 0, 1, 1,
+            1, 3, 0, 0, 0, 1, 0, 1, 1,
+        ];
+        let tx = decoder.globals(&wire).unwrap();
+        let actions = tx.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1, "the implicit root is not recreated");
+        assert_eq!(actions[0]["id"], "1:3");
+        assert_eq!(actions[0]["node"]["class_name"], "Workspace");
+        decoder.commit_globals(&tx).unwrap();
+        assert_eq!(decoder.client_scope(), Some(1));
+    }
+
+    #[test]
+    fn globals_still_reject_a_null_key_for_non_datamodel_classes() {
+        let mut decoder = ReplicationDecoder::new(schema(false));
+        let error = decoder
+            .globals(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1])
+            .unwrap_err();
+        assert!(error.to_string().contains("class Part"), "{error}");
+    }
+
+    #[test]
+    fn globals_accept_the_layout_with_a_32_bit_field_before_the_count() {
+        let mut wire_schema = schema(false);
+        wire_schema.classes[0].name = "DataModel".into();
+        wire_schema.classes.push(ClassDesc {
+            id: 1,
+            name: "Workspace".into(),
+            properties: vec![],
+            events: vec![],
+            isr_properties: vec![],
+            unknown_u16: 0,
+        });
+        let mut decoder = ReplicationDecoder::new(wire_schema);
+        // The shape a live server sent: flags [f,t,f,f,f,f,t], scope 5, a
+        // little-endian u32 (966), then count 2 and two keyed entries
+        // (scope 1, id 3 / 4; class u16; two booleans).
+        let wire = [
+            129, 0, 1, 0, 0, 0, 0, 1, 5, 0xc6, 0x03, 0, 0, 2,
+            1, 3, 0, 0, 0, 1, 0, 0, 1,
+            1, 4, 0, 0, 0, 0, 0, 1, 1,
+        ];
+        let tx = decoder.globals(&wire).unwrap();
+        let actions = tx.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["id"], "1:3");
+        assert_eq!(actions[0]["node"]["class_name"], "Workspace");
+        assert_eq!(actions[1]["id"], "1:4");
+        assert_eq!(actions[1]["node"]["class_name"], "DataModel");
+        decoder.commit_globals(&tx).unwrap();
+        assert_eq!(decoder.client_scope(), Some(5));
+        assert_eq!(
+            decoder.global_flags(),
+            Some(&[false, true, false, false, false, false, true][..])
+        );
     }
 
     #[test]

@@ -21,6 +21,8 @@ pub struct Game {
     /// Render-only offsets for other replicated characters in joined games.
     pub(crate) remote_presentation: crate::live_remote_presentation::RemotePresentation,
     pub(crate) physics_presentation: crate::live_physics_presentation::PhysicsPresentation,
+    /// Rove-derived live-server character prediction & smooth rewind (RunMode::Client only).
+    pub(crate) live_prediction: crate::live_prediction::LivePrediction,
     /// Cloud asset downloads + disk cache.
     pub assets: rustudio_core::assets::AssetStore,
     pub log: Vec<LogLine>,
@@ -44,6 +46,11 @@ pub struct Game {
     /// Stop without the "■ Stopped" line (a teleport's session change).
     pub(crate) quiet_stop: bool,
     pub(crate) play_input_pose_due: bool,
+    /// WeldConstraints the wire delivered with no stored offset whose parts
+    /// had not both arrived yet: `play.rs::activate_weld_offsets` retries them
+    /// before every physics step until each takes the parts' relative pose
+    /// (the `Weld` equivalent of the constraint).
+    pub(crate) weld_pending: Vec<Ref>,
     /// Fixed frame time for deterministic self-tests.
     pub fixed_dt: Option<f32>,
     /// The rig picker: Some(R15 / R6) is an explicit choice that wins over
@@ -180,6 +187,7 @@ impl Game {
             scene: Scene::default(),
             remote_presentation: Default::default(),
             physics_presentation: Default::default(),
+            live_prediction: Default::default(),
             assets: Default::default(),
             log: Vec::new(),
             account: crate::account::Account::new(),
@@ -192,6 +200,7 @@ impl Game {
             quiet_stop: false,
             play_origin: None,
             play_input_pose_due: false,
+            weld_pending: Vec::new(),
             fixed_dt: None,
             play_rig: None,
             play_shows_client: true,

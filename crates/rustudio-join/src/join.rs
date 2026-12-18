@@ -301,124 +301,207 @@ fn run(
         report.ok("sign in", format!("user {user_id} ({user_name})"));
     });
 
-    // 2. Allocate. The matchmaker decides which server; this asks until it
-    //    has one, the same eight tries with a 3 s wait rove's client makes.
-    let attempt_id = new_join_attempt_id().map_err(|_| "no entropy for an attempt id".to_owned())?;
+    // 2–5. Allocate, dial, log in, read.
+    //
+    // A single UDMUX relay or freshly allocated server can reject a WebTransport
+    // CONNECT or hit a transient network/Wi-Fi hiccup right after reconnect.
+    // When `session::run` fails before `Stage::Connected` with a retryable error
+    // (never a certificate-pin refusal or user cancellation), re-allocate with a
+    // fresh attempt id up to `MAX_CONNECT_ATTEMPTS` times before reporting failure.
+    const MAX_CONNECT_ATTEMPTS: usize = 3;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "the transport runtime could not be started".to_owned())?;
     let target = JoinTarget::place(place_id);
-    let result = request_allocation_until_ready(
-        &mut account,
-        &target,
-        None,
-        &attempt_id,
-        user_id,
-    );
-    let issued: IssuedJoinAllocation = match result {
-        Ok(AllocationResult::Ready(issued)) => issued,
-        Ok(AllocationResult::Pending { status, http_status }) => {
-            settle(shared, |report| {
-                report.failed(
-                    "allocate",
-                    format!("the matchmaker is still placing us (status {status}, http {http_status})"),
-                )
-            });
+
+    let mut world = session::Session::new();
+    let mut ran: Result<Stage, session::RunError> = Err("connect did not start".into());
+
+    for attempt in 1..=MAX_CONNECT_ATTEMPTS {
+        if handover.as_ref().is_some_and(|h| h.stop_requested()) {
+            settle(shared, |report| report.failed("connect", "cancelled"));
             return Ok(());
         }
-        Ok(AllocationResult::Challenge { http_status }) => {
-            settle(shared, |report| {
-                report.failed(
-                    "allocate",
-                    format!("the account needs a challenge (http {http_status})"),
-                )
-            });
-            return Ok(());
+        if attempt > 1 {
+            let prev = ran
+                .as_ref()
+                .err()
+                .map(|e| e.message.as_str())
+                .unwrap_or("connect failed");
+            log::info!(
+                "join {place_id}: retrying allocate + connect (attempt {attempt}/{MAX_CONNECT_ATTEMPTS}) after: {prev}"
+            );
+            let wait_ms = if attempt == 2 { 1000 } else { 2000 };
+            let mut waited = 0u64;
+            while waited < wait_ms {
+                if handover.as_ref().is_some_and(|h| h.stop_requested()) {
+                    settle(shared, |report| report.failed("connect", "cancelled"));
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                waited += 100;
+            }
         }
-        Ok(AllocationResult::Rejected { http_status, status, message }) => {
+
+        // 2. Allocate. The matchmaker decides which server; this asks until it
+        //    has one, the same poll loop rove's client makes.
+        if attempt == 1 {
+            settle(shared, |report| report.begins("allocate"));
+        }
+        let attempt_id =
+            new_join_attempt_id().map_err(|_| "no entropy for an attempt id".to_owned())?;
+        let result = request_allocation_until_ready(
+            &mut account,
+            &target,
+            None,
+            &attempt_id,
+            user_id,
+        );
+        let issued: IssuedJoinAllocation = match result {
+            Ok(AllocationResult::Ready(issued)) => issued,
+            Ok(AllocationResult::Pending { status, http_status }) => {
+                settle(shared, |report| {
+                    report.failed(
+                        "allocate",
+                        format!("the matchmaker is still placing us (status {status}, http {http_status})"),
+                    )
+                });
+                return Ok(());
+            }
+            Ok(AllocationResult::Challenge { http_status }) => {
+                settle(shared, |report| {
+                    report.failed(
+                        "allocate",
+                        format!("the account needs a challenge (http {http_status})"),
+                    )
+                });
+                return Ok(());
+            }
+            Ok(AllocationResult::Rejected { http_status, status, message }) => {
+                settle(shared, |report| {
+                    // Both halves: the number is what Roblox's own documentation
+                    // indexes, and the sentence is what says which refusal it is.
+                    report.failed(
+                        "allocate",
+                        format!(
+                            "refused (http {http_status}, status {}): {}",
+                            status.map_or("none".to_owned(), |s| s.to_string()),
+                            message.unwrap_or_else(|| "no message".to_owned())
+                        ),
+                    )
+                });
+                return Ok(());
+            }
+            Err(error) => {
+                let why = describe(&error);
+                if attempt < MAX_CONNECT_ATTEMPTS {
+                    ran = Err(session::RunError {
+                        message: why,
+                        retryable: true,
+                    });
+                    continue;
+                }
+                settle(shared, |report| report.failed("allocate", why));
+                return Ok(());
+            }
+        };
+        let endpoint = issued
+            .endpoint
+            .map(|address| address.to_string())
+            .unwrap_or_else(|| "no endpoint".to_owned());
+        if !issued.is_transport_ready() {
             settle(shared, |report| {
-                // Both halves: the number is what Roblox's own documentation
-                // indexes, and the sentence is what says which refusal it is.
                 report.failed(
                     "allocate",
                     format!(
-                        "refused (http {http_status}, status {}): {}",
-                        status.map_or("none".to_owned(), |s| s.to_string()),
-                        message.unwrap_or_else(|| "no message".to_owned())
+                        "{endpoint} but not transport-ready: endpoint {}, backend {}, token {}, {} pin(s)",
+                        yes(issued.endpoint.is_some()),
+                        yes(issued.backend.is_some()),
+                        yes(issued.token().is_some()),
+                        issued.certificate_sha256.len()
                     ),
                 )
             });
             return Ok(());
         }
-        Err(error) => {
-            let why = describe(&error);
-            settle(shared, |report| report.failed("allocate", why));
-            return Ok(());
-        }
-    };
-    let endpoint = issued
-        .endpoint
-        .map(|address| address.to_string())
-        .unwrap_or_else(|| "no endpoint".to_owned());
-    if !issued.is_transport_ready() {
-        settle(shared, |report| {
-            report.failed(
-                "allocate",
-                format!(
-                    "{endpoint} but not transport-ready: endpoint {}, backend {}, token {}, {} pin(s)",
-                    yes(issued.endpoint.is_some()),
-                    yes(issued.backend.is_some()),
-                    yes(issued.token().is_some()),
-                    issued.certificate_sha256.len()
-                ),
-            )
-        });
-        return Ok(());
-    }
-    settle(shared, |report| {
-        report.ok(
-            "allocate",
+        let alt_note = if issued.alternate_endpoints.is_empty() {
+            String::new()
+        } else {
+            format!(" (+{} alt)", issued.alternate_endpoints.len())
+        };
+        let alloc_note = if attempt == 1 {
             format!(
-                "{endpoint}, {} pin(s), token yes",
+                "{endpoint}{alt_note}, {} pin(s), token yes",
                 issued.certificate_sha256.len()
-            ),
-        )
-    });
+            )
+        } else {
+            format!(
+                "{endpoint}{alt_note} (attempt {attempt}/{MAX_CONNECT_ATTEMPTS}), {} pin(s), token yes",
+                issued.certificate_sha256.len()
+            )
+        };
+        settle(shared, |report| {
+            report.settle(
+                "allocate",
+                crate::diagnostics::Step {
+                    name: "allocate",
+                    outcome: crate::diagnostics::Outcome::Ok(alloc_note),
+                    took: std::time::Duration::ZERO,
+                },
+            );
+        });
 
-    // 3–5. Dial, log in, read. On its own runtime, as rove's live session does:
-    // a current-thread executor driving one connection.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "the transport runtime could not be started".to_owned())?;
-    let mut world = session::Session::new();
-    // Who we are, so the session can find *its* Player in a world full of
-    // other people's: a streaming server will not send a character until the
-    // client acknowledges the spawn region for that Player.
-    world.account_user_id = Some(user_id);
-    // The world goes to the caller as it is built, when there is somewhere to
-    // put it (M3). Without one the session collects the place and this hands it
-    // over at the end, exactly as M2 did.
-    world.handover = handover.clone();
-    let seen = shared.clone();
-    let ran = runtime.block_on(async {
-        // `session::run` reports the stage it reached even when it fails, so
-        // the report below can say connect-vs-log-in-vs-receive exactly. Its
-        // callback publishes the counters *while* the session runs: before it,
-        // the overlay read the initial `Stats` for the whole join and a working
-        // session looked exactly like a stalled one.
-        // The callback takes `&Session` from its argument, not from the
-        // closure's environment: capturing `world` here would borrow it for the
-        // whole of `block_on` and keep the `applied` read below from working.
-        session::run(&issued, &mut world, seconds, |running| publish(&seen, running)).await
-    });
+        // 3–5. Dial, log in, read.
+        world = session::Session::new();
+        // Who we are, so the session can find *its* Player in a world full of
+        // other people's: a streaming server will not send a character until the
+        // client acknowledges the spawn region for that Player.
+        world.account_user_id = Some(user_id);
+        // The world goes to the caller as it is built, when there is somewhere to
+        // put it (M3). Without one the session collects the place and this hands it
+        // over at the end, exactly as M2 did.
+        world.handover = handover.clone();
+        let seen = shared;
+        ran = runtime.block_on(async {
+            // `session::run` reports the stage it reached even when it fails, so
+            // the report below can say connect-vs-log-in-vs-receive exactly. Its
+            // callback publishes the counters *while* the session runs: before it,
+            // the overlay read the initial `Stats` for the whole join and a working
+            // session looked exactly like a stalled one.
+            // The callback takes `&Session` from its argument, not from the
+            // closure's environment: capturing `world` here would borrow it for the
+            // whole of `block_on` and keep the `applied` read below from working.
+            session::run(&issued, &mut world, seconds, |running| publish(&seen, running)).await
+        });
+        let should_retry = attempt < MAX_CONNECT_ATTEMPTS
+            && tag(&world.stage) == ALLOCATED
+            && matches!(&ran, Err(err) if err.retryable)
+            && !handover.as_ref().is_some_and(|h| h.stop_requested());
+        if !should_retry {
+            break;
+        }
+    }
     let stage = world.stage.clone();
     // Taken before the report below: a session that applied rows while it ran
     // has its world in `applied`, and the report has to read the same numbers
     // the stats are built from.
     let applied = world.applied.clone();
     match tag(&stage) {
-        ALLOCATED => settle(shared, |report| report.failed("connect", "the dial did not start")),
-        CONNECTED => settle(shared, |report| {
-            report.failed("log in", "connected, but the login packets were not all written")
-        }),
+        ALLOCATED => {
+            let why = match &ran {
+                Err(err) => err.message.clone(),
+                Ok(_) => "connect did not finish".to_owned(),
+            };
+            settle(shared, |report| report.failed("connect", why));
+        }
+        CONNECTED => {
+            let why = match &ran {
+                Err(err) => format!("connected, then failed before login finished: {err}"),
+                Ok(_) => "connected, but the login packets were not all written".to_owned(),
+            };
+            settle(shared, |report| report.failed("log in", why));
+        }
         LOGGED_IN => {
             settle(shared, |report| close_login(report, "5 packets"));
             settle(shared, |report| {

@@ -58,8 +58,34 @@ pub const PART_BASE_MATERIAL_4K: bool = true;
 /// Studs per texture repeat of the 2022 tables (and of the studs atlas:
 /// TEXCOORD0 = studs / 8); the pre-2022 table's are per material (`consts`).
 pub const STUDS_PER_TILE: f32 = 8.0;
-/// Every map is resized to this square layer size for the texture arrays.
+/// Compile-time nominal layer size for the material texture arrays.
+/// Prefer [`layer_size`] at runtime, which scales down to 256×256 on
+/// UltraLow / 32-bit Android devices (cutting MaterialArrays VRAM 4× more:
+/// ~108 MB → ~27 MB) while keeping 512×512 on >= 4 GB Android and 1024×1024 on desktop.
+#[cfg(target_os = "android")]
+pub const LAYER_SIZE: u32 = 512;
+#[cfg(not(target_os = "android"))]
 pub const LAYER_SIZE: u32 = 1024;
+
+/// Runtime square layer size (power of two in `128..=1024`) for the material
+/// texture arrays. Overridable via `RUSTUDIO_MATERIAL_SIZE`.
+pub fn layer_size() -> u32 {
+    static SIZE: OnceLock<u32> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        if let Ok(raw) = std::env::var("RUSTUDIO_MATERIAL_SIZE") {
+            if let Ok(v) = raw.trim().parse::<u32>() {
+                let p = v.clamp(128, 1024);
+                return if p.is_power_of_two() { p } else { p.next_power_of_two().min(1024) };
+            }
+        }
+        use rustudio_core::heap::MemoryTier;
+        match rustudio_core::heap::memory_tier() {
+            MemoryTier::UltraLow => 256,
+            MemoryTier::Low | MemoryTier::Standard if cfg!(target_os = "android") => 512,
+            _ => LAYER_SIZE,
+        }
+    })
+}
 
 pub static PRE_2022: [Entry; 43] = [
     e(256, 0, 0, 0xffffffff, 0x9900),                    // Plastic
@@ -630,7 +656,7 @@ pub fn wait(e: &Entry, timeout: std::time::Duration) -> Lookup {
 fn image(id: u64) -> Result<rustudio_core::texture::Rgba, String> {
     let bytes = rustudio_core::assets::public_cached(id)?;
     let img = rustudio_core::texture::decode(&bytes).map_err(|e| format!("image {id}: {e}"))?;
-    Ok(resized(img, LAYER_SIZE))
+    Ok(resized(img, layer_size()))
 }
 
 fn resized(img: rustudio_core::texture::Rgba, size: u32) -> rustudio_core::texture::Rgba {
@@ -694,7 +720,8 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         let xml = rustudio_core::assets::public_cached(pack_id)?;
         rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml)).map_err(|e| format!("pack {pack_id}: {e}"))?
     };
-    let n = (LAYER_SIZE * LAYER_SIZE) as usize;
+    let size = layer_size();
+    let n = (size * size) as usize;
     let get = |id: Option<u64>| -> Result<Option<rustudio_core::texture::Rgba>, String> {
         id.map(image).transpose()
     };
@@ -730,7 +757,7 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         surface[i * 4 + 3] = px(&metal, 0, 0);
     }
     Ok((found, Pixels {
-        size: LAYER_SIZE,
+        size,
         source_maps: None,
         albedo: mip_chain(&albedo, true),
         surface: mip_chain(&surface, false),
@@ -742,7 +769,8 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
 
 /// Keep height linear through every mip; colour alpha remains a part tint mask.
 fn height_chain(image: Option<&rustudio_core::texture::Rgba>) -> Vec<u8> {
-    let n = (LAYER_SIZE * LAYER_SIZE) as usize;
+    let size = layer_size();
+    let n = (size * size) as usize;
     let mut rgba = vec![128; n * 4];
     if let Some(image) = image {
         for (dst, src) in rgba.chunks_exact_mut(4).zip(image.pixels.chunks_exact(4)) {
@@ -772,12 +800,12 @@ fn terrain_key(pack: u64) -> u64 {
     pack | TERRAIN_BIT
 }
 
-/// LAYER_SIZE² RGBA8 plus its mips down to 1×1. `squared`: RGB averaged as
+/// `layer_size()²` RGBA8 plus its mips down to 1×1. `squared`: RGB averaged as
 /// squares (Studio squares colour texels), else plain averages.
 fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
     let mut out = level0.to_vec();
     let mut prev = level0.to_vec();
-    let mut size = LAYER_SIZE;
+    let mut size = layer_size();
     while size > 1 {
         let half = size / 2;
         let mut next = vec![0u8; (half * half * 4) as usize];
@@ -807,7 +835,7 @@ fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
 /// Byte offset and size of each mip level in a chain from [`mip_chain`].
 pub fn mip_levels() -> Vec<(usize, u32)> {
     let mut v = Vec::new();
-    let (mut at, mut size) = (0usize, LAYER_SIZE);
+    let (mut at, mut size) = (0usize, layer_size());
     loop {
         v.push((at, size));
         at += (size * size * 4) as usize;
@@ -840,9 +868,10 @@ mod tests {
 
     #[test]
     fn terrain_height_mips_are_linear_and_use_red() {
+        let sz = layer_size();
         let image = rustudio_core::texture::Rgba {
-            width: LAYER_SIZE, height: LAYER_SIZE,
-            pixels: [64, 190, 220, 255].repeat((LAYER_SIZE * LAYER_SIZE) as usize),
+            width: sz, height: sz,
+            pixels: [64, 190, 220, 255].repeat((sz * sz) as usize),
         };
         assert!(height_chain(Some(&image)).iter().all(|v| *v == 64));
         assert!(height_chain(None).iter().all(|v| *v == 128));
@@ -851,7 +880,7 @@ mod tests {
             pixel[0] = if i % 2 == 0 { 0 } else { 128 };
         }
         let chain = height_chain(Some(&alternating));
-        assert!(chain[(LAYER_SIZE * LAYER_SIZE) as usize..].iter().all(|v| *v == 64));
+        assert!(chain[(sz * sz) as usize..].iter().all(|v| *v == 64));
     }
 
     #[test]
@@ -899,7 +928,8 @@ mod tests {
     fn mip_chain_reaches_one_texel() {
         let lv = mip_levels();
         assert_eq!(lv.last().unwrap().1, 1);
-        let n = (LAYER_SIZE * LAYER_SIZE * 4) as usize;
+        let sz = layer_size();
+        let n = (sz * sz * 4) as usize;
         let chain = mip_chain(&vec![200u8; n], true);
         let (at, _) = *lv.last().unwrap();
         assert_eq!(chain.len(), at + 4);
@@ -960,7 +990,8 @@ pub fn mean_albedo(maps: &Maps) -> [f32; 3] {
 }
 
 fn top_level_mean(albedo: &[u8]) -> [f32; 3] {
-    let n = (LAYER_SIZE * LAYER_SIZE) as usize;
+    let sz = layer_size();
+    let n = (sz * sz) as usize;
     static LUT: OnceLock<Vec<f64>> = OnceLock::new();
     let lut = LUT.get_or_init(|| (0..256).map(|v| (v as f64 / 255.0).powf(2.2)).collect());
     let mut sum = [0f64; 3];
@@ -1242,7 +1273,7 @@ fn build_acr(pack: u64) -> Result<([bool; 5], Pixels), String> {
         }
     }
     let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
-    Ok(([true, true, true, has_metal, true], Pixels { size: LAYER_SIZE, source_maps: None, albedo, surface, height, emission_tint, _held: Held::new() }))
+    Ok(([true, true, true, has_metal, true], Pixels { size: layer_size(), source_maps: None, albedo, surface, height, emission_tint, _held: Held::new() }))
 }
 
 /// The three high-fidelity representations in a Studio SurfaceAppearance
@@ -1259,8 +1290,11 @@ fn build_surface_appearance_acr(pack: u64) -> Result<([bool; 5], Pixels), String
         }
         ktx2_levels(&bytes)
     }).collect::<Result<Vec<_>, _>>()?;
-    let size = reps.iter().filter_map(|levels| levels.first().map(|level| level.0))
+    let mut size = reps.iter().filter_map(|levels| levels.first().map(|level| level.0))
         .max().ok_or("SurfaceAppearance pack has no texture levels")?;
+    if cfg!(target_os = "android") || rustudio_core::heap::memory_tier() == rustudio_core::heap::MemoryTier::UltraLow {
+        size = size.min(layer_size());
+    }
     let mut albedo = Vec::new();
     let mut surface = Vec::new();
     for shift in 0..size.ilog2() + 1 {

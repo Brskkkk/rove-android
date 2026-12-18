@@ -27,6 +27,7 @@ fn pose() -> CharacterPose {
         rotation: [0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
         velocity: [4.0, -2.5, 0.75],
         grounded: true,
+        humanoid_state: 8,
     }
 }
 
@@ -110,4 +111,59 @@ fn the_encoded_frame_carries_the_handover_verbatim() {
     )
     .expect("a valid frame");
     assert_eq!(encoded, same);
+}
+
+#[test]
+fn unsent_pose_is_consumed_once_and_preserves_humanoid_state() {
+    let live = LiveWorld::new();
+    let p = pose();
+    let t0 = std::time::Instant::now();
+    assert!(live.set_character_pose_with_state_at(
+        p.root, p.position, p.rotation, p.velocity, false, 3, t0,
+    ));
+    let (at, taken) = live.take_unsent_character_pose().expect("first take consumes pose");
+    assert_eq!(at, t0);
+    assert_eq!(taken.humanoid_state, 3);
+    // Peek stays available for contacts/events, but uplink will not resend the
+    // same frozen pose on the next 50 Hz tick.
+    assert!(live.character_pose().is_some());
+    assert!(live.take_unsent_character_pose().is_none());
+
+    // Re-publishing the exact same reused presentation timestamp does NOT re-arm.
+    assert!(live.set_character_pose_with_state_at(
+        p.root, p.position, p.rotation, p.velocity, false, 3, t0,
+    ));
+    assert!(live.take_unsent_character_pose().is_none());
+
+    // A new simulation step timestamp DOES re-arm and encode the exact state byte.
+    let t1 = t0 + std::time::Duration::from_millis(16);
+    assert!(live.set_character_pose_with_state_at(
+        p.root, p.position, p.rotation, p.velocity, false, 12, t1,
+    ));
+    let (_, climbing) = live.take_unsent_character_pose().expect("fresh step re-arms");
+    assert_eq!(climbing.humanoid_state, 12);
+    let climbing_frame = rustudio_join::physics_sender::encode_root_frame_with_state(
+        climbing.root,
+        1_000,
+        2,
+        climbing.position.map(f64::from),
+        climbing.rotation,
+        climbing.velocity,
+        climbing.humanoid_state,
+    )
+    .expect("valid climbing frame");
+    let running_frame = rustudio_join::physics_sender::encode_root_frame_with_state(
+        climbing.root,
+        1_000,
+        2,
+        climbing.position.map(f64::from),
+        climbing.rotation,
+        climbing.velocity,
+        8,
+    )
+    .expect("valid running frame");
+    assert_ne!(climbing_frame, running_frame);
+    assert!(rustudio_join::physics_sender::encode_root_frame_with_state(
+        climbing.root, 1_000, 3, [0.0; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.], [0.0; 3], 19,
+    ).is_err());
 }

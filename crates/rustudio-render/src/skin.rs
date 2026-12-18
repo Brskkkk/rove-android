@@ -316,7 +316,8 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> HashMap<Ref, Xform> {
         }
         let edge = if i.class == "WeldConstraint" {
             rustudio_core::body::joint_parts(doc, j).map(|(p0, p1)| {
-                let rel = mul(&inv(&cf(doc, p0, "CFrame")), &cf(doc, p1, "CFrame"));
+                let rel = rustudio_core::body::weld_offset(doc, j)
+                    .unwrap_or_else(|| mul(&inv(&cf(doc, p0, "CFrame")), &cf(doc, p1, "CFrame")));
                 (p0, p1, rel)
             })
         } else if i.class == "RigidConstraint" || i.class == "AnimationConstraint" {
@@ -477,18 +478,43 @@ fn face_controls(doc: &Document, part: Ref) -> Vec<Ref> {
     doc.dom.descendants_of(part).filter(|i| i.class == "FaceControls").map(|i| i.referent()).collect()
 }
 
-/// Bumped when Bones, rigid joints or FaceControls are added, removed,
-/// renamed or re-pointed (scene.rs sees the marks): cached bone lookups
-/// are rebuilt after it.
+/// Bumped when Bones or FaceControls are added, removed, renamed or re-pointed
+/// (requires rebuilding `RigIndex`'s document-wide `bone_above`/`face_above` sets).
 static RIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Bumped when rigid joints (Motor6D/Weld/RigidConstraint/etc.) change. Invalidates
+/// cached bone `Lookup`s and only the affected `ModelRig` without forcing a full-DOM
+/// `RigIndex::build` scan across tens of thousands of instances.
+static JOINT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn rig_changed() {
     RIG_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Scoped invalidation for rigid-joint changes (Motor6D, Weld, WeldConstraint,
+/// RigidConstraint). Evicts only the touched `Model`'s cached `ModelRig` (or all
+/// `ModelRig`s for `doc_id` if `model` is `None`) without bumping `RIG_GEN`,
+/// avoiding full-document `RigIndex::build` rescans in crowded servers.
+pub fn joint_rig_changed(doc_id: u64, model: Option<Ref>) {
+    JOINT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut all) = RIG_INDEX.lock() {
+        if let Some(index) = all.get_mut(&doc_id) {
+            if let Some(m) = model {
+                index.models.remove(&m);
+            } else {
+                index.models.clear();
+            }
+        }
+    }
+}
+
+/// Whether instances of this class are `Bone` or `FaceControls` (document-wide rig index).
+pub fn bone_rig_class(class: &str) -> bool {
+    matches!(class, "Bone" | "FaceControls")
+}
+
 /// Whether instances of this class change which Bones skin a part.
 pub fn rig_class(class: &str) -> bool {
-    matches!(class, "Bone" | "FaceControls") || rustudio_core::body::is_rigid_joint(class)
+    bone_rig_class(class) || rustudio_core::body::is_rigid_joint(class)
 }
 
 /// What drives one mesh bone: a Bone instance, or a BasePart in the same
@@ -503,11 +529,11 @@ pub enum Target {
 /// A part's mesh bones resolved to Bone or jointed BasePart instances (by
 /// mesh bone index), and what it redraws on.
 pub struct Lookup {
-    gen: u64,
+    gen: (u64, u64),
     doc: u64,
     pub bones: Vec<Option<Target>>,
     /// For each `Target::Part(B)`: `B_rest⁻¹ × P_rest` (precomputed from the
-    /// assembly's joint rest pose, cached until `RIG_GEN` changes).
+    /// assembly's joint rest pose, cached until `RIG_GEN`/`JOINT_GEN` changes).
     pub part_rest: Vec<Option<Xform>>,
     pub deps: Vec<Ref>,
     /// The part is skinned: Bones (its own or its assembly's), FaceControls,
@@ -522,7 +548,10 @@ static LOOKUPS: std::sync::LazyLock<Mutex<HashMap<Ref, (usize, Arc<Lookup>)>>> =
 /// mesh bone name → the part's own Bone of that name, else a Bone of its
 /// assembly, else a jointed BasePart of its assembly (S15 / R15).
 pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
-    let gen = RIG_GEN.load(std::sync::atomic::Ordering::Relaxed);
+    let gen = (
+        RIG_GEN.load(std::sync::atomic::Ordering::Relaxed),
+        JOINT_GEN.load(std::sync::atomic::Ordering::Relaxed),
+    );
     // Checked before the cache too: a cached Lookup from before `part` was
     // destroyed still names its old Bones / jointed parts if `RIG_GEN` has
     // not caught up with the removal yet.
@@ -605,13 +634,25 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
     let mut deps = face_controls(doc, part);
     let any = !deps.is_empty() || !by_name.is_empty() || has_other_part || has_bones(doc, part);
     let mut seen: std::collections::HashSet<Ref> = deps.iter().copied().collect();
+    let mut has_other_host = false;
     for t in bones.iter().flatten() {
         match *t {
             Target::Bone(b) => {
-                // The Bone and the Bones / Attachments above it (its frame's chain).
+                // The Bone and the Bones / Attachments above it (its frame's
+                // chain), plus any cross-part host BasePart whose CFrame moves
+                // this Bone relative to `part`.
                 let mut cur = b;
                 while let Some(i) = doc.dom.get_by_ref(cur) {
-                    if rustudio_core::doc::is_a(&i.class, "BasePart") || !seen.insert(cur) {
+                    if rustudio_core::doc::is_a(&i.class, "BasePart") {
+                        if cur != part {
+                            has_other_host = true;
+                            if seen.insert(cur) {
+                                deps.push(cur);
+                            }
+                        }
+                        break;
+                    }
+                    if !seen.insert(cur) {
                         break;
                     }
                     if i.class == "Bone" || rustudio_core::doc::is_a(&i.class, "Attachment") {
@@ -628,10 +669,11 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
             Target::Part(_) => {}
         }
     }
-    // When another jointed BasePart drives this mesh, moving `part` itself
-    // also changes `part_inv * other_part`, so `part` must re-skin on its own
-    // CFrame change (otherwise scene.rs treats it as a rigid move).
-    if has_other_part && seen.insert(part) {
+    // When another jointed BasePart or cross-part Bone host drives this mesh,
+    // moving `part` itself also changes `part_inv * other_part`, so `part`
+    // must re-skin on its own CFrame change (otherwise scene.rs treats it as a
+    // rigid move).
+    if (has_other_part || has_other_host) && seen.insert(part) {
         deps.push(part);
     }
     let l = Arc::new(Lookup { gen, doc: doc.id, bones, part_rest, deps, any });

@@ -9,14 +9,58 @@ use crate::channels::{parse_rupp, ChannelError, RuppPacket};
 use std::net::{Ipv4Addr, SocketAddr};
 
 #[cfg(feature = "transport")]
+pub use quinn::Endpoint as QuicEndpoint;
+#[cfg(feature = "transport")]
 pub use wtransport::Connection;
+
+/// Close a Quinn endpoint cleanly without requiring downstream crates to depend
+/// directly on `quinn`.
+#[cfg(feature = "transport")]
+pub fn close_endpoint(endpoint: &quinn::Endpoint, error_code: u32, reason: &[u8]) {
+    endpoint.close(quinn::VarInt::from_u32(error_code), reason);
+}
 
 #[cfg(feature = "transport")]
 pub mod delivery;
 
+pub mod capture;
+
 pub const MAX_UDP_DATAGRAM: usize = 65_535;
 pub const DEFAULT_MAX_SESSION_BYTES: u64 = u64::MAX;
 pub const DEFAULT_MAX_SESSION_DATAGRAMS: u64 = u64::MAX;
+
+/// Native Roblox QUIC transport ALPN protocol identifier (`RBX::RbxTransport`).
+pub const RBX_TRANSPORT_ALPN: &[u8] = b"rbx-rtcio";
+/// Minimal `rove` capability bit requesting bytecode range `(13, 14)` (bit 20).
+pub const CAPABILITY_BYTECODE_RANGE: u64 = 0x10_0000;
+/// Extended `rove` capability bitmask accepted by WebTransport validation.
+pub const CAPABILITY_ROVE_EXTENDED: u64 = 0x1_0000_0010_0000;
+/// Player `RbxTransport` capability mask (`0x0220_0100_0040_1001` default ORed
+/// with `CAPABILITY_BYTECODE_RANGE` so bytecode range `(13, 14)` is negotiated).
+pub const CAPABILITY_RBX_TRANSPORT_PLAYER: u64 = 0x0220_0100_0050_1001;
+/// Live-verified Studio 0.746 `RbxTransport` TLS `0xff00` capability mask
+/// (matches `crates/rustudio-net/src/transport.rs`; includes bit 20).
+pub const CAPABILITY_RBX_TRANSPORT_STUDIO: u64 = 0x000d_d3e7_50f3_0892;
+
+/// Candidate client capability masks tried in order for native `rbx-rtcio`
+/// live joins (minimal `rove` mask first, then Player and Studio masks).
+pub const RBX_TRANSPORT_CAPABILITY_CANDIDATES: &[u64] = &[
+    CAPABILITY_BYTECODE_RANGE,
+    CAPABILITY_RBX_TRANSPORT_PLAYER,
+    CAPABILITY_RBX_TRANSPORT_STUDIO,
+];
+
+/// Returns whether `mask` is one of the locally implemented/supported transport
+/// capability offers.
+pub const fn is_supported_capability_mask(mask: u64) -> bool {
+    matches!(
+        mask,
+        0 | CAPABILITY_BYTECODE_RANGE
+            | CAPABILITY_ROVE_EXTENDED
+            | CAPABILITY_RBX_TRANSPORT_PLAYER
+            | CAPABILITY_RBX_TRANSPORT_STUDIO
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransportError {
@@ -127,9 +171,9 @@ impl IssuedAllocation {
             || endpoint_ipv4.is_multicast()
             || self.backend.is_unspecified()
             || self.backend.is_multicast()
-            || !matches!(self.capabilities, 0 | 0x10_0000 | 0x1_0000_0010_0000)
+            || !is_supported_capability_mask(self.capabilities)
         {
-            return if !matches!(self.capabilities, 0 | 0x10_0000 | 0x1_0000_0010_0000) {
+            return if !is_supported_capability_mask(self.capabilities) {
                 Err(TransportError::InvalidCapabilities)
             } else {
                 Err(TransportError::InvalidEndpoint)
@@ -139,6 +183,12 @@ impl IssuedAllocation {
             return Err(TransportError::InvalidCertificatePins);
         }
         Ok(())
+    }
+
+    /// True when the dial endpoint is the backend itself and no non-zero
+    /// UDMUX routing token was issued (direct-to-RCC candidate).
+    pub fn is_direct_without_token(&self) -> bool {
+        self.endpoint.ip() == std::net::IpAddr::V4(self.backend) && self.token == [0u8; 16]
     }
 }
 
@@ -210,6 +260,13 @@ impl RuppTransport {
     pub fn with_limits(mut self, datagrams: Option<u64>, bytes: Option<u64>) -> Self {
         self.max_datagrams = datagrams.unwrap_or(u64::MAX);
         self.max_bytes = bytes.unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Send raw QUIC datagrams without prepending a RUPP relay prefix (used
+    /// when dialing an RCC server directly without a UDMUX relay).
+    pub fn without_rupp_prefix(mut self) -> Self {
+        self.header.clear();
         self
     }
 
@@ -396,15 +453,174 @@ pub fn close_metadata(error: &wtransport::error::ConnectionError) -> (&'static s
     }
 }
 
+/// The HTTP/3 driver's own record of why it ended the connection. Its
+/// protocol errors and a CLOSE_WEBTRANSPORT_SESSION capsule both close the
+/// QUIC connection locally, so `close_metadata` alone says `locally_closed`.
+#[cfg(feature = "transport")]
+pub fn take_driver_notes() -> Vec<String> {
+    wtransport::diagnostics::take_notes()
+}
+
+/// Which underlying QUIC session framing is active on a [`SessionConnection`].
+#[cfg(feature = "transport")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportKind {
+    /// Native Roblox QUIC transport (`ALPN = "rbx-rtcio"`, TLS extension `0xff00`).
+    RbxTransport,
+    /// HTTP/3 WebTransport (`ALPN = "h3"`, `CONNECT /wt?X-Rbx-Capabilities=...`).
+    WebTransport,
+}
+
+#[cfg(feature = "transport")]
+impl std::fmt::Display for TransportKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RbxTransport => f.write_str("rbx-rtcio"),
+            Self::WebTransport => f.write_str("webtransport-h3"),
+        }
+    }
+}
+
+/// Client/server capability masks negotiated for a live session.
+#[cfg(feature = "transport")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NegotiatedCapabilities {
+    pub client_offered: u64,
+    /// `None` when a native `rbx-rtcio` server accepts `ClientHello` `0xff00`
+    /// without echoing `0xff00` in TLS 1.3 `EncryptedExtensions`.
+    pub server_advertised: Option<u64>,
+    pub negotiated: u64,
+}
+
+/// A live transport connection supporting both native Roblox `RbxTransport`
+/// (`ALPN = "rbx-rtcio"` over raw QUIC streams and datagrams) and HTTP/3
+/// WebTransport (`wtransport::Connection`).
+#[cfg(feature = "transport")]
+#[derive(Clone, Debug)]
+pub enum SessionConnection {
+    RbxTransport {
+        connection: quinn::Connection,
+        capabilities: NegotiatedCapabilities,
+    },
+    WebTransport(wtransport::Connection),
+}
+
+#[cfg(feature = "transport")]
+impl SessionConnection {
+    pub fn kind(&self) -> TransportKind {
+        match self {
+            Self::RbxTransport { .. } => TransportKind::RbxTransport,
+            Self::WebTransport(_) => TransportKind::WebTransport,
+        }
+    }
+
+    pub fn quic_connection(&self) -> &quinn::Connection {
+        match self {
+            Self::RbxTransport { connection, .. } => connection,
+            Self::WebTransport(connection) => connection.quic_connection(),
+        }
+    }
+
+    pub fn negotiated_capabilities(&self) -> Option<NegotiatedCapabilities> {
+        match self {
+            Self::RbxTransport { capabilities, .. } => Some(*capabilities),
+            Self::WebTransport(connection) => {
+                connection.capability_negotiation().map(|caps| NegotiatedCapabilities {
+                    client_offered: caps.client_offered(),
+                    server_advertised: Some(caps.server_advertised()),
+                    negotiated: caps.negotiated(),
+                })
+            }
+        }
+    }
+
+    pub fn close(&self, error_code: u32, reason: &[u8]) {
+        match self {
+            Self::RbxTransport { connection, .. } => {
+                connection.close(quinn::VarInt::from_u32(error_code), reason);
+            }
+            Self::WebTransport(connection) => {
+                connection.close(error_code.into(), reason);
+            }
+        }
+    }
+
+    pub async fn closed(&self) {
+        match self {
+            Self::RbxTransport { connection, .. } => {
+                let _ = connection.closed().await;
+            }
+            Self::WebTransport(connection) => {
+                let _ = connection.closed().await;
+            }
+        }
+    }
+
+    pub fn current_close_metadata(&self) -> Option<(&'static str, Option<u64>)> {
+        quic_close_metadata(self.quic_connection())
+    }
+
+    pub fn driver_notes(&self) -> Vec<String> {
+        match self {
+            Self::RbxTransport { .. } => Vec::new(),
+            Self::WebTransport(_) => take_driver_notes(),
+        }
+    }
+}
+
+#[cfg(feature = "transport")]
+impl From<wtransport::Connection> for SessionConnection {
+    fn from(connection: wtransport::Connection) -> Self {
+        Self::WebTransport(connection)
+    }
+}
+
+/// Adapter trait allowing [`session`] and [`delivery`] helpers to accept either
+/// a [`SessionConnection`] or a legacy `&wtransport::Connection`.
+#[cfg(feature = "transport")]
+pub trait AsSessionConnection {
+    fn to_session_connection(&self) -> SessionConnection;
+}
+
+#[cfg(feature = "transport")]
+impl AsSessionConnection for SessionConnection {
+    fn to_session_connection(&self) -> SessionConnection {
+        self.clone()
+    }
+}
+
+#[cfg(feature = "transport")]
+impl AsSessionConnection for wtransport::Connection {
+    fn to_session_connection(&self) -> SessionConnection {
+        SessionConnection::WebTransport(self.clone())
+    }
+}
+
+#[cfg(feature = "transport")]
+fn quic_close_metadata(connection: &quinn::Connection) -> Option<(&'static str, Option<u64>)> {
+    connection.close_reason().map(|error| match error {
+        quinn::ConnectionError::ConnectionClosed(close) => {
+            ("peer_transport_close", Some(close.error_code.into()))
+        }
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            ("peer_application_close", Some(close.error_code.into()))
+        }
+        quinn::ConnectionError::TransportError(error) => {
+            ("quic_protocol_error", Some(error.code.into()))
+        }
+        quinn::ConnectionError::TimedOut => ("transport_timed_out", None),
+        quinn::ConnectionError::LocallyClosed => ("locally_closed", None),
+        quinn::ConnectionError::CidsExhausted => ("connection_ids_exhausted", None),
+        quinn::ConnectionError::VersionMismatch => ("quic_version_mismatch", None),
+        quinn::ConnectionError::Reset => ("peer_stateless_reset", None),
+    })
+}
+
 /// Sample an already observed QUIC close before requesting local shutdown.
 /// This preserves numeric peer transport codes without exposing reason text.
 #[cfg(feature = "transport")]
 pub fn current_close_metadata(connection: &wtransport::Connection) -> Option<(&'static str, Option<u64>)> {
-    connection.quic_connection().close_reason().map(|error| match error {
-        quinn::ConnectionError::ConnectionClosed(close) => ("peer_transport_close",Some(close.error_code.into())),
-        quinn::ConnectionError::TransportError(error) => ("quic_protocol_error",Some(error.code.into())),
-        error => close_metadata(&error.into()),
-    })
+    quic_close_metadata(connection.quic_connection())
 }
 
 #[cfg(feature = "transport")]
@@ -439,19 +655,137 @@ mod quinn_socket {
         }
     }
 
+    /// RFC 4594 §4.3 Real-Time Interactive (online gaming): DSCP CS4 (`32 << 2 = 0x80`).
+    /// Maps to Wi-Fi WMM `AC_VI` under RFC 8325 / Linux `cfg80211_classify8021d` while
+    /// keeping the lower 2 ECN bits cleared (`0b00`) so QUIC ECN probing is unaffected.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    const DEFAULT_GAMING_TOS: i32 = 0x80;
+
+    /// Best-effort UDP kernel socket buffer target (1 MiB) so join / replication bursts
+    /// do not drop datagrams in the default small mobile socket queue.
+    #[cfg(unix)]
+    const UDP_SOCKET_BUF_BYTES: i32 = 1024 * 1024;
+
+    /// Parse `RUSTUDIO_NET_TOS` override (accepts named DSCP presets or decimal / `0x` hex).
+    /// Always clears the lower 2 ECN bits so QUIC ECN signalling is preserved.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) fn parse_gaming_tos(raw: Option<&str>) -> Option<i32> {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Some(DEFAULT_GAMING_TOS);
+        };
+        let lower = raw.to_ascii_lowercase();
+        let val = match lower.as_str() {
+            "off" | "none" | "default" | "cs0" => return None,
+            "gaming" | "interactive" | "cs4" => 0x80,
+            "af41" => 0x88,
+            "cs5" => 0xA0,
+            "ef" | "voice" => 0xB8,
+            "lowdelay" => 0x10,
+            s => {
+                let parsed = if let Some(hex) = s.strip_prefix("0x") {
+                    u8::from_str_radix(hex, 16).ok()
+                } else {
+                    s.parse::<u8>().ok()
+                };
+                match parsed {
+                    Some(v) => i32::from(v),
+                    None => DEFAULT_GAMING_TOS,
+                }
+            }
+        };
+        let masked = val & !0x03;
+        if masked == 0 { None } else { Some(masked) }
+    }
+
+    /// Best-effort gaming QoS (IP_TOS / IPV6_TCLASS) and UDP buffer sizing on the RUPP socket.
+    pub(super) fn configure_gaming_udp_socket(socket: &std::net::UdpSocket, is_ipv4: bool) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = socket.as_raw_fd();
+            let env_val = std::env::var("RUSTUDIO_NET_TOS").ok();
+            if let Some(tos) = parse_gaming_tos(env_val.as_deref()) {
+                let val: libc::c_int = tos;
+                let (level, opt) = if is_ipv4 {
+                    (libc::IPPROTO_IP, libc::IP_TOS)
+                } else {
+                    (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+                };
+                // SAFETY: `fd` is a live UDP socket owned by `socket`, and `val` is a valid `c_int`.
+                let _ = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        level,
+                        opt,
+                        (&val as *const libc::c_int).cast::<libc::c_void>(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+            }
+            let buf: libc::c_int = UDP_SOCKET_BUF_BYTES;
+            for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+                // SAFETY: `fd` is a live UDP socket owned by `socket`, and `buf` is a valid `c_int`.
+                let _ = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&buf as *const libc::c_int).cast::<libc::c_void>(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (socket, is_ipv4);
+        }
+    }
+
     impl RuppUdpSocket {
         pub async fn bind(allocation: &IssuedAllocation) -> Result<Arc<Self>, TransportError> {
-            let route = RuppTransport::new(allocation)?;
-            let socket = std::net::UdpSocket::bind(if allocation.endpoint.is_ipv4() {
+            Self::bind_detailed(allocation).await.map_err(|(kind, _)| kind)
+        }
+
+        pub(crate) async fn bind_detailed(
+            allocation: &IssuedAllocation,
+        ) -> Result<Arc<Self>, (TransportError, Option<String>)> {
+            Self::bind_detailed_with_rupp(allocation, true).await
+        }
+
+        pub(crate) async fn bind_detailed_with_rupp(
+            allocation: &IssuedAllocation,
+            use_rupp: bool,
+        ) -> Result<Arc<Self>, (TransportError, Option<String>)> {
+            let mut route = RuppTransport::new(allocation).map_err(|kind| (kind, None))?;
+            if !use_rupp {
+                route = route.without_rupp_prefix();
+            }
+            let is_ipv4 = allocation.endpoint.is_ipv4();
+            let socket = std::net::UdpSocket::bind(if is_ipv4 {
                 "0.0.0.0:0"
             } else {
                 "[::]:0"
             })
-            .map_err(|_| TransportError::InvalidEndpoint)?;
-            socket
-                .set_nonblocking(true)
-                .map_err(|_| TransportError::InvalidEndpoint)?;
-            let io = UdpSocket::from_std(socket).map_err(|_| TransportError::InvalidEndpoint)?;
+            .map_err(|e| {
+                (
+                    TransportError::InvalidEndpoint,
+                    Some(format!("UDP socket bind failed: {e}")),
+                )
+            })?;
+            configure_gaming_udp_socket(&socket, is_ipv4);
+            socket.set_nonblocking(true).map_err(|e| {
+                (
+                    TransportError::InvalidEndpoint,
+                    Some(format!("UDP nonblocking failed: {e}")),
+                )
+            })?;
+            let io = UdpSocket::from_std(socket).map_err(|e| {
+                (
+                    TransportError::InvalidEndpoint,
+                    Some(format!("UDP tokio attach failed: {e}")),
+                )
+            })?;
             Ok(Arc::new(Self {
                 io: Arc::new(io),
                 route: Mutex::new(route),
@@ -602,8 +936,55 @@ pub async fn create_quinn_endpoint(
     Ok((endpoint, socket))
 }
 
+/// A WebTransport connect failure with a non-secret diagnostic detail
+/// (HTTP/3 status code, capability header diagnostic, QUIC close reason,
+/// or UDP socket OS error).
 #[cfg(feature = "transport")]
-async fn build_quinn_endpoint(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectError {
+    pub kind: TransportError,
+    pub detail: Option<String>,
+}
+
+#[cfg(feature = "transport")]
+impl ConnectError {
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self.kind,
+            TransportError::SessionRejected | TransportError::InvalidServerCapabilities
+        ) || (self.kind == TransportError::InvalidEndpoint && self.detail.is_some())
+    }
+
+    /// True when the peer explicitly rejected our offered TLS ALPN protocol
+    /// (TLS alert 120 `no_application_protocol`), indicating this endpoint
+    /// does not speak that transport framing.
+    pub fn is_alpn_rejected(&self) -> bool {
+        let Some(detail) = self.detail.as_deref() else {
+            return false;
+        };
+        let lower = detail.to_ascii_lowercase();
+        lower.contains("no application protocol")
+            || lower.contains("no_application_protocol")
+            || lower.contains("error 120")
+            || lower.contains("doesn't support any known protocol")
+    }
+}
+
+#[cfg(feature = "transport")]
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(f, "{} ({detail})", self.kind),
+            None => write!(f, "{}", self.kind),
+        }
+    }
+}
+
+#[cfg(feature = "transport")]
+impl std::error::Error for ConnectError {}
+
+#[cfg(feature = "transport")]
+async fn build_quinn_endpoint_detailed(
     allocation: &IssuedAllocation,
     delivery: Option<std::sync::Arc<delivery::DatagramDelivery>>,
 ) -> Result<
@@ -612,10 +993,15 @@ async fn build_quinn_endpoint(
         std::sync::Arc<RuppUdpSocket>,
         std::sync::Arc<std::sync::atomic::AtomicU8>,
     ),
-    TransportError,
+    ConnectError,
 > {
-    allocation.validate()?;
-    let socket = RuppUdpSocket::bind(allocation).await?;
+    allocation.validate().map_err(|kind| ConnectError {
+        kind,
+        detail: None,
+    })?;
+    let socket = RuppUdpSocket::bind_detailed(allocation)
+        .await
+        .map_err(|(kind, detail)| ConnectError { kind, detail })?;
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let certificate_failure = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let verifier = std::sync::Arc::new(PinnedServerVerifier {
@@ -631,27 +1017,34 @@ async fn build_quinn_endpoint(
         certificate_failure: certificate_failure.clone(),
     });
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| TransportError::InvalidCertificatePins)?
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| ConnectError {
+            kind: TransportError::InvalidCertificatePins,
+            detail: None,
+        })?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-        .map_err(|_| TransportError::InvalidCertificatePins)?;
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|_| {
+        ConnectError {
+            kind: TransportError::InvalidCertificatePins,
+            detail: None,
+        }
+    })?;
     let mut transport = quinn::TransportConfig::default();
     transport.datagram_observer(delivery.map(|d| d as std::sync::Arc<dyn quinn_proto::DatagramObserver>));
     transport
-        .receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024))
-        .stream_receive_window(quinn::VarInt::from_u32(1024 * 1024))
+        .receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024))
+        .stream_receive_window(quinn::VarInt::from_u32(4 * 1024 * 1024))
         // Real-time state must not sit behind seconds of obsolete datagrams
-        // while the VM applies reliable world updates. Quinn drops the oldest
-        // unread datagrams at this bound; reliable stream windows are separate.
-        // Still admit the client's full 64 KiB maximum application datagram.
-        .datagram_receive_buffer_size(Some(64 * 1024))
-        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(32))
-        .max_concurrent_uni_streams(quinn::VarInt::from_u32(256))
-        .max_idle_timeout(Some(quinn::VarInt::from_u32(15_000).into()))
+        // while the VM applies reliable world updates, yet crowded 40+ player
+        // servers burst well past 64 KiB of ISR datagrams during heavy reliable
+        // snapshot frames. 256 KiB absorbs bursts while keeping latency bounded.
+        .datagram_receive_buffer_size(Some(256 * 1024))
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(128))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(512))
+        .max_idle_timeout(Some(quinn::VarInt::from_u32(30_000).into()))
         .keep_alive_interval(Some(std::time::Duration::from_secs(2)));
     let mut client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_crypto));
     client_config.transport_config(std::sync::Arc::new(transport));
@@ -661,9 +1054,29 @@ async fn build_quinn_endpoint(
         socket.clone(),
         std::sync::Arc::new(quinn::TokioRuntime),
     )
-    .map_err(|_| TransportError::InvalidEndpoint)?;
+    .map_err(|e| ConnectError {
+        kind: TransportError::InvalidEndpoint,
+        detail: Some(format!("QUIC endpoint creation failed: {e}")),
+    })?;
     endpoint.set_default_client_config(client_config);
     Ok((endpoint, socket, certificate_failure))
+}
+
+#[cfg(feature = "transport")]
+async fn build_quinn_endpoint(
+    allocation: &IssuedAllocation,
+    delivery: Option<std::sync::Arc<delivery::DatagramDelivery>>,
+) -> Result<
+    (
+        quinn::Endpoint,
+        std::sync::Arc<RuppUdpSocket>,
+        std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ),
+    TransportError,
+> {
+    build_quinn_endpoint_detailed(allocation, delivery)
+        .await
+        .map_err(|error| error.kind)
 }
 
 /// Create and handshake one raw QUIC connection using the allocation's
@@ -725,7 +1138,25 @@ pub async fn connect_webtransport_with_delivery(
     ),
     TransportError,
 > {
-    let (endpoint, socket, certificate_failure) = build_quinn_endpoint(allocation, delivery).await?;
+    connect_webtransport_with_delivery_detailed(allocation, delivery)
+        .await
+        .map_err(|error| error.kind)
+}
+
+#[cfg(feature = "transport")]
+pub async fn connect_webtransport_with_delivery_detailed(
+    allocation: &IssuedAllocation,
+    delivery: Option<std::sync::Arc<delivery::DatagramDelivery>>,
+) -> Result<
+    (
+        quinn::Endpoint,
+        wtransport::Connection,
+        std::sync::Arc<RuppUdpSocket>,
+    ),
+    ConnectError,
+> {
+    let (endpoint, socket, certificate_failure) =
+        build_quinn_endpoint_detailed(allocation, delivery).await?;
     let client = wtransport::Endpoint::from_quinn_endpoint(endpoint.clone());
     let capabilities = format!("{:016x}", allocation.capabilities);
     let url = format!(
@@ -743,17 +1174,216 @@ pub async fn connect_webtransport_with_delivery(
         if let Some(failure) = certificate_failure_error(
             certificate_failure.load(std::sync::atomic::Ordering::Acquire),
         ) {
-            failure
+            ConnectError {
+                kind: failure,
+                detail: None,
+            }
         } else {
             match error {
-                wtransport::error::ConnectingError::ServerCapabilitiesMismatch => {
-                    TransportError::InvalidServerCapabilities
-                }
-                _ => TransportError::SessionRejected,
+                wtransport::error::ConnectingError::ServerCapabilitiesMismatch => ConnectError {
+                    kind: TransportError::InvalidServerCapabilities,
+                    detail: None,
+                },
+                wtransport::error::ConnectingError::ServerCapabilitiesInvalid {
+                    status,
+                    reason,
+                } => ConnectError {
+                    kind: TransportError::InvalidServerCapabilities,
+                    detail: Some(format!("HTTP {status}: {reason}")),
+                },
+                wtransport::error::ConnectingError::SessionRejectedStatus(status) => ConnectError {
+                    kind: TransportError::SessionRejected,
+                    detail: Some(format!("HTTP {status}")),
+                },
+                other => ConnectError {
+                    kind: TransportError::SessionRejected,
+                    detail: Some(other.to_string()),
+                },
             }
         }
     })?;
     Ok((endpoint, connection, socket))
+}
+
+/// Establish one native Roblox `RbxTransport` (`ALPN = "rbx-rtcio"`) session
+/// over QUIC v1 with TLS 1.3 private capability extension `0xff00` and pinned
+/// SHA-256 certificate verification.
+///
+/// When `timeout` is `Some(dur)`, the QUIC handshake is bounded to `dur`. On
+/// failure, returns `(ConnectError, datagrams_received)` so callers can tell
+/// an unreachable UDP blackhole (`0` received datagrams) from an active peer
+/// rejection (`> 0` received datagrams).
+#[cfg(feature = "transport")]
+pub async fn connect_rbx_transport_with_delivery_detailed(
+    allocation: &IssuedAllocation,
+    delivery: Option<std::sync::Arc<delivery::DatagramDelivery>>,
+    use_rupp: bool,
+    timeout: Option<std::time::Duration>,
+) -> Result<
+    (
+        quinn::Endpoint,
+        SessionConnection,
+        std::sync::Arc<RuppUdpSocket>,
+    ),
+    (ConnectError, u64),
+> {
+    allocation.validate().map_err(|kind| {
+        (
+            ConnectError {
+                kind,
+                detail: None,
+            },
+            0,
+        )
+    })?;
+    let socket = RuppUdpSocket::bind_detailed_with_rupp(allocation, use_rupp)
+        .await
+        .map_err(|(kind, detail)| (ConnectError { kind, detail }, 0))?;
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = vec![
+        rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ];
+    let provider = std::sync::Arc::new(provider);
+    let certificate_failure = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let verifier = std::sync::Arc::new(RbxPinnedServerVerifier {
+        pins: allocation.certificate_sha256.clone(),
+        provider: provider.clone(),
+        certificate_failure: certificate_failure.clone(),
+    });
+    let server_caps_slot = std::sync::Arc::new(rustls::RbxServerCapabilitiesSlot::new());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| {
+            (
+                ConnectError {
+                    kind: TransportError::InvalidCertificatePins,
+                    detail: None,
+                },
+                0,
+            )
+        })?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![RBX_TRANSPORT_ALPN.to_vec()];
+    tls.rbx_transport_capabilities = Some(allocation.capabilities);
+    tls.rbx_transport_server_capabilities = Some(server_caps_slot.clone());
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|_| {
+        (
+            ConnectError {
+                kind: TransportError::InvalidCertificatePins,
+                detail: None,
+            },
+            0,
+        )
+    })?;
+    let mut transport = quinn::TransportConfig::default();
+    transport.datagram_observer(
+        delivery.map(|d| d as std::sync::Arc<dyn quinn_proto::DatagramObserver>),
+    );
+    // Keep QUIC MTU at the 1200-byte minimum so the 31-byte RUPP relay prefix
+    // never pushes datagrams past constrained mobile / Wi-Fi path MTUs.
+    transport.initial_mtu(1200);
+    transport.min_mtu(1200);
+    transport.mtu_discovery_config(None);
+    transport
+        .receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024))
+        .stream_receive_window(quinn::VarInt::from_u32(4 * 1024 * 1024))
+        .datagram_receive_buffer_size(Some(256 * 1024))
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(128))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(512))
+        .max_idle_timeout(Some(quinn::VarInt::from_u32(30_000).into()))
+        .keep_alive_interval(Some(std::time::Duration::from_secs(2)));
+    let mut client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_crypto));
+    client_config.transport_config(std::sync::Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket.clone(),
+        std::sync::Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| {
+        (
+            ConnectError {
+                kind: TransportError::InvalidEndpoint,
+                detail: Some(format!("rbx-rtcio QUIC endpoint creation failed: {e}")),
+            },
+            0,
+        )
+    })?;
+    endpoint.set_default_client_config(client_config);
+
+    let server_name = allocation.backend.to_string();
+    let connecting = endpoint
+        .connect(allocation.endpoint, &server_name)
+        .map_err(|e| {
+            (
+                ConnectError {
+                    kind: TransportError::InvalidEndpoint,
+                    detail: Some(format!("rbx-rtcio connect init failed: {e}")),
+                },
+                0,
+            )
+        })?;
+    let handshake = match timeout {
+        Some(dur) => match tokio::time::timeout(dur, connecting).await {
+            Ok(result) => result,
+            Err(_) => {
+                let rx = socket.stats().datagrams_received;
+                endpoint.close(quinn::VarInt::from_u32(0), b"timeout");
+                return Err((
+                    ConnectError {
+                        kind: TransportError::SessionRejected,
+                        detail: Some(format!(
+                            "rbx-rtcio (caps={:016x}, rupp={use_rupp}) timed out after {}ms (rx_dgrams={rx})",
+                            allocation.capabilities,
+                            dur.as_millis()
+                        )),
+                    },
+                    rx,
+                ));
+            }
+        },
+        None => connecting.await,
+    };
+    let connection = handshake.map_err(|error| {
+        let rx = socket.stats().datagrams_received;
+        let kind = certificate_failure_error(
+            certificate_failure.load(std::sync::atomic::Ordering::Acquire),
+        )
+        .unwrap_or(TransportError::SessionRejected);
+        (
+            ConnectError {
+                kind,
+                detail: Some(format!(
+                    "rbx-rtcio (caps={:016x}, rupp={use_rupp}): {error}",
+                    allocation.capabilities
+                )),
+            },
+            rx,
+        )
+    })?;
+
+    let server_advertised = server_caps_slot.get();
+    let negotiated = match server_advertised {
+        Some(server_mask) => allocation.capabilities & server_mask,
+        None => allocation.capabilities,
+    };
+    let capabilities = NegotiatedCapabilities {
+        client_offered: allocation.capabilities,
+        server_advertised,
+        negotiated,
+    };
+    Ok((
+        endpoint,
+        SessionConnection::RbxTransport {
+            connection,
+            capabilities,
+        },
+        socket,
+    ))
 }
 
 #[cfg(feature = "transport")]
@@ -837,6 +1467,73 @@ impl rustls::client::danger::ServerCertVerifier for PinnedServerVerifier {
             dss,
             &self.provider.signature_verification_algorithms,
         )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// SHA-256 certificate pin verifier for native `RbxTransport` (`rbx-rtcio`).
+///
+/// Authenticates the peer certificate directly against the fresh HTTPS
+/// allocation's `NetStackConfig.certHashes` and verifies the TLS 1.3 handshake
+/// signature without enforcing browser-only WebTransport 14-day/ECDSA limits.
+#[cfg(feature = "transport")]
+#[derive(Debug)]
+struct RbxPinnedServerVerifier {
+    pins: Vec<[u8; 32]>,
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+    certificate_failure: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+#[cfg(feature = "transport")]
+impl rustls::client::danger::ServerCertVerifier for RbxPinnedServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use sha2::Digest;
+        let digest: [u8; 32] = sha2::Sha256::digest(end_entity.as_ref()).into();
+        if !self.pins.iter().any(|pin| pin == &digest) {
+            self.certificate_failure
+                .store(1, std::sync::atomic::Ordering::Release);
+            return Err(rustls::Error::General(
+                "server certificate does not match the issued allocation pins".into(),
+            ));
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(
+            "TLS 1.2 is not used by QUIC".into(),
+        ))
     }
 
     fn verify_tls13_signature(
@@ -1058,6 +1755,41 @@ mod tests {
                 verify_test_certificate(&certificate, pin),
                 Err(TransportError::InvalidCertificatePolicy)
             );
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn gaming_tos_parsing_and_socket_option() {
+        assert_eq!(quinn_socket::parse_gaming_tos(None), Some(0x80));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("")), Some(0x80));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("gaming")), Some(0x80));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("CS4")), Some(0x80));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("ef")), Some(0xB8));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("0xb9")), Some(0xB8));
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("off")), None);
+        assert_eq!(quinn_socket::parse_gaming_tos(Some("0")), None);
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+        quinn_socket::configure_gaming_udp_socket(&socket, true);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `socket` is a live IPv4 UDP socket and `val` has size `len`.
+            let rc = unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_TOS,
+                    (&mut val as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut len,
+                )
+            };
+            if rc == 0 && std::env::var_os("RUSTUDIO_NET_TOS").is_none() {
+                assert_eq!(val & !0x03, 0x80);
+            }
         }
     }
 
@@ -1336,10 +2068,283 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loopback_non_200_http3_status_is_not_mislabelled_as_capabilities_mismatch() {
+        use sha2::Digest;
+        use std::net::Ipv4Addr;
+        use tokio::net::UdpSocket;
+        use wtransport::{endpoint::Endpoint as WebTransportEndpoint, Identity, ServerConfig};
+
+        let identity = Identity::self_signed(["127.0.0.1"]).unwrap();
+        let cert = identity.certificate_chain().as_ref()[0].der();
+        let pin: [u8; 32] = sha2::Sha256::digest(cert).into();
+        let server = WebTransportEndpoint::server(
+            ServerConfig::builder()
+                .with_bind_address("127.0.0.1:0".parse().unwrap())
+                .with_identity(identity)
+                .build(),
+        )
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let relay = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay.local_addr().unwrap();
+        let relay_task = {
+            let relay = relay.clone();
+            tokio::spawn(async move {
+                let mut client_addr = None;
+                let mut buffer = vec![0u8; MAX_UDP_DATAGRAM];
+                loop {
+                    let Ok((length, source)) = relay.recv_from(&mut buffer).await else {
+                        return;
+                    };
+                    if source == server_addr {
+                        if let Some(client_addr) = client_addr {
+                            if relay.send_to(&buffer[..length], client_addr).await.is_err() {
+                                return;
+                            }
+                        }
+                    } else if let Ok(Some(routing)) = parse_rupp(&buffer[..length]) {
+                        client_addr = Some(source);
+                        if relay.send_to(routing.payload, server_addr).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            })
+        };
+        let server_task = tokio::spawn(async move {
+            let incoming = server.accept().await;
+            if let Ok(request) = incoming.await {
+                request.forbidden().await;
+            }
+        });
+        let allocation = IssuedAllocation {
+            endpoint: relay_addr,
+            backend: Ipv4Addr::new(10, 0, 0, 1),
+            token: [0x68; 16],
+            certificate_sha256: vec![pin],
+            capabilities: 0x10_0000,
+        };
+        let err = connect_webtransport_with_delivery_detailed(&allocation, None)
+            .await
+            .err()
+            .expect("HTTP 403 must fail connect");
+        relay_task.abort();
+        server_task.abort();
+        assert_eq!(err.kind, TransportError::SessionRejected);
+        assert_eq!(err.detail.as_deref(), Some("HTTP 403"));
+        assert!(err.is_retryable());
+    }
+
+    #[tokio::test]
     async fn loopback_rejects_bad_certificate_pin() {
         assert!(matches!(
             rejection_fixture(true).await,
             Err(TransportError::InvalidCertificatePins)
         ));
+    }
+
+    #[test]
+    fn rbx_transport_capability_candidates_validate_and_preserve_fail_closed() {
+        for &mask in RBX_TRANSPORT_CAPABILITY_CANDIDATES {
+            let mut config = allocation();
+            config.capabilities = mask;
+            assert!(
+                config.validate().is_ok(),
+                "candidate mask {mask:016x} must validate"
+            );
+            assert_ne!(
+                mask & CAPABILITY_BYTECODE_RANGE,
+                0,
+                "candidate mask {mask:016x} must include bytecode range bit"
+            );
+        }
+        let mut unsupported = allocation();
+        unsupported.capabilities = 0x20_0000;
+        assert_eq!(
+            unsupported.validate(),
+            Err(TransportError::InvalidCapabilities)
+        );
+    }
+
+    #[test]
+    fn rupp_without_prefix_passes_raw_quic_datagrams() {
+        let mut direct = allocation();
+        direct.endpoint = SocketAddr::from((direct.backend, 53640));
+        direct.token = [0u8; 16];
+        assert!(direct.is_direct_without_token());
+
+        let mut transport = RuppTransport::new(&direct).unwrap().without_rupp_prefix();
+        assert!(transport.issued_header().is_empty());
+        let wrapped = transport.wrap_outgoing(direct.endpoint, b"\xc0raw").unwrap();
+        assert_eq!(wrapped, b"\xc0raw");
+    }
+
+    #[cfg(feature = "transport-test")]
+    #[tokio::test]
+    async fn loopback_rbx_transport_uses_rtcio_alpn_pins_and_session_framing() {
+        use crate::channels::{frame, reliable_header};
+        use crate::transport::session::{
+            receive_unreliable, send_unreliable, ReliableReceiver, ReliableSender,
+        };
+        use sha2::Digest;
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+        use tokio::{net::UdpSocket, sync::oneshot, task::JoinHandle};
+        use wtransport::Identity;
+
+        let identity = Identity::self_signed(["allocation-pinned.invalid"]).unwrap();
+        let cert_der = identity.certificate_chain().as_ref()[0].der().to_vec();
+        let key_der = identity.private_key().secret_der().to_vec();
+        let cert_pin: [u8; 32] = sha2::Sha256::digest(&cert_der).into();
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert_der)],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key_der),
+                ),
+            )
+            .unwrap();
+        server_tls.alpn_protocols = vec![RBX_TRANSPORT_ALPN.to_vec()];
+        let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+        let mut server_transport = quinn::TransportConfig::default();
+        server_transport.datagram_receive_buffer_size(Some(256 * 1024));
+        server_cfg.transport_config(Arc::new(server_transport));
+        let server = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay.local_addr().unwrap();
+        let relay_task: JoinHandle<()> = {
+            let relay = relay.clone();
+            tokio::spawn(async move {
+                let mut client_addr = None;
+                let mut buffer = vec![0u8; MAX_UDP_DATAGRAM];
+                loop {
+                    let Ok((length, source)) = relay.recv_from(&mut buffer).await else {
+                        return;
+                    };
+                    if source == server_addr {
+                        if let Some(client_addr) = client_addr {
+                            if relay.send_to(&buffer[..length], client_addr).await.is_err() {
+                                return;
+                            }
+                        }
+                    } else if let Ok(Some(routing)) = parse_rupp(&buffer[..length]) {
+                        client_addr = Some(source);
+                        if relay.send_to(routing.payload, server_addr).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            })
+        };
+
+        let (release_tx, release_rx) = oneshot::channel();
+        let server_task: JoinHandle<()> = tokio::spawn(async move {
+            let Some(incoming) = server.accept().await else {
+                return;
+            };
+            let quic_conn = incoming.await.unwrap();
+            let server_session = SessionConnection::RbxTransport {
+                connection: quic_conn.clone(),
+                capabilities: NegotiatedCapabilities {
+                    client_offered: CAPABILITY_RBX_TRANSPORT_PLAYER,
+                    server_advertised: None,
+                    negotiated: CAPABILITY_RBX_TRANSPORT_PLAYER,
+                },
+            };
+            let mut reliable = ReliableReceiver::accept(&server_session).await.unwrap();
+            assert_eq!((reliable.application(), reliable.channel()), (4, 7));
+            assert_eq!(
+                reliable.next().await.unwrap().as_deref(),
+                Some(&b"client-rtcio"[..])
+            );
+
+            let datagram = receive_unreliable(&server_session).await.unwrap();
+            assert_eq!(datagram.wire_id, 14);
+            assert_eq!(datagram.sequence, 3);
+            assert_eq!(datagram.payload, b"client-dgram");
+            send_unreliable(&server_session, 16, 4, b"server-dgram").unwrap();
+
+            let mut server_stream = quic_conn.open_uni().await.unwrap();
+            server_stream
+                .write_all(&reliable_header(4, 8).unwrap())
+                .await
+                .unwrap();
+            server_stream
+                .write_all(&frame(b"server-rtcio").unwrap())
+                .await
+                .unwrap();
+            server_stream.finish().unwrap();
+
+            let _ = release_rx.await;
+        });
+
+        let allocation = IssuedAllocation {
+            endpoint: relay_addr,
+            backend: Ipv4Addr::new(10, 0, 0, 1),
+            token: [0x45; 16],
+            certificate_sha256: vec![cert_pin],
+            capabilities: CAPABILITY_RBX_TRANSPORT_PLAYER,
+        };
+        let delivery = Arc::new(delivery::DatagramDelivery::default());
+        let (endpoint, connection, socket) = connect_rbx_transport_with_delivery_detailed(
+            &allocation,
+            Some(delivery.clone()),
+            true,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .await
+        .expect("loopback rbx-rtcio connect must succeed");
+        assert_eq!(connection.kind(), TransportKind::RbxTransport);
+        assert!(socket.stats().datagrams_sent > 0);
+        assert!(socket.stats().datagrams_received > 0);
+        let negotiated = connection.negotiated_capabilities().unwrap();
+        assert_eq!(negotiated.client_offered, CAPABILITY_RBX_TRANSPORT_PLAYER);
+        assert_eq!(negotiated.negotiated, CAPABILITY_RBX_TRANSPORT_PLAYER);
+
+        let sender = ReliableSender::new(&connection);
+        sender.open(4, 7).await.unwrap();
+        sender.send(4, 7, b"client-rtcio").await.unwrap();
+        delivery::send_tracked(&connection, &delivery, 14, 3, b"client-dgram", 77).unwrap();
+
+        let datagram = receive_unreliable(&connection).await.unwrap();
+        assert_eq!(datagram.wire_id, 16);
+        assert_eq!(datagram.sequence, 4);
+        assert_eq!(datagram.payload, b"server-dgram");
+
+        let mut reliable = ReliableReceiver::accept(&connection).await.unwrap();
+        assert_eq!((reliable.application(), reliable.channel()), (4, 8));
+        assert_eq!(
+            reliable.next().await.unwrap().as_deref(),
+            Some(&b"server-rtcio"[..])
+        );
+        assert_eq!(reliable.next().await.unwrap(), None);
+
+        sender.finish(4, 7).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let outcomes = delivery.drain();
+                if !outcomes.is_empty() {
+                    assert_eq!(outcomes, vec![delivery::Delivery::Acknowledged(77)]);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("loopback rbx-rtcio datagram ACK");
+
+        let _ = release_tx.send(());
+        connection.close(0, b"done");
+        endpoint.close(quinn::VarInt::from_u32(0), b"done");
+        relay_task.abort();
+        server_task.await.unwrap();
     }
 }

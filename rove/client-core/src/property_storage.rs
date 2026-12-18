@@ -110,6 +110,44 @@ impl StoredBytes {
     }
 }
 
+/// Bytes kept for the session but read rarely (a script's bytecode is read
+/// when the script loads): in the private backing file when paging is on,
+/// otherwise in memory. Reads bypass the read cache, so reading one does not
+/// pull neighbouring pages into memory and keep them there.
+#[derive(Clone, Debug)]
+pub struct ColdBytes(StoredBytes);
+
+impl ColdBytes {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(StoredBytes::new(bytes))
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.len() == 0
+    }
+    /// Whether the bytes are in the backing file (not in memory).
+    pub fn is_paged(&self) -> bool {
+        #[cfg(any(unix, windows))]
+        if let StoredBytes::Paged { .. } = self.0 {
+            return true;
+        }
+        false
+    }
+    pub fn read(&self) -> Cow<'_, [u8]> {
+        match &self.0 {
+            StoredBytes::Memory(bytes) => Cow::Borrowed(bytes),
+            #[cfg(any(unix, windows))]
+            StoredBytes::Paged { store, offset, length } => Cow::Owned(
+                store
+                    .read_uncached(*offset, *length)
+                    .expect("private property storage read failed"),
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod empty_tests {
     use super::StoredBytes;
@@ -366,6 +404,33 @@ mod paged {
             Ok(offset as u32)
         }
 
+        /// `read` without the read cache: the bytes come straight from the
+        /// file (or the write buffer) and no page is kept afterwards.
+        pub(super) fn read_uncached(&self, offset: u32, length: u32) -> io::Result<Vec<u8>> {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| io::Error::other("property storage lock poisoned"))?;
+            let start = u64::from(offset);
+            let end = start + u64::from(length);
+            if end > inner.committed + inner.active.len() as u64 {
+                return Err(io::Error::other(
+                    "property storage read exceeds committed range",
+                ));
+            }
+            let mut output = vec![0; length as usize];
+            let in_file = end.min(inner.committed).saturating_sub(start) as usize;
+            if in_file > 0 {
+                read_exact_at(&inner.file, &mut output[..in_file], start)?;
+            }
+            if in_file < output.len() {
+                let from = (start + in_file as u64 - inner.committed) as usize;
+                let rest = output.len() - in_file;
+                output[in_file..].copy_from_slice(&inner.active[from..from + rest]);
+            }
+            Ok(output)
+        }
+
         pub(super) fn read(&self, offset: u32, length: u32) -> io::Result<Vec<u8>> {
             let mut inner = self
                 .inner
@@ -415,6 +480,33 @@ mod paged {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn uncached_reads_match_cached_reads_and_keep_no_pages() {
+            let store = Store::new(PAGE * 4).unwrap();
+            let mut rows = Vec::new();
+            // Rows that start in the file and end in the write buffer, wholly
+            // in the file, and wholly in the buffer.
+            for index in 0..9 {
+                let bytes = (0..5000 + index * 1000)
+                    .map(|n| ((n * 31 + index) % 253) as u8)
+                    .collect::<Vec<_>>();
+                rows.push((store.append(&bytes).unwrap(), bytes));
+            }
+            assert!(store.inner.lock().unwrap().committed > 0);
+            for (offset, bytes) in &rows {
+                assert_eq!(store.read_uncached(*offset, bytes.len() as u32).unwrap(), *bytes);
+            }
+            assert!(store.inner.lock().unwrap().cache.is_empty());
+            for (offset, bytes) in &rows {
+                assert_eq!(store.read(*offset, bytes.len() as u32).unwrap(), *bytes);
+            }
+            let end = {
+                let inner = store.inner.lock().unwrap();
+                inner.committed as u32 + inner.active.len() as u32
+            };
+            assert!(store.read_uncached(end, 1).is_err());
+        }
 
         #[test]
         fn full_backing_rejects_append_and_new_backing_keeps_old_data_readable() {

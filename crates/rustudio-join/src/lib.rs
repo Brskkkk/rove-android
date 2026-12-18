@@ -59,8 +59,11 @@ pub mod program_vm;
 // Experimental adapter only; neither the game nor the join path selects it.
 #[cfg(feature = "experimental-luaur")]
 mod luaur_experimental;
-// The character-root physics uplink: `(4, 6)` on wire id 8, the records that
-// tell the server where this client's own character actually is.
+// The character-root physics uplink: `(4, 6)` on wire id 8, and the ISR
+// owned-part physics uplink: `(4, 5)` on wire id 10 with QUIC delivery clock
+// estimation (`IsrClock`).
+pub mod isr_clock;
+pub mod isr_sender;
 pub mod physics_codec;
 pub mod physics_rotation;
 pub mod physics_sender;

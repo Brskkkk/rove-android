@@ -1325,6 +1325,13 @@
    "estimated": true
   },
   {
+   "name": "proximity prompt grid cell size",
+   "group": "gui",
+   "value": 32,
+   "unit": "studs",
+   "source": "rustudio Phase 1 broad phase; query the character cell and its 26 neighbors"
+  },
+  {
    "name": "gui scroll per wheel notch",
    "group": "gui",
    "value": 100,

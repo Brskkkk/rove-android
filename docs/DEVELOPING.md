@@ -8,6 +8,16 @@ has its own guide: [ANDROID.md](ANDROID.md) — building, what differs on a
 phone (`src/android/`, `crates/rustudio-android/`), the touch layer, the
 soft keyboard, graphics on a phone's GPU, and the device-run notes.
 
+`src/` is the **app shell** and nothing else: `app.rs`, the panels, the
+viewport, the script editor, the plugin host, the Android glue, the join window
+and the live bridge. The engine (document, runtime, physics, renderer, rigs,
+replication) is in `crates/` and is named as `rustudio_engine::…` and so on. The
+old habit of a file existing in both places is gone: in December 2026 the 220
+files of stale duplicate under `src/` were deleted, because nothing declared
+them and `build.rs` was reading their literals into the engine's name tables.
+If a file looks like it belongs to the engine, it belongs in `crates/`. What the
+client path is and what editor code remains: [CLIENT.md](CLIENT.md).
+
 ## Command-line options
 
 Mostly for automated testing and benchmarking.

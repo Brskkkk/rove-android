@@ -37,6 +37,10 @@ pub struct Packet {
     /// fields are dropped (never published as null), later records still
     /// decode because every body is length prefixed.
     pub undecodable_records: u32,
+    /// Lenient decoding only: records that specifically failed while decoding
+    /// `ReplicationPV` (type 57). Only these indicate a possible PV format
+    /// mismatch; unrelated unknown properties must not reset a proven format.
+    pub pv_undecodable_records: u32,
 }
 
 /// Which PV format the bytes proved, per record, while probing.
@@ -129,6 +133,7 @@ fn decode_packet_mode(
     }
     let mut records = Vec::new();
     let mut undecodable_records = 0u32;
+    let mut pv_undecodable_records = 0u32;
     for _ in 0..group_count {
         // Live packets may end mid-group; keep what decodes.
         let header = (|| -> Result<(u16, u8, u8), WireError> {
@@ -187,6 +192,7 @@ fn decode_packet_mode(
             let body_reader = r.take(length)?;
             let mut body = Reader::new(body_reader);
             let mut fields = Map::new();
+            let mut failed_on_pv = false;
             let decoded = (|| -> Result<(), WireError> {
                 for i in 0..bits {
                     if mask[i / 64] & (1 << (i % 64)) == 0 {
@@ -195,7 +201,7 @@ fn decode_packet_mode(
                     let Some(property) = lookup_isr_property(class, schema, i) else {
                         break;
                     };
-                    let (value, swallowed_tail) = decode_isr_property(
+                    let (value, swallowed_tail) = match decode_isr_property(
                         &mut body,
                         property,
                         class,
@@ -207,7 +213,15 @@ fn decode_packet_mode(
                         pv_mode,
                         lenient,
                         Some(&mut *evidence),
-                    )?;
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            if property.type_id == 57 {
+                                failed_on_pv = true;
+                            }
+                            return Err(error);
+                        }
+                    };
                     // A value that could not be sized is not a value: never
                     // publish it (a null ReplicationPV made a moving part
                     // fall back to its creation CFrame).
@@ -229,6 +243,9 @@ fn decode_packet_mode(
                 // already be misaligned: drop the whole record.
                 fields.clear();
                 undecodable_records = undecodable_records.saturating_add(1);
+                if failed_on_pv {
+                    pv_undecodable_records = pv_undecodable_records.saturating_add(1);
+                }
             }
             // Live record bodies may end with zero pad bytes; anything else
             // left over means the field parse drifted.
@@ -265,6 +282,7 @@ fn decode_packet_mode(
         group_count,
         records,
         undecodable_records,
+        pv_undecodable_records,
     })
 }
 
@@ -1248,6 +1266,45 @@ pub fn read_adaptive_pv(r: &mut Reader<'_>) -> Result<Value, WireError> {
 struct Stamp {
     timestamp: u32,
     creation: Option<u64>,
+    /// Bitset of properties already applied at `(creation, timestamp)` so
+    /// duplicate retransmissions of the same properties are rejected as stale,
+    /// while distinct properties arriving at the same simulation step (e.g.
+    /// `ReplicationPV` + `PhysicsRepRootPart` or `ReplicateCurrentOffset6D` +
+    /// `ReplicateCurrentAngle6D`, matching Roblox 0.735
+    /// `RbxInstanceReplicatorManager::processNextIsrPacketForReplicator`) are
+    /// applied instead of dropped.
+    field_bits: u64,
+}
+
+#[inline]
+fn isr_field_bit(name: &str) -> u64 {
+    match name {
+        "ReplicationPV" => 1u64 << 0,
+        "PhysicsRepRootPart" => 1u64 << 1,
+        "ReplicateCurrentOffset6D" => 1u64 << 2,
+        "ReplicateCurrentAngle6D" => 1u64 << 3,
+        "ReplicateCurrentAngle" => 1u64 << 4,
+        "FacsReplicationData" => 1u64 << 5,
+        "CFrame" => 1u64 << 6,
+        "Color3uint8" => 1u64 << 7,
+        _ => {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for b in name.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            1u64 << (8 + (h % 56))
+        }
+    }
+}
+
+#[inline]
+fn record_field_bits(fields: &Map<String, Value>) -> u64 {
+    let mut mask = 0u64;
+    for key in fields.keys() {
+        mask |= isr_field_bit(key);
+    }
+    mask
 }
 pub(crate) struct Prepared {
     pub records: Vec<Record>,
@@ -1398,9 +1455,10 @@ impl Receiver {
         self.decoded += 1;
         self.undecodable += u64::from(packet.undecodable_records);
         self.last_timestamp = Some(packet.timestamp);
-        if self.pv_format.is_some() && packet.undecodable_records > 0 {
-            // A proven format no longer accounts for a record: prove it again
-            // rather than keep dropping poses.
+        if self.pv_format.is_some() && packet.pv_undecodable_records > 0 {
+            // A proven PV format failed to decode a ReplicationPV field: prove
+            // it again rather than keep dropping poses (unrelated non-PV field
+            // failures must not destabilize a proven PV format).
             self.pv_format = None;
             self.pv_evidence = PvEvidence::default();
         }
@@ -1423,7 +1481,8 @@ impl Receiver {
             records: Vec::with_capacity(cap),
             stamps: Vec::with_capacity(cap),
         };
-        for record in packet.records {
+        let mut packet_stamps: HashMap<Arc<str>, Stamp> = HashMap::new();
+        for mut record in packet.records {
             self.lods[record.lod as usize] += 1;
             let Some(node) = record.id.as_deref().and_then(|id| world.read_only_node(id)) else {
                 self.unresolved += 1;
@@ -1435,21 +1494,52 @@ impl Receiver {
                 self.unresolved += 1;
                 continue;
             }
-            let stamp = Stamp {
-                timestamp: packet.timestamp,
-                creation: node.created_sequence(),
-            };
-            if self.stamps.get(node.id()).is_some_and(|old| {
-                old.creation == stamp.creation
-                    && stamp.timestamp.wrapping_sub(old.timestamp) >= 0x8000_0000
-            }) {
-                self.stale += 1;
+            if record.fields.is_empty() {
                 continue;
             }
-            if !record.fields.is_empty() {
-                prepared.stamps.push((node.shared_id(), stamp));
-                prepared.records.push(record);
+            let effective_ts = packet.timestamp.wrapping_sub(u32::from(record.time_delta));
+            let creation = node.created_sequence();
+            let existing = packet_stamps
+                .get(node.id())
+                .or_else(|| self.stamps.get(node.id()))
+                .copied();
+            let mut merged_bits = record_field_bits(&record.fields);
+            if let Some(old) = existing {
+                if old.creation == creation {
+                    let delta = effective_ts.wrapping_sub(old.timestamp);
+                    if delta >= 0x8000_0000 {
+                        self.stale += 1;
+                        continue;
+                    }
+                    if delta == 0 {
+                        if (merged_bits & !old.field_bits) == 0 {
+                            self.stale += 1;
+                            continue;
+                        }
+                        // Same simulation step, distinct properties (for example
+                        // `PhysicsRepRootPart` alongside `ReplicationPV` or
+                        // `ReplicateCurrentOffset6D` alongside `ReplicateCurrentAngle6D`):
+                        // keep only the not-yet-applied properties.
+                        record
+                            .fields
+                            .retain(|k, _| (old.field_bits & isr_field_bit(k)) == 0);
+                        if record.fields.is_empty() {
+                            self.stale += 1;
+                            continue;
+                        }
+                        merged_bits |= old.field_bits;
+                    }
+                }
             }
+            let stamp = Stamp {
+                timestamp: effective_ts,
+                creation,
+                field_bits: merged_bits,
+            };
+            let shared_id = node.shared_id();
+            packet_stamps.insert(Arc::clone(&shared_id), stamp);
+            prepared.stamps.push((shared_id, stamp));
+            prepared.records.push(record);
         }
         Some(prepared)
     }
@@ -1457,6 +1547,28 @@ impl Receiver {
         self.applied += prepared.stamps.len() as u64;
         self.stamps.extend(prepared.stamps);
     }
+    /// Whether the evidence permits sending legacy-PV instance-state records.
+    /// This does not apply to the separate character-root physics protocol.
+    pub fn legacy_pv_sendable(&self) -> bool {
+        self.legacy
+            && self.pv_format != Some(PvDecodeMode::AdaptiveStrict)
+            && !(self.pv_evidence.adaptive_only > 0 && self.pv_evidence.legacy_only == 0)
+    }
+
+    /// Legacy records have been seen from this server and no AdaptivePV-only
+    /// ones: what a send nothing asked for (a part the server handed over at
+    /// spawn) waits for, since it would otherwise go out before the server's
+    /// own records show the format.
+    pub fn legacy_pv_confirmed(&self) -> bool {
+        self.legacy_pv_sendable() && self.pv_evidence.legacy_only > 0
+    }
+
+    /// Most recent remote ISR packet step observed from the server, used by
+    /// `IsrClock` to estimate remote-to-local step offset.
+    pub fn last_remote_step(&self) -> Option<u32> {
+        self.last_timestamp
+    }
+
     pub fn report(&self) -> Value {
         json!({"packets_received":self.received,"packets_decoded":self.decoded,"packets_rejected":self.rejected,
             "packets_before_world":self.unavailable,"records_applied":self.applied,"unresolved_records":self.unresolved,

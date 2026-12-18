@@ -1,0 +1,27 @@
+name: Rove upstream watch
+
+# GitHub runs scheduled workflows only from the repository's default branch.
+# Merge this workflow to that branch to enable the daily schedule; manual
+# dispatch can target dev. A reviewed revision is NOT a full mirror sync.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+  push:
+    branches: [dev]
+    paths:
+      - 'rove/UPSTREAM-REVIEWED'
+      - 'tools/check-rove-upstream.sh'
+      - '.github/workflows/rove-upstream-watch.yml'
+permissions:
+  contents: read
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: dev
+      - name: Check whether Rove main changed
+        run: bash tools/check-rove-upstream.sh

@@ -59,6 +59,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("ScaleTo", "Model"),
     // WorldRoot / Workspace
     ("ArePartsTouchingOthers", "WorldRoot"),
+    ("BulkMoveTo", "WorldRoot"),
     ("IsRegion3Empty", "WorldRoot"),
     ("IsRegion3EmptyWithIgnoreList", "WorldRoot"),
     ("GetStreamingEnabled", "Workspace"),

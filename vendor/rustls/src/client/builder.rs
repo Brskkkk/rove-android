@@ -167,6 +167,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
 
         ClientConfig {
             rbx_transport_capabilities: None,
+            rbx_transport_server_capabilities: None,
             provider: self.provider,
             alpn_protocols: Vec::new(),
             check_selected_alpn: true,

@@ -36,11 +36,17 @@ use crate::login;
 #[cfg(feature = "transport")]
 use rove_client_core::timing::{SessionWireClock, TimeSyncProbe};
 #[cfg(feature = "transport")]
+use rove_client_core::transport::delivery::{self, DatagramDelivery, Delivery};
+#[cfg(feature = "transport")]
 use rove_client_core::transport::session::{
     receive_unreliable, ReliableReceiver, ReliableSender,
 };
 #[cfg(feature = "transport")]
-use rove_client_core::transport::{connect_webtransport, Connection, IssuedAllocation};
+use rove_client_core::transport::{
+    close_endpoint, connect_rbx_transport_with_delivery_detailed,
+    connect_webtransport_with_delivery_detailed, IssuedAllocation, QuicEndpoint,
+    SessionConnection as Connection, TransportKind, RBX_TRANSPORT_CAPABILITY_CANDIDATES,
+};
 
 /// The application and channel a join's login packets and replication stream
 /// travel on. Verified against rove's own live session (`live_session.rs`):
@@ -65,11 +71,10 @@ pub const INSTANCE_STATE_CHANNEL: u32 = 5;
 pub const BYTECODE_RANGE: (u8, u8) = (13, 14);
 pub const BYTECODE_RANGE_CAPABILITY: u64 = 0x10_0000;
 
-/// World packets that may wait for globals. A real join sent 793 replication
-/// packets before globals arrived; 4096 leaves room for a much larger place
-/// while keeping a server that never sends globals from growing the buffer
-/// without limit.
-const HELD_PACKETS: usize = 4096;
+/// World packets that may wait for globals. Crowded 40+ player servers can
+/// burst several thousand packets before globals commit; 16384 absorbs those
+/// bursts while keeping a broken server from growing memory without bound.
+const HELD_PACKETS: usize = 16384;
 
 /// The application and channel the clock's own datagrams ride, as this client
 /// announces them (`(6, 2)` on wire 2 and `(6, 3)` on wire 4 upstream; the
@@ -112,7 +117,7 @@ const DRAIN_BATCH: usize = 64;
 /// connection that is being read) and far shorter than a join is allowed to sit
 /// there. What a timeout means is counted and said out loud, not guessed at.
 #[cfg(feature = "transport")]
-const WRITE_STALL_MS: u64 = 5_000;
+const WRITE_STALL_MS: u64 = 15_000;
 
 /// **How long a live session may go without a packet before it says so.**
 ///
@@ -344,7 +349,7 @@ pub struct Session {
     /// world tag. rove's own queue, ported rather than reimplemented: the order
     /// and the gate are both part of the handshake.
     markers_queue: rove_client_core::replication_out::MarkerQueue,
-    /// Marker replies actually written, as opposed to queued.
+    /// Marker replies moved into the outbound queue (not necessarily written).
     pub marker_replies: usize,
     /// The highest journal sequence acknowledged, and how many acknowledgments
     /// failed. The journal prunes behind the acknowledgment, so a session whose
@@ -479,6 +484,12 @@ pub struct Session {
     pub unknown_datagrams: u64,
     /// Datagrams fed through [`Session::feed_on`] (everything but the clock's).
     pub datagrams_fed: u64,
+    /// Highest unreliable datagram sequence accepted per `wire_id`, used to
+    /// drop out-of-order / duplicate world datagrams before they reach ISR.
+    #[cfg_attr(not(feature = "transport"), allow(dead_code))]
+    datagram_sequences: std::collections::BTreeMap<u32, u64>,
+    /// Out-of-order or duplicate world datagrams dropped by sequence fencing.
+    pub stale_datagrams: u64,
     /// Fragments that arrived incomplete (the transport splits large
     /// datagrams; an incomplete one is not a packet).
     pub fragmented_datagrams: u64,
@@ -536,6 +547,7 @@ pub struct Session {
     /// property's next version until the client confirms the one it sent, so a
     /// client that never acknowledges is a client the world stops moving for.
     property_acks: rove_client_core::property_acknowledgments::PropertyAcknowledgments,
+    client_property_versions: rove_client_core::client_properties::ClientPropertyVersions,
     /// Property-change records delivered to the ack path, including any that
     /// arrived before its schema or world view were available.
     pub property_changes_received: u64,
@@ -575,14 +587,32 @@ pub struct Session {
     /// that is the number that says why the two disagree.
     pub physics_frames_sent: u64,
     pub physics_frames_failed: u64,
+    /// Outgoing ISR (`161`) owned-part packets written/failed on `(4, 5)` wire 10.
+    pub isr_packets_sent: u64,
+    pub isr_packets_failed: u64,
+    /// Client-created `RightGrip` Welds currently active on the server, keyed
+    /// by session-scoped wire GUID (`"{scope}:{index}"`).
+    pub(crate) active_right_grips: std::collections::HashMap<String, ActiveRightGrip>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveRightGrip {
+    pub tool_id: String,
+    pub hand_id: String,
+    pub handle_id: String,
 }
 
 impl Session {
     /// A session over an empty place. The document is a bare DataModel, which
     /// is what a join's globals packet fills with the place's roots.
     pub fn new() -> Self {
-        // Match rove's experimental opt-in semantics: presence enables it.
-        Self::with_focus_enabled(true)
+        // StreamReplicationFocusItem (0x1a / 26) is server-to-client only in
+        // Roblox's streaming protocol (`Player.ReplicationFocus` and
+        // `AddReplicationFocus` are server-side only). Sending `[131, 26]` from
+        // client to server on stream 4/1 causes Roblox's ServerReplicator to
+        // close stream 4/1 and silently stop replicating until QUIC times out.
+        // Match upstream rove's opt-in semantics: `ROVE_SEND_FOCUS` enables it.
+        Self::with_focus_enabled(std::env::var_os("ROVE_SEND_FOCUS").is_some())
     }
 
     /// Construct a session with an explicit focus policy. Useful for controlled
@@ -591,7 +621,7 @@ impl Session {
         // `with_limits_live`: a join's packets come from a real server, and a
         // record this client cannot fully decode must cost that record, not
         // the packet (upstream's lenient ISR policy; see rove's session.rs).
-        let mut core = SessionCore::with_limits_live(4096, 8 << 20)
+        let mut core = SessionCore::with_limits_live(16384, 32 << 20)
             .expect("a session with sane limits");
         let reader = core.retain(0).expect("a journal reader");
         Self {
@@ -659,6 +689,8 @@ impl Session {
             channels: std::collections::BTreeMap::new(),
             unknown_datagrams: 0,
             datagrams_fed: 0,
+            datagram_sequences: std::collections::BTreeMap::new(),
+            stale_datagrams: 0,
             fragmented_datagrams: 0,
             unreadable_datagrams: 0,
             program_challenges: 0,
@@ -675,6 +707,7 @@ impl Session {
             focus_last_sent: None,
             focus_at: None,
             property_acks: rove_client_core::property_acknowledgments::PropertyAcknowledgments::new(),
+            client_property_versions: Default::default(),
             property_changes_received: 0,
             property_ack_errors: 0,
             property_acks_sent: 0,
@@ -688,7 +721,16 @@ impl Session {
             ping_prepare_failures: 0,
             physics_frames_sent: 0,
             physics_frames_failed: 0,
+            isr_packets_sent: 0,
+            isr_packets_failed: 0,
+            active_right_grips: std::collections::HashMap::new(),
         }
+    }
+
+    pub(crate) fn prune_right_grip_on_remove(&mut self, id: &str) {
+        self.active_right_grips.retain(|gid, g| {
+            gid != id && g.hand_id != id && g.handle_id != id && g.tool_id != id
+        });
     }
 
     pub fn document(&self) -> &Document {
@@ -848,14 +890,8 @@ impl Session {
             // request left the handshake open — the world arrived slowly or not
             // at all. Answered here, where the request is understood.
             //
-            // **Queued, not answered yet.** A marker reply sent before the
-            // client has its scope and the initial world tag is a reply about a
-            // world that does not exist yet: rove's own rule
-            // (`MarkerQueue::drain`) is to hold every marker until both are
-            // true, and to return them in receive order. Answering one early is
-            // worse than answering late — the server takes the marker as "this
-            // client has the world" and starts streaming into a session that
-            // cannot place what arrives.
+            // The echo waits until the client scope and initial world tag
+            // are present; the readiness gate preserves their ordering.
             (REPLICATION_APPLICATION, REPLICATION_CHANNEL, 132) => {
                 self.markers += 1;
                 match self.markers_queue.add(payload) {
@@ -958,6 +994,7 @@ impl Session {
     pub fn datagram(
         &mut self,
         wire_id: u32,
+        sequence: u64,
         payload: &[u8],
         clock: &SessionWireClock,
         sync: &mut TimeSyncProbe,
@@ -985,6 +1022,24 @@ impl Session {
                 Err(error) => log::warn!("session: time-sync reply refused: {error}"),
             }
             return false;
+        }
+        // Reject out-of-order and duplicate unreliable world datagrams per
+        // `wire_id` before they reach ISR decoding (an unsequenced channel
+        // that always emits 0 is still allowed through).
+        match self.datagram_sequences.entry(wire_id) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(sequence);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let prev = *entry.get();
+                if prev > 0 && sequence <= prev {
+                    self.stale_datagrams = self.stale_datagrams.saturating_add(1);
+                    return false;
+                }
+                if sequence > prev {
+                    entry.insert(sequence);
+                }
+            }
         }
         self.datagrams_fed += 1;
         self.feed_on(application, channel, payload)
@@ -1261,6 +1316,22 @@ impl Session {
         let Some(me) = self.local_player() else {
             return false;
         };
+        if self.handover.is_some() {
+            // In handover mode the worker thread does not mirror `Document`,
+            // so read `Player.Character` directly from `SessionCore`'s live view.
+            let Some(view) = self.core.world_view() else {
+                return false;
+            };
+            let Some(character_value) = view.get_property(&me, "Character") else {
+                return false;
+            };
+            let Some(character_id) = character_value.get("$ref").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            return view.read_only_node(character_id).is_some_and(|node| {
+                node.record_field("destroyed") != Some(serde_json::Value::Bool(true))
+            });
+        }
         self.live
             .referent(&me)
             .is_some_and(|r| match self.document.prop(r, "Character") {
@@ -1362,13 +1433,7 @@ impl Session {
         }
     }
 
-    /// Release the marker replies the gate now allows.
-    ///
-    /// Called after every packet *and* after every record: a marker arrives as
-    /// its own packet and commits no record, so draining only after a record
-    /// would hold it until the next one — and the gate's second fact (the
-    /// initial world tag) usually becomes true in a record that arrived before
-    /// the marker did. Cheap when the queue is empty, which is most packets.
+    /// Move queued marker replies to outbound once scope and initial tag exist.
     fn drain_markers(&mut self) {
         if self.markers_queue.is_empty() {
             return;
@@ -1429,7 +1494,8 @@ impl Session {
     fn ping_telemetry(&self) -> SessionPingTelemetry {
         SessionPingTelemetry {
             clock: self.ping_clock,
-            supported_profile: matches!(self.negotiated, 0 | 0x10_0000),
+            supported_profile: self.negotiated == 0
+                || (self.negotiated & BYTECODE_RANGE_CAPABILITY) != 0,
             extended_family_seen: self.extended_family_seen,
             integrity: self.integrity.clone(),
         }
@@ -1575,11 +1641,11 @@ impl Session {
     /// `ingest_instance_state` rather than `ingest`.
     fn feed_instance_state(&mut self, payload: &[u8]) -> bool {
         self.ingested.packets += 1;
-        // The world as it stood before this packet: what the normaliser needs
-        // to read the record the ingest is about to commit. (Captured here and
-        // not in the drain because by then the commit has moved the view past
-        // the record's own sequence.)
-        self.pre_view = self.core.world_view();
+        // Drop any lingering pre_view BEFORE ingest_instance_state so `WorldData`
+        // stays uniquely owned (`Arc::strong_count == 1`) and `WorldStore` can
+        // apply pure-set ISR 161 updates in place with zero WorldData/shard CoW
+        // clones. `drain_batch` normalizes ISR 161 via `normalize_worker_post_set`.
+        self.pre_view = None;
         let cpu_start = self.worker_timing.decode_cpu_start();
         let started = std::time::Instant::now();
         let result = self.core.ingest_instance_state(payload);
@@ -1683,6 +1749,7 @@ impl Session {
                 self.note_rpc_ingest(outcome);
                 if matches!(outcome, IngestOutcome::SchemaInstalled { .. }) {
                     // A schema installs the decoder and journals no world delta.
+                    self.pre_view = None;
                     self.ingested.without_actions += 1;
                 } else {
                     self.drain();
@@ -1693,6 +1760,7 @@ impl Session {
                 true
             }
             Err(error) => {
+                self.pre_view = None;
                 self.ingested.refused += 1;
                 log::warn!(
                     "session: packet refused: {error}; application {application}, channel {channel}, packet kind {:?}, bytes {}",
@@ -1711,6 +1779,10 @@ impl Session {
     /// that is always a few hundred instances short of what arrived.
     fn drain(&mut self) {
         while self.drain_batch() == DRAIN_BATCH {}
+        // Release the pre-receipt `WorldView` as soon as the drain finishes so
+        // `WorldStore`'s `Arc<WorldData>` drops back to strong_count == 1
+        // before the next datagram arrives.
+        self.pre_view = None;
         // The overlay's numbers, whether or not anything was applied: a second
         // in which the world did not change is not a stuck session, and the
         // only way to tell those apart is for the counters to keep moving.
@@ -1750,7 +1822,11 @@ impl Session {
             held: self.held,
             released: self.released,
             dropped: self.dropped,
-            instances: self.live.len(),
+            instances: if self.handover.is_some() {
+                self.core.world_view().map_or(0, |v| v.node_count())
+            } else {
+                self.live.len()
+            },
             other_streams: self.other_streams,
             pings: self.pings,
             sync_requests: self.sync_requests,
@@ -1761,6 +1837,7 @@ impl Session {
             // person the world is moving.
             rows: self.rows_applied as usize,
             markers: self.markers,
+            marker_replies_queued: self.marker_replies,
             acked: self.acknowledged_through,
             regions: self.regions,
             focus_sent: self.focus_sent,
@@ -1902,7 +1979,12 @@ impl Session {
                 .schema()
                 .map(rove_client_core::runtime_delta::RuntimeDeltaNormalizer::new);
             match built {
-                Some(Ok(normalizer)) => self.normalizer = Some(normalizer),
+                Some(Ok(normalizer)) => {
+                    if let Some(schema) = self.core.schema() {
+                        log_native_input_schema(schema);
+                    }
+                    self.normalizer = Some(normalizer);
+                },
                 Some(Err(error)) => {
                     log::warn!("session: rove refused this schema's normalizer: {error}");
                 }
@@ -1919,17 +2001,9 @@ impl Session {
         // Captured before the drain, not inside it: this is one `WorldView`
         // clone for the batch rather than one per record, and every record in
         // the batch is entitled to the same "before the packet" answer.
-        let pre_view = self.pre_view.clone().unwrap_or_else(empty_world_view);
+        let mut fallback_pre_view: Option<rove_client_core::world::WorldView> = None;
+        let mut post_view: Option<rove_client_core::world::WorldView> = None;
         for row in rows {
-            // The world as it stood before this record. Each drain consumes the
-            // one captured at ingest; a second record in the same batch reuses
-            // it only when its sequence is still above that view's, which the
-            // normaliser checks and refuses rather than guessing at.
-            //
-            // It is *not* consumed: a packet can commit more than one record,
-            // and every record in it needs the same "before the packet" world.
-            // The normaliser itself refuses a view that is too new, so a stale
-            // one can only cost a normalization, never a misread.
             // Tag 13 is rove's "the initial world has arrived". It is read from
             // the record, as upstream reads it, before the record is given to
             // the normaliser — records after it may emit compact creates.
@@ -1938,7 +2012,19 @@ impl Session {
             let normalization_started = std::time::Instant::now();
             let normalized = match &mut self.normalizer {
                 Some(normalizer) => {
-                    match normalizer.normalize_worker(&pre_view, &row.value, self.initial_tag) {
+                    let result = if row.value.packet_kind == 161 && self.pre_view.is_none() {
+                        let view = post_view.get_or_insert_with(|| {
+                            self.core.world_view().unwrap_or_else(empty_world_view)
+                        });
+                        normalizer.normalize_worker_post_set(view, &row.value, self.initial_tag)
+                    } else {
+                        let view = match self.pre_view.as_ref() {
+                            Some(view) => view,
+                            None => fallback_pre_view.get_or_insert_with(empty_world_view),
+                        };
+                        normalizer.normalize_worker(view, &row.value, self.initial_tag)
+                    };
+                    match result {
                         Ok(normalized) => Some(normalized.worker_delta),
                         Err(error) => {
                             self.normalize_refused += 1;
@@ -1969,6 +2055,12 @@ impl Session {
                     row.value.world_delta["actions"].as_array().cloned()
                 })
                 .unwrap_or_default();
+            // Raw actions (and any normalized record that retained the wire
+            // blob) still carry `AttributesReplicate`; convert it to the
+            // normalized keys the Live applies so GetAttribute sees initial
+            // attributes on either path. Never overwrites a snapshot the
+            // normaliser already produced.
+            inject_raw_attribute_blobs(&mut actions);
             let normalization_time = normalization_started.elapsed();
             self.worker_timing.normalize += normalization_time;
             self.worker_timing.normalize_max = self.worker_timing.normalize_max.max(normalization_time);
@@ -1977,8 +2069,7 @@ impl Session {
             self.cursor = row.sequence;
             through = row.sequence;
             self.rows_applied += 1;
-            // Count protocol events, not arguments or instance IDs. Incoming
-            // server-to-client RemoteFunction callbacks are still unsupported.
+            // Count protocol events, not arguments, names of game remotes, or instance IDs.
             for event in &row.value.events {
                 let name = event.get("name").and_then(serde_json::Value::as_str).unwrap_or("unknown");
                 if matches!(name, "PlayingUpdatedFromServer" | "TimePositionUpdatedFromServer" | "playbackActionSync")
@@ -1997,7 +2088,20 @@ impl Session {
                                 a[0].as_bool().map(|v| format!("playing={v}")),
                             ("playbackActionSync", Some(a)) if a.len() == 1 =>
                                 a[0].as_i64().map(|v| format!("action={v}")),
-                            ("TimePositionUpdatedFromServer", Some(a)) => Some(format!("arguments={}", a.len())),
+                            // Values, not names: the seek itself has to be
+                            // confirmed on-device (which argument is seconds).
+                            ("TimePositionUpdatedFromServer", Some(a)) => Some(format!(
+                                "arguments={} [{}]",
+                                a.len(),
+                                a.iter().take(3).map(|v| match v {
+                                    serde_json::Value::Number(n) => format!("num:{n}"),
+                                    serde_json::Value::Bool(b) => format!("bool:{b}"),
+                                    serde_json::Value::Null => "null".to_owned(),
+                                    serde_json::Value::String(_) => "string".to_owned(),
+                                    serde_json::Value::Array(_) => "array".to_owned(),
+                                    serde_json::Value::Object(_) => "object".to_owned(),
+                                }).collect::<Vec<_>>().join(",")
+                            )),
                             _ => None,
                         }.unwrap_or_else(|| "invalid arguments".into());
                         log::info!("session: sound protocol event {name} #{n} {detail}");
@@ -2031,8 +2135,8 @@ impl Session {
                 }
                 if matches!(name, "RemoteOnInvokeClient" | "OnClientEvent" | "RemoteOnInvokeSuccess" | "RemoteOnInvokeError") {
                     self.remote_events_seen = self.remote_events_seen.saturating_add(1);
-                    if self.remote_events_seen <= 3 && name == "RemoteOnInvokeClient" {
-                        log::warn!("session: server-to-client RemoteFunction callback is not yet supported");
+                    if self.remote_events_seen <= 3 || self.remote_events_seen.is_power_of_two() {
+                        log::info!("session: received {} server-to-client remote protocol event(s); latest kind={name}", self.remote_events_seen);
                     }
                 }
             }
@@ -2057,7 +2161,13 @@ impl Session {
             for action in &actions {
                 match action.get("kind").and_then(|k| k.as_str()) {
                     Some("create") => self.worker_timing.creates += 1,
-                    Some("remove") => { self.worker_timing.removes += 1; continue; }
+                    Some("remove") => {
+                        self.worker_timing.removes += 1;
+                        if let Some(id) = action.get("id").and_then(|v| v.as_str()) {
+                            self.prune_right_grip_on_remove(id);
+                        }
+                        continue;
+                    }
                     _ => continue,
                 }
                 let (Some(id), Some(class)) = (
@@ -2101,12 +2211,21 @@ impl Session {
                 log::info!("session: spawn region acknowledged; the server will stream the character");
             }
             if actions.is_empty() { self.ingested.without_actions += 1; }
-            let apply_started = std::time::Instant::now();
-            let stats = self.live.apply(&mut self.document, &actions, &mut self.converter);
-            let apply_time = apply_started.elapsed();
-            self.worker_timing.apply += apply_time;
-            self.worker_timing.apply_max = self.worker_timing.apply_max.max(apply_time);
-            self.applied.add(&stats);
+            let stats = if self.handover.is_none() {
+                let apply_started = std::time::Instant::now();
+                let stats = self.live.apply(&mut self.document, &actions, &mut self.converter);
+                let apply_time = apply_started.elapsed();
+                self.worker_timing.apply += apply_time;
+                self.worker_timing.apply_max = self.worker_timing.apply_max.max(apply_time);
+                self.applied.add(&stats);
+                Some(stats)
+            } else {
+                // In handover mode the editor/UI thread owns the live Document
+                // and applies these exact actions; maintaining a second full
+                // WeakDom copy on the worker thread doubles CPU and RAM in
+                // crowded places with zero readers.
+                None
+            };
             self.observe_rpc_record(&row.value, &mut actions);
             if actions.is_empty() {
                 if initial_world_tag {
@@ -2123,12 +2242,14 @@ impl Session {
             // Published *after* applying, so a batch this side could not use is
             // never sent as if it had been, and with the counters of the moment
             // so the overlay describes the world the batch is about to move.
-            log::debug!(
-                "session: applied {} action(s) at sequence {}: {:?}",
-                actions.len(),
-                row.sequence,
-                stats
-            );
+            if let Some(stats) = stats {
+                log::debug!(
+                    "session: applied {} action(s) at sequence {}: {:?}",
+                    actions.len(),
+                    row.sequence,
+                    stats
+                );
+            }
             if let Some(handover) = &self.handover {
                 handover.publish_with_initial_tag(actions, self.overlay_counters(), initial_world_tag);
             }
@@ -2163,6 +2284,7 @@ impl Session {
         let (Some(schema), Some(view)) = (self.core.schema(), self.core.world_view()) else {
             return;
         };
+        self.client_property_versions.observe(schema, &view, changes);
         if let Err(error) = self
             .property_acks
             .observe(schema, &view, changes, self.rows_applied as u32)
@@ -2173,6 +2295,12 @@ impl Session {
             }
             return;
         }
+        self.prepare_property_ack();
+    }
+
+    /// Queue the next batch after observation or successful write completion.
+    fn prepare_property_ack(&mut self) {
+        let Some(view) = self.core.world_view() else { return };
         // One payload in flight at a time (`prepare` says `None` while one is),
         // and its id is kept: the transport is what says whether the write went,
         // and an ambiguous one must not be retried.
@@ -2209,6 +2337,8 @@ impl Session {
             if self.property_ack_errors.is_power_of_two() {
                 log::warn!("session: property acknowledgment errors={} while committing: {error}", self.property_ack_errors);
             }
+        } else if written {
+            self.prepare_property_ack();
         }
     }
 
@@ -2249,7 +2379,7 @@ impl Session {
             .join(" ");
         log::warn!(
             "session: quiet for {} ms after {} s — {} pkt ({} rep, {} refused, {} rows), \
-             held {}, frames {} (acks {} out, {} pending), physics {}/{} ({} skipped), focus {} ({} ready), \
+             held {}, frames {} (acks {} out, {} pending), physics {}/{} ({} skipped), isr {}/{}, focus {} ({} ready), \
              datagrams {}/{}, remote events {}, writes {} stalled {} refused, {} tick(s) served since the last \
              line, top arrivals: {}",
             silent_for.as_millis(),
@@ -2265,6 +2395,8 @@ impl Session {
             self.physics_frames_sent,
             self.physics_frames_failed,
             self.physics_skipped,
+            self.isr_packets_sent,
+            self.isr_packets_failed,
             self.focus_sent,
             self.streaming_ready_sent,
             self.datagrams_fed,
@@ -2360,6 +2492,49 @@ pub fn transport_allocation(issued: &IssuedJoinAllocation) -> Result<IssuedAlloc
     })
 }
 
+/// All candidate transport allocations for an issued join: primary endpoint
+/// first, followed by any alternate `UdmuxEndpoints` / `MachineAddress`.
+#[cfg(feature = "transport")]
+fn transport_allocations(issued: &IssuedJoinAllocation) -> Result<Vec<IssuedAllocation>, &'static str> {
+    let primary = transport_allocation(issued)?;
+    let mut out = Vec::with_capacity(1 + issued.alternate_endpoints.len());
+    out.push(primary.clone());
+    for &alt in &issued.alternate_endpoints {
+        if alt != primary.endpoint {
+            let mut next = primary.clone();
+            next.endpoint = alt;
+            out.push(next);
+        }
+    }
+    Ok(out)
+}
+
+/// Why [`run`] failed before completing a session, plus whether a fresh
+/// allocation/connect retry is safe to attempt.
+#[cfg(feature = "transport")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunError {
+    pub message: String,
+    pub retryable: bool,
+}
+
+#[cfg(feature = "transport")]
+impl From<&'static str> for RunError {
+    fn from(message: &'static str) -> Self {
+        Self {
+            message: message.to_owned(),
+            retryable: false,
+        }
+    }
+}
+
+#[cfg(feature = "transport")]
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Streams the server may open before this client stops accepting.
 ///
 /// Upstream's `MAX_STREAMS` is 256, and the number is not decorative: place
@@ -2368,13 +2543,254 @@ pub fn transport_allocation(issued: &IssuedJoinAllocation) -> Result<IssuedAlloc
 /// this file asked for when it was written — was one busy place away from
 /// failing the join for a reason that had nothing to do with the join.
 #[cfg(feature = "transport")]
-const MAX_STREAMS: usize = 256;
+const MAX_STREAMS: usize = 512;
 
 /// How many read packets may wait for the feed loop. Bounded so a server that
 /// floods a stream cannot grow the queue without limit; a reader that finds it
 /// full waits, which is back-pressure rather than a loss.
 #[cfg(feature = "transport")]
 const READER_QUEUE: usize = 8192;
+
+/// Which live transport(s) [`run`] attempts for each candidate endpoint.
+///
+/// Controlled optionally by `RUSTUDIO_TRANSPORT`:
+/// - `auto` (default): try native `RbxTransport` (`ALPN = "rbx-rtcio"`) across
+///   the candidate client capability masks first, falling back to HTTP/3
+///   WebTransport (`h3`) if the endpoint rejects `rbx-rtcio`.
+/// - `rbx-rtcio` / `rtcio` / `native` / `quic`: native `RbxTransport` only.
+/// - `webtransport` / `wt` / `h3`: HTTP/3 WebTransport only.
+#[cfg_attr(not(feature = "transport"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportMode {
+    Auto,
+    RbxTransportOnly,
+    WebTransportOnly,
+}
+
+#[cfg_attr(not(feature = "transport"), allow(dead_code))]
+impl TransportMode {
+    fn from_env_str(raw: Option<&str>) -> Self {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Auto;
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "rbx-rtcio" | "rtcio" | "native" | "quic" | "rbxtransport" => Self::RbxTransportOnly,
+            "webtransport" | "wt" | "h3" => Self::WebTransportOnly,
+            _ => Self::Auto,
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    fn from_env() -> Self {
+        let val = std::env::var("RUSTUDIO_TRANSPORT").ok();
+        Self::from_env_str(val.as_deref())
+    }
+}
+
+#[cfg(feature = "transport")]
+const RBX_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Try connecting to one candidate endpoint using the active [`TransportMode`].
+///
+/// For native `RbxTransport` (`rbx-rtcio`), this tries each candidate client
+/// capability mask in [`RBX_TRANSPORT_CAPABILITY_CANDIDATES`] and verifies that
+/// the negotiated mask includes [`BYTECODE_RANGE_CAPABILITY`]. Unreachable UDP
+/// endpoints (`rx_dgrams == 0` on timeout) fail fast so alternate endpoints are
+/// tried without wasting multiple timeouts; explicit ALPN rejections jump
+/// straight to the WebTransport (`h3`) fallback in `Auto` mode.
+#[cfg(feature = "transport")]
+async fn connect_endpoint_candidate(
+    candidate: &IssuedAllocation,
+    delivery: &std::sync::Arc<DatagramDelivery>,
+    mode: TransportMode,
+    budget: std::time::Duration,
+    handover: Option<&crate::live_world::LiveWorld>,
+) -> Result<
+    (
+        QuicEndpoint,
+        Connection,
+        std::sync::Arc<rove_client_core::transport::RuppUdpSocket>,
+    ),
+    RunError,
+> {
+    let stop_requested = || handover.is_some_and(|h| h.stop_requested());
+    let deadline = std::time::Instant::now() + budget;
+    let mut rbx_had_reply = false;
+    let mut last_err = RunError {
+        message: format!("connect to {} did not start", candidate.endpoint),
+        retryable: true,
+    };
+
+    if matches!(mode, TransportMode::Auto | TransportMode::RbxTransportOnly) {
+        let rupp_modes: &[bool] = if candidate.is_direct_without_token() {
+            &[true, false]
+        } else {
+            &[true]
+        };
+        'rupp: for &use_rupp in rupp_modes {
+            for (mask_idx, &mask) in RBX_TRANSPORT_CAPABILITY_CANDIDATES.iter().enumerate() {
+                if stop_requested() {
+                    return Err(RunError {
+                        message: "cancelled".to_owned(),
+                        retryable: false,
+                    });
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    last_err = RunError {
+                        message: format!("connect to {} timed out", candidate.endpoint),
+                        retryable: true,
+                    };
+                    break 'rupp;
+                }
+                let attempt_timeout = remaining.min(RBX_ATTEMPT_TIMEOUT);
+                let mut attempt_alloc = candidate.clone();
+                attempt_alloc.capabilities = mask;
+                log::info!(
+                    "session: trying native rbx-rtcio to {} (mask {}/{}: {:016x}, rupp={})",
+                    candidate.endpoint,
+                    mask_idx + 1,
+                    RBX_TRANSPORT_CAPABILITY_CANDIDATES.len(),
+                    mask,
+                    use_rupp
+                );
+                match connect_rbx_transport_with_delivery_detailed(
+                    &attempt_alloc,
+                    Some(delivery.clone()),
+                    use_rupp,
+                    Some(attempt_timeout),
+                )
+                .await
+                {
+                    Ok((ep, conn, sock)) => {
+                        let negotiated = conn
+                            .negotiated_capabilities()
+                            .map(|c| c.negotiated)
+                            .unwrap_or(0);
+                        if negotiated & BYTECODE_RANGE_CAPABILITY != 0 {
+                            return Ok((ep, conn, sock));
+                        }
+                        let server_hex = conn
+                            .negotiated_capabilities()
+                            .and_then(|c| c.server_advertised)
+                            .map(|m| format!("{m:016x}"))
+                            .unwrap_or_else(|| "none".to_owned());
+                        log::warn!(
+                            "session: native rbx-rtcio to {} negotiated {:016x} without bytecode range (offered={:016x}, server={server_hex}); trying next mask",
+                            candidate.endpoint,
+                            negotiated,
+                            mask
+                        );
+                        conn.close(0, b"bytecode range unsupported");
+                        close_endpoint(&ep, 0, b"bytecode range unsupported");
+                        last_err = RunError {
+                            message: format!(
+                                "rbx-rtcio server did not negotiate bytecode range (offered={mask:016x}, server={server_hex}, negotiated={negotiated:016x})"
+                            ),
+                            retryable: true,
+                        };
+                    }
+                    Err((error, rx_dgrams)) => {
+                        log::warn!(
+                            "session: native rbx-rtcio to {} failed (mask={:016x}, rupp={}, rx_dgrams={}): {error}",
+                            candidate.endpoint,
+                            mask,
+                            use_rupp,
+                            rx_dgrams
+                        );
+                        let retryable = error.is_retryable();
+                        let alpn_rejected = error.is_alpn_rejected();
+                        last_err = RunError {
+                            message: error.to_string(),
+                            retryable,
+                        };
+                        if !retryable {
+                            return Err(last_err);
+                        }
+                        if alpn_rejected {
+                            log::info!(
+                                "session: {} rejected ALPN rbx-rtcio; skipping remaining native masks",
+                                candidate.endpoint
+                            );
+                            break 'rupp;
+                        }
+                        if rx_dgrams > 0 {
+                            rbx_had_reply = true;
+                        }
+                        if rx_dgrams == 0 {
+                            if use_rupp && rupp_modes.len() > 1 {
+                                log::info!(
+                                    "session: no UDP reply from direct endpoint {} with RUPP; retrying raw QUIC",
+                                    candidate.endpoint
+                                );
+                                continue 'rupp;
+                            }
+                            // No UDP packets returned for rbx-rtcio: skip the remaining
+                            // native masks and allow one bounded WebTransport fallback
+                            // (in case this edge silently drops non-h3 ALPNs).
+                            break 'rupp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if matches!(mode, TransportMode::Auto | TransportMode::WebTransportOnly) {
+        if stop_requested() {
+            return Err(RunError {
+                message: "cancelled".to_owned(),
+                retryable: false,
+            });
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(last_err);
+        }
+        let wt_timeout = if mode == TransportMode::Auto && !rbx_had_reply {
+            remaining.min(RBX_ATTEMPT_TIMEOUT)
+        } else {
+            remaining
+        };
+        if mode == TransportMode::Auto {
+            log::info!(
+                "session: falling back to WebTransport (h3) for {}",
+                candidate.endpoint
+            );
+        }
+        match tokio::time::timeout(
+            wt_timeout,
+            connect_webtransport_with_delivery_detailed(candidate, Some(delivery.clone())),
+        )
+        .await
+        {
+            Ok(Ok((ep, conn, sock))) => return Ok((ep, Connection::WebTransport(conn), sock)),
+            Ok(Err(error)) => {
+                log::warn!(
+                    "session: WebTransport connect to {} failed: {error}",
+                    candidate.endpoint
+                );
+                let retryable = error.is_retryable();
+                last_err = RunError {
+                    message: error.to_string(),
+                    retryable,
+                };
+            }
+            Err(_) => {
+                log::warn!(
+                    "session: WebTransport connect to {} timed out",
+                    candidate.endpoint
+                );
+                last_err = RunError {
+                    message: format!("connect to {} timed out", candidate.endpoint),
+                    retryable: true,
+                };
+            }
+        }
+    }
+
+    Err(last_err)
+}
 
 /// Run one live join against the issued allocation, feeding `session` until the
 /// peer finishes or the deadline passes.
@@ -2415,8 +2831,8 @@ pub async fn run(
     mut session: &mut Session,
     seconds: u64,
     mut progress: impl FnMut(&Session),
-) -> Result<Stage, &'static str> {
-    let allocation = transport_allocation(issued)?;
+) -> Result<Stage, RunError> {
+    let candidates = transport_allocations(issued)?;
     // **Whose character to look for.** The join allocation names the user; every
     // "our Player", "our character" and "our control" decision in this session
     // is a comparison against it. It was never assigned, so `local_player()`
@@ -2429,21 +2845,90 @@ pub async fn run(
         session.game_id = issued.game_id.clone();
     }
     session.stage = Stage::Allocated;
-    let (endpoint, connection, _socket) = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        connect_webtransport(&allocation),
-    )
-    .await
-    .map_err(|_| "connect timed out")?
-    .map_err(|error| {
-        log::warn!("session: connect failed: {error}");
-        "connect was refused"
-    })?;
+    let delivery = std::sync::Arc::new(DatagramDelivery::default());
+    let mut connected = None;
+    let mut last_connect_err = RunError {
+        message: "connect did not start".to_owned(),
+        retryable: true,
+    };
+    let transport_mode = TransportMode::from_env();
+    let per_endpoint_timeout = if candidates.len() > 1 {
+        std::time::Duration::from_secs(18)
+    } else {
+        std::time::Duration::from_secs(30)
+    };
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if session.stop_requested() {
+            return Err(RunError {
+                message: "cancelled".to_owned(),
+                retryable: false,
+            });
+        }
+        if idx > 0 {
+            log::info!(
+                "session: trying alternate endpoint {}/{} ({})",
+                idx + 1,
+                candidates.len(),
+                candidate.endpoint
+            );
+        }
+        match connect_endpoint_candidate(
+            candidate,
+            &delivery,
+            transport_mode,
+            per_endpoint_timeout,
+            session.handover.as_ref(),
+        )
+        .await
+        {
+            Ok((ep, conn, sock)) => {
+                connected = Some((candidate.endpoint, ep, conn, sock));
+                break;
+            }
+            Err(error) => {
+                let retryable = error.retryable;
+                last_connect_err = error;
+                if !retryable {
+                    return Err(last_connect_err);
+                }
+            }
+        }
+    }
+    let (connected_addr, endpoint, connection, _socket) = match connected {
+        Some(parts) => parts,
+        None => return Err(last_connect_err),
+    };
     session.stage = Stage::Connected;
-    log::info!("session: connected to {}", allocation.endpoint);
+    log::info!(
+        "session: connected to {connected_addr} via {}",
+        connection.kind()
+    );
     // A caller polls a join from a render loop; `progress` is what makes those
     // polls say "connected" rather than "idle" while the session runs.
     progress(session);
+
+    // The capability the login packets ask for has to be the one the handshake
+    // negotiated. Before this check a server that did not advertise it was sent
+    // a range it had refused, and rove's live session closes the connection at
+    // exactly this point rather than continue into a mismatched login.
+    let cap_info = connection
+        .negotiated_capabilities()
+        .ok_or("the server negotiated no capabilities")?;
+    let negotiated = cap_info.negotiated;
+    if negotiated & BYTECODE_RANGE_CAPABILITY == 0 {
+        connection.close(0, b"bytecode range unsupported");
+        return Err("the server did not negotiate the bytecode range".into());
+    }
+    log::info!(
+        "session: capabilities negotiated via {} (offered={:016x}, server={}, negotiated={:016x})",
+        connection.kind(),
+        cap_info.client_offered,
+        cap_info
+            .server_advertised
+            .map(|m| format!("{m:016x}"))
+            .unwrap_or_else(|| "implicit".to_owned()),
+        negotiated
+    );
 
     // The server expects the control applications announced before a login is
     // read. rove's live session sends one empty control-open on each of 0, 4
@@ -2455,20 +2940,18 @@ pub async fn run(
             .await
             .map_err(|_| "control channel could not be opened")?;
     }
-
-    // The capability the login packets ask for has to be the one the handshake
-    // negotiated. Before this check a server that did not advertise it was sent
-    // a range it had refused, and rove's live session closes the connection at
-    // exactly this point rather than continue into a mismatched login.
-    let negotiated = connection
-        .capability_negotiation()
-        .map(|caps| caps.negotiated())
-        .ok_or("the server negotiated no capabilities")?;
-    if negotiated & BYTECODE_RANGE_CAPABILITY == 0 {
-        connection.close(0u32.into(), b"bytecode range unsupported");
-        return Err("the server did not negotiate the bytecode range");
+    // Native `rbx-rtcio` opens its reliable replication lanes up front
+    // (matching `rustudio-net/src/live.rs` and `RBX::RbxTransportConnection`).
+    // `ReliableSender` retains each open stream so subsequent writes to `(4, 1)`
+    // or `(4, 7)` reuse the same stream without duplicating headers.
+    if connection.kind() == TransportKind::RbxTransport {
+        for channel in [0u32, 1, 2, 4, 7, 8, 9, 10, 12, 13] {
+            sender
+                .open(REPLICATION_APPLICATION, channel)
+                .await
+                .map_err(|_| "replication channel could not be opened")?;
+        }
     }
-    log::info!("session: capabilities negotiated: {negotiated:016x}");
     // The ping responder reads the profile from these bits: on the QUIC profile
     // the legacy replication statistics are not collected, and the reply says so
     // by blocking that provider rather than sending a zero it never measured.
@@ -2518,6 +3001,7 @@ pub async fn run(
         announced: false,
         sequence: 0,
     };
+    let mut isr = IsrWriter::default();
     let mut sync = TimeSyncProbe::default();
     sync.start(&clock).map_err(|_| "the time-sync probe could not be started")?;
     log::info!("session: wire clock initialized, clock channels 6/1, 6/2, 6/3 announced; streaming focus enabled={}", session.focus_enabled);
@@ -2543,7 +3027,7 @@ pub async fn run(
                 Ok(()) => break,
                 Err(error) if attempt >= 2 => {
                     log::warn!("session: login packet {} was refused: {error}", index + 1);
-                    return Err("a login packet could not be sent");
+                    return Err("a login packet could not be sent".into());
                 }
                 // A torn-down stream from a cancelled write: the next attempt
                 // opens a new one. Anything else has already been logged.
@@ -2627,7 +3111,11 @@ pub async fn run(
                         // A real server opens its streams at once, so this is
                         // either the connection ending or a server that never
                         // opened one; the first packet path can still work.
-                        log::warn!("session: no further reliable stream: {error}");
+                        log::warn!(
+                            "session: no further reliable stream: {error} (close={:?}, driver_notes={:?})",
+                            connection.current_close_metadata(),
+                            connection.driver_notes(),
+                        );
                         // Still read what is already queued: a server that
                         // opened its streams and then closed the connection
                         // leaves its packets behind.
@@ -2663,7 +3151,12 @@ pub async fn run(
                                     break;
                                 }
                             }
-                            Ok(None) => break,
+                            Ok(None) => {
+                                log::warn!(
+                                    "session: stream {application}/{channel} closed cleanly by peer (EOF)"
+                                );
+                                break;
+                            }
                             Err(error) => {
                                 log::warn!(
                                     "session: stream {application}/{channel} read failed: {error}"
@@ -2785,9 +3278,10 @@ pub async fn run(
                     .handover
                     .as_ref()
                     .and_then(|live_world| live_world.focus());
-                if session.refocus(from_editor) {
-                    flush_outbound(&mut session, &sender).await;
-                }
+                session.refocus(from_editor);
+                // A completed acknowledgment may have queued another batch;
+                // drain it even when no new packets or focus updates arrive.
+                flush_outbound(&mut session, &sender).await;
                 // Game RemoteEvents use the same received-schema encoder as
                 // rove. Reliable events go on 4/1, unreliable on the existing
                 // 4/3 datagram writer. Socket acceptance is not server receipt.
@@ -2801,7 +3295,8 @@ pub async fn run(
                 // receives, and a client that sends none is one whose character
                 // stands still for everyone but itself.
                 if let Some(now_ms) = physics_now_ms {
-                    physics.tick(&mut session, &sender, &connection, now_ms).await;
+                    physics.tick(&mut session, &sender, &connection, &clock).await;
+                    isr.tick(&mut session, &sender, &connection, &delivery, now_ms).await;
                 }
                 // **The counters, every second, whatever else moved.** The
                 // handover's numbers were only refreshed by `drain` (a packet
@@ -2841,8 +3336,13 @@ pub async fn run(
                         // `(6, 3)` on wire 4), and `sync.receive` is the reader
                         // that knows what a reply means. Every other datagram is
                         // a game packet and takes `feed_on`'s path.
-                        let fed_world =
-                            session.datagram(packet.wire_id, &packet.payload, &clock, &mut sync);
+                        let fed_world = session.datagram(
+                            packet.wire_id,
+                            packet.sequence,
+                            &packet.payload,
+                            &clock,
+                            &mut sync,
+                        );
                         if fed_world {
                             // Republished every 16 accepted packets, reliable or
                             // not: a session moving only on datagrams still
@@ -2869,7 +3369,11 @@ pub async fn run(
                 }
             }
             _ = &mut connection_closed => {
-                log::warn!("session: the connection ended");
+                log::warn!(
+                    "session: the connection ended (close={:?}, driver_notes={:?})",
+                    connection.current_close_metadata(),
+                    connection.driver_notes(),
+                );
                 end = Some("the connection ended");
                 break;
             }
@@ -2934,7 +3438,7 @@ pub async fn run(
     );
     progress(session);
     // A join's own shutdown must not outlive its deadline either.
-    connection.close(0u32.into(), b"done");
+    connection.close(0, b"done");
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), endpoint.wait_idle()).await;
     Ok(session.stage.clone())
 }
@@ -3144,6 +3648,210 @@ async fn flush_remote_events(
                 };
                 if ok { sent += 1; } else { refused += 1; }
             }
+            crate::live_world::ClientRemote::HumanoidState { humanoid, root, state } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()).is_some_and(|v| v as u64 == uid)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    validate_character_state(&view, player, &humanoid, &root, state)?;
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let version = session.client_property_versions.pending(&humanoid, "NetworkHumanoidState");
+                    rove_client_core::client_properties::encode_change(
+                        schema, &view, &humanoid, "NetworkHumanoidState", &serde_json::json!(state), version,
+                    ).map(|payload| (payload, version)).map_err(|_| "humanoid state encoding failed")
+                })();
+                match encoded {
+                    Ok((payload, version)) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            session.client_property_versions.mark_written(&humanoid, "NetworkHumanoidState", version);
+                            sent += 1;
+                            log::info!("session: humanoid state {state} written; server acceptance unconfirmed");
+                        } else { refused += 1; log::warn!("session: humanoid state write failed"); }
+                    }
+                    Err(reason) => { refused += 1; log::warn!("session: humanoid state not sent: {reason}"); }
+                }
+            }
+            crate::live_world::ClientRemote::WorkspaceToolEquip { humanoid, tool } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()) == Some(uid as f64)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    encode_workspace_tool_equip(schema, &view, player, &humanoid, &tool)
+                })();
+                match encoded {
+                    Ok(payload) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            log::info!("session: Workspace ServerEquipTool written; server acceptance unconfirmed");
+                        } else { log::warn!("session: Workspace ServerEquipTool write failed"); }
+                    }
+                    Err(reason) => log::warn!("session: Workspace ServerEquipTool refused: {reason}"),
+                }
+            }
+            crate::live_world::ClientRemote::ToolParent { tool, parent } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()).is_some_and(|v| v as u64 == uid)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    validate_tool_parent(&view, player, &tool, &parent)?;
+                    // A local Workspace default is not evidence of server mode.
+                    let authority = received_tool_authority(&view, player);
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let version = session.client_property_versions.pending(&tool, "Parent");
+                    rove_client_core::client_properties::encode_change(
+                        schema, &view, &tool, "Parent", &serde_json::json!({"$ref": parent}), version,
+                    ).map(|payload| (payload, version, authority)).map_err(|_| "tool parent encoding failed")
+                })();
+                match encoded {
+                    Ok((payload, version, authority)) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            session.client_property_versions.mark_written(&tool, "Parent", version);
+                            sent += 1;
+                            log::info!("session: tool parent change written; received authority={authority}; server acceptance unconfirmed");
+                        } else { refused += 1; log::warn!("session: tool parent write failed"); }
+                    }
+                    Err(reason) => { refused += 1; log::warn!("session: tool parent change refused: {reason}"); },
+                }
+            }
+            crate::live_world::ClientRemote::RightGripCreate { guid, tool, hand, handle, c0, c1 } => {
+                let prepared = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    if session.active_right_grips.contains_key(&guid) {
+                        return Ok(RightGripCreatePlan::Skip);
+                    }
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()).is_some_and(|v| v as u64 == uid)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    let scope = session.core.scope().ok_or("session scope unavailable")?;
+                    if !validate_right_grip_create(&view, player, scope, &guid, &tool, &hand, &handle)? {
+                        return Ok(RightGripCreatePlan::Skip);
+                    }
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let payload = rove_client_core::client_properties::encode_right_grip_new(
+                        schema, &view, &guid, &hand, &handle, &c0, &c1,
+                    ).map_err(|_| "right grip create encoding failed")?;
+                    let stale: Vec<(String, Vec<u8>)> = session.active_right_grips.iter()
+                        .filter(|(_, g)| g.hand_id == hand || g.tool_id == tool)
+                        .filter_map(|(old_id, _)| {
+                            rove_client_core::client_properties::encode_removal(old_id)
+                                .ok()
+                                .map(|bytes| (old_id.clone(), bytes))
+                        })
+                        .collect();
+                    Ok(RightGripCreatePlan::Send { stale, payload })
+                })();
+                match prepared {
+                    Ok(RightGripCreatePlan::Skip) => {}
+                    Ok(RightGripCreatePlan::Send { stale, payload }) => {
+                        for (old_id, remove_bytes) in stale {
+                            if send_bounded(session, sender, 4, 1, &remove_bytes).await.is_ok() {
+                                session.active_right_grips.remove(&old_id);
+                                sent += 1;
+                            } else {
+                                refused += 1;
+                                log::warn!("session: stale RightGrip removal write failed");
+                            }
+                        }
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            session.active_right_grips.insert(
+                                guid,
+                                ActiveRightGrip { tool_id: tool, hand_id: hand, handle_id: handle },
+                            );
+                            sent += 1;
+                            log::info!("session: RightGrip NewInstance written; server acceptance unconfirmed");
+                        } else {
+                            refused += 1;
+                            log::warn!("session: RightGrip NewInstance write failed");
+                        }
+                    }
+                    Err(reason) => {
+                        refused += 1;
+                        log::warn!("session: RightGrip NewInstance refused: {reason}");
+                    }
+                }
+            }
+            crate::live_world::ClientRemote::RightGripChange { guid, property, value } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let active = session.active_right_grips.get(&guid).cloned()
+                        .ok_or("right grip not active")?;
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()).is_some_and(|v| v as u64 == uid)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    validate_right_grip_change(&view, player, &active, &property, &value)?;
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let version = session.client_property_versions.pending(&guid, &property);
+                    rove_client_core::client_properties::encode_right_grip_change(
+                        schema, &view, &guid, &property, &value, version,
+                    ).map(|payload| (payload, version)).map_err(|_| "right grip change encoding failed")
+                })();
+                match encoded {
+                    Ok((payload, version)) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            session.client_property_versions.mark_written(&guid, &property, version);
+                            sent += 1;
+                        } else {
+                            refused += 1;
+                            log::warn!("session: RightGrip property write failed");
+                        }
+                    }
+                    Err(reason) => {
+                        refused += 1;
+                        log::warn!("session: RightGrip property change refused: {reason}");
+                    }
+                }
+            }
+            crate::live_world::ClientRemote::RightGripRemove { guid } => {
+                if !handover.pinned_session_code() {
+                    refused += 1;
+                    log::warn!("session: RightGrip removal refused: session not authorized");
+                } else if session.active_right_grips.contains_key(&guid) {
+                    match rove_client_core::client_properties::encode_removal(&guid) {
+                        Ok(payload) => {
+                            if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                                session.active_right_grips.remove(&guid);
+                                sent += 1;
+                                log::info!("session: RightGrip removal written");
+                            } else {
+                                refused += 1;
+                                log::warn!("session: RightGrip removal write failed");
+                            }
+                        }
+                        Err(_) => {
+                            refused += 1;
+                            log::warn!("session: RightGrip removal encoding failed");
+                        }
+                    }
+                }
+            }
             crate::live_world::ClientRemote::CharacterAnimation(updates) => {
                 for update in updates {
                     let encoded = (|| {
@@ -3174,6 +3882,57 @@ async fn flush_remote_events(
                     }
                 }
             }
+            crate::live_world::ClientRemote::NativeInteraction { target, action, coords } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()) == Some(uid as f64)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    encode_native_interaction(schema, &view, player, &target, &action, &coords)
+                })();
+                match encoded {
+                    Ok(payload) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            log::info!("session: native interaction {action} written; server acceptance unconfirmed");
+                        } else { log::warn!("session: native interaction write failed"); }
+                    }
+                    Err(reason) => {
+                        // Actions are a fixed internal allowlist; do not log target IDs or coordinates.
+                        static REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 64 { log::info!("session: native interaction {action} not sent: {reason}"); }
+                    },
+                }
+            }
+            crate::live_world::ClientRemote::PromptAction { prompt, action } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player")
+                            && view.get_property(id, "UserId").and_then(|v| v.as_f64()) == Some(uid as f64)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    encode_prompt_action(schema, &view, player, &prompt, action)
+                })();
+                match encoded {
+                    Ok(payload) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            log::info!("session: native prompt action written; server acceptance unconfirmed");
+                        } else { log::warn!("session: native prompt action write failed"); }
+                    }
+                    Err(reason) => log::warn!("session: native prompt action refused: {reason}"),
+                }
+            }
             crate::live_world::ClientRemote::Contacts(contacts) => {
                 let payload = (|| {
                     if !handover.pinned_session_code() { return Err("session not authorized"); }
@@ -3202,15 +3961,23 @@ async fn flush_remote_events(
                         } else { log::warn!("session: character contact batch write failed"); }
                     }
                     Err(reason) => {
-                        log::debug!("session: contact batch refused: {reason}");
+                        // Bound the log while keeping the first refusal visible
+                        // on Android, where debug messages are usually absent.
+                        static REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            log::warn!("session: contact batch refused ({n} batches): {reason}");
+                        }
                     }
                 }
             }
             crate::live_world::ClientRemote::ResetCharacter(character) => {
                 // Only the explicitly confirmed, still-current local character
-                // may produce a request. This wire item is experimental: a
-                // successful write is not proof the server accepted a reset.
-                let payload = (|| {
+                // may produce a reset request. Prefer Humanoid's reflected
+                // `ServerResetCharacter()` / `ServerBreakJoints()` plus
+                // `NetworkHumanoidState = Dead` (15), falling back to legacy
+                // `request_character` only when no Humanoid event is available.
+                let encoded = (|| {
                     if !handover.pinned_session_code() { return Err("session not authorized"); }
                     let view = session.core.world_view().ok_or("world unavailable")?;
                     let uid = session.account_user_id.ok_or("account unavailable")?;
@@ -3221,17 +3988,52 @@ async fn flush_remote_events(
                     });
                     let player = players.next().ok_or("local player unavailable")?;
                     if players.next().is_some() { return Err("ambiguous local player"); }
-                    encode_menu_reset(&view, player, &character)
+                    encode_menu_reset(
+                        session.core.schema(),
+                        &view,
+                        &session.client_property_versions,
+                        player,
+                        &character,
+                    )
                 })();
-                match payload {
-                    Ok(payload) => {
-                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
-                            log::info!("session: menu character request written; server acceptance unconfirmed");
+                match encoded {
+                    Ok(reset) => {
+                        let primary_ok = send_bounded(session, sender, 4, 1, &reset.primary).await.is_ok();
+                        let mut state_ok = true;
+                        if let Some((hum_id, state_payload, version)) = reset.dead_state {
+                            if state_payload.is_empty() {
+                                if primary_ok {
+                                    session.client_property_versions.mark_written(
+                                        &hum_id,
+                                        "NetworkHumanoidState",
+                                        version,
+                                    );
+                                }
+                            } else if send_bounded(session, sender, 4, 1, &state_payload).await.is_ok() {
+                                session.client_property_versions.mark_written(
+                                    &hum_id,
+                                    "NetworkHumanoidState",
+                                    version,
+                                );
+                            } else {
+                                state_ok = false;
+                            }
+                        }
+                        if primary_ok && state_ok {
+                            sent += 1;
+                            log::info!(
+                                "session: menu character reset written ({}); server acceptance unconfirmed",
+                                reset.kind
+                            );
                         } else {
-                            log::warn!("session: menu character request write failed");
+                            refused += 1;
+                            log::warn!("session: menu character reset write failed ({})", reset.kind);
                         }
                     }
-                    Err(reason) => log::warn!("session: menu character request refused: {reason}"),
+                    Err(reason) => {
+                        refused += 1;
+                        log::warn!("session: menu character request refused: {reason}");
+                    }
                 }
             }
             crate::live_world::ClientRemote::Reply(reply) => {
@@ -3308,6 +4110,46 @@ async fn flush_remote_events(
     }
 }
 
+/// Convert rove's raw attribute blobs into the normalized keys the Live
+/// applies: `properties.AttributesReplicate` on a create becomes
+/// `attributes`/`attributes_known`, `fields.AttributesReplicate` on a set
+/// becomes `attribute_snapshot`. Runs only where the wire still carries the
+/// blob (the no-normalizer fallback, or a record that retained it) and never
+/// over a snapshot the normaliser already produced.
+fn inject_raw_attribute_blobs(actions: &mut [serde_json::Value]) {
+    for action in actions.iter_mut() {
+        let Some(obj) = action.as_object_mut() else { continue };
+        match obj.get("kind").and_then(serde_json::Value::as_str) {
+            Some("create") => {
+                if obj.get("node").and_then(|n| n.get("attributes_known")).is_some() {
+                    continue;
+                }
+                let Some(blob) = obj.get("node")
+                    .and_then(|n| n.get("properties"))
+                    .and_then(|p| p.get("AttributesReplicate"))
+                    .map(|b| b.clone())
+                else { continue };
+                let decoded = rove_client_core::received_attributes::snapshot(&blob);
+                if let Some(node) = obj.get_mut("node").and_then(|n| n.as_object_mut()) {
+                    node.extend(decoded);
+                }
+            }
+            Some("set") => {
+                if obj.contains_key("attribute_snapshot") {
+                    continue;
+                }
+                let Some(blob) = obj.get("fields")
+                    .and_then(|f| f.get("AttributesReplicate"))
+                    .map(|b| b.clone())
+                else { continue };
+                let decoded = rove_client_core::received_attributes::snapshot(&blob);
+                obj.insert("attribute_snapshot".into(), serde_json::Value::Object(decoded));
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(feature = "transport")]
 fn publish_rpc_result(session: &Session, result: rove_client_core::rpc::RemoteResult) {
     if let Some(handover) = &session.handover {
@@ -3329,7 +4171,7 @@ fn publish_rpc_failure(session: &Session, call: &rove_client_core::rpc::ServerCa
 /// [`flush_outbound`]: its three clock words are *received, queued, written*, so
 /// the last one can only be sampled here, at the write. An unreliable request is
 /// answered with a datagram on its own announced wire id; a reliable one goes out
-/// on `(4, 3)` as before.
+/// on the replicator stream `(4, 1)`, not the datagram channel `(4, 3)`.
 ///
 /// Nothing is sent with an observation missing: the responder blocks the reply,
 /// counts why, and drops it. A reply the server accepts and then trusts is worse
@@ -3358,7 +4200,7 @@ async fn flush_pings(
                 session,
                 sender,
                 crate::ping::PING_APPLICATION,
-                crate::ping::PING_CHANNEL,
+                crate::ping::reply_channel(route),
                 prepared.payload(),
             )
             .await
@@ -3369,7 +4211,7 @@ async fn flush_pings(
                     sender,
                     connection,
                     crate::ping::PING_APPLICATION,
-                    crate::ping::PING_CHANNEL,
+                    crate::ping::reply_channel(route),
                     crate::ping::PING_WIRE_ID,
                     prepared.payload(),
                 )
@@ -3404,27 +4246,37 @@ struct PhysicsWriter {
 
 #[cfg(feature = "transport")]
 impl PhysicsWriter {
-    /// Send the pose, if there is a fresh one. Returns whether a datagram went.
+    /// Send the pose, if there is a fresh unsent one. Returns whether a datagram went.
     async fn tick(
         &mut self,
         session: &mut Session,
         sender: &ReliableSender,
         connection: &Connection,
-        now_ms: u64,
+        clock: &SessionWireClock,
     ) -> bool {
-        let Some(pose) = session
-            .handover
-            .as_ref()
-            .and_then(|live| live.character_pose())
-        else {
-            // No character, or a pose too old to describe one: nothing to say,
-            // and an old record is worse than silence. Counted, because `phys 0`
-            // in a stall report is this line and nothing else: whether the
-            // editor has a pose at all (`character_pose` is `None`) or nobody
-            // owns the character to publish one (`play_owned_root`) are two
-            // different answers, and the session cannot see which.
+        let Some(live) = session.handover.as_ref() else {
             session.physics_skipped = session.physics_skipped.saturating_add(1);
             return false;
+        };
+        let Some((produced_at, pose)) = live.take_unsent_character_pose() else {
+            // Only count a skip when no owned character pose is active at all;
+            // waiting between simulation steps (e.g. 16–30 FPS vs the 50 Hz
+            // tick) is normal and must NOT resend a frozen duplicate pose with
+            // an advancing wire timestamp.
+            if live.character_pose().is_none() {
+                session.physics_skipped = session.physics_skipped.saturating_add(1);
+            }
+            return false;
+        };
+        // Stamp with the frame's own simulation time, as Roblox/rove does, so
+        // 50 Hz tick jitter does not shift the pose in time.
+        let age_ns = u64::try_from(produced_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let frame_ms = match clock.physics_milliseconds_ago(age_ns) {
+            Ok(ms) => ms,
+            Err(error) => {
+                log::warn!("session: physics frame timestamp unavailable: {error}");
+                return false;
+            }
         };
         if !self.announced {
             let Ok(announcement) = rove_client_core::channels::control_open(
@@ -3452,14 +4304,14 @@ impl PhysicsWriter {
             return false;
         };
         self.sequence = next;
-        let payload = match crate::physics_sender::encode_root_frame_with_rotation(
+        let payload = match crate::physics_sender::encode_root_frame_with_state(
             pose.root,
-            now_ms,
+            frame_ms,
             self.sequence,
             pose.position.map(f64::from),
             pose.rotation,
             pose.velocity,
-            pose.grounded,
+            pose.humanoid_state,
         ) {
             Ok(payload) => payload,
             Err(error) => {
@@ -3481,6 +4333,157 @@ impl PhysicsWriter {
             Err(error) => {
                 session.physics_frames_failed += 1;
                 log::debug!("session: a physics frame was not written: {error}");
+                false
+            }
+        }
+    }
+}
+
+/// **The ISR owned-part physics uplink** (`(4, 5)` on wire id 10, packet 161).
+///
+/// Ported from `rove`'s `live_session.rs` + `isr_sender.rs` + `isr_clock.rs`:
+/// tracks QUIC datagram acknowledgments via `DatagramDelivery` alongside the
+/// latest received remote ISR step (`SessionCore::last_remote_step`) so
+/// non-character owned parts can be sent with real `IsrClock`-estimated
+/// offsets.
+///
+/// **Do not send the local character's `HumanoidRootPart` here**: the character
+/// root is already sent by `PhysicsWriter` (`0x85` on `(4, 6)` wire id 8).
+/// Double-sending `HumanoidRootPart` as both `0x85` and ISR `161` causes live
+/// servers (such as Prison Life) to echo `HumanoidRootPart` back on every tick
+/// and snap the character into a void/death loop.
+#[cfg(feature = "transport")]
+#[derive(Default)]
+struct IsrWriter {
+    #[allow(dead_code)]
+    announced: bool,
+    sequence: u64,
+    last_step: u32,
+    clock: crate::isr_clock::IsrClock,
+    #[allow(dead_code)]
+    record_buf: Vec<u8>,
+    #[allow(dead_code)]
+    packet_buf: Vec<u8>,
+}
+
+#[cfg(feature = "transport")]
+impl IsrWriter {
+    async fn tick(
+        &mut self,
+        session: &mut Session,
+        _sender: &ReliableSender,
+        _connection: &Connection,
+        delivery: &DatagramDelivery,
+        now_ms: u64,
+    ) -> bool {
+        for outcome in delivery.drain() {
+            match outcome {
+                Delivery::Acknowledged(step) => self.clock.acknowledged(step),
+                Delivery::Lost(_) => self.clock.lost(),
+            }
+        }
+        if let Some(remote_step) = session.core.last_remote_step() {
+            self.clock.observe_remote(remote_step);
+        }
+        let target_step = ((now_ms.saturating_mul(240)) / 1000) as u32;
+        let step = if self.sequence == 0 {
+            target_step
+        } else if (target_step.wrapping_sub(self.last_step) as i32) > 0 {
+            target_step
+        } else {
+            self.last_step.wrapping_add(1)
+        };
+        let _offset = match self.clock.update(step) {
+            Ok(off) => off,
+            Err(_) => self.clock.offset,
+        };
+        self.last_step = step;
+        // Character poses go exclusively through `PhysicsWriter` (`0x85` on
+        // `(4, 6)` wire 8). ISR `161` is reserved for non-character owned parts.
+        false
+    }
+
+    #[allow(dead_code)]
+    async fn send_part(
+        &mut self,
+        session: &mut Session,
+        sender: &ReliableSender,
+        connection: &Connection,
+        delivery: &DatagramDelivery,
+        frame: &crate::isr_sender::IsrPartFrame,
+        step: u32,
+        offset: i32,
+    ) -> bool {
+        if !session.core.instance_state_legacy_pv_sendable() {
+            return false;
+        }
+        let (Some(schema), Some(view)) = (session.core.schema(), session.core.world_view()) else {
+            return false;
+        };
+        if let Err(error) =
+            crate::isr_sender::record_into(&mut self.record_buf, schema, &view, frame)
+        {
+            log::debug!("session: ISR owned-part record skipped: {error}");
+            return false;
+        }
+        if let Err(error) = crate::isr_sender::packet_with_offset_into(
+            &mut self.packet_buf,
+            step,
+            std::slice::from_ref(&self.record_buf),
+            Some(offset),
+        ) {
+            log::debug!("session: ISR packet batch skipped: {error}");
+            return false;
+        }
+        if !self.announced {
+            let Ok(announcement) = rove_client_core::channels::control_open(
+                crate::isr_sender::APPLICATION,
+                crate::isr_sender::CHANNEL,
+                crate::isr_sender::WIRE_ID,
+            ) else {
+                return false;
+            };
+            if send_bounded(
+                session,
+                sender,
+                crate::isr_sender::APPLICATION,
+                rove_client_core::channels::CONTROL_CHANNEL,
+                &announcement,
+            )
+            .await
+            .is_err()
+            {
+                return false;
+            }
+            self.announced = true;
+        }
+        let Some(next) = self.sequence.checked_add(1) else {
+            return false;
+        };
+        self.sequence = next;
+        self.last_step = step;
+        trace_early_outbound(
+            session,
+            "datagram",
+            crate::isr_sender::APPLICATION,
+            u32::from(crate::isr_sender::CHANNEL),
+            &self.packet_buf,
+        );
+        match delivery::send_tracked(
+            connection,
+            delivery,
+            crate::isr_sender::WIRE_ID,
+            self.sequence,
+            &self.packet_buf,
+            step,
+        ) {
+            Ok(()) => {
+                session.isr_packets_sent += 1;
+                true
+            }
+            Err(error) => {
+                session.isr_packets_failed += 1;
+                log::debug!("session: an ISR physics packet was not written: {error}");
                 false
             }
         }
@@ -3640,10 +4643,12 @@ fn encode_character_contacts(
     if !is_part(root) { return Err("character root unavailable"); }
     let mut valid = Vec::with_capacity(contacts.len().min(64));
     for c in contacts.iter().take(64) {
+        let listener_parent = view.parent(&c.listener);
         if c.part == c.other || !valid_part(&c.part) || !valid_part(&c.other)
             || !received_descendant(view, &c.part, character)
             || view.class_name(&c.listener) != Some("TouchTransmitter")
-            || view.parent(&c.listener) != Some(c.other.as_str()) { continue; }
+            || (listener_parent != Some(c.other.as_str()) && listener_parent != Some(c.part.as_str()))
+        { continue; }
         let (Ok(a), Ok(b)) = (parse_instance_guid(&c.part), parse_instance_guid(&c.other)) else { continue };
         valid.push((a, b, c.began));
     }
@@ -3709,7 +4714,389 @@ fn encode_character_animation(
         .map_err(|_| "animation signal encoding failed")
 }
 
-fn encode_menu_reset(view: &rove_client_core::world::WorldView, player: &str, character: &str) -> Result<Vec<u8>, &'static str> {
+/// Studio's native Workspace-only Humanoid.ServerEquipTool request. No
+/// Backpack item takes this path, and a write is not server acceptance.
+fn encode_workspace_tool_equip(
+    schema: &rove_client_core::schema::Schema,
+    view: &rove_client_core::world::WorldView,
+    player: &str, humanoid: &str, tool: &str,
+) -> Result<Vec<u8>, &'static str> {
+    if view.class_name(player) != Some("Player") || view.class_name(humanoid) != Some("Humanoid")
+        || view.class_name(tool) != Some("Tool") { return Err("received player, humanoid or tool unavailable"); }
+    let character = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|id| id.as_str()).map(str::to_owned))
+        .ok_or("character unavailable")?;
+    if view.class_name(&character) != Some("Model") || view.parent(humanoid) != Some(character.as_str()) {
+        return Err("humanoid not in local character");
+    }
+    let mut current = tool;
+    let mut in_workspace = false;
+    for _ in 0..128 {
+        let Some(parent) = view.parent(current) else { break };
+        if parent == character { return Err("tool already in local character"); }
+        if view.class_name(parent) == Some("Workspace") { in_workspace = true; break; }
+        current = parent;
+    }
+    if !in_workspace { return Err("tool not in Workspace"); }
+    let events: Vec<_> = schema.events.iter().filter(|e| e.name == "ServerEquipTool"
+        && e.arguments.len() == 1 && e.arguments[0].type_id == 28
+        && schema.classes.get(e.class).is_some_and(|c| c.name == "Humanoid" && c.events.contains(&e.id))).collect();
+    if events.len() != 1 { return Err("ServerEquipTool signature unavailable or ambiguous"); }
+    let signal = rove_client_core::rpc::ReflectedSignal {
+        node: humanoid.to_owned(), name: "ServerEquipTool".into(), argument_types: vec![28],
+        arguments: vec![serde_json::json!({"$ref":tool})],
+    };
+    rove_client_core::rpc::encode_reflected_signal(schema, view, &signal, &Default::default())
+        .map_err(|_| "ServerEquipTool encoding failed")
+}
+
+/// Bounded native input: only server-created targets and the uniquely selected
+/// local player, with schema and ancestry rechecked on the session thread.
+fn encode_native_interaction(
+    schema: &rove_client_core::schema::Schema,
+    view: &rove_client_core::world::WorldView,
+    player: &str, target: &str, action: &str, coords: &[i32],
+) -> Result<Vec<u8>, &'static str> {
+    if view.class_name(player) != Some("Player") { return Err("local player unavailable"); }
+    let class = view.class_name(target).ok_or("target not received")?;
+    let (owner, name, types, arguments, parents) = if action == "DetectorClick" {
+        if class != "ClickDetector" || !coords.is_empty() { return Err("invalid detector action"); }
+        let mut current = target;
+        let mut in_workspace = false;
+        for _ in 0..128 {
+            let Some(parent) = view.parent(current) else { break };
+            if view.class_name(parent) == Some("Workspace") { in_workspace = true; break; }
+            current = parent;
+        }
+        if !in_workspace { return Err("detector not in Workspace"); }
+        ("ClickDetector", "MouseActionReplicated", vec![28, 10],
+            vec![serde_json::json!({"$ref":player}), serde_json::json!(0)], std::collections::HashMap::new())
+    } else if matches!(action, "ToolActivated" | "ToolDeactivated") {
+        if class != "Tool" || !coords.is_empty() { return Err("invalid tool action"); }
+        // Canonical replication may still show Backpack during a just-sent
+        // equip. The server enforces its own current-character ownership.
+        let parent = view.parent(target).ok_or("tool parent unavailable")?;
+        validate_tool_parent(view, player, target, parent)?;
+        ("Tool", if action == "ToolActivated" { "Activated" } else { "Deactivated" },
+            Vec::new(), Vec::new(), std::collections::HashMap::new())
+    } else {
+        if !matches!(class, "TextButton" | "ImageButton" | "GuiButton") { return Err("not a GUI button"); }
+        let (count, expected) = match action {
+            "MouseButton1Click" => ("MouseButton1ClickConnectionCount", 0),
+            "MouseButton1Down" => ("MouseButton1DownConnectionCount", 2),
+            "MouseButton1Up" => ("MouseButton1UpConnectionCount", 2),
+            "MouseButton2Click" => ("MouseButton2ClickConnectionCount", 0),
+            "MouseButton2Down" => ("MouseButton2DownConnectionCount", 2),
+            "MouseButton2Up" => ("MouseButton2UpConnectionCount", 2),
+            _ => return Err("unknown GUI action"),
+        };
+        if coords.len() != expected || view.get_property(target, count).and_then(|v| v.as_i64()).unwrap_or(0) <= 0 {
+            return Err("GUI listener not received");
+        }
+        let mut current = target;
+        let mut local_gui = false;
+        for _ in 0..128 {
+            let Some(parent) = view.parent(current) else { break };
+            if view.class_name(parent) == Some("PlayerGui") && view.parent(parent) == Some(player) {
+                local_gui = true; break;
+            }
+            current = parent;
+        }
+        if !local_gui { return Err("button not under local PlayerGui"); }
+        let mut parents = std::collections::HashMap::new();
+        if class != "GuiButton" { parents.insert(class.to_owned(), "GuiButton".to_owned()); }
+        ("GuiButton", action, vec![10; expected], coords.iter().map(|n| serde_json::json!(n)).collect(), parents)
+    };
+    let matching = schema.events.iter().filter(|event| event.name == name
+        && event.arguments.iter().map(|a| a.type_id).eq(types.iter().copied())
+        && schema.classes.get(event.class).is_some_and(|c| (c.name == owner || (owner == "GuiButton" && c.name == class)) && c.events.contains(&event.id))).count();
+    if matching != 1 { return Err("native interaction signature unavailable or ambiguous"); }
+    let signal = rove_client_core::rpc::ReflectedSignal {
+        node: target.to_owned(), name: name.to_owned(), argument_types: types, arguments,
+    };
+    rove_client_core::rpc::encode_reflected_signal(schema, view, &signal, &parents)
+        .map_err(|_| "native interaction encoding failed")
+}
+
+/// Send only the exact received native prompt event and current local Player.
+/// A schema match is not proof of server acceptance or full Studio parity.
+fn encode_prompt_action(
+    schema: &rove_client_core::schema::Schema,
+    view: &rove_client_core::world::WorldView,
+    player: &str,
+    prompt: &str,
+    action: crate::live_world::PromptAction,
+) -> Result<Vec<u8>, &'static str> {
+    if view.class_name(player) != Some("Player") || view.class_name(prompt) != Some("ProximityPrompt") {
+        return Err("prompt or player is not received");
+    }
+    let mut current = prompt;
+    let mut in_workspace = false;
+    for _ in 0..128 {
+        let Some(parent) = view.parent(current) else { break };
+        if view.class_name(parent) == Some("Workspace") { in_workspace = true; break; }
+        current = parent;
+    }
+    if !in_workspace { return Err("prompt is not in Workspace"); }
+    use crate::live_world::PromptAction;
+    let name = match action {
+        PromptAction::HoldBegan => "ButtonHoldBeganActionReplicated",
+        PromptAction::HoldEnded => "ButtonHoldEndedActionReplicated",
+        PromptAction::Triggered => "TriggeredActionReplicated",
+        PromptAction::TriggerEnded => "TriggerEndedActionReplicated",
+    };
+    let descriptors: Vec<_> = schema.events.iter().filter(|event| {
+        event.name == name && event.arguments.len() == 1 && event.arguments[0].type_id == 28
+            && schema.classes.get(event.class).is_some_and(|class| class.name == "ProximityPrompt" && class.events.contains(&event.id))
+    }).collect();
+    if descriptors.len() != 1 { return Err("prompt signature unavailable or ambiguous"); }
+    let signal = rove_client_core::rpc::ReflectedSignal {
+        node: prompt.to_owned(), name: name.to_owned(), argument_types: vec![28],
+        arguments: vec![serde_json::json!({"$ref": player})],
+    };
+    rove_client_core::rpc::encode_reflected_signal(schema, view, &signal, &Default::default())
+        .map_err(|_| "prompt encoding failed")
+}
+
+/// Schema metadata only: native GUI and world-interaction descriptors differ
+/// between server versions. No event payload or game-provided value is logged.
+fn log_native_input_schema(schema: &rove_client_core::schema::Schema) {
+    for name in ["GuiButton", "GuiObject", "TextButton", "ImageButton", "Tool", "ClickDetector", "ProximityPrompt", "Player", "Humanoid"] {
+        let Some(class) = schema.classes.iter().find(|class| class.name == name) else {
+            log::info!("session: native input schema class={name} unavailable");
+            continue;
+        };
+        let events: Vec<_> = class.events.iter().filter_map(|&id| schema.events.get(id))
+            .take(64).map(|event| {
+                let types: Vec<_> = event.arguments.iter().map(|a| a.type_id.to_string()).collect();
+                format!("{}({})", event.name, types.join(","))
+            }).collect();
+        let properties: Vec<_> = class.properties.iter().copied()
+            .chain(class.isr_properties.iter().map(|&id| id as usize))
+            .filter_map(|id| schema.properties.get(id))
+            .filter(|p| p.name.contains("ConnectionCount") || p.name == "PendingRequestedTool")
+            .take(32).map(|p| format!("{}:{}:isr={}", p.name, p.type_id,
+                class.isr_properties.contains(&(p.id as u32)))).collect();
+        log::info!("session: native input schema class={name} events=[{}] listener-properties=[{}]", events.join(";"), properties.join(";"));
+    }
+}
+
+/// The worker's canonical view, not the editor's older character, decides
+/// whether a locally observed transition still belongs to this player.
+fn validate_character_state(view: &rove_client_core::world::WorldView, player: &str, humanoid: &str, root: &str, state: u32) -> Result<(), &'static str> {
+    if state > 16 || view.class_name(player) != Some("Player") || view.class_name(humanoid) != Some("Humanoid") {
+        return Err("invalid humanoid state target");
+    }
+    let character = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|v| v.as_str()).map(str::to_owned))
+        .ok_or("character unavailable")?;
+    if view.class_name(&character) != Some("Model") || view.parent(humanoid) != Some(character.as_str())
+        || !view.class_name(root).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+        || !received_descendant(view, root, &character) {
+        return Err("humanoid or root is not the current character");
+    }
+    // Do not echo a death already received from the authoritative server.
+    if state == 15 && view.get_property(humanoid, "Health").and_then(|v| v.as_f64()).is_some_and(|h| h <= 0.0) {
+        return Err("server already reported zero health");
+    }
+    Ok(())
+}
+
+/// Classify only the received mode; absent or unknown values remain unknown.
+fn received_tool_authority(view: &rove_client_core::world::WorldView, player: &str) -> &'static str {
+    let Some(character) = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|id| id.as_str()).map(str::to_owned)) else { return "unknown" };
+    let mut current = Some(character.as_str());
+    for _ in 0..128 {
+        let Some(id) = current else { break };
+        if view.class_name(id) == Some("Workspace") {
+            let Some(value) = view.get_property(id, "AuthorityMode") else { return "unknown" };
+            let number = value.as_i64().or_else(|| value.get("$enum")?.get("value")?.as_i64());
+            let name = value.as_str().or_else(|| value.get("$enum")?.get("name")?.as_str());
+            return match (number, name) {
+                (Some(0), _) | (None, Some("Server")) => "server",
+                (Some(1), _) | (None, Some("Automatic")) => "automatic",
+                _ => "unknown",
+            };
+        }
+        current = view.parent(id);
+    }
+    "unknown"
+}
+
+fn validate_tool_parent(view: &rove_client_core::world::WorldView, player: &str, tool: &str, parent: &str) -> Result<(), &'static str> {
+    if view.class_name(player) != Some("Player") || view.class_name(tool) != Some("Tool") {
+        return Err("player or received Tool unavailable");
+    }
+    let character = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|v| v.as_str()).map(str::to_owned))
+        .ok_or("character unavailable")?;
+    if view.class_name(&character) != Some("Model") { return Err("character unavailable"); }
+    let allowed = |id: &str| id == character ||
+        (view.class_name(id) == Some("Backpack") && view.parent(id) == Some(player));
+    if !allowed(parent) || !view.parent(tool).is_some_and(allowed) {
+        return Err("tool is not in local character or Backpack");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "transport")]
+enum RightGripCreatePlan {
+    Skip,
+    Send { stale: Vec<(String, Vec<u8>)>, payload: Vec<u8> },
+}
+
+#[allow(dead_code)]
+fn view_node_name(view: &rove_client_core::world::WorldView, id: &str) -> Option<String> {
+    if let Some(name) = view.name(id) {
+        return Some(name.to_owned());
+    }
+    view.get_property(id, "Name")
+        .and_then(|v| v.as_str().map(str::to_owned))
+}
+
+#[allow(dead_code)]
+fn view_is_descendant(view: &rove_client_core::world::WorldView, ancestor: &str, id: &str) -> bool {
+    let mut cur = Some(id);
+    for _ in 0..128 {
+        let Some(node) = cur else { return false; };
+        if node == ancestor {
+            return true;
+        }
+        cur = view.parent(node);
+    }
+    false
+}
+
+#[allow(dead_code)]
+fn guid_scope_matches(guid: &str, expected_scope: u64) -> bool {
+    let Ok(expected) = u32::try_from(expected_scope) else { return false; };
+    if expected == 0 {
+        return false;
+    }
+    let mut parts = guid.split(':');
+    let scope = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let index = parts.next().and_then(|s| s.parse::<u32>().ok());
+    parts.next().is_none() && scope == Some(expected) && index.is_some_and(|i| i > 0)
+}
+
+/// Validates a client-created `RightGrip` against the canonical server world.
+/// Returns `Ok(false)` when the server already replicated a `RightGrip` weld
+/// holding `handle` on `hand` so the caller skips sending a duplicate.
+#[allow(dead_code)]
+fn validate_right_grip_create(
+    view: &rove_client_core::world::WorldView,
+    player: &str,
+    scope: u64,
+    guid: &str,
+    tool: &str,
+    hand: &str,
+    handle: &str,
+) -> Result<bool, &'static str> {
+    if !guid_scope_matches(guid, scope) || view.contains(guid) {
+        return Err("invalid or colliding RightGrip GUID");
+    }
+    if view.class_name(player) != Some("Player") || view.class_name(tool) != Some("Tool") {
+        return Err("player or received Tool unavailable");
+    }
+    let character = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|v| v.as_str()).map(str::to_owned))
+        .ok_or("character unavailable")?;
+    if view.class_name(&character) != Some("Model") {
+        return Err("character unavailable");
+    }
+    // Note: when client equips a tool from Backpack, `ToolParent` was just
+    // sent on the same frame and the server has not echoed it back into `view`
+    // yet, so `tool` may still reside in Backpack or already be in Character.
+    let tool_owned = view.parent(tool).is_some_and(|p| {
+        p == character || (view.class_name(p) == Some("Backpack") && view.parent(p) == Some(player))
+    });
+    if !tool_owned {
+        return Err("tool is not in local character or Backpack");
+    }
+    if view.parent(hand) != Some(character.as_str())
+        || !view.class_name(hand).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+    {
+        return Err("hand is not a local character limb");
+    }
+    if view.parent(handle) != Some(tool)
+        || view_node_name(view, handle).as_deref() != Some("Handle")
+        || !view.class_name(handle).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+    {
+        return Err("handle is not a received Tool Handle");
+    }
+    let server_has_grip = view.children_of(hand).iter().any(|child| {
+        rustudio_core::doc::is_a(child.class_name(), "Weld")
+            && view_node_name(view, child.id()).as_deref() == Some("RightGrip")
+            && view.get_property(child.id(), "Part1")
+                .and_then(|v| v.get("$ref").and_then(|r| r.as_str()).map(str::to_owned))
+                .as_deref() == Some(handle)
+    });
+    if server_has_grip {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[allow(dead_code)]
+fn validate_right_grip_change(
+    view: &rove_client_core::world::WorldView,
+    player: &str,
+    active: &ActiveRightGrip,
+    property: &str,
+    value: &serde_json::Value,
+) -> Result<(), &'static str> {
+    let character = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|v| v.as_str()).map(str::to_owned))
+        .ok_or("character unavailable")?;
+    if view.class_name(&character) != Some("Model") {
+        return Err("character unavailable");
+    }
+    match property {
+        "C0" | "C1" => {
+            if value.get("$cframe").is_none() {
+                return Err("RightGrip C0/C1 requires a CFrame");
+            }
+        }
+        "Enabled" => {
+            if !value.is_boolean() {
+                return Err("RightGrip Enabled requires a bool");
+            }
+        }
+        "Part0" | "Part1" => {
+            if !value.is_null() {
+                let target = value.get("$ref").and_then(|v| v.as_str())
+                    .ok_or("RightGrip endpoint requires a $ref")?;
+                if !view.class_name(target).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart")) {
+                    return Err("RightGrip endpoint is not a BasePart");
+                }
+                if !view_is_descendant(view, &character, target)
+                    && !view_is_descendant(view, &active.tool_id, target)
+                {
+                    return Err("RightGrip endpoint is outside local character and tool");
+                }
+            }
+        }
+        _ => return Err("unsupported RightGrip property"),
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+struct MenuResetPayloads {
+    primary: Vec<u8>,
+    dead_state: Option<(String, Vec<u8>, Option<u32>)>,
+    kind: &'static str,
+}
+
+#[allow(dead_code)]
+fn encode_menu_reset(
+    schema: Option<&rove_client_core::schema::Schema>,
+    view: &rove_client_core::world::WorldView,
+    versions: &rove_client_core::client_properties::ClientPropertyVersions,
+    player: &str,
+    character: &str,
+) -> Result<MenuResetPayloads, &'static str> {
     if view.class_name(player) != Some("Player") || view.class_name(character) != Some("Model") {
         return Err("player or character unavailable");
     }
@@ -3717,8 +5104,79 @@ fn encode_menu_reset(view: &rove_client_core::world::WorldView, player: &str, ch
     if current.as_ref().and_then(|v| v.get("$ref")).and_then(|v| v.as_str()) != Some(character) {
         return Err("character changed before reset");
     }
+    // Live Roblox servers reset an alive character via Humanoid's native
+    // reflected events (`ServerResetCharacter`, or `ServerBreakJoints`) paired
+    // with `Humanoid.NetworkHumanoidState = 15` (Dead). The legacy `ID_DATA`
+    // item 8 `request_character` opcode is ignored while a character is alive.
+    let humanoid = view
+        .children_of(character)
+        .into_iter()
+        .find(|node| view.class_name(node.id()) == Some("Humanoid"))
+        .map(|node| node.id().to_owned());
+    if let (Some(schema), Some(humanoid)) = (schema, humanoid) {
+        let dead_state = {
+            let version = versions.pending(&humanoid, "NetworkHumanoidState");
+            rove_client_core::client_properties::encode_change(
+                schema,
+                view,
+                &humanoid,
+                "NetworkHumanoidState",
+                &serde_json::json!(15u32),
+                version,
+            )
+            .ok()
+            .map(|payload| (humanoid.clone(), payload, version))
+        };
+        for event_name in ["ServerResetCharacter", "ServerBreakJoints"] {
+            let matching = schema
+                .events
+                .iter()
+                .filter(|e| {
+                    e.name == event_name
+                        && e.arguments.is_empty()
+                        && schema
+                            .classes
+                            .get(e.class)
+                            .is_some_and(|c| c.name == "Humanoid" && c.events.contains(&e.id))
+                })
+                .count();
+            if matching == 1 {
+                let signal = rove_client_core::rpc::ReflectedSignal {
+                    node: humanoid.clone(),
+                    name: event_name.into(),
+                    argument_types: Vec::new(),
+                    arguments: Vec::new(),
+                };
+                if let Ok(primary) = rove_client_core::rpc::encode_reflected_signal(
+                    schema,
+                    view,
+                    &signal,
+                    &Default::default(),
+                ) {
+                    return Ok(MenuResetPayloads {
+                        primary,
+                        dead_state,
+                        kind: event_name,
+                    });
+                }
+            }
+        }
+        if let Some((hum_id, payload, version)) = dead_state {
+            return Ok(MenuResetPayloads {
+                primary: payload,
+                dead_state: Some((hum_id, Vec::new(), version)),
+                kind: "NetworkHumanoidState(Dead)",
+            });
+        }
+    }
     let guid = parse_instance_guid(player).map_err(|_| "invalid local player reference")?;
-    rove_client_core::replication_out::request_character(guid).map_err(|_| "character request encoding failed")
+    let primary = rove_client_core::replication_out::request_character(guid)
+        .map_err(|_| "character request encoding failed")?;
+    Ok(MenuResetPayloads {
+        primary,
+        dead_state: None,
+        kind: "request_character",
+    })
 }
 
 /// `"scope:index"` as the wire's two-number instance key.
@@ -3776,7 +5234,64 @@ fn empty_world_view() -> rove_client_core::world::WorldView {
 #[cfg(test)]
 mod worker_timing_tests {
     use super::WorkerTiming;
+    use super::{Session, TransportMode, BYTECODE_RANGE_CAPABILITY};
     use std::time::Duration;
+
+    #[test]
+    fn committed_ack_queues_newer_pending_receipt_without_another_packet() {
+        use rove_client_core::schema::{ClassDesc, PropertyDesc, Schema};
+        let schema = Schema {
+            version: 3, flags: 0, enums: vec![],
+            classes: vec![ClassDesc { id: 0, name: "Part".into(), properties: vec![0],
+                events: vec![], isr_properties: vec![], unknown_u16: 0 }],
+            properties: vec![PropertyDesc { id: 0, class: 0, name: "CFrame".into(),
+                type_id: 27, enum_id: None, lr_type: None }],
+            events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+            parent_property_id: 1, decoded_bytes: 0,
+        };
+        let mut session = super::Session::new();
+        session.core = rove_client_core::session::SessionCore::with_schema(schema, 32, 65536).unwrap();
+        session.core.ingest(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        session.core.ingest(&[131, 2, 1, 7, 0, 0, 0, 0, 0, 255, 255, 0, 0]).unwrap();
+        let change = serde_json::json!({"id":"1:7", "property_index":0, "reset_version":false});
+        session.acknowledge_properties(std::slice::from_ref(&change));
+        assert_eq!(session.outbound.len(), 1);
+        session.outbound.clear(); // The first batch was handed to the transport.
+        session.acknowledge_properties(&[change]);
+        assert!(session.outbound.is_empty()); // A write is still in flight.
+        session.property_ack_written(true);
+        assert_eq!(session.outbound.len(), 1); // No new inbound packet required.
+        assert_eq!(session.outbound[0].payload(),
+            rove_client_core::replication_out::cframe_ack((1, 7), 0, Some(2), 0).unwrap());
+        session.outbound.clear();
+        session.property_ack_written(false);
+        assert!(session.outbound.is_empty()); // Ambiguous writes are never retried.
+    }
+
+    #[test]
+    fn raw_attribute_blobs_are_converted_to_normalized_keys() {
+        use super::inject_raw_attribute_blobs;
+        // One attribute: name "a" (UTF-8 text "hey"), as the journal carries
+        // byte properties: a `$bytes_hex` object.
+        let blob = serde_json::json!({"$bytes_hex":"0100000001000000610203000000686579"});
+        let mut actions = vec![
+            serde_json::json!({"kind":"create","id":"1:10","node":{"class_name":"Workspace","id":"1:10",
+                "properties":{"AttributesReplicate":blob.clone()}}}),
+            serde_json::json!({"kind":"set","id":"1:11","fields":{"AttributesReplicate":blob.clone()}}),
+            serde_json::json!({"kind":"create","id":"1:12","node":{"class_name":"Folder","id":"1:12",
+                "attributes_known":true,"attributes":{}}}),
+        ];
+        inject_raw_attribute_blobs(&mut actions);
+        let node = actions[0].get("node").expect("node");
+        assert_eq!(node.get("attributes_known"), Some(&serde_json::json!(true)));
+        assert_eq!(node.pointer("/attributes/a"), Some(&serde_json::json!("hey")));
+        assert_eq!(actions[1].pointer("/attribute_snapshot/attributes_known"), Some(&serde_json::json!(true)));
+        assert_eq!(actions[1].pointer("/attribute_snapshot/attributes/a"), Some(&serde_json::json!("hey")));
+        // A record the normaliser already completed is left alone.
+        assert!(actions[2].get("attribute_snapshot").is_none());
+        assert_eq!(actions[2].pointer("/node/attributes_known"), Some(&serde_json::json!(true)));
+        assert_eq!(actions[2].pointer("/node/attributes"), Some(&serde_json::json!({})));
+    }
 
     #[test]
     fn observed_character_contacts_validate_current_player_and_listener() {
@@ -3790,7 +5305,9 @@ mod worker_timing_tests {
                 {"id":"1:4", "class_name":"Part", "name":"Coin", "parent":null, "properties":{}},
                 {"id":"1:5", "class_name":"TouchTransmitter", "name":"TouchInterest", "parent":"1:4", "properties":{}},
                 {"id":"1:6", "class_name":"Part", "name":"Other", "parent":null, "properties":{"CanTouch":false}},
-                {"id":"1:7", "class_name":"TouchTransmitter", "name":"TouchInterest", "parent":"1:6", "properties":{}}
+                {"id":"1:7", "class_name":"TouchTransmitter", "name":"TouchInterest", "parent":"1:6", "properties":{}},
+                {"id":"1:8", "class_name":"TouchTransmitter", "name":"TouchInterest", "parent":"1:3", "properties":{}},
+                {"id":"1:9", "class_name":"Part", "name":"Target", "parent":null, "properties":{}}
             ]
         })).unwrap();
         let view = store.view();
@@ -3802,10 +5319,135 @@ mod worker_timing_tests {
         let (payload, count) = encode_character_contacts(&view, "1:1", "1:3", &[begin.clone(), end]).unwrap();
         assert_eq!(count, 2);
         assert_eq!(payload, rove_client_core::replication_out::contact_step_batch(&[((1,3), (1,4), true), ((1,3), (1,4), false)]).unwrap());
+        let (weapon_payload, weapon_count) = encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:9", "1:8", true)]).unwrap();
+        assert_eq!(weapon_count, 1);
+        assert_eq!(weapon_payload, rove_client_core::replication_out::contact_step_batch(&[((1,3), (1,9), true)]).unwrap());
         assert!(encode_character_contacts(&view, "1:1", "1:4", &[begin]).is_err(), "stale root");
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:4", "1:3", "1:5", true)]).is_err(), "not local character");
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:4", "1:7", true)]).is_err(), "wrong listener parent");
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:6", "1:7", true)]).is_err(), "CanTouch false");
+    }
+
+    #[test]
+    fn native_interactions_validate_listeners_targets_and_signatures() {
+        use rove_client_core::schema::{ClassDesc, EventArgument, EventDesc, Schema};
+        use super::encode_native_interaction;
+        let mut schema = Schema { version: 3, flags: 0, enums: vec![], properties: vec![],
+            classes: vec![
+                ClassDesc { id:0, name:"GuiButton".into(), properties:vec![], events:vec![0], isr_properties:vec![], unknown_u16:0 },
+                ClassDesc { id:1, name:"ClickDetector".into(), properties:vec![], events:vec![1], isr_properties:vec![], unknown_u16:0 }],
+            events: vec![
+                EventDesc { id:0, class:0, name:"MouseButton1Click".into(), arguments:vec![] },
+                EventDesc { id:1, class:1, name:"MouseActionReplicated".into(), arguments:vec![EventArgument { type_id:28, enum_id:0 }, EventArgument { type_id:10, enum_id:0 }] }],
+            strings:vec![], names:vec![], lr_types:vec![], parent_property_id:0, decoded_bytes:0 };
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({"version":1,"sequence":0,"nodes":[
+            {"id":"1:1","class_name":"Player","parent":null,"properties":{}},
+            {"id":"1:2","class_name":"PlayerGui","parent":"1:1","properties":{}},
+            {"id":"1:3","class_name":"TextButton","parent":"1:2","properties":{"MouseButton1ClickConnectionCount":1}},
+            {"id":"1:4","class_name":"TextButton","parent":"1:2","properties":{}},
+            {"id":"1:5","class_name":"Workspace","parent":null,"properties":{}},
+            {"id":"1:6","class_name":"Part","parent":"1:5","properties":{}},
+            {"id":"1:7","class_name":"ClickDetector","parent":"1:6","properties":{}},
+            {"id":"1:8","class_name":"Player","parent":null,"properties":{}}
+        ]})).unwrap();
+        let view = store.view();
+        assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:3","MouseButton1Click",&[]).unwrap(),
+            vec![131,7,1,3,0,0,0,0,0,0]);
+        // Some schema versions may attach the inherited descriptor directly
+        // to the concrete button class instead of listing abstract GuiButton.
+        schema.classes[0].name = "TextButton".into();
+        assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:3","MouseButton1Click",&[]).unwrap(),
+            vec![131,7,1,3,0,0,0,0,0,0]);
+        schema.classes[0].name = "GuiButton".into();
+        assert!(encode_native_interaction(&schema,&view,"1:1","1:4","MouseButton1Click",&[]).is_err());
+        assert!(encode_native_interaction(&schema,&view,"1:8","1:3","MouseButton1Click",&[]).is_err());
+        assert!(encode_native_interaction(&schema,&view,"1:1","1:3","MouseButton1Click",&[1]).is_err());
+        assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorClick",&[]).unwrap(),
+            vec![131,7,1,7,0,0,0,1,0,1,1,0,0,0,0,0]);
+        schema.events[1].arguments[1].type_id = 11;
+        assert!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorClick",&[]).is_err());
+    }
+
+    #[test]
+    fn tool_activation_uses_owned_tool_and_received_descriptor() {
+        use rove_client_core::schema::{ClassDesc, EventArgument, EventDesc, Schema};
+        let mut schema = Schema { version: 3, flags: 0, enums: vec![], properties: vec![],
+            classes: vec![ClassDesc { id: 0, name: "Tool".into(), properties: vec![], events: vec![0, 1], isr_properties: vec![], unknown_u16: 0 }],
+            events: vec![EventDesc { id: 0, class: 0, name: "Activated".into(), arguments: vec![] },
+                EventDesc { id: 1, class: 0, name: "Deactivated".into(), arguments: vec![] }],
+            strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({"version":1,"sequence":0,"nodes":[
+            {"id":"1:1","class_name":"Player","parent":null,"properties":{"Character":{"$ref":"1:2"}}},
+            {"id":"1:2","class_name":"Model","parent":null,"properties":{}},
+            {"id":"1:3","class_name":"Backpack","parent":"1:1","properties":{}},
+            {"id":"1:4","class_name":"Tool","parent":"1:2","properties":{}},
+            {"id":"1:5","class_name":"Tool","parent":"1:3","properties":{}},
+            {"id":"1:6","class_name":"Model","parent":null,"properties":{}},
+            {"id":"1:7","class_name":"Tool","parent":"1:6","properties":{}}
+        ]})).unwrap();
+        let view = store.view();
+        assert_eq!(super::encode_native_interaction(&schema, &view, "1:1", "1:4", "ToolActivated", &[]).unwrap(),
+            vec![131,7,1,4,0,0,0,0,0,0]);
+        assert_eq!(super::encode_native_interaction(&schema, &view, "1:1", "1:5", "ToolDeactivated", &[]).unwrap(),
+            vec![131,7,1,5,0,0,0,1,0,0]);
+        assert!(super::encode_native_interaction(&schema, &view, "1:1", "1:7", "ToolActivated", &[]).is_err());
+        assert!(super::encode_native_interaction(&schema, &view, "1:1", "1:4", "ToolActivated", &[1]).is_err());
+        schema.events[0].arguments.push(EventArgument { type_id: 10, enum_id: 0 });
+        assert!(super::encode_native_interaction(&schema, &view, "1:1", "1:4", "ToolActivated", &[]).is_err());
+    }
+
+    #[test]
+    fn workspace_tool_equip_uses_received_native_descriptor() {
+        use rove_client_core::schema::{ClassDesc, EventArgument, EventDesc, Schema};
+        let mut schema = Schema { version:3, flags:0, enums:vec![], properties:vec![],
+            classes:vec![ClassDesc { id:0, name:"Humanoid".into(), properties:vec![], events:vec![0], isr_properties:vec![], unknown_u16:0 }],
+            events:vec![EventDesc { id:0, class:0, name:"ServerEquipTool".into(), arguments:vec![EventArgument { type_id:28, enum_id:0 }] }],
+            strings:vec![], names:vec![], lr_types:vec![], parent_property_id:0, decoded_bytes:0 };
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({"version":1,"sequence":0,"nodes":[
+            {"id":"1:1","class_name":"Player","parent":null,"properties":{"Character":{"$ref":"1:2"}}},
+            {"id":"1:2","class_name":"Model","parent":null,"properties":{}},
+            {"id":"1:3","class_name":"Humanoid","parent":"1:2","properties":{}},
+            {"id":"1:4","class_name":"Workspace","parent":null,"properties":{}},
+            {"id":"1:5","class_name":"Tool","parent":"1:4","properties":{}},
+            {"id":"1:6","class_name":"Backpack","parent":"1:1","properties":{}},
+            {"id":"1:7","class_name":"Tool","parent":"1:6","properties":{}},
+            {"id":"1:8","class_name":"Humanoid","parent":null,"properties":{}}
+        ]})).unwrap();
+        let view = store.view();
+        assert_eq!(super::encode_workspace_tool_equip(&schema, &view, "1:1", "1:3", "1:5").unwrap(),
+            vec![131,7,1,3,0,0,0,0,0,1,5,0,0,0,0]);
+        assert!(super::encode_workspace_tool_equip(&schema, &view, "1:1", "1:3", "1:7").is_err());
+        assert!(super::encode_workspace_tool_equip(&schema, &view, "1:1", "1:8", "1:5").is_err());
+        schema.events[0].arguments[0].type_id = 10;
+        assert!(super::encode_workspace_tool_equip(&schema, &view, "1:1", "1:3", "1:5").is_err());
+    }
+
+    #[test]
+    fn prompt_action_requires_received_target_and_matching_schema() {
+        use rove_client_core::schema::{ClassDesc, EventArgument, EventDesc, Schema};
+        use super::encode_prompt_action;
+        use crate::live_world::PromptAction;
+        let mut schema = Schema { version: 3, flags: 0, enums: vec![], properties: vec![],
+            classes: vec![ClassDesc { id: 0, name: "ProximityPrompt".into(), properties: vec![], events: vec![0], isr_properties: vec![], unknown_u16: 0 }],
+            events: vec![EventDesc { id: 0, class: 0, name: "TriggeredActionReplicated".into(),
+                arguments: vec![EventArgument { type_id: 28, enum_id: 0 }] }],
+            strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
+            "version":1, "sequence":0, "nodes":[
+                {"id":"1:1","class_name":"Player","parent":null,"properties":{}},
+                {"id":"1:2","class_name":"Workspace","parent":null,"properties":{}},
+                {"id":"1:3","class_name":"Part","parent":"1:2","properties":{}},
+                {"id":"1:4","class_name":"ProximityPrompt","parent":"1:3","properties":{}},
+                {"id":"1:5","class_name":"ProximityPrompt","parent":null,"properties":{}}
+            ]})).unwrap();
+        let view = store.view();
+        assert_eq!(encode_prompt_action(&schema, &view, "1:1", "1:4", PromptAction::Triggered).unwrap(),
+            vec![131,7,1,4,0,0,0,0,0,1,1,0,0,0,0]);
+        assert!(encode_prompt_action(&schema, &view, "1:1", "1:5", PromptAction::Triggered).is_err());
+        assert!(encode_prompt_action(&schema, &view, "1:3", "1:4", PromptAction::Triggered).is_err());
+        assert!(encode_prompt_action(&schema, &view, "1:1", "1:4", PromptAction::HoldBegan).is_err());
+        schema.events[0].arguments[0].type_id = 10;
+        assert!(encode_prompt_action(&schema, &view, "1:1", "1:4", PromptAction::Triggered).is_err());
     }
 
     #[test]
@@ -3849,8 +5491,71 @@ mod worker_timing_tests {
     }
 
     #[test]
+    fn tool_parent_accepts_only_current_local_inventory() {
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
+            "version": 1, "sequence": 0, "nodes": [
+                {"id":"1:1", "class_name":"Player", "parent":null, "properties":{"Character":{"$ref":"1:2"}}},
+                {"id":"1:2", "class_name":"Model", "parent":null, "properties":{}},
+                {"id":"1:3", "class_name":"Backpack", "parent":"1:1", "properties":{}},
+                {"id":"1:4", "class_name":"Tool", "parent":"1:3", "properties":{}},
+                {"id":"1:5", "class_name":"Player", "parent":null, "properties":{}},
+                {"id":"1:6", "class_name":"Backpack", "parent":"1:5", "properties":{}},
+                {"id":"1:7", "class_name":"Tool", "parent":"1:6", "properties":{}},
+                {"id":"1:8", "class_name":"Part", "parent":"1:3", "properties":{}},
+                {"id":"1:9", "class_name":"Model", "parent":null, "properties":{}},
+                {"id":"1:10", "class_name":"Tool", "parent":"1:2", "properties":{}}
+            ]
+        })).unwrap();
+        let view = store.view();
+        assert!(super::validate_tool_parent(&view, "1:1", "1:4", "1:2").is_ok());
+        assert!(super::validate_tool_parent(&view, "1:1", "1:10", "1:3").is_ok());
+        assert!(super::validate_tool_parent(&view, "1:1", "1:7", "1:2").is_err());
+        assert!(super::validate_tool_parent(&view, "1:1", "1:4", "1:6").is_err());
+        assert!(super::validate_tool_parent(&view, "1:1", "1:4", "1:9").is_err());
+        assert!(super::validate_tool_parent(&view, "1:1", "1:8", "1:2").is_err());
+    }
+
+    #[test]
+    fn tool_authority_diagnostics_only_use_received_workspace_mode() {
+        fn check(mode: Option<serde_json::Value>, expected: &str) {
+            let mut properties = serde_json::Map::new();
+            if let Some(mode) = mode { properties.insert("AuthorityMode".into(), mode); }
+            let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({"version":1,"sequence":0,"nodes":[
+                {"id":"1:1","class_name":"Player","parent":null,"properties":{"Character":{"$ref":"1:2"}}},
+                {"id":"1:2","class_name":"Model","parent":"1:3","properties":{}},
+                {"id":"1:3","class_name":"Workspace","parent":null,"properties":properties}
+            ]})).unwrap();
+            assert_eq!(super::received_tool_authority(&store.view(), "1:1"), expected);
+        }
+        check(None, "unknown");
+        check(Some(serde_json::json!(0)), "server");
+        check(Some(serde_json::json!({"$enum":{"value":1,"name":"Automatic"}})), "automatic");
+        check(Some(serde_json::json!(17)), "unknown");
+    }
+
+    #[test]
+    fn character_state_targets_only_current_character_and_does_not_echo_server_death() {
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({"version":1,"sequence":0,"nodes":[
+            {"id":"1:1","class_name":"Player","parent":null,"properties":{"Character":{"$ref":"1:2"}}},
+            {"id":"1:2","class_name":"Model","parent":null,"properties":{}},
+            {"id":"1:3","class_name":"Humanoid","parent":"1:2","properties":{"Health":100}},
+            {"id":"1:4","class_name":"Part","parent":"1:2","properties":{}},
+            {"id":"1:5","class_name":"Model","parent":null,"properties":{}},
+            {"id":"1:6","class_name":"Humanoid","parent":"1:5","properties":{}},
+            {"id":"1:7","class_name":"Humanoid","parent":"1:2","properties":{"Health":0}}
+        ]})).unwrap();
+        let view = store.view();
+        assert!(super::validate_character_state(&view, "1:1", "1:3", "1:4", 15).is_ok());
+        assert!(super::validate_character_state(&view, "1:1", "1:6", "1:4", 15).is_err());
+        assert!(super::validate_character_state(&view, "1:1", "1:3", "1:5", 15).is_err());
+        assert!(super::validate_character_state(&view, "1:1", "1:7", "1:4", 15).is_err());
+        assert!(super::validate_character_state(&view, "1:1", "1:3", "1:4", 99).is_err());
+    }
+
+    #[test]
     fn menu_reset_only_encodes_the_current_character() {
         use super::encode_menu_reset;
+        let versions = rove_client_core::client_properties::ClientPropertyVersions::default();
         let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
             "version": 1, "sequence": 0, "nodes": [
                 {"id":"1:1", "class_name":"Player", "name":"Me", "parent":null,
@@ -3860,11 +5565,68 @@ mod worker_timing_tests {
             ]
         })).unwrap();
         let view = store.view();
-        assert_eq!(encode_menu_reset(&view, "1:1", "1:2").unwrap(),
+        let fallback = encode_menu_reset(None, &view, &versions, "1:1", "1:2").unwrap();
+        assert_eq!(fallback.primary,
             rove_client_core::replication_out::request_character((1, 1)).unwrap());
-        assert!(encode_menu_reset(&view, "1:1", "1:3").is_err());
-        assert!(encode_menu_reset(&view, "1:2", "1:2").is_err());
-        assert!(encode_menu_reset(&view, "1:1", "1:99").is_err());
+        assert_eq!(fallback.kind, "request_character");
+        assert!(fallback.dead_state.is_none());
+        assert!(encode_menu_reset(None, &view, &versions, "1:1", "1:3").is_err());
+        assert!(encode_menu_reset(None, &view, &versions, "1:2", "1:2").is_err());
+        assert!(encode_menu_reset(None, &view, &versions, "1:1", "1:99").is_err());
+    }
+
+    #[test]
+    fn menu_reset_prefers_humanoid_server_reset_and_dead_state() {
+        use super::encode_menu_reset;
+        use rove_client_core::schema::{ClassDesc, EventDesc, PropertyDesc, Schema};
+        let versions = rove_client_core::client_properties::ClientPropertyVersions::default();
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
+            "version": 1, "sequence": 0, "nodes": [
+                {"id":"1:1", "class_name":"Player", "name":"Me", "parent":null,
+                    "properties":{"Character":{"$ref":"1:2"}}},
+                {"id":"1:2", "class_name":"Model", "name":"Current", "parent":null, "properties":{}},
+                {"id":"1:4", "class_name":"Humanoid", "name":"Humanoid", "parent":"1:2", "properties":{}}
+            ]
+        })).unwrap();
+        let schema = Schema {
+            version: 3,
+            flags: 0,
+            enums: Vec::new(),
+            classes: vec![ClassDesc {
+                id: 0,
+                name: "Humanoid".into(),
+                properties: vec![0],
+                events: vec![0],
+                isr_properties: Vec::new(),
+                unknown_u16: 0,
+            }],
+            properties: vec![PropertyDesc {
+                id: 0,
+                class: 0,
+                name: "NetworkHumanoidState".into(),
+                type_id: 7,
+                enum_id: None,
+                lr_type: None,
+            }],
+            events: vec![EventDesc {
+                id: 0,
+                class: 0,
+                name: "ServerResetCharacter".into(),
+                arguments: Vec::new(),
+            }],
+            strings: Vec::new(),
+            names: Vec::new(),
+            lr_types: Vec::new(),
+            parent_property_id: 1,
+            decoded_bytes: 0,
+        };
+        let view = store.view();
+        let reset = encode_menu_reset(Some(&schema), &view, &versions, "1:1", "1:2").unwrap();
+        assert_eq!(reset.kind, "ServerResetCharacter");
+        assert_eq!(&reset.primary[..2], &[0x83, 0x07]);
+        let (hum_id, dead_payload, _) = reset.dead_state.expect("dead state payload expected");
+        assert_eq!(hum_id, "1:4");
+        assert_eq!(&dead_payload[..2], &[0x83, 0x03]);
     }
 
     #[test]
@@ -3888,5 +5650,104 @@ mod worker_timing_tests {
         assert_eq!(timing.reliable_count, 2);
         assert_eq!(timing.reliable_backlog_max, 7);
         assert!(timing.reliable_age >= timing.reliable_age_max);
+    }
+
+    #[test]
+    fn right_grip_validation_and_pruning_enforce_ownership_and_dedup() {
+        use super::{
+            validate_right_grip_change, validate_right_grip_create, ActiveRightGrip, Session,
+        };
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
+            "version": 1, "sequence": 0, "nodes": [
+                {"id":"1:1", "class_name":"Player", "name":"Me", "parent":null, "properties":{"Character":{"$ref":"1:2"}}},
+                {"id":"1:2", "class_name":"Model", "name":"Char", "parent":null, "properties":{}},
+                {"id":"1:3", "class_name":"Part", "name":"Right Arm", "parent":"1:2", "properties":{}},
+                {"id":"1:4", "class_name":"Backpack", "name":"Backpack", "parent":"1:1", "properties":{}},
+                {"id":"1:5", "class_name":"Tool", "name":"Gun", "parent":"1:4", "properties":{}},
+                {"id":"1:6", "class_name":"Part", "name":"Handle", "parent":"1:5", "properties":{}},
+                {"id":"1:7", "class_name":"Part", "name":"OtherPart", "parent":null, "properties":{}},
+                {"id":"1:8", "class_name":"Tool", "name":"ForeignTool", "parent":null, "properties":{}},
+                {"id":"1:9", "class_name":"Part", "name":"Handle", "parent":"1:8", "properties":{}}
+            ]
+        })).unwrap();
+        let view = store.view();
+
+        // Pre-echo: Tool is still in Backpack in canonical server view.
+        assert_eq!(validate_right_grip_create(&view, "1:1", 7, "7:1", "1:5", "1:3", "1:6"), Ok(true));
+        // Wrong scope or colliding GUID rejected.
+        assert!(validate_right_grip_create(&view, "1:1", 7, "8:1", "1:5", "1:3", "1:6").is_err());
+        assert!(validate_right_grip_create(&view, "1:1", 7, "1:3", "1:5", "1:3", "1:6").is_err());
+        // Foreign tool rejected.
+        assert!(validate_right_grip_create(&view, "1:1", 7, "7:1", "1:8", "1:3", "1:9").is_err());
+
+        let active = ActiveRightGrip {
+            tool_id: "1:5".into(),
+            hand_id: "1:3".into(),
+            handle_id: "1:6".into(),
+        };
+        let cf = serde_json::json!({"$cframe":{"position":[0.0,0.0,0.0],"rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}});
+        assert!(validate_right_grip_change(&view, "1:1", &active, "C1", &cf).is_ok());
+        assert!(validate_right_grip_change(&view, "1:1", &active, "Enabled", &serde_json::json!(false)).is_ok());
+        assert!(validate_right_grip_change(&view, "1:1", &active, "Part0", &serde_json::json!({"$ref":"1:3"})).is_ok());
+        assert!(validate_right_grip_change(&view, "1:1", &active, "Part0", &serde_json::Value::Null).is_ok());
+        assert!(validate_right_grip_change(&view, "1:1", &active, "Part0", &serde_json::json!({"$ref":"1:7"})).is_err());
+        assert!(validate_right_grip_change(&view, "1:1", &active, "Name", &serde_json::json!("X")).is_err());
+
+        // Server already has a RightGrip holding the same handle -> Ok(false) (skip).
+        let mut with_server_grip = store.clone();
+        with_server_grip.apply_delta(&serde_json::json!({
+            "version": 1, "delta": true, "sequence": 1, "actions": [
+                {"sequence": 1, "kind": "create", "id": "1:10", "node": {
+                    "id": "1:10", "class_name": "Weld", "name": "RightGrip", "parent": "1:3",
+                    "properties": {"Part0": {"$ref": "1:3"}, "Part1": {"$ref": "1:6"}}
+                }}
+            ]
+        })).unwrap();
+        assert_eq!(
+            validate_right_grip_create(&with_server_grip.view(), "1:1", 7, "7:1", "1:5", "1:3", "1:6"),
+            Ok(false)
+        );
+
+        let mut session = Session::with_focus_enabled(false);
+        session.active_right_grips.insert("7:1".into(), active.clone());
+        session.prune_right_grip_on_remove("1:6");
+        assert!(session.active_right_grips.is_empty());
+        session.active_right_grips.insert("7:2".into(), active);
+        session.prune_right_grip_on_remove("1:3");
+        assert!(session.active_right_grips.is_empty());
+    }
+
+    #[test]
+    fn transport_mode_and_rbx_rtcio_ping_profile() {
+        assert_eq!(TransportMode::from_env_str(None), TransportMode::Auto);
+        assert_eq!(TransportMode::from_env_str(Some("")), TransportMode::Auto);
+        assert_eq!(TransportMode::from_env_str(Some("auto")), TransportMode::Auto);
+        assert_eq!(
+            TransportMode::from_env_str(Some("rbx-rtcio")),
+            TransportMode::RbxTransportOnly
+        );
+        assert_eq!(
+            TransportMode::from_env_str(Some("RTCIO")),
+            TransportMode::RbxTransportOnly
+        );
+        assert_eq!(
+            TransportMode::from_env_str(Some("webtransport")),
+            TransportMode::WebTransportOnly
+        );
+        assert_eq!(
+            TransportMode::from_env_str(Some("h3")),
+            TransportMode::WebTransportOnly
+        );
+
+        let mut session = Session::with_focus_enabled(false);
+        assert!(session.ping_telemetry().supported_profile);
+        session.set_negotiated(BYTECODE_RANGE_CAPABILITY);
+        assert!(session.ping_telemetry().supported_profile);
+        session.set_negotiated(0x0220_0100_0050_1001);
+        assert!(session.ping_telemetry().supported_profile);
+        session.set_negotiated(0x000d_d3e7_50f3_0892);
+        assert!(session.ping_telemetry().supported_profile);
+        session.set_negotiated(0x0000_0000_0000_0001);
+        assert!(!session.ping_telemetry().supported_profile);
     }
 }

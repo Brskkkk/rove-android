@@ -103,7 +103,8 @@ pub fn install() {
     INSTALLED.call_once(|| {
         // Debug builds log at Debug (wgpu's adapter / surface choices among
         // it); release builds at Info.
-        let level = if cfg!(debug_assertions) { log::LevelFilter::Debug } else { log::LevelFilter::Info };
+        let level = if cfg!(feature = "public-release") { log::LevelFilter::Warn }
+            else if cfg!(debug_assertions) { log::LevelFilter::Debug } else { log::LevelFilter::Info };
         // The audio decoders (symphonia) say a line per stream opened at
         // Info; a place with a few sounds fills logcat with them: Warn.
         // (a module prefix: every symphonia_* crate)
@@ -163,6 +164,9 @@ pub fn open_session() {
 /// A line of stdout / stderr into the session log (and logcat, as
 /// android-activity's forwarder did, under its tag).
 fn stdio_line(tee: &'static Tee, line: &str) {
+    // Retain warnings, errors, panic text and unclassified stderr for support.
+    // Known verbose Output/startup lines don't need a file write or logcat entry.
+    if cfg!(feature = "public-release") && (line.starts_with("[Info]") || line.starts_with("[startup]")) { return; }
     if let Ok(msg) = std::ffi::CString::new(line.trim_end_matches('\n')) {
         // (liblog's; android_logger links it)
         unsafe extern "C" {

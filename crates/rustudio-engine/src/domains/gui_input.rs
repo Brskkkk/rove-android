@@ -21,6 +21,62 @@ use rbx_dom_weak::types::{Ref, Variant, VariantType};
 
 use crate::ltypes::*;
 use crate::runtime::*;
+use rustc_hash::FxHashSet;
+use rustudio_core::doc::{Document, Mark, Marks};
+
+#[derive(Default)]
+struct GuiDestroyed(Vec<Ref>);
+
+pub(crate) fn note_destroyed(lua: &Lua, refs: impl IntoIterator<Item = Ref>) {
+    if let Some(mut pending) = lua.app_data_mut::<GuiDestroyed>() {
+        pending.0.extend(refs);
+    }
+    lua.remove_app_data::<EditStepCache>();
+}
+
+fn style_walk(d: &Document, root: Ref, seeds: Option<Vec<Ref>>) -> Vec<Ref> {
+    fn blocked(class: &str) -> bool {
+        matches!(class, "CorePackages" | "ModuleScript" | "LocalScript" | "Script" | "LocalizationTable")
+    }
+
+    let mut stack: Vec<_> = match seeds {
+        None => vec![root],
+        Some(seeds) if root.is_some() && seeds.iter().any(|&seed| seed != root && d.is_ancestor(seed, root)) => vec![root],
+        Some(seeds) => seeds.into_iter().filter(|&seed| {
+            if root.is_none() {
+                return true;
+            }
+            let mut r = seed;
+            while let Some(inst) = d.dom.get_by_ref(r) {
+                if blocked(&inst.class) {
+                    return false;
+                }
+                if r == root {
+                    return true;
+                }
+                r = inst.parent();
+            }
+            false
+        }).collect(),
+    };
+    let mut seen = FxHashSet::default();
+    let mut out = Vec::new();
+    while let Some(r) = stack.pop() {
+        if !seen.insert(r) {
+            continue;
+        }
+        let Some(inst) = d.dom.get_by_ref(r) else { continue };
+        let cls = inst.class.as_str();
+        if blocked(cls) {
+            continue;
+        }
+        if rustudio_core::doc::is_a(cls, "GuiBase2d") || rustudio_core::doc::is_a(cls, "UIBase") {
+            out.push(r);
+        }
+        stack.extend(inst.children().iter().rev().copied());
+    }
+    out
+}
 
 /// Inputs to the Luau tool tracker. Recheck its expensive instance API reads
 /// only when their dependencies change, not on every client frame. The full
@@ -50,8 +106,7 @@ impl ToolWatch {
     }
 
     fn named_child(d: &rustudio_core::doc::Document, parent: Option<Ref>, name: &str) -> Option<Ref> {
-        let parent = d.dom.get_by_ref(parent?)?;
-        parent.children().iter().copied().find(|r| d.dom.get_by_ref(*r).is_some_and(|i| i.name == name))
+        d.find_child_named(parent?, name)
     }
 
     fn capture(d: &rustudio_core::doc::Document, player: Option<Ref>, character: Option<Ref>) -> Self {
@@ -279,6 +334,11 @@ pub const METHODS: &[(&str, &str)] = &[
 /// The touch buttons of ContextActionService without the CoreScripts
 /// (`touch_buttons_ui`, run by gui_input.luau).
 const LUAU_TOUCH_BUTTONS: &str = include_str!("context_action_touch.luau");
+
+/// Built-in default ProximityPrompt BillboardGui renderer (`prompt_ui`, run by
+/// gui_input.luau) used whenever Studio's `CoreScripts/ProximityPrompt.lua` is
+/// unavailable or as a guard fallback when CoreScripts' prompt UI did not render.
+const LUAU_PROMPT_UI: &str = include_str!("proximity_prompt_ui.luau");
 
 /// Yielding methods, written in gui_input.luau (put in `__rs_lua_methods`).
 pub const LUA_METHODS: &[(&str, &str)] = &[
@@ -756,9 +816,271 @@ fn input_object(lua: &Lua, fields: Table) -> mlua::Result<Value> {
     f.call(fields)
 }
 
+type PromptCell = [i32; 3];
+type PromptRefs = rustc_hash::FxHashSet<Ref>;
+
+struct PromptEntry {
+    cell: Option<PromptCell>,
+    ancestry: Vec<Ref>,
+    pos: glam::Vec3,
+    max_dist: f32,
+    enabled: bool,
+}
+
+#[derive(Default)]
+struct PromptGrid {
+    doc_id: u64,
+    workspace: Option<Ref>,
+    entries: rustc_hash::FxHashMap<Ref, PromptEntry>,
+    dependents: rustc_hash::FxHashMap<Ref, PromptRefs>,
+    cells: rustc_hash::FxHashMap<PromptCell, PromptRefs>,
+    fallback: PromptRefs,
+    /// The cell the candidates were last taken in.
+    last_cell: Option<PromptCell>,
+    /// Cached candidates for `last_cell`. When `!changed && last_cell == cell`:
+    /// - if empty, there are genuinely zero nearby prompts in this 3×3×3 cell
+    ///   neighborhood and the Lua selection can skip entirely;
+    /// - if non-empty, we filter these cached cell candidates in Rust by
+    ///   `Enabled` and exact `MaxActivationDistance` without re-walking the
+    ///   spatial grid or entering Luau for out-of-range prompts.
+    last_candidates: Vec<Ref>,
+    /// Last set of prompts that passed the Rust-side range/enabled pre-filter,
+    /// so entering or leaving activation range within the same 32-stud cell
+    /// always signals a change to Luau selection.
+    last_in_range: Vec<Ref>,
+}
+
+impl PromptGrid {
+    fn cell(pos: glam::Vec3) -> PromptCell {
+        (pos / rustudio_core::mech::PROMPT_CELL_STUDS)
+            .floor()
+            .to_array()
+            .map(|axis| axis as i32)
+    }
+
+    fn refresh(&mut self, d: &rustudio_core::doc::Document, ws: Ref, r: Ref) {
+        use rustudio_core::{attachment, doc::is_a};
+
+        if let Some(entry) = self.entries.remove(&r) {
+            for ancestor in entry.ancestry {
+                if let std::collections::hash_map::Entry::Occupied(mut e) = self.dependents.entry(ancestor) {
+                    e.get_mut().remove(&r);
+                    if e.get().is_empty() { e.remove(); }
+                }
+            }
+            if let Some(cell) = entry.cell {
+                if let std::collections::hash_map::Entry::Occupied(mut e) = self.cells.entry(cell) {
+                    e.get_mut().remove(&r);
+                    if e.get().is_empty() { e.remove(); }
+                }
+            } else {
+                self.fallback.remove(&r);
+            }
+        }
+
+        let Some(prompt) = d.dom.get_by_ref(r) else { return };
+        if prompt.class != "ProximityPrompt" { return }
+        let holder = prompt.parent();
+        let Some(parent) = d.dom.get_by_ref(holder) else { return };
+        let mut ancestry = vec![r];
+        let pos = if is_a(&parent.class, "BasePart") {
+            attachment::local(d, holder, false).pos
+        } else if is_a(&parent.class, "Attachment") {
+            attachment::world(d, holder, false).unwrap_or_else(|| attachment::local(d, holder, false)).pos
+        } else if is_a(&parent.class, "Model") {
+            let primary = match d.prop(holder, "PrimaryPart") {
+                Some(Variant::Ref(part)) if part.is_some() => Some(part),
+                _ => None,
+            };
+            ancestry.extend(primary);
+            if !primary.is_some_and(|p| matches!(d.prop(p, "CFrame"), Some(Variant::CFrame(_))))
+                && !matches!(parent.properties.get(&rbx_dom_weak::ustr("WorldPivotData")), Some(Variant::OptionalCFrame(Some(_))))
+            {
+                ancestry.extend(d.dom.descendants_of(holder).skip(1).map(|i| i.referent()));
+            }
+            document_model_pivot(d, holder).pos
+        } else {
+            return;
+        };
+        let mut ancestor = holder;
+        while ancestor != ws {
+            let Some(inst) = d.dom.get_by_ref(ancestor) else { return };
+            ancestry.push(ancestor);
+            ancestor = inst.parent();
+        }
+        let range = rustudio_render::scene::f32_of(d.prop(r, "MaxActivationDistance"));
+        let max_dist = range.unwrap_or(10.0);
+        let enabled = !matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false)));
+        let cell = (pos.is_finite() && max_dist <= rustudio_core::mech::PROMPT_CELL_STUDS)
+            .then(|| Self::cell(pos));
+        if let Some(cell) = cell {
+            self.cells.entry(cell).or_default().insert(r);
+        } else {
+            self.fallback.insert(r);
+        }
+        for &ancestor in &ancestry {
+            self.dependents.entry(ancestor).or_default().insert(r);
+        }
+        self.entries.insert(
+            r,
+            PromptEntry {
+                cell,
+                ancestry,
+                pos,
+                max_dist,
+                enabled,
+            },
+        );
+    }
+
+    /// Brings the grid up to date with the document's prompt-relevant marks.
+    ///
+    /// A live frame brings thousands of marks (every streamed part's `CFrame`
+    /// and every effect's creation), so which path this takes decides the
+    /// step's cost, and the counters say it rather than leaving the report to
+    /// guess: `prompt_grid_rebuilds` counts frames that re-walked every
+    /// instance in the Workspace (`prompt_grid_scanned` the instances that
+    /// took), a normal frame walks only the marked subtrees
+    /// (`prompt_grid_marks` the marks it walked, `prompt_grid_dirty` the
+    /// prompts that had to be re-read). Without them a 19 ms
+    /// `input_prompt_select` over forty tracked prompts is indistinguishable
+    /// from a 19 ms rebuild of a 34 000-instance world.
+    /// Returns whether the candidates could differ from the previous call's:
+    /// `false` means no prompt-relevant mark touched a prompt this frame and
+    /// no rebuild happened, so the selection reading them again would get the
+    /// same answer.
+    fn sync(&mut self, d: &mut rustudio_core::doc::Document, workspace: Option<Ref>) -> bool {
+        use rustudio_core::doc::{Mark, Marks, Reader};
+        let _sync = rustudio_core::bench::scope("prompt_grid_sync");
+
+        let workspace = workspace.filter(|&ws| {
+            d.dom.get_by_ref(ws).is_some_and(|i| i.parent() == d.dom.root_ref())
+        });
+        let marks = d.marks_for(Reader::Prompts);
+        if self.doc_id != d.id || self.workspace != workspace || matches!(marks, Marks::All) {
+            let _rebuild = rustudio_core::bench::scope("prompt_grid_rebuild");
+            rustudio_core::bench::add("prompt_grid_rebuilds", 1.0, 1);
+            *self = Self { doc_id: d.id, workspace, ..Self::default() };
+            if let Some(ws) = workspace {
+                let (mut scanned, mut found) = (0u64, 0u64);
+                for prompt in d.dom.descendants_of(ws) {
+                    scanned += 1;
+                    if prompt.class == "ProximityPrompt" {
+                        found += 1;
+                        self.refresh(d, ws, prompt.referent());
+                    }
+                }
+                rustudio_core::bench::add("prompt_grid_scanned", scanned as f64, 1);
+                rustudio_core::bench::add("prompt_grid_found", found as f64, 1);
+            }
+            return true;
+        }
+        let (Some(ws), Marks::Some(marks)) = (workspace, marks) else { return true };
+        rustudio_core::bench::add("prompt_grid_marks", marks.len() as f64, 1);
+        let mut dirty = PromptRefs::default();
+        let mut visited = PromptRefs::default();
+        for mark in marks {
+            match mark {
+                Mark::Tree(r) => {
+                    if let Some(prompts) = self.dependents.get(&r) {
+                        dirty.extend(prompts);
+                    }
+                    let mut parent = d.dom.get_by_ref(r).map(|i| i.parent());
+                    while let Some(inst) = parent.and_then(|p| d.dom.get_by_ref(p)) {
+                        let ancestor = inst.referent();
+                        if ancestor == ws { break; }
+                        if rustudio_core::doc::is_a(&inst.class, "Model") {
+                            if let Some(prompts) = self.dependents.get(&ancestor) {
+                                dirty.extend(prompts.iter().copied().filter(|p| {
+                                    d.dom.get_by_ref(*p).is_some_and(|i| i.parent() == ancestor)
+                                }));
+                            }
+                        }
+                        parent = Some(inst.parent());
+                    }
+                    // A childless instance's subtree is itself. Every instance
+                    // a subtree is made of is marked separately (tree marks are
+                    // not filtered), so walking `descendants_of` for a streamed
+                    // part, an Attachment, a ParticleEmitter or a bullet hole
+                    // re-visits one instance through an iterator that walks a
+                    // whole subtree — the common case in a live world, and the
+                    // one a burst of effects makes thousands of times a frame.
+                    if d.dom.get_by_ref(r).is_some_and(|i| i.children().is_empty()) {
+                        if d.class_of(r).as_deref() == Some("ProximityPrompt") && d.is_ancestor(ws, r) {
+                            dirty.insert(r);
+                        }
+                        continue;
+                    }
+                    if !visited.contains(&r) && (r == ws || d.is_ancestor(ws, r)) {
+                        for inst in d.dom.descendants_of(r) {
+                            visited.insert(inst.referent());
+                            if inst.class == "ProximityPrompt" { dirty.insert(inst.referent()); }
+                        }
+                    }
+                }
+                Mark::Prop(r, _) => {
+                    if !self.dependents.is_empty() {
+                        if let Some(prompts) = self.dependents.get(&r) {
+                            dirty.extend(prompts);
+                        }
+                    }
+                }
+            }
+        }
+        let changed = !dirty.is_empty();
+        rustudio_core::bench::add("prompt_grid_dirty", dirty.len() as f64, 1);
+        for r in dirty { self.refresh(d, ws, r); }
+        changed
+    }
+
+    fn nearby(&self, origin: glam::Vec3) -> Vec<Ref> {
+        let _near = rustudio_core::bench::scope("prompt_grid_nearby");
+        if !origin.is_finite() { return Vec::new() }
+        let [x, y, z] = Self::cell(origin);
+        let mut out: Vec<_> = self.fallback.iter().copied().collect();
+        for cx in x.saturating_sub(1)..=x.saturating_add(1) {
+            for cy in y.saturating_sub(1)..=y.saturating_add(1) {
+                for cz in z.saturating_sub(1)..=z.saturating_add(1) {
+                    if let Some(prompts) = self.cells.get(&[cx, cy, cz]) {
+                        out.extend(prompts);
+                    }
+                }
+            }
+        }
+        // How many candidates the loop in `select_prompts` then filters: the
+        // per-prompt cost of `input_prompt_select` is this count times the
+        // property reads, so it belongs beside the grid's own timings.
+        rustudio_core::bench::add("prompt_grid_candidates", out.len() as f64, 1);
+        out
+    }
+
+    /// Filters cell-neighborhood candidates in Rust by `Enabled` and exact
+    /// `MaxActivationDistance` so out-of-range or disabled prompts never enter
+    /// Luau `__index` / `WorldToViewportPoint` loops.
+    fn filter_in_range(&self, candidates: &[Ref], origin: glam::Vec3) -> Vec<Ref> {
+        if !origin.is_finite() || candidates.is_empty() {
+            return Vec::new();
+        }
+        candidates
+            .iter()
+            .copied()
+            .filter(|r| {
+                self.entries.get(r).is_some_and(|e| {
+                    e.enabled
+                        && e.pos.is_finite()
+                        && e.max_dist >= 0.0
+                        && (e.pos - origin).length_squared() <= e.max_dist * e.max_dist + 1e-3
+                })
+            })
+            .collect()
+    }
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    lua.set_app_data(GuiDestroyed::default());
     path2d::install(lua)?;
     let g = lua.create_table()?;
+    g.set("diagnostics_enabled", !cfg!(feature = "public-release"))?;
     // fire(inst, name, ...): queue an event the way the engine does.
     g.set(
         "fire",
@@ -800,9 +1122,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     return Ok((Value::Nil, Value::Nil));
                 }
                 let root = d.dom.root_ref();
-                let workspace = d.dom.get_by_ref(root).and_then(|r| {
-                    r.children().iter().copied().find(|child| d.class_of(*child).is_some_and(|class| class == "Workspace"))
-                });
+                let workspace = d.workspace();
                 (d.id, d.tree_revision, root, workspace)
             };
             let old = previous.filter(|(id, _, _, _)| *id == doc_id);
@@ -874,6 +1194,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             w.abs_all = true;
             Ok(true)
         })?,
+    )?;
+    // Fast, conservative guard for the per-frame 3D adornment ray tests.
+    // World records the first HandleAdornment / HandlesBase mouse-event
+    // connection (or waiter); until then no script can observe those hits.
+    g.set(
+        "adorn_events_seen",
+        lua.create_function(|lua, ()| Ok(world(lua)?.adorn_events_seen()))?,
     )?;
     // A handle adornment is under the mouse or held: the edit viewport's
     // selection tools leave the press to it (Studio's priority).
@@ -1092,6 +1419,77 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(t)
         })?,
     )?;
+    let prompt_grid = std::cell::RefCell::new(PromptGrid::default());
+    g.set(
+        "prompt_origin_and_view",
+        lua.create_function(|lua, (root, camera): (Value, Value)| -> mlua::Result<(LVector3, LCFrame)> {
+            // Read root.Position and camera.CFrame straight from the Document
+            // without going through Luau `__index` so `input_prompt_select` does
+            // not prematurely trigger `signal_timing::flush_immediate` (which
+            // misattributed 20 ms of unrelated guest signal flushes into prompt
+            // selection).
+            let r = opt_inst(&root).ok_or_else(|| rt_err("prompt_origin_and_view: root Instance expected"))?;
+            let c = opt_inst(&camera).ok_or_else(|| rt_err("prompt_origin_and_view: camera Instance expected"))?;
+            let w = world(lua)?;
+            let d = w.d();
+            let origin = rustudio_core::attachment::local(d, r, false).pos;
+            let view = rustudio_core::attachment::local(d, c, false);
+            Ok((LVector3(origin), LCFrame(view)))
+        })?,
+    )?;
+    g.set(
+        "prompt_candidates",
+        lua.create_function(move |lua, (workspace, origin): (Value, LVector3)| -> mlua::Result<(Value, bool)> {
+            // Return `nil` whenever zero enabled prompts are within
+            // `MaxActivationDistance` of `origin` (skipping Luau table creation
+            // and per-prompt `__index` / `WorldToViewportPoint` loops completely).
+            // When `last_cell == cell` and no prompt mark fired, we reuse
+            // `grid.last_candidates` and only run the O(candidates) Rust range
+            // check so walking into or out of range inside the same 32-stud cell
+            // always updates immediately.
+            let finite = origin.0.is_finite();
+            let cell = finite.then(|| PromptGrid::cell(origin.0));
+            let (found, changed) = {
+                let mut w = world(lua)?;
+                let mut grid = prompt_grid.borrow_mut();
+                let sync_changed = grid.sync(w.dm(), opt_inst(&workspace));
+                if !sync_changed && cell.is_some() && grid.last_cell == cell {
+                    rustudio_core::bench::add("prompt_grid_skips", 1.0, 1);
+                    if grid.last_candidates.is_empty() {
+                        grid.last_in_range.clear();
+                        return Ok((Value::Nil, false));
+                    }
+                    let in_range = grid.filter_in_range(&grid.last_candidates, origin.0);
+                    if in_range.is_empty() {
+                        let was_non_empty = !grid.last_in_range.is_empty();
+                        grid.last_in_range.clear();
+                        return Ok((Value::Nil, was_non_empty));
+                    }
+                    let set_changed = in_range != grid.last_in_range;
+                    if set_changed {
+                        grid.last_in_range = in_range.clone();
+                    }
+                    (in_range, set_changed)
+                } else {
+                    grid.last_cell = cell;
+                    let near = grid.nearby(origin.0);
+                    grid.last_candidates = near;
+                    let in_range = grid.filter_in_range(&grid.last_candidates, origin.0);
+                    if in_range.is_empty() {
+                        grid.last_in_range.clear();
+                        return Ok((Value::Nil, true));
+                    }
+                    grid.last_in_range = in_range.clone();
+                    (in_range, true)
+                }
+            };
+            let out = lua.create_table_with_capacity(found.len(), 0)?;
+            for (i, r) in found.into_iter().enumerate() {
+                out.raw_set(i + 1, inst_value(lua, r)?)?;
+            }
+            Ok((Value::Table(out), changed))
+        })?,
+    )?;
     // In the idle path, preserve GetService("Players")'s lazy creation if
     // the service has gone away since other input stages last checked it.
     g.set(
@@ -1102,6 +1500,26 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let w = world(lua)?;
             let d = w.d();
             Ok(d.find_child(d.dom.root_ref(), "Players").is_none())
+        })?,
+    )?;
+    // An idle publication only needs GetService's creation side effect. When
+    // a service already exists under this DataModel, avoid entering Luau's
+    // protected service/Parent lookup on every frame. A missing or replaced
+    // root takes the original path, preserving lazy creation and errors.
+    g.set(
+        "prompt_idle_service_exists",
+        lua.create_function(|lua, game: Value| {
+            let Some(root) = opt_inst(&game) else { return Ok(false) };
+            let w = world(lua)?;
+            let d = w.d();
+            Ok(root == d.dom.root_ref() && d.find_child(root, "ProximityPromptService").is_some())
+        })?,
+    )?;
+    g.set(
+        "prompt_diagnostics",
+        lua.create_function(|_, (character, root, camera, enabled, world, positioned, close, screen, visible, zero_range, max_act, min_dist, root_mag): (bool, bool, bool, u32, u32, u32, u32, u32, u32, u32, f64, f64, f64)| {
+            log::info!("Live prompt selection sample: character={character} root={root} camera={camera} enabled={enabled} in_workspace={world} positioned={positioned} in_range={close} on_screen={screen} shown={visible} zero_range={zero_range} max_act={max_act:.1} min_dist={min_dist:.1} root_mag={root_mag:.1}");
+            Ok(())
         })?,
     )?;
     // Counter, not wall time: the live frame report divides this sum by
@@ -1147,45 +1565,48 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 29 => "input_prompt_publish",
                 30 => "input_prompt_service",
                 31 => "input_prompt_enabled",
+                // The three lookups inside `prompt_context`, so a costly
+                // phase 27 splits into its player/character/camera pieces.
+                32 => "input_prompt_player",
+                33 => "input_prompt_char",
+                34 => "input_prompt_camera",
+                // The one query in `select_prompts` that walks the document
+                // (the cell grid), apart from the per-prompt loop after it: a
+                // frame whose `input_prompt_select` is 19 ms over forty
+                // tracked prompts is this call, not the loop.
+                35 => "input_prompt_candidates",
                 _ => return Err(rt_err("unknown GUI step phase")),
             };
             let _scope = rustudio_core::bench::scope(name);
             step.call::<MultiValue>(args)
         })?,
     )?;
-    // Fast native style target walk under a StyleLink root: returns only
-    // styleable UI nodes (GuiBase2d / UIBase), skipping CorePackages and script
-    // module subtrees (CoreGui.RobloxGui.Modules has thousands of ModuleScripts).
     g.set(
-        "style_targets",
-        lua.create_function(|lua, root: Value| {
-            let Some(root_r) = opt_inst(&root) else {
-                return lua.create_table();
-            };
-            let _scope = rustudio_core::bench::scope("input_style_targets");
-            let found = {
-                let w = world(lua)?;
-                let d = w.d();
-                let mut out = Vec::new();
-                let mut stack = vec![root_r];
-                while let Some(r) = stack.pop() {
-                    let Some(inst) = d.dom.get_by_ref(r) else { continue };
-                    let cls = inst.class.as_str();
-                    if matches!(cls, "CorePackages" | "ModuleScript" | "LocalScript" | "Script" | "LocalizationTable") {
-                        continue;
-                    }
-                    if rustudio_core::doc::is_a(cls, "GuiBase2d") || rustudio_core::doc::is_a(cls, "UIBase") {
-                        out.push(r);
-                    }
-                    for &child in inst.children().iter().rev() {
-                        stack.push(child);
-                    }
+        "take_destroyed",
+        lua.create_function(|lua, ()| {
+            let refs = lua.app_data_mut::<GuiDestroyed>()
+                .map(|mut pending| std::mem::take(&mut pending.0)).unwrap_or_default();
+            if refs.is_empty() {
+                return Ok(None);
+            }
+            let mut t: Option<Table> = None;
+            for r in refs {
+                if let Some(v) = cached_instance(lua, r) {
+                    if t.is_none() { t = Some(lua.create_table()?); }
+                    t.as_ref().unwrap().push(v)?;
                 }
-                out
-            };
+            }
+            Ok(t)
+        })?,
+    )?;
+    g.set(
+        "style_moved_targets",
+        lua.create_function(|lua, seeds: Vec<Value>| {
+            let seeds = seeds.iter().filter_map(opt_inst).collect();
+            let found = style_walk(world(lua)?.d(), Ref::none(), Some(seeds));
             let t = lua.create_table_with_capacity(found.len(), 0)?;
-            for (i, r) in found.into_iter().enumerate() {
-                t.raw_set(i + 1, inst_value(lua, r)?)?;
+            for r in found {
+                t.push(inst_value(lua, r)?)?;
             }
             Ok(t)
         })?,
@@ -1193,40 +1614,32 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // style_targets plus each node's ClassName, Name and tag set, read in one
     // native pass (the restyle index otherwise makes three Lua→Rust calls a
     // node, which dominates restyling CoreGui).
+    let known_style_refs = std::rc::Rc::new(std::cell::RefCell::new(FxHashSet::<Ref>::default()));
+    let known_for_index = std::rc::Rc::clone(&known_style_refs);
     g.set(
         "style_index",
-        lua.create_function(|lua, root: Value| {
+        lua.create_function(move |lua, (root, seeds): (Value, Option<Vec<Value>>)| {
             let Some(root_r) = opt_inst(&root) else {
                 return Ok((lua.create_table()?, lua.create_table()?, lua.create_table()?, lua.create_table()?));
             };
+            let seeds = seeds.map(|values| values.iter().filter_map(opt_inst).collect());
             let _scope = rustudio_core::bench::scope("input_style_index");
             let found: Vec<(Ref, String, String, Vec<String>)> = {
                 let w = world(lua)?;
                 let d = w.d();
-                let mut out = Vec::new();
-                let mut stack = vec![root_r];
-                while let Some(r) = stack.pop() {
-                    let Some(inst) = d.dom.get_by_ref(r) else { continue };
-                    let cls = inst.class.as_str();
-                    if matches!(cls, "CorePackages" | "ModuleScript" | "LocalScript" | "Script" | "LocalizationTable") {
-                        continue;
-                    }
-                    if rustudio_core::doc::is_a(cls, "GuiBase2d") || rustudio_core::doc::is_a(cls, "UIBase") {
-                        let tags = match inst.properties.get(&rbx_dom_weak::ustr("Tags")) {
-                            Some(Variant::Tags(t)) => t.iter().map(|s| s.to_string()).collect(),
-                            Some(Variant::BinaryString(b)) => rbx_dom_weak::types::Tags::decode(b.as_ref())
-                                .map(|t| t.iter().map(|s| s.to_string()).collect())
-                                .unwrap_or_default(),
-                            _ => Vec::new(),
-                        };
-                        out.push((r, cls.to_string(), inst.name.to_string(), tags));
-                    }
-                    for &child in inst.children().iter().rev() {
-                        stack.push(child);
-                    }
-                }
-                out
+                style_walk(d, root_r, seeds).into_iter().filter_map(|r| {
+                    let inst = d.dom.get_by_ref(r)?;
+                    let tags = match inst.properties.get(&rbx_dom_weak::ustr("Tags")) {
+                        Some(Variant::Tags(t)) => t.iter().map(|s| s.to_string()).collect(),
+                        Some(Variant::BinaryString(b)) => rbx_dom_weak::types::Tags::decode(b.as_ref())
+                            .map(|t| t.iter().map(|s| s.to_string()).collect())
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    Some((r, inst.class.to_string(), inst.name.to_string(), tags))
+                }).collect()
             };
+            known_for_index.borrow_mut().extend(found.iter().map(|(r, ..)| *r));
             let nodes = lua.create_table_with_capacity(found.len(), 0)?;
             let classes = lua.create_table_with_capacity(found.len(), 0)?;
             let names = lua.create_table_with_capacity(found.len(), 0)?;
@@ -1244,111 +1657,186 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok((nodes, classes, names, tag_sets))
         })?,
     )?;
-    // Style application depends on the linked roots and their sheets, not
-    // on edits elsewhere in the DataModel. Include relatives in the old
-    // tree to notice an entire styled subtree moving out.
-    #[derive(Default)]
-    struct StyleWatch {
-        document: u64,
-        roots: rustc_hash::FxHashSet<Ref>,
-        members: rustc_hash::FxHashSet<Ref>,
-        ancestors: rustc_hash::FxHashSet<Ref>,
-    }
-    let watch = std::rc::Rc::new(std::cell::RefCell::new(StyleWatch::default()));
-    let reader = watch.clone();
-    let read_roots = |roots: Vec<Value>| roots.iter().filter_map(opt_inst).collect::<rustc_hash::FxHashSet<_>>();
     g.set(
-        "style_watch_changed",
-        lua.create_function(move |lua, ()| {
-            let mut w = world(lua)?;
-            let d = w.dm();
-            let watch = reader.borrow();
-            if watch.document != d.id {
-                return Ok(true);
-            }
-            let rustudio_core::doc::Marks::Some(marks) = d.take_style_marks() else {
-                rustudio_core::bench::add("input_style_journal_miss", 0.0, 1);
-                return Ok(true);
-            };
-            Ok(marks.iter().any(|&mark| match mark {
-                rustudio_core::doc::Mark::Tree(r) => {
-                    if watch.members.contains(&r) || watch.ancestors.contains(&r) {
-                        return true;
+        "style_live",
+        lua.create_function(|lua, inst: Value| {
+            let Some(r) = opt_inst(&inst) else { return Ok(false) };
+            let w = world(lua)?;
+            Ok(!w.destroyed.contains(&r) && w.d().exists(r))
+        })?,
+    )?;
+    let style_position = std::cell::Cell::new(None);
+    g.set(
+        "style_marks",
+        lua.create_function(move |lua, roots: Option<Vec<Value>>| {
+            let root_list: Option<Vec<Ref>> = roots.map(|values| {
+                values.iter().filter_map(opt_inst).collect()
+            });
+            let (full, changes) = {
+                let mut w = world(lua)?;
+                let d = w.dm();
+                let pos = Some((d.id, d.style_revision));
+                let old = style_position.replace(pos);
+                if old == pos {
+                    return Ok((false, None));
+                }
+                let marks = d.take_style_marks();
+                let same_doc = old.is_some_and(|(id, _)| id == d.id);
+                let (full, marks) = match marks {
+                    Marks::Some(marks) if same_doc => (false, marks),
+                    _ => (true, Vec::new()),
+                };
+                let mut known = known_style_refs.borrow_mut();
+                if full || !same_doc {
+                    known.clear();
+                }
+                let is_style_config = |cls: &str| {
+                    rustudio_core::doc::is_a(cls, "StyleBase")
+                        || rustudio_core::doc::is_a(cls, "StyleDerive")
+                        || rustudio_core::doc::is_a(cls, "StyleQuery")
+                        || cls == "StyleLink"
+                };
+                let style_relevant_leaf = |cls: &str| {
+                    rustudio_core::doc::is_a(cls, "GuiBase2d")
+                        || rustudio_core::doc::is_a(cls, "UIBase")
+                        || is_style_config(cls)
+                };
+                let mut changes = rustc_hash::FxHashMap::<Ref, bool>::default();
+                // Mirror Roblox's `StyleEngine::ensureUnderRoot`: when active
+                // `StyleLink` roots are supplied, ignore instances outside any
+                // root (and not styling config nodes or root ancestors), so 3D
+                // Workspace models/parts/folders never trigger Lua subtree walks.
+                let mut root_set: Option<FxHashSet<Ref>> = root_list.map(|list| {
+                    let mut set = FxHashSet::default();
+                    for r in list {
+                        set.insert(r);
+                        known.insert(r);
+                        if d.dom.get_by_ref(r).is_none() {
+                            changes.insert(r, true);
+                        }
                     }
-                    // A new member can enter an old watched root. Walk its
-                    // parent chain once instead of once per StyleLink/sheet.
-                    let mut current = r;
-                    while let Some(inst) = d.dom.get_by_ref(current) {
-                        let parent = inst.parent();
-                        if watch.roots.contains(&parent) {
+                    set
+                });
+                if let Some(set) = root_set.as_mut() {
+                    for mark in &marks {
+                        let r = match *mark {
+                            Mark::Tree(r) | Mark::Prop(r, _) => r,
+                        };
+                        if let Some(inst) = d.dom.get_by_ref(r) {
+                            if inst.class.as_str() == "StyleLink" && inst.parent().is_some() {
+                                set.insert(inst.parent());
+                            }
+                        }
+                    }
+                }
+                let root_ancestors: FxHashSet<Ref> = if let Some(set) = root_set.as_ref() {
+                    let mut anc = FxHashSet::default();
+                    for &root_r in set {
+                        let mut cur = d.dom.get_by_ref(root_r).map(|i| i.parent());
+                        let mut hops = 0u32;
+                        while let Some(p) = cur.filter(|p| p.is_some()) {
+                            if !anc.insert(p) || hops >= 256 {
+                                break;
+                            }
+                            cur = d.dom.get_by_ref(p).map(|i| i.parent());
+                            hops += 1;
+                        }
+                    }
+                    anc
+                } else {
+                    FxHashSet::default()
+                };
+                let under_any_root = |r: Ref, set: &FxHashSet<Ref>| -> bool {
+                    let mut cur = r;
+                    let mut hops = 0u32;
+                    while cur.is_some() && hops < 256 {
+                        if set.contains(&cur) {
                             return true;
                         }
-                        if parent.is_none() {
-                            break;
-                        }
-                        current = parent;
+                        cur = match d.dom.get_by_ref(cur) {
+                            Some(inst) => inst.parent(),
+                            None => break,
+                        };
+                        hops += 1;
                     }
                     false
+                };
+                for mark in marks {
+                    let (r, is_tree) = match mark {
+                        Mark::Tree(r) => (r, true),
+                        Mark::Prop(r, _) => (r, false),
+                    };
+                    if let Some(inst) = d.dom.get_by_ref(r) {
+                        if inst.children().is_empty() && !style_relevant_leaf(&inst.class) {
+                            continue;
+                        }
+                        if let Some(set) = root_set.as_ref() {
+                            if is_style_config(&inst.class)
+                                || root_ancestors.contains(&r)
+                                || under_any_root(r, set)
+                            {
+                                known.insert(r);
+                            } else if !changes.contains_key(&r) && !known.remove(&r) {
+                                continue;
+                            }
+                        } else {
+                            known.insert(r);
+                        }
+                    } else if root_set.is_some() && !changes.contains_key(&r) && !known.remove(&r) {
+                        continue;
+                    }
+                    if is_tree {
+                        changes.insert(r, true);
+                    } else {
+                        changes.entry(r).or_insert(false);
+                    }
                 }
-                rustudio_core::doc::Mark::Prop(r, _) => {
-                    watch.members.contains(&r) || watch.ancestors.contains(&r)
-                }
-            }))
-        })?,
-    )?;
-    g.set(
-        "style_watch_reset",
-        lua.create_function(move |lua, roots: Vec<Value>| {
-            let roots = read_roots(roots);
-            let mut w = world(lua)?;
-            let d = w.dm();
-            let mut watch = watch.borrow_mut();
-            let _scope = rustudio_core::bench::scope("input_style_watch_reset");
-            watch.members.clear();
-            watch.ancestors.clear();
-            for &root in &roots {
-                if d.dom.get_by_ref(root).is_none() { continue; }
-                watch.members.extend(d.dom.descendants_of(root).map(|inst| inst.referent()));
-                let mut ancestor = root;
-                while let Some(parent) = d.dom.get_by_ref(ancestor).map(|inst| inst.parent()).filter(Ref::is_some) {
-                    if !watch.ancestors.insert(parent) { break; }
-                    ancestor = parent;
+                (full, changes)
+            };
+            if changes.is_empty() {
+                return Ok((full, None));
+            }
+            let out = lua.create_table_with_capacity(0, changes.len())?;
+            for (r, tree) in changes {
+                if let Ok(v) = inst_value(lua, r) {
+                    out.raw_set(v, tree)?;
                 }
             }
-            watch.document = d.id;
-            d.take_style_marks();
-            watch.roots = roots;
-            Ok(())
+            Ok((full, Some(out)))
         })?,
     )?;
-    // Cheap revision/state snapshot for skipping idle prune() and step_styles() frames.
+    let last_hover = std::cell::RefCell::new(rustc_hash::FxHashMap::<Ref, u8>::default());
+    g.set(
+        "style_hover_changes",
+        lua.create_function(move |lua, ()| {
+            let mut last = last_hover.borrow_mut();
+            let mut now = {
+                let sh = crate::gui::share();
+                let mut now: rustc_hash::FxHashMap<_, _> = sh.hovered.iter().map(|&r| (r, 1u8)).collect();
+                if let Some(r) = sh.pressed { *now.entry(r).or_default() |= 2; }
+                now
+            };
+            let mut changed: Vec<_> = now.iter().filter_map(|(&r, &state)| (last.remove(&r) != Some(state)).then_some(r)).collect();
+            changed.extend(last.keys().copied());
+            std::mem::swap(&mut *last, &mut now);
+            let out = lua.create_table_with_capacity(changed.len(), 0)?;
+            for r in changed {
+                if world(lua)?.d().exists(r) {
+                    out.push(inst_value(lua, r)?)?;
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
     g.set(
         "style_state",
-        lua.create_function(|lua, ()| {
-            let _scope = rustudio_core::bench::scope("input_state");
-            use std::hash::{Hash, Hasher};
-            let (tree_rev, style_rev, vw, vh) = {
-                let w = world(lua)?;
-                let d = w.d();
-                (d.tree_revision, d.style_revision, w.input.view_size[0], w.input.view_size[1])
+        lua.create_function(|lua, states: bool| {
+            let (w, h) = {
+                let world = world(lua)?;
+                (world.input.view_size[0], world.input.view_size[1])
             };
-            let hover_sig = {
-                let sh = crate::gui::share();
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                sh.pressed.hash(&mut h);
-                sh.focus.hash(&mut h);
-                sh.hovered.len().hash(&mut h);
-                // Order-independent mix of hovered refs.
-                let mut x = 0u64;
-                for r in &sh.hovered {
-                    let mut rh = std::collections::hash_map::DefaultHasher::new();
-                    r.hash(&mut rh);
-                    x ^= rh.finish();
-                }
-                x.hash(&mut h);
-                (h.finish() & 0x001f_ffff_ffff_ffff) as i64
-            };
-            Ok((tree_rev as i64, style_rev as i64, vw as f64, vh as f64, hover_sig))
+            let hover = if states { compute_hover_sig().0 } else { 0 };
+            Ok((w as f64, h as f64, hover))
         })?,
     )?;
     g.set(
@@ -1504,36 +1992,78 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(LObject { class, methods })
         })?,
     )?;
-    // Studio's own proximity prompt UI (CoreScripts/ProximityPrompt.lua from
-    // the Studio install), with its two CoreGui-only requires shimmed.
+    // Match the device input reported by UserInputService. The CoreScripts
+    // and custom prompt UIs use PromptShown's input type to choose controls.
+    g.set(
+        "prompt_uses_touch",
+        lua.create_function(|_, ()| Ok(crate::touch_input::game_touch()))?,
+    )?;
+    // Default proximity prompt UI:
+    // 1. If CoreScripts already installed `CoreScripts/ProximityPrompt`, run
+    //    our built-in UI in guard mode (`guard_mode = true`) so it avoids
+    //    duplicating CoreScripts' BillboardGui while still guaranteeing a
+    //    visible, tappable prompt if CoreScripts' script failed on mobile.
+    // 2. Otherwise try Studio's `CoreScripts/ProximityPrompt.lua` with its
+    //    CoreGui shims, falling back directly to our built-in Luau prompt UI
+    //    (`guard_mode = false`) whenever Studio's source is absent or fails
+    //    shim matching.
     g.set(
         "prompt_ui",
-        lua.create_function(|lua, ()| {
-            let Some(dir) = rustudio_core::default_scripts::studio_dir() else { return Ok(Value::Nil) };
-            let path = dir.join("ExtraContent/scripts/CoreScripts/CoreScripts/ProximityPrompt.lua");
-            let Ok(mut src) = std::fs::read_to_string(&path) else { return Ok(Value::Nil) };
-            let shims: [(&str, &str); 6] = [
-                ("local CoreGui = game:GetService(\"CoreGui\")\n", ""),
-                ("local CorePackages = game:GetService(\"CorePackages\")\n", ""),
-                ("local RobloxGui = CoreGui.RobloxGui\n", ""),
-                (
-                    "local CoreUtility = require(RobloxGui.Modules.CoreUtility)",
-                    "local CoreUtility = { waitForChildOfClass = function(p, c) local x = p:FindFirstChildOfClass(c) while not x do p.ChildAdded:Wait() x = p:FindFirstChildOfClass(c) end return x end }",
-                ),
-                (
-                    "local AppFonts = require(CorePackages.Workspace.Packages.Style).AppFonts",
-                    "local AppFonts = { default = { getMedium = function() return Enum.Font.BuilderSansMedium end } }",
-                ),
-                ("UserInputService:GetPlatform() == Enum.Platform.OSX", "false"),
-            ];
-            for (from, to) in shims {
-                if !src.contains(from) {
-                    return Ok(Value::Nil);
-                }
-                src = src.replacen(from, to, 1);
+        lua.create_function(|lua, ()| -> mlua::Result<(Value, bool)> {
+            let core_has_prompt = world(lua).is_ok_and(|w| {
+                w.core_scripts.scripts.contains_key("CoreScripts/ProximityPrompt")
+            });
+            if core_has_prompt {
+                log::info!("Live prompt UI: CoreScripts/ProximityPrompt installed; loading built-in guard fallback");
+                let f = lua
+                    .load(LUAU_PROMPT_UI)
+                    .set_name("=rustudio.proximity_prompt_ui")
+                    .into_function()?;
+                return Ok((Value::Function(f), true));
             }
-            let f = lua.load(src).set_name("=CoreGui.RobloxGui.CoreScripts/ProximityPrompt").set_environment(crate::globals_parity::new_privileged_env(lua, None)?).into_function()?;
-            Ok(Value::Function(f))
+            if let Some(dir) = rustudio_core::default_scripts::studio_dir() {
+                let path = dir.join("ExtraContent/scripts/CoreScripts/CoreScripts/ProximityPrompt.lua");
+                if let Ok(mut src) = std::fs::read_to_string(&path) {
+                    let shims: [(&str, &str); 6] = [
+                        ("local CoreGui = game:GetService(\"CoreGui\")\n", ""),
+                        ("local CorePackages = game:GetService(\"CorePackages\")\n", ""),
+                        ("local RobloxGui = CoreGui.RobloxGui\n", ""),
+                        (
+                            "local CoreUtility = require(RobloxGui.Modules.CoreUtility)",
+                            "local CoreUtility = { waitForChildOfClass = function(p, c) local x = p:FindFirstChildOfClass(c) while not x do p.ChildAdded:Wait() x = p:FindFirstChildOfClass(c) end return x end }",
+                        ),
+                        (
+                            "local AppFonts = require(CorePackages.Workspace.Packages.Style).AppFonts",
+                            "local AppFonts = { default = { getMedium = function() return Enum.Font.BuilderSansMedium end } }",
+                        ),
+                        ("UserInputService:GetPlatform() == Enum.Platform.OSX", "false"),
+                    ];
+                    let mut matched = true;
+                    for (from, to) in shims {
+                        if !src.contains(from) {
+                            matched = false;
+                            break;
+                        }
+                        src = src.replacen(from, to, 1);
+                    }
+                    if matched {
+                        log::info!("Live prompt UI: Studio fallback source loaded");
+                        let f = lua
+                            .load(src)
+                            .set_name("=CoreGui.RobloxGui.CoreScripts/ProximityPrompt")
+                            .set_environment(crate::globals_parity::new_privileged_env(lua, None)?)
+                            .into_function()?;
+                        return Ok((Value::Function(f), false));
+                    }
+                    log::info!("Live prompt UI: Studio source shims did not match; using built-in fallback UI");
+                }
+            }
+            log::info!("Live prompt UI: built-in fallback UI loaded");
+            let f = lua
+                .load(LUAU_PROMPT_UI)
+                .set_name("=rustudio.proximity_prompt_ui")
+                .into_function()?;
+            Ok((Value::Function(f), false))
         })?,
     )?;
     // ContextActionService's touch buttons without Roblox's CoreScripts
@@ -1882,6 +2412,112 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod prompt_grid_tests {
+    use super::PromptGrid;
+    use glam::Vec3;
+    use rbx_dom_weak::{ustr, InstanceBuilder};
+    use rbx_dom_weak::types::{CFrame, Matrix3, Ref, Variant, Vector3};
+    use rustudio_core::doc::Document;
+
+    fn at(x: f32, y: f32, z: f32) -> CFrame {
+        CFrame::new(Vector3::new(x, y, z), Matrix3::identity())
+    }
+
+    /// The skip the live report measures (`prompt_grid_skips`): a frame that
+    /// marked nothing prompt-relevant must say so, and every property the
+    /// selection loop compares a candidate on must mark. `Enabled` is the one
+    /// that is not a frame, and the one whose absence would freeze the prompt
+    /// UI behind a skip.
+    #[test]
+    fn gui_prompt_grid_reports_whether_its_answer_could_have_changed() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let prompt = d.dom.insert(part, InstanceBuilder::new("ProximityPrompt").with_property("MaxActivationDistance", 10.0f32));
+        d.mark_tree(prompt);
+        let mut grid = PromptGrid::default();
+        // The first call rebuilds: a reader's first `marks_for` is All.
+        assert!(grid.sync(&mut d, Some(ws)));
+        assert_eq!(grid.nearby(Vec3::ZERO), [prompt]);
+        // Nothing marked since: the selection reading it again would get the
+        // same candidates, so the Lua side may reuse the ones it holds.
+        assert!(!grid.sync(&mut d, Some(ws)));
+        d.set_prop_live(prompt, ustr("Enabled"), Variant::Bool(false));
+        assert!(grid.sync(&mut d, Some(ws)));
+        assert!(!grid.sync(&mut d, Some(ws)));
+    }
+
+    #[test]
+    fn gui_prompt_grid_updates_only_relevant_cells_and_ancestry() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let folder = d.dom.insert(ws, InstanceBuilder::new("Folder"));
+        let part = d.dom.insert(folder, InstanceBuilder::new("Part").with_property("CFrame", at(-33.0, 0.0, 0.0)));
+        let attachment = d.dom.insert(part, InstanceBuilder::new("Attachment").with_property("CFrame", at(32.0, 0.0, 0.0)));
+        let mut grid = PromptGrid::default();
+        grid.sync(&mut d, Some(ws));
+        let prompt = d.dom.insert(attachment, InstanceBuilder::new("ProximityPrompt").with_property("MaxActivationDistance", 10.0f32));
+        d.mark_tree(prompt);
+        grid.sync(&mut d, Some(ws));
+        assert_eq!(grid.nearby(Vec3::ZERO), [prompt]);
+
+        d.set_prop_live(part, ustr("CFrame"), Variant::CFrame(at(32.0, 0.0, 0.0)));
+        grid.sync(&mut d, Some(ws));
+        assert!(grid.nearby(Vec3::ZERO).is_empty());
+        assert_eq!(grid.nearby(Vec3::splat(63.0)), [prompt]);
+
+        d.dom.get_by_ref_mut(attachment).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(at(-33.0, 0.0, 0.0)));
+        d.mark_prop(attachment, ustr("Position"));
+        grid.sync(&mut d, Some(ws));
+        assert_eq!(grid.nearby(Vec3::ZERO), [prompt]);
+
+        d.dom.transfer_within(folder, Ref::none());
+        d.mark_tree(folder);
+        grid.sync(&mut d, Some(ws));
+        assert!(grid.nearby(Vec3::ZERO).is_empty());
+        d.dom.transfer_within(folder, ws);
+        d.mark_tree(folder);
+        grid.sync(&mut d, Some(ws));
+        assert_eq!(grid.nearby(Vec3::ZERO), [prompt]);
+
+        d.dom.destroy(folder);
+        d.mark_tree(folder);
+        grid.sync(&mut d, Some(ws));
+        assert!(grid.entries.is_empty());
+        assert!(grid.dependents.is_empty());
+        assert!(grid.cells.is_empty());
+    }
+
+    #[test]
+    fn gui_prompt_grid_preserves_long_ranges_and_tracks_model_pivots() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(96.0, 0.0, 0.0)));
+        let long = d.dom.insert(part, InstanceBuilder::new("ProximityPrompt").with_property("MaxActivationDistance", 100.0f32));
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let pivot = d.dom.insert(model, InstanceBuilder::new("ProximityPrompt"));
+        let mut grid = PromptGrid::default();
+        grid.sync(&mut d, Some(ws));
+        let nearby = grid.nearby(Vec3::ZERO);
+        assert_eq!(nearby.len(), 2);
+        assert!(nearby.contains(&long));
+        assert!(nearby.contains(&pivot));
+
+        d.set_prop_live(long, ustr("MaxActivationDistance"), Variant::Float32(10.0));
+        grid.sync(&mut d, Some(ws));
+        assert_eq!(grid.nearby(Vec3::ZERO), [pivot]);
+
+        let model_part = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(96.0, 0.0, 0.0)));
+        d.mark_tree(model_part);
+        grid.sync(&mut d, Some(ws));
+        assert!(grid.nearby(Vec3::ZERO).is_empty());
+        d.set_prop_live(model_part, ustr("CFrame"), Variant::CFrame(at(0.0, 0.0, 0.0)));
+        grid.sync(&mut d, Some(ws));
+        assert_eq!(grid.nearby(Vec3::ZERO), [pivot]);
+    }
 }
 
 #[cfg(test)]

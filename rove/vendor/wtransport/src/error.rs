@@ -92,10 +92,23 @@ pub enum ConnectingError {
     #[error("server rejected WebTransport session request")]
     SessionRejected,
 
+    /// Request rejected with an explicit non-2xx HTTP/3 status code.
+    #[error("server rejected WebTransport session request (HTTP {0})")]
+    SessionRejectedStatus(u16),
+
     /// The expected server capability header was missing, malformed, or did
     /// not match the exact value sent by the client.
     #[error("server capability response did not match the request")]
     ServerCapabilitiesMismatch,
+
+    /// Server returned 200 OK but its `x-rbx-capabilities` header was missing or malformed.
+    #[error("server capability response invalid (HTTP {status}: {reason})")]
+    ServerCapabilitiesInvalid {
+        /// HTTP/3 response status code.
+        status: u16,
+        /// Non-secret diagnostic describing why the capability header was rejected.
+        reason: String,
+    },
 
     /// Cannot use reserved key for additional headers.
     #[error("additional header '{0}' is reserved")]

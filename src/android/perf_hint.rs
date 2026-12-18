@@ -19,10 +19,16 @@
 //! −4, what the system gives an app's RenderThread): `android_main` runs
 //! on a thread of android-activity's at the default priority, level with
 //! the editor's own workers (texture decoding, downloads, the content
-//! install), and a frame should not wait its turn behind them.
-//! `RUSTUDIO_NO_PERF_HINT=1` leaves both off. Nothing here fails loudly:
-//! a device without the service (API 30 and below, or a vendor that
-//! returns no session) is logged once and that's that.
+//! install), and a frame should not wait its turn behind them. On a phone
+//! with more than one core class the thread is also pinned to the fast
+//! cores (`pin_to_fast_cores`) unless `RUSTUDIO_PIN_BIG=0`: a frame that
+//! the governor cannot hurry and the scheduler keeps on a little core
+//! misses its vsync whatever the clocks do.
+//! `RUSTUDIO_NO_PERF_HINT=1` leaves the session and the priority boost off;
+//! fast-core pinning is independent.
+//! Nothing here fails loudly: a device without the service (API 30 and
+//! below, or a vendor that returns no session) is logged once and that's
+//! that.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -67,14 +73,20 @@ fn raise_priority() -> Result<(), String> {
     })
 }
 
-/// `RUSTUDIO_PIN_BIG=1`: this thread runs only on the cores that are not the
-/// slowest class (a Snapdragon 865's gold and prime cores, not its four
-/// little ones). The log of a Note20 Ultra showed the device handing out no
-/// hint session, making the frame thread a candidate for this experiment.
-/// Gameplay and physics may run on separate workers.
-/// Off by default: threads this one starts afterwards inherit the mask, and
-/// the big cores run hotter, so measure it (`frame pacing` in the log)
-/// before leaving it on.
+
+/// This thread runs only on the cores that are not the slowest class (a
+/// Snapdragon 865's gold and prime cores, not its four little ones). On by
+/// default: the frame thread left to the scheduler lands on a little core
+/// often enough to miss vsync, and the hint session above is handed out by
+/// only some devices (the Note20 Ultra's log showed none).
+/// `RUSTUDIO_PIN_BIG=0` turns it off.
+///
+/// The mask is never widened past what the OS or an enclosing cpuset gave
+/// the thread, and nothing is pinned unless at least two cores read faster
+/// than the slowest class (a homogeneous SoC is left alone). Threads this
+/// one starts afterwards inherit the mask, and the big cores run hotter:
+/// watch `frame pacing` (the log's 10 s line) before deciding a device is
+/// better off unpinned.
 fn fast_cores(cores: &[(usize, u64)]) -> Option<Vec<usize>> {
     let slowest = cores.iter().map(|&(_, khz)| khz).min()?;
     let fast: Vec<_> = cores.iter().filter(|&&(_, khz)| khz > slowest).map(|&(cpu, _)| cpu).collect();
@@ -82,8 +94,8 @@ fn fast_cores(cores: &[(usize, u64)]) -> Option<Vec<usize>> {
 }
 
 fn pin_to_fast_cores() -> Result<String, String> {
-    if !std::env::var_os("RUSTUDIO_PIN_BIG").is_some_and(|v| v != "0") {
-        return Err("RUSTUDIO_PIN_BIG not set".into());
+    if !rustudio_core::rustudio_settings::pin_big() {
+        return Err("disabled by RUSTUDIO_PIN_BIG".into());
     }
     // Do not widen the mask the OS or an enclosing cpuset gave this thread.
     // SAFETY: the initialized cpu_set_t is writable and pid 0 is this thread.
@@ -156,18 +168,22 @@ fn open(target: Duration) -> Result<Session, String> {
 /// display) against the budget it has (`target`: the display's period).
 /// Opens the session on the first call.
 pub fn frame(actual: Duration, target: Duration) {
-    if !wanted() || target.is_zero() {
+    if target.is_zero() {
         return;
     }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let State::Untried = *state {
-        match raise_priority() {
-            Ok(()) => log::info!("frame thread {}: display priority", tid()),
-            Err(e) => log::info!("frame thread {}: priority unchanged ({e})", tid()),
-        }
         match pin_to_fast_cores() {
             Ok(cores) => log::info!("frame thread {}: pinned to {cores}", tid()),
             Err(e) => log::info!("frame thread {}: not pinned ({e})", tid()),
+        }
+        if !wanted() {
+            *state = State::Off;
+            return;
+        }
+        match raise_priority() {
+            Ok(()) => log::info!("frame thread {}: display priority", tid()),
+            Err(e) => log::info!("frame thread {}: priority unchanged ({e})", tid()),
         }
         *state = match open(target) {
             Ok(s) => {

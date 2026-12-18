@@ -413,21 +413,107 @@ enum Img {
     Failed,
 }
 
-/// An image's pixels and its mip levels (`half_image` each), or None when
-/// it doesn't decode.
-type DecodedImage = (String, Option<(egui::ColorImage, Vec<egui::ColorImage>)>);
+/// An image's logical (original) pixel size, uploaded base image, and its mip
+/// levels (`half_image` each), or None when it doesn't decode.
+type DecodedImage = (String, Option<([usize; 2], egui::ColorImage, Vec<egui::ColorImage>)>);
 
-fn decode_gui_image(bytes: &[u8]) -> Option<(egui::ColorImage, Vec<egui::ColorImage>)> {
+/// Maximum uploaded GUI texture side (sprite-sheet UV math still uses the
+/// original decoded dimensions so ImageRectOffset/Size stay exact).
+fn gui_max_dim() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 512,
+        MemoryTier::Low | MemoryTier::Standard if cfg!(target_os = "android") => 1024,
+        _ => usize::MAX,
+    }
+}
+
+/// Maximum uploaded 3D FX (particle/beam/trail) texture side.
+fn fx_max_dim() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 256,
+        MemoryTier::Low | MemoryTier::Standard if cfg!(target_os = "android") => 512,
+        _ => usize::MAX,
+    }
+}
+
+/// Tier-aware LRU budgets for GUI and 3D FX textures (prevents unbounded VRAM
+/// growth in long sessions with hundreds of shop/inventory/pet UI icons).
+fn gui_image_byte_budget() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 16 << 20,
+        MemoryTier::Low => 32 << 20,
+        MemoryTier::Standard if cfg!(target_os = "android") => 64 << 20,
+        _ => 512 << 20,
+    }
+}
+
+fn gui_image_count_budget() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 96,
+        MemoryTier::Low => 128,
+        MemoryTier::Standard if cfg!(target_os = "android") => 160,
+        _ => 2048,
+    }
+}
+
+fn fx_image_byte_budget() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 8 << 20,
+        MemoryTier::Low => 16 << 20,
+        MemoryTier::Standard if cfg!(target_os = "android") => 32 << 20,
+        _ => 256 << 20,
+    }
+}
+
+fn fx_image_count_budget() -> usize {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 32,
+        MemoryTier::Low => 48,
+        MemoryTier::Standard if cfg!(target_os = "android") => 64,
+        _ => 1024,
+    }
+}
+
+/// Grace period (frames) before an unreferenced texture can be evicted.
+fn image_evict_age() -> u64 {
+    use rustudio_core::heap::MemoryTier;
+    match rustudio_core::heap::memory_tier() {
+        MemoryTier::UltraLow => 60,
+        MemoryTier::Low => 120,
+        _ => 180,
+    }
+}
+
+fn decode_gui_image(bytes: &[u8]) -> Option<([usize; 2], egui::ColorImage, Vec<egui::ColorImage>)> {
     let img = rustudio_core::texture::decode(bytes).ok()?;
-    let size = [img.width as usize, img.height as usize];
-    let base = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
+    let orig_size = [img.width as usize, img.height as usize];
+    let mut base = egui::ColorImage::from_rgba_unmultiplied(orig_size, &img.pixels);
+    let max_dim = gui_max_dim();
+    if max_dim != usize::MAX {
+        while base.size[0].max(base.size[1]) > max_dim {
+            base = half_image(&base);
+        }
+    }
     let mut levels = Vec::new();
     let mut cur = base.clone();
-    while levels.len() < 8 && (cur.size[0] >= 8 || cur.size[1] >= 8) {
+    // On Android / UltraLow keep at most 1–2 mip levels instead of 8 (down to 4px)
+    // to cut per-image Vulkan/GLES texture allocations.
+    let (max_levels, min_side) = match rustudio_core::heap::memory_tier() {
+        rustudio_core::heap::MemoryTier::UltraLow => (1, 128),
+        _ if cfg!(target_os = "android") => (2, 64),
+        _ => (8, 8),
+    };
+    while levels.len() < max_levels && (cur.size[0] >= min_side || cur.size[1] >= min_side) {
         cur = half_image(&cur);
         levels.push(cur.clone());
     }
-    Some((base, levels))
+    Some((orig_size, base, levels))
 }
 
 /// Decodes an image for 3D effects (particles, sparkles, beams, trails) as
@@ -436,11 +522,21 @@ fn decode_gui_image(bytes: &[u8]) -> Option<(egui::ColorImage, Vec<egui::ColorIm
 /// and premultiply (or split RGB/A) in the fragment shader after filtering.
 fn decode_fx_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     let img = rustudio_core::texture::decode(bytes).ok()?;
-    let size = [img.width as usize, img.height as usize];
+    let max_dim = fx_max_dim();
+    let (w, h, raw) = if max_dim != usize::MAX && img.width.max(img.height) as usize > max_dim {
+        let scale = max_dim as f32 / img.width.max(img.height) as f32;
+        let nw = ((img.width as f32 * scale).round() as u32).max(1);
+        let nh = ((img.height as f32 * scale).round() as u32).max(1);
+        let resized = image::RgbaImage::from_raw(img.width, img.height, img.pixels)
+            .map(|src| image::imageops::resize(&src, nw, nh, image::imageops::FilterType::Triangle).into_raw())?;
+        (nw as usize, nh as usize, resized)
+    } else {
+        (img.width as usize, img.height as usize, img.pixels)
+    };
+    let size = [w, h];
     // `Color32::from_rgba_premultiplied` stores the four bytes untouched so
     // wgpu uploads and mipmaps straight RGBA8 without egui premultiplication.
-    let pixels = img
-        .pixels
+    let pixels = raw
         .chunks_exact(4)
         .map(|p| Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
         .collect();
@@ -515,6 +611,14 @@ pub struct Gui {
     vf_walked: HashMap<Ref, Option<egui::TextureId>>,
     vf_live: HashSet<Ref>,
     images: HashMap<String, Img>,
+    /// Monotonic GUI frame counter for LRU eviction of offscreen textures.
+    image_frame: u64,
+    /// Last GUI frame each key in `images` / `fx_images` was touched.
+    image_used: HashMap<String, u64>,
+    fx_image_used: HashMap<String, u64>,
+    /// Hidden and disabled GUI images awaiting bounded background preparation.
+    image_warm_queue: std::collections::VecDeque<Ref>,
+    image_warm_set: HashSet<Ref>,
     /// Images being decoded off the main thread (`texture`), the channel
     /// their pixels come back on, and decoded ones waiting for their upload.
     images_decoding: HashSet<String>,
@@ -615,8 +719,8 @@ pub struct Gui {
     root_boxes: rustc_hash::FxHashMap<Ref, Vec<(Ref, GuiBox)>>,
     /// ScreenGuis drawn as they were last frame (gui_input.rs `RootCache`).
     cache: rustc_hash::FxHashMap<Ref, input::RootCache>,
-    /// Model billboard anchors, invalidated through the document journal.
-    billboard_model_centers: HashMap<Ref, Option<Vec3>>,
+    /// Model billboard world-AABB `(center, half_extents)`, invalidated through the document journal.
+    billboard_model_centers: HashMap<Ref, Option<(Vec3, Vec3)>>,
     /// Workspace SurfaceGuis' own placement properties (gui_input.rs
     /// `SurfaceSpec`), invalidated through the document journal.
     surface_specs: rustc_hash::FxHashMap<Ref, input::SurfaceSpec>,
@@ -2169,6 +2273,45 @@ impl Gui {
         }
     }
 
+    /// Queue an ImageLabel/ImageButton irrespective of visibility. This only
+    /// prepares assets; it never walks, renders or registers GUI input hits.
+    /// On Android, skip eager background warming of hidden menus/tabs so
+    /// offscreen shop/inventory icons do not flood GPU VRAM (~1 GB leak in
+    /// UI-heavy places); visible images still decode on demand when drawn.
+    fn queue_image_warm(&mut self, d: &Document, r: Ref) {
+        if cfg!(target_os = "android") {
+            return;
+        }
+        if d.dom.get_by_ref(r).is_some_and(|i| matches!(i.class.as_str(), "ImageLabel" | "ImageButton"))
+            && self.image_warm_set.insert(r)
+        {
+            self.image_warm_queue.push_back(r);
+        }
+    }
+
+    /// A small round-robin budget avoids a large hidden UI monopolising the
+    /// frame or network. Pending fetches are revisited as assets arrive.
+    fn warm_gui_images(&mut self, ctx: &egui::Context, store: &mut AssetStore,
+        doc_dir: Option<&std::path::Path>, d: &Document)
+    {
+        let count = self.image_warm_queue.len().min(4);
+        for _ in 0..count {
+            let Some(r) = self.image_warm_queue.pop_front() else { break };
+            self.image_warm_set.remove(&r);
+            if !d.dom.get_by_ref(r).is_some_and(|i| matches!(i.class.as_str(), "ImageLabel" | "ImageButton")) { continue; }
+            let id = text_prop(d, r, "Image");
+            if id.is_empty() || !store.allows(&id) { continue; }
+            // Background readiness must not invalidate an unrelated visible GUI
+            // root's render cache. The visible walk has its own loading flag.
+            let saved = self.no_cache;
+            let ready = self.texture(ctx, store, doc_dir, &id).is_some();
+            self.no_cache = saved;
+            if !ready && !matches!(self.images.get(&id), Some(Img::Failed)) {
+                self.queue_image_warm(d, r);
+            }
+        }
+    }
+
     /// An image as an egui texture (and its pixel size), loaded on first use.
     pub fn texture(
         &mut self,
@@ -2212,6 +2355,7 @@ impl Gui {
             self.poll_images(ctx);
         }
         if let Some(i) = self.images.get(id) {
+            self.image_used.insert(id.to_string(), self.image_frame);
             return match i {
                 Img::Ready(h, s) => Some((h.id(), *s)),
                 Img::Failed => None,
@@ -2285,10 +2429,10 @@ impl Gui {
         if let Some((_, rx)) = &self.image_decode {
             self.images_ready.extend(rx.try_iter());
         }
-        let mut budget: usize = 8 << 20;
+        let mut budget: usize = if cfg!(target_os = "android") { 4 << 20 } else { 8 << 20 };
         let mut first = true;
         while let Some((_, decoded)) = self.images_ready.front() {
-            let bytes = decoded.as_ref().map_or(0, |(base, _)| base.pixels.len() * 4 * 4 / 3);
+            let bytes = decoded.as_ref().map_or(0, |(_, base, _)| base.pixels.len() * 4 * 4 / 3);
             if !first && bytes > budget {
                 ctx.request_repaint();
                 break;
@@ -2307,9 +2451,9 @@ impl Gui {
         &mut self,
         ctx: &egui::Context,
         id: &str,
-        decoded: Option<(egui::ColorImage, Vec<egui::ColorImage>)>,
+        decoded: Option<([usize; 2], egui::ColorImage, Vec<egui::ColorImage>)>,
     ) -> Option<(egui::TextureId, [usize; 2])> {
-        let Some((base, levels)) = decoded else {
+        let Some((orig_size, base, levels)) = decoded else {
             self.images.insert(id.to_string(), Img::Failed);
             return None;
         };
@@ -2319,12 +2463,156 @@ impl Gui {
             .map(|(i, level)| ctx.load_texture(format!("gui:{id}#{}", i + 1), level, egui::TextureOptions::LINEAR))
             .collect();
         self.mips.insert(id.to_string(), levels);
-        let size = base.size;
         let h = ctx.load_texture(format!("gui:{id}"), base, egui::TextureOptions::LINEAR);
-        let out = (h.id(), size);
-        self.images.insert(id.to_string(), Img::Ready(h, size));
+        let out = (h.id(), orig_size);
+        self.images.insert(id.to_string(), Img::Ready(h, orig_size));
+        self.image_used.insert(id.to_string(), self.image_frame);
         share().loaded.insert(id.to_string());
         Some(out)
+    }
+
+    /// Evicts least-recently-used GUI and 3D FX textures once they exceed the
+    /// session budget, skipping any texture still referenced by a live cached
+    /// `RootCache` or `BillboardArchive`. Returns `true` if any GUI image was
+    /// evicted (caller should clear `self.memo` so no memo holds a stale id).
+    pub(super) fn evict_unused_images(&mut self) -> bool {
+        self.evict_unused_images_with(
+            gui_image_byte_budget(),
+            gui_image_count_budget(),
+            fx_image_byte_budget(),
+            fx_image_count_budget(),
+            image_evict_age(),
+        )
+    }
+
+    /// Reclaims cached GUI/FX textures, display caches, and text layout memos
+    /// under OS memory pressure (`onLowMemory` / low `MemAvailable`).
+    pub fn trim_memory(&mut self) {
+        self.text_fit.trim_memory();
+        self.cache.clear();
+        self.billboard_canvases.clear();
+        self.memo.clear();
+        self.image_warm_queue.clear();
+        self.image_warm_queue.shrink_to_fit();
+        self.image_warm_set.clear();
+        self.image_warm_set.shrink_to_fit();
+        let _ = self.evict_unused_images_with(0, 0, 0, 0, 2);
+    }
+
+    fn evict_unused_images_with(
+        &mut self,
+        gui_byte_budget: usize,
+        gui_count_budget: usize,
+        fx_byte_budget: usize,
+        fx_count_budget: usize,
+        min_age: u64,
+    ) -> bool {
+        let mut evicted_gui = false;
+        let now = self.image_frame;
+
+        let mut gui_bytes: usize = 0;
+        let mut gui_ready: usize = 0;
+        for (id, img) in &self.images {
+            if let Img::Ready(h, _) = img {
+                gui_ready += 1;
+                let [w, hh] = h.size();
+                gui_bytes += w * hh * 4;
+                if let Some(levels) = self.mips.get(id) {
+                    for l in levels {
+                        let [lw, lh] = l.size();
+                        gui_bytes += lw * lh * 4;
+                    }
+                }
+            }
+        }
+        if gui_bytes > gui_byte_budget || gui_ready > gui_count_budget {
+            let mut pinned: HashSet<egui::TextureId> = HashSet::new();
+            for rc in self.cache.values() {
+                rc.collect_texture_ids(&mut pinned);
+            }
+            for arch in self.billboard_canvases.values() {
+                arch.collect_texture_ids(&mut pinned);
+            }
+            let mut candidates: Vec<(u64, usize, String)> = Vec::new();
+            for (id, img) in &self.images {
+                if self.editable_gens.contains_key(id) {
+                    continue;
+                }
+                let Img::Ready(h, _) = img else { continue };
+                let last = self.image_used.get(id).copied().unwrap_or(0);
+                if now.saturating_sub(last) < min_age {
+                    continue;
+                }
+                if pinned.contains(&h.id()) {
+                    continue;
+                }
+                let mips_pinned = self
+                    .mips
+                    .get(id)
+                    .is_some_and(|lvls| lvls.iter().any(|l| pinned.contains(&l.id())));
+                if mips_pinned {
+                    continue;
+                }
+                let [w, hh] = h.size();
+                let mut bytes = w * hh * 4;
+                if let Some(levels) = self.mips.get(id) {
+                    for l in levels {
+                        let [lw, lh] = l.size();
+                        bytes += lw * lh * 4;
+                    }
+                }
+                candidates.push((last, bytes, id.clone()));
+            }
+            candidates.sort_by_key(|(last, _, _)| *last);
+            for (_, bytes, id) in candidates {
+                if gui_bytes <= gui_byte_budget && gui_ready <= gui_count_budget {
+                    break;
+                }
+                self.images.remove(&id);
+                self.mips.remove(&id);
+                self.image_used.remove(&id);
+                gui_bytes = gui_bytes.saturating_sub(bytes);
+                gui_ready = gui_ready.saturating_sub(1);
+                evicted_gui = true;
+            }
+        }
+
+        let mut fx_bytes: usize = 0;
+        let mut fx_ready: usize = 0;
+        for entry in self.fx_images.values() {
+            if let Some(h) = entry {
+                fx_ready += 1;
+                let [w, hh] = h.size();
+                fx_bytes += w * hh * 4;
+            }
+        }
+        if fx_bytes > fx_byte_budget || fx_ready > fx_count_budget {
+            let mut candidates: Vec<(u64, usize, String)> = self
+                .fx_images
+                .iter()
+                .filter_map(|(id, entry)| {
+                    let h = entry.as_ref()?;
+                    let last = self.fx_image_used.get(id).copied().unwrap_or(0);
+                    if now.saturating_sub(last) < min_age {
+                        return None;
+                    }
+                    let [w, hh] = h.size();
+                    Some((last, w * hh * 4, id.clone()))
+                })
+                .collect();
+            candidates.sort_by_key(|(last, _, _)| *last);
+            for (_, bytes, id) in candidates {
+                if fx_bytes <= fx_byte_budget && fx_ready <= fx_count_budget {
+                    break;
+                }
+                self.fx_images.remove(&id);
+                self.fx_image_used.remove(&id);
+                fx_bytes = fx_bytes.saturating_sub(bytes);
+                fx_ready = fx_ready.saturating_sub(1);
+            }
+        }
+
+        evicted_gui
     }
 
     /// Straight (unpremultiplied) RGBA texture for 3D effects (ParticleEmitter,
@@ -2343,6 +2631,7 @@ impl Gui {
             for (name, decoded) in ready {
                 self.fx_images_decoding.remove(&name);
                 let handle = decoded.map(|img| ctx.load_texture(format!("fx:{name}"), img, egui::TextureOptions::LINEAR));
+                self.fx_image_used.insert(name.clone(), self.image_frame);
                 self.fx_images.insert(name, handle);
             }
         }
@@ -2350,6 +2639,7 @@ impl Gui {
             return None;
         }
         if let Some(entry) = self.fx_images.get(id) {
+            self.fx_image_used.insert(id.to_string(), self.image_frame);
             return entry.as_ref().map(|h| h.id());
         }
         if self.fx_images_decoding.contains(id) {
@@ -2358,10 +2648,11 @@ impl Gui {
         let mut bytes = match store.content(id, doc_dir) {
             Fetch::Ready(b) => b,
             Fetch::Pending => return None,
-            Fetch::Unavailable(_) => {
-                self.fx_images.insert(id.to_string(), None);
-                return None;
-            }
+            // The store retries its own failures (`failed` drains into
+            // `deferred`), so a miss here is transient: caching None would
+            // poison the emitter for the rest of the session even after the
+            // asset arrives — and the draw path skips texture-less effects.
+            Fetch::Unavailable(_) => return None,
         };
         if bytes.starts_with(b"<roblox") {
             let inner = Document::decode(&bytes).ok().and_then(|dom| {
@@ -2375,7 +2666,9 @@ impl Gui {
             });
             match inner.map(|i| store.content(&i, doc_dir)) {
                 Some(Fetch::Ready(b)) => bytes = b,
-                Some(Fetch::Pending) => return None,
+                // Transient too — the inner id is retried with the outer one.
+                Some(Fetch::Pending) | Some(Fetch::Unavailable(_)) => return None,
+                // No Texture property anywhere in the file: permanent.
                 _ => {
                     self.fx_images.insert(id.to_string(), None);
                     return None;

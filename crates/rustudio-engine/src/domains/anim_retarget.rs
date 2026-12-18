@@ -258,9 +258,9 @@ impl Rig {
 /// lengths then bytes, transforms as 12 floats R00..R22 X Y Z), each after a
 /// u32 version and a u32 count. Entries with label 0, no name and no parent
 /// past the first are unused slots.
-pub fn parse_rig_data(doc: &Document, r: Ref) -> Option<Rig> {
+fn parse_rig_data_with(prop: impl Fn(&str) -> Option<Variant>) -> Option<Rig> {
     let bytes = |k: &str| -> Option<Vec<u8>> {
-        match doc.prop(r, k) {
+        match prop(k) {
             Some(Variant::BinaryString(b)) => Some(AsRef::<[u8]>::as_ref(&b).to_vec()),
             Some(Variant::String(s)) => Some(s.into_bytes()),
             _ => None,
@@ -318,6 +318,10 @@ pub fn parse_rig_data(doc: &Document, r: Ref) -> Option<Rig> {
     Some(Rig { nodes })
 }
 
+pub fn parse_rig_data(doc: &Document, r: Ref) -> Option<Rig> {
+    parse_rig_data_with(|k| doc.prop(r, k))
+}
+
 /// A clip's source rig as Studio loads it: the AnimationRigData parsed,
 /// then the same post-load fixup the character rig gets (Studio →
 /// TPoser Studio, current Studio 63eb6055): the clip loaders
@@ -328,6 +332,14 @@ pub fn parse_rig_data(doc: &Document, r: Ref) -> Option<Rig> {
 /// the blocky adjustment, so on a blocky avatar it needs no correction.
 pub fn clip_rig(doc: &Document, r: Ref) -> Option<Rig> {
     let mut rig = parse_rig_data(doc, r)?;
+    tposer(&mut rig);
+    Some(rig)
+}
+
+/// Worker-thread equivalent of `clip_rig` operating directly on a standalone
+/// decoded `WeakDom` without transferring instances into the live DataModel.
+pub fn clip_rig_dom(dom: &rbx_dom_weak::WeakDom, r: Ref) -> Option<Rig> {
+    let mut rig = parse_rig_data_with(|k| rustudio_core::doc::dom_prop(dom, r, k))?;
     tposer(&mut rig);
     Some(rig)
 }

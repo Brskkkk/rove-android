@@ -7,7 +7,7 @@ use crate::{
     ping_responder::{
         DeliveryRoute, IntegrityStatusEvidence, PingResponder, PingTelemetryProvider, PrepareError,
         ReplicationPingStats, TelemetryProviderError, MAX_FLUSH_BATCH, PING_APPLICATION,
-        PING_CHANNEL,
+        PING_CHANNEL, PING_RELIABLE_CHANNEL,
     },
     session_integrity::SessionIntegrity,
 };
@@ -18,6 +18,47 @@ use rove_client_core::{
         Connection, TransportError,
     },
 };
+
+/// Client-initiated ("kind-5") replication ping, the one a real Roblox client
+/// emits every ~0.5 s. This is NOT the reply path (`PingResponder`/
+/// `encode_ping_reply`), which answers the server's own pings; it is the
+/// client's own periodic ping request, which the server answers with a
+/// PingBack so RTT ("Data Ping") can be measured from the round trip.
+///
+/// It is a *Basic* PingItem: this 0.750 build's replicator decodes PingItem
+/// flags only as {0,1,4,5} (`PingFlags::from_bits` in `ping_responder.rs`:
+/// bit0 = six reply words, bit2 = one extra word), with no stats-float or
+/// tracer bits. A client request therefore uses flags `0`, the same shape the
+/// server's own requests arrive in (which this client already replies to), so
+/// the server accepts it. (The previous `0x16` form carried stats floats the
+/// protocol has no field for; the server read past the item and protocol-closed
+/// the session — CLOSE code 15, class 0x40 — ~1.5 s after the first one.)
+///   `[131, 5, 0]` header, then timestamp:u64, request_word:u32 (echoed back),
+///   trailer:[u32;2], route:u8 (0 reliable / 1 unreliable), `0` terminator.
+pub(crate) const CLIENT_PING_FLAGS: u8 = 0;
+
+/// Fields of a client-initiated ping. A client ping request is a *Basic*
+/// PingItem (flags = 0), exactly like the server's own ping requests that this
+/// client replies to; the only live field is the clock word, which the server
+/// echoes back in its PingBack so RTT/Data Ping can be derived from the round
+/// trip. (The earlier form carried stats floats under flags `0x16`, but this
+/// build's replicator only accepts flags {0,1,4,5} — see `encode_client_ping`.)
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientPingFields {
+    pub clock_word: u32,
+}
+
+pub(crate) fn encode_client_ping(fields: ClientPingFields, unreliable: bool) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(25);
+    bytes.extend_from_slice(&[0x83, 5, CLIENT_PING_FLAGS]); // ID_DATA, PingItem request, Basic flags.
+    bytes.extend_from_slice(&u64::from(fields.clock_word).to_le_bytes()); // timestamp
+    bytes.extend_from_slice(&fields.clock_word.to_le_bytes()); // request_word (server echoes it)
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // trailer word 0
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // trailer word 1
+    bytes.push(u8::from(unreliable)); // route: 0 reliable / 1 unreliable
+    bytes.push(0); // Item terminator.
+    bytes
+}
 use serde_json::{json, Value};
 use std::time::Instant;
 
@@ -47,7 +88,10 @@ impl SessionPingTelemetry {
         Self {
             clock,
             // Bit 48 only changes InputReplicator packets (input_sender), not pings.
-            supported_profile: matches!(negotiated & !crate::input_sender::CAMERA_CAPABILITY, 0 | 0x10_0000),
+            supported_profile: matches!(
+                negotiated & !crate::input_sender::CAMERA_CAPABILITY,
+                0 | 0x10_0000
+            ),
             extended_family_seen: false,
             integrity,
         }
@@ -144,6 +188,25 @@ impl PingWriter {
             .map_err(|_| "unreliable-application-send-failed")
     }
 
+    /// Emit one client-initiated kind-5 ping on both channels the real client
+    /// uses: a reliable copy on 4:1 and an unreliable datagram copy on 4:3.
+    /// Gated by the caller (the `ROVE_CLIENT_PING` diagnostic flag); shipped
+    /// default behaviour never calls this.
+    pub(crate) async fn send_client_ping(
+        &mut self,
+        sender: &ReliableSender,
+        connection: &Connection,
+        fields: ClientPingFields,
+    ) -> Result<(), &'static str> {
+        let reliable = encode_client_ping(fields, false);
+        sender
+            .send(PING_APPLICATION, 1, &reliable)
+            .await
+            .map_err(|_| "client-ping-reliable-send-failed")?;
+        let unreliable = encode_client_ping(fields, true);
+        self.send_unreliable(sender, connection, &unreliable).await
+    }
+
     pub(crate) async fn flush<P: PingTelemetryProvider>(
         &mut self,
         responder: &mut PingResponder,
@@ -157,11 +220,13 @@ impl PingWriter {
             };
             let mut token = None;
             let mut prepare_error = None;
+            let mut sent: (u8, usize) = (0, 0);
             let written = match route {
                 DeliveryRoute::Reliable => {
                     let mut prepare = || match responder.prepare(telemetry) {
                         Ok(Some(value)) => {
                             token = Some(value.token());
+                            sent = (crate::net_inspector::payload_id(value.payload()), value.payload().len());
                             Some(PreparedPayload(value))
                         }
                         Ok(None) => None,
@@ -171,12 +236,13 @@ impl PingWriter {
                         }
                     };
                     sender
-                        .send_generated(PING_APPLICATION, PING_CHANNEL, &mut prepare)
+                        .send_generated(PING_APPLICATION, PING_RELIABLE_CHANNEL, &mut prepare)
                         .await
                 }
                 DeliveryRoute::Unreliable => match responder.prepare(telemetry) {
                     Ok(Some(value)) => {
                         token = Some(value.token());
+                        sent = (crate::net_inspector::payload_id(value.payload()), value.payload().len());
                         self.send_unreliable(sender, connection, value.payload())
                             .await
                             .map(|_| true)
@@ -193,6 +259,11 @@ impl PingWriter {
                 responder
                     .commit(token, matches!(written, Ok(true)))
                     .map_err(|_| "ping-send-accounting-invalid")?;
+            }
+            if matches!(written, Ok(true)) {
+                crate::net_inspector::packet(crate::net_inspector::Dir::Out, sent.0,
+                    crate::net_inspector::Category::Connection, sent.1, None,
+                    || ("Ping reply".into(), Vec::new()));
             }
             written.map_err(|_| "ping-reply-send-failed")?;
             match prepare_error {
@@ -260,6 +331,29 @@ mod tests {
         assert!(SessionPingTelemetry::new(clock, 1, SessionIntegrity::new())
             .replication_stats()
             .is_err());
+    }
+
+    #[test]
+    fn client_ping_is_a_basic_request_the_responder_accepts() {
+        use rove_client_core::wire::Reader;
+        let fields = ClientPingFields { clock_word: 10_461 };
+        for unreliable in [false, true] {
+            let packet = encode_client_ping(fields, unreliable);
+            // Basic PingItem: 3 (131+kind+flags) + 8 (u64) + 4 (u32) + 8 (2*u32
+            // trailer) + 1 (route) + 1 (terminator) = 25 bytes. No stats floats
+            // / extra word / float.
+            assert_eq!(packet.len(), 25);
+            let mut r = Reader::new(&packet);
+            assert_eq!(r.u8().unwrap(), 131); // ID_DATA
+            assert_eq!(r.u8().unwrap(), 5); // kind = client request
+            assert_eq!(r.u8().unwrap(), 0); // flags = Basic
+            assert_eq!(r.u64().unwrap(), 10_461); // timestamp
+            assert_eq!(r.u32().unwrap(), 10_461); // request_word (echoed back)
+            assert_eq!([r.u32().unwrap(), r.u32().unwrap()], [0, 0]); // trailer
+            assert_eq!(r.u8().unwrap(), u8::from(unreliable)); // route
+            assert_eq!(r.u8().unwrap(), 0); // terminator
+            assert_eq!(r.remaining(), 0);
+        }
     }
 
     fn request() -> Vec<u8> {

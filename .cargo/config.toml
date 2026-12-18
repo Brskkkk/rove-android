@@ -17,4 +17,5 @@
 # refuse undefined symbols, so a missing piece is a build error and not a
 # phone's "cannot locate symbol".
 CXXSTDLIB_aarch64_linux_android = "c++_static"
+CXXSTDLIB_armv7_linux_androideabi = "c++_static"
 CXXSTDLIB_x86_64_linux_android = "c++_static"

@@ -22,7 +22,7 @@
 //! editor reads everything through `snapshot()`.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -118,14 +118,19 @@ pub fn clear_recording() {
     let names = std::mem::take(&mut s.names);
     let funcs = std::mem::take(&mut s.funcs);
     let func_index = std::mem::take(&mut s.func_index);
-    let scripts_live: Vec<_> = s.scripts.iter().map(|(k, v)| (*k, v.window.clone(), v.heap, v.threads, v.native)).collect();
+    let scripts_live: Vec<_> = s
+        .scripts
+        .iter()
+        .map(|(k, v)| (*k, v.window.clone(), v.heap, v.threads, v.heap_vm, v.native))
+        .collect();
     *s = State { names, funcs, func_index, ..State::default() };
     exact::EPOCH.fetch_add(1, Relaxed);
-    for (k, window, heap, threads, native) in scripts_live {
+    for (k, window, heap, threads, heap_vm, native) in scripts_live {
         let e = s.scripts.entry(k).or_default();
         e.window = window;
         e.heap = heap;
         e.threads = threads;
+        e.heap_vm = heap_vm;
         e.native = native;
     }
     if recording() {
@@ -306,6 +311,8 @@ struct ScriptStats {
     entries: HashMap<(EntryKind, Name, Name), Acc>,
     heap: u64,
     threads: u32,
+    /// `VmSlot::id` that last populated `heap`/`threads` (0 = none).
+    heap_vm: u64,
     native: bool,
 }
 
@@ -341,6 +348,8 @@ struct VmStats {
     heap_total: u64,
     /// Engine-attributed heap (memory category 0).
     heap_other: u64,
+    /// Latest `(total, other)` heap poll per `VmSlot::id`.
+    vm_heaps: HashMap<u64, (u64, u64)>,
 }
 
 #[derive(Default)]
@@ -386,6 +395,7 @@ fn now_sec() -> u64 {
 /// Per-VM profiler slot: shared by the VM's thread (resumes, interrupt)
 /// and the sampler thread (arming).
 pub struct VmSlot {
+    id: u64,
     kind: AtomicU8,
     /// Nesting depth of timed resumes running right now.
     executing: AtomicU32,
@@ -425,11 +435,14 @@ fn slots() -> std::sync::MutexGuard<'static, Vec<Arc<VmSlot>>> {
     S.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Registers a VM (before the watchdog takes its interrupt proc off
 /// `callbacks`).
 pub(crate) fn attach(lua: &mlua::Lua, interrupt_slot: *mut Option<Proc>) {
     let proc = unsafe { *interrupt_slot }.map(|p| p as usize).unwrap_or(0);
     let slot = Arc::new(VmSlot {
+        id: NEXT_VM_ID.fetch_add(1, Relaxed),
         kind: AtomicU8::new(0),
         executing: AtomicU32::new(0),
         current: AtomicU32::new(0),
@@ -480,14 +493,14 @@ pub(crate) fn vm_frame(lua: &mlua::Lua) {
     state().vms.entry(kind).or_default().frames += 1;
     let due = {
         let mut last = slot.last_heap.lock().unwrap_or_else(|e| e.into_inner());
-        let due = last.is_none_or(|t| t.elapsed() > Duration::from_millis(HEAP_POLL_MS.load(Relaxed)));
+        let due = last.is_none_or(|t| t.elapsed() >= Duration::from_millis(HEAP_POLL_MS.load(Relaxed)));
         if due {
             *last = Some(Instant::now());
         }
         due
     };
     if due {
-        poll_heap(lua, kind);
+        poll_heap(lua, kind, slot.id);
     }
 }
 
@@ -495,7 +508,7 @@ pub(crate) fn vm_frame(lua: &mlua::Lua) {
 /// shorter than the interval still sees its allocations.
 pub(crate) static HEAP_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(500);
 
-fn poll_heap(lua: &mlua::Lua, kind: VmKind) {
+fn poll_heap(lua: &mlua::Lua, kind: VmKind, vm_id: u64) {
     let Some(mem) = crate::runtime::domains::assets_cloud::scene::memory_by_script(lua) else { return };
     let named: Vec<(Name, u64, u32)> = mem
         .scripts
@@ -503,11 +516,10 @@ fn poll_heap(lua: &mlua::Lua, kind: VmKind) {
         .filter_map(|&(r, bytes, threads)| script_name(lua, r).map(|n| (n, bytes as u64, threads)))
         .collect();
     let mut s = state();
-    let vm = s.vms.entry(kind).or_default();
-    vm.heap_total = mem.total as u64;
-    vm.heap_other = mem.other as u64;
+    // Only clear rows last reported by THIS VM: another concurrent VM of the
+    // same `VmKind` (e.g. parallel tests) must not wipe this VM's heap rows.
     for (k, st) in s.scripts.iter_mut() {
-        if k.0 == kind {
+        if k.0 == kind && st.heap_vm == vm_id {
             st.heap = 0;
             st.threads = 0;
         }
@@ -516,7 +528,23 @@ fn poll_heap(lua: &mlua::Lua, kind: VmKind) {
         let st = s.scripts.entry((kind, n)).or_default();
         st.heap = bytes;
         st.threads = threads;
+        st.heap_vm = vm_id;
     }
+    // Keep per-VM totals for any VM that still owns a reported script row (or
+    // is polling right now), so a smaller concurrent VM cannot shrink
+    // `heap_total` below another VM's rows, while restarting the same place
+    // seamlessly replaces the prior VM's rows and total without double-counting.
+    let active_owners: HashSet<u64> = s
+        .scripts
+        .iter()
+        .filter(|(k, st)| k.0 == kind && st.heap > 0 && st.heap_vm != 0)
+        .map(|(_, st)| st.heap_vm)
+        .collect();
+    let vm = s.vms.entry(kind).or_default();
+    vm.vm_heaps.insert(vm_id, (mem.total as u64, mem.other as u64));
+    vm.vm_heaps.retain(|id, _| *id == vm_id || active_owners.contains(id));
+    vm.heap_total = vm.vm_heaps.values().map(|&(t, _)| t).sum();
+    vm.heap_other = vm.vm_heaps.values().map(|&(_, o)| o).sum();
 }
 
 /// A script ref's interned full name (cached per VM).

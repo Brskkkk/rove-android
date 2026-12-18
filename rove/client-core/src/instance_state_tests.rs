@@ -1229,6 +1229,8 @@ fn live_receiver_fixes_the_pv_format_and_never_publishes_an_undecodable_pv() {
     let mut receiver = Receiver::default();
     receiver.configure(true);
     receiver.set_lenient(true);
+    assert!(receiver.legacy_pv_sendable(), "legacy config with no contradictory evidence");
+    assert!(!receiver.legacy_pv_confirmed(), "unconfirmed until server legacy records arrive");
     // Adaptive-only records prove the connection's format.
     for step in 0..3u32 {
         let prepared = receiver
@@ -1240,6 +1242,8 @@ fn live_receiver_fixes_the_pv_format_and_never_publishes_an_undecodable_pv() {
     let report = receiver.report();
     assert_eq!(report["pv_format"], "adaptive", "{report}");
     assert_eq!(report["pv_format_evidence"], json!([3, 0]), "{report}");
+    assert!(!receiver.legacy_pv_sendable(), "adaptive evidence forbids legacy uploads");
+    assert!(!receiver.legacy_pv_confirmed(), "adaptive evidence never confirms legacy uploads");
 
     // A body that only fits the legacy reader (flags 0xe1: no position, no
     // velocities, rotation selector 1) is not a legacy record on an adaptive
@@ -1291,4 +1295,129 @@ fn isr_doubles_keep_non_finite_values_like_roblox() {
         .unwrap();
         assert_eq!(decoded.records[0].fields["Value"], expected);
     }
+}
+
+#[test]
+fn duplicate_timestamps_and_older_time_delta_groups_are_rejected_as_stale() {
+    let world = world();
+    let mut receiver = Receiver::default();
+    receiver.configure(true);
+
+    // First packet at timestamp 100 for instance 1:42 succeeds.
+    let p1 = receiver
+        .prepare(&packet(100, 0, &[(42, 4, vec![0xe1])]), &schema(), &world.view())
+        .unwrap();
+    assert_eq!(p1.records.len(), 1);
+    receiver.committed(p1);
+
+    // Duplicate packet with the exact same timestamp (100) is dropped as stale.
+    let dup = receiver
+        .prepare(&packet(100, 0, &[(42, 4, vec![0xe1])]), &schema(), &world.view())
+        .unwrap();
+    assert!(dup.records.is_empty(), "duplicate timestamp must be rejected");
+
+    // Multi-group packet at timestamp 105 with time_delta = 10 -> effective_ts = 95 (< 100),
+    // must be rejected as stale instead of overwriting the newer pose.
+    let mut older_group = packet(105, 0, &[(42, 4, vec![0xe1])]);
+    older_group[16] = 10; // group header byte: [count_lo, count_hi, lod, time_delta]
+    let stale_group = receiver
+        .prepare(&older_group, &schema(), &world.view())
+        .unwrap();
+    assert!(stale_group.records.is_empty(), "older time_delta group must be rejected");
+}
+
+#[test]
+fn same_timestamp_distinct_properties_are_merged_not_dropped() {
+    let mixed_schema = wide_schema(&[("ReplicationPV", 57), ("PhysicsRepRootPart", 28)]);
+    let world = world();
+    let mut receiver = Receiver::default();
+    receiver.configure(true);
+
+    // First record at step 200 carries ReplicationPV (bit 0 -> mask 1).
+    let p1 = receiver
+        .prepare(&packet(200, 0, &[(42, 1, vec![0xe1])]), &mixed_schema, &world.view())
+        .unwrap();
+    assert_eq!(p1.records.len(), 1);
+    assert!(p1.records[0].fields.contains_key("ReplicationPV"));
+    receiver.committed(p1);
+
+    // Second record at the EXACT same step 200 carries PhysicsRepRootPart (bit 1 -> mask 2).
+    // Must be accepted instead of dropped as stale, while a duplicate PhysicsRepRootPart at
+    // step 200 is still rejected.
+    let mut ref_body = vec![1u8]; // scope 1
+    ref_body.extend(17u32.to_le_bytes());
+    let p2 = receiver
+        .prepare(&packet(200, 0, &[(42, 2, ref_body.clone())]), &mixed_schema, &world.view())
+        .unwrap();
+    assert_eq!(p2.records.len(), 1);
+    assert!(p2.records[0].fields.contains_key("PhysicsRepRootPart"));
+    receiver.committed(p2);
+
+    let dup = receiver
+        .prepare(&packet(200, 0, &[(42, 2, ref_body)]), &mixed_schema, &world.view())
+        .unwrap();
+    assert!(dup.records.is_empty(), "duplicate same-property same-step record must remain stale");
+}
+
+#[test]
+fn non_pv_decode_failure_does_not_reset_proven_pv_format() {
+    let mixed_schema = wide_schema(&[("ReplicationPV", 57), ("BadBool", 9)]);
+    let world = world();
+    let mut receiver = Receiver::default();
+    receiver.configure(true);
+    receiver.set_lenient(true);
+
+    for step in 0..3u32 {
+        let p = receiver
+            .prepare(
+                &packet_wide(10 + step, 0, 2, &[(42, 1, hex(LIVE_WALKING_HRP_PV))]),
+                &mixed_schema,
+                &world.view(),
+            )
+            .unwrap();
+        assert_eq!(p.records.len(), 1);
+        receiver.committed(p);
+    }
+    assert_eq!(receiver.report()["pv_format"], "adaptive");
+
+    // Record with an invalid boolean byte (non-PV property, type 9, bit 1 = mask 2)
+    // fails to decode, incrementing undecodable_records without touching pv_format.
+    let bad_non_pv = vec![0x02];
+    let p = receiver
+        .prepare(
+            &packet_wide(20, 0, 2, &[(42, 2, bad_non_pv), (43, 1, hex(LIVE_FALLING_HRP_PV))]),
+            &mixed_schema,
+            &world.view(),
+        )
+        .unwrap();
+    assert_eq!(p.records.len(), 1);
+    assert_eq!(p.records[0].id.as_deref(), Some("1:43"));
+    receiver.committed(p);
+    assert_eq!(receiver.report()["undecodable_records"], 1);
+    assert_eq!(
+        receiver.report()["pv_format"],
+        "adaptive",
+        "non-PV failure must not reset proven PV format"
+    );
+}
+
+#[test]
+fn in_place_isr_commit_and_post_set_normalizer_match_standard_path() {
+    let mut s = session(16);
+    let reader = s.retain(0).unwrap();
+    let mut normalizer =
+        crate::runtime_delta::RuntimeDeltaNormalizer::new(s.schema().unwrap()).unwrap();
+    let outcome = s
+        .ingest_instance_state(&packet(10, 0, &[(42, 4, vec![0xe1])]))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, IngestOutcome::ReplicationCommitted { .. }));
+    let rows = s.read_after(reader, 0, 16).unwrap();
+    let isr_row = rows.iter().find(|r| r.value.packet_kind == 161).unwrap();
+    let post_view = s.world_view().unwrap();
+    let normalized = normalizer
+        .normalize_worker_post_set(&post_view, &isr_row.value, false)
+        .unwrap();
+    assert_eq!(normalized.worker_delta["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(normalized.worker_delta["actions"][0]["id"], "1:42");
 }

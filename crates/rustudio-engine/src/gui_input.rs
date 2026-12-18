@@ -67,6 +67,30 @@ pub(super) struct RootCache {
     lhits: Vec<walk::LocalHit>,
 }
 
+impl RootCache {
+    pub(super) fn collect_texture_ids(&self, out: &mut HashSet<egui::TextureId>) {
+        fn visit(shape: &Shape, out: &mut HashSet<egui::TextureId>) {
+            match shape {
+                Shape::Mesh(m) => {
+                    out.insert(m.texture_id);
+                }
+                Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for s in &self.shapes {
+            visit(s, out);
+        }
+        for (_, m) in &self.citems {
+            out.insert(m.texture_id);
+        }
+    }
+}
+
 /// A previously projected edit billboard. If the camera returns to this
 /// exact canvas size, update its projection without revisiting the GUI tree.
 struct BillboardCanvas {
@@ -80,6 +104,14 @@ struct BillboardCanvas {
 pub(super) struct BillboardArchive {
     canvases: Vec<BillboardCanvas>,
     reads: rustc_hash::FxHashSet<Ref>,
+}
+
+impl BillboardArchive {
+    pub(super) fn collect_texture_ids(&self, out: &mut HashSet<egui::TextureId>) {
+        for c in &self.canvases {
+            c.output.collect_texture_ids(out);
+        }
+    }
 }
 
 /// The state outside the document that cached GUIs were drawn with.
@@ -149,6 +181,23 @@ impl Gui {
         let _p = rustudio_core::bench::scope("gui_roots");
         let marks = d.marks_for(doc::Reader::Gui);
         self.cache_marks(d, &marks);
+        // Consume the same incremental marks used by the GUI root cache. A
+        // full reset seeds hidden images too; later replication, script clones,
+        // and Image property changes enter the queue without a per-frame scan.
+        match &marks {
+            doc::Marks::Some(changes) if d.id == self.roots_doc => {
+                for mark in changes {
+                    if let doc::Mark::Prop(r, name) = *mark {
+                        if name.as_str() == "Image" { self.queue_image_warm(d, r); }
+                    }
+                }
+            }
+            _ => {
+                self.image_warm_queue.clear();
+                self.image_warm_set.clear();
+                for i in d.dom.descendants() { self.queue_image_warm(d, i.referent()); }
+            }
+        }
         let ws = d.workspace();
         let layer = |d: &Document, r: Ref| {
             d.dom
@@ -176,9 +225,12 @@ impl Gui {
         }
         match marks {
             doc::Marks::Some(marks) if d.id == self.roots_doc => {
+                let mut saw_tree = false;
                 for m in marks {
                     let doc::Mark::Tree(t) = m else { continue };
+                    saw_tree = true;
                     for r in d.subtree(t) {
+                        self.queue_image_warm(d, r);
                         let adorn = d.dom.get_by_ref(r).is_some_and(|i| {
                             doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase")
                         });
@@ -205,6 +257,19 @@ impl Gui {
                             self.root_boxes.remove(&r);
                         }
                     }
+                }
+                if saw_tree && !self.world_roots.is_empty() {
+                    self.world_roots.retain(|r| {
+                        let alive = d.exists(*r);
+                        if !alive {
+                            self.world_roots_set.remove(r);
+                            self.surface_specs.remove(r);
+                            self.surface_geo.remove(r);
+                            self.root_props.remove(r);
+                            self.root_boxes.remove(r);
+                        }
+                        alive
+                    });
                 }
             }
             _ => {
@@ -363,7 +428,7 @@ impl Gui {
                                 self.billboard_model_centers.clear();
                                 break;
                             }
-                            doc::Mark::Prop(r, name) if matches!(name.as_str(), "CFrame" | "Position" | "Orientation" | "Rotation") => {
+                            doc::Mark::Prop(r, name) if matches!(name.as_str(), "CFrame" | "Position" | "Orientation" | "Rotation" | "Size") => {
                                 let mut part = r;
                                 while let Some(inst) = d.dom.get_by_ref(part) {
                                     self.billboard_model_centers.remove(&part);
@@ -834,7 +899,13 @@ impl Gui {
         self.vf_live.clear();
         self.hits.clear();
         self.world_batches.clear();
+        if inp.roots == Roots::View {
+            self.image_frame = self.image_frame.wrapping_add(1);
+        }
         self.poll_images(ctx);
+        if inp.roots == Roots::View && self.image_frame % 30 == 0 && self.evict_unused_images() {
+            self.memo.clear();
+        }
         self.cache_check(ctx, inp.doc, inp.render_state);
         let verify = debug_env(DebugEnv::Verify);
         self.text_fit.begin_frame(ctx, !verify && !inp.fixed_step);
@@ -845,6 +916,7 @@ impl Gui {
         }
         if inp.roots == Roots::View {
             self.preload_faces(ctx, inp.store, inp.doc);
+            self.warm_gui_images(ctx, inp.store, inp.doc_dir, inp.doc);
         }
         self.fx_frame(inp.doc);
         if (inp.playing && inp.roots == Roots::View) || inp.roots == Roots::CoreGui {
@@ -922,14 +994,21 @@ impl Gui {
                             abs_offset,
                         });
                         // BillboardGuis / SurfaceGuis kept in a ScreenGui (the
-                        // proximity prompts' ProximityPrompts gui) draw at
-                        // their Adornee.
-                        for c in children(d, g) {
-                            if matches!(d.class_of(c).as_deref(), Some("BillboardGui" | "SurfaceGui"))
-                                && boolp(d, c, "Enabled", true)
-                                && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
-                            {
-                                layered.push(c);
+                        // proximity prompts' ProximityPrompts gui) or nested
+                        // inside Folders / ScreenGuis draw at their Adornee.
+                        let mut sub = children(d, g);
+                        sub.reverse();
+                        for c in sub {
+                            match d.class_of(c).as_deref() {
+                                Some("BillboardGui" | "SurfaceGui") => {
+                                    if boolp(d, c, "Enabled", true)
+                                        && matches!(d.prop(c, "Adornee"), Some(Variant::Ref(a)) if d.exists(a))
+                                    {
+                                        layered.push(c);
+                                    }
+                                }
+                                Some("ScreenGui" | "Folder") => stack.push(c),
+                                _ => {}
                             }
                         }
                     }
@@ -3065,13 +3144,36 @@ fn contains_pixel_center(lo: f32, hi: f32, ppp: f32) -> bool {
     hi - lo > 1.0 || hi.floor() >= lo.ceil()
 }
 
+fn part_world_aabb(d: &Document, r: Ref) -> Option<(Vec3, Vec3)> {
+    let xf = xform_of(d, r)?;
+    let h = vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::ONE) * 0.5;
+    let half = xf.rot.x_axis.abs() * h.x + xf.rot.y_axis.abs() * h.y + xf.rot.z_axis.abs() * h.z;
+    Some((xf.pos, half))
+}
+
+fn model_world_aabb(d: &Document, model: Ref) -> Option<(Vec3, Vec3)> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut any = false;
+    for inst in d.dom.descendants_of(model) {
+        if !doc::is_a(&inst.class, "BasePart") {
+            continue;
+        }
+        let Some((pos, half)) = part_world_aabb(d, inst.referent()) else { continue };
+        min = min.min(pos - half);
+        max = max.max(pos + half);
+        any = true;
+    }
+    any.then(|| ((min + max) * 0.5, (max - min) * 0.5))
+}
+
 fn place_3d(
     d: &Document,
     cam: &Camera,
     view_proj: &glam::Mat4,
     rect: Rect,
     g: Ref,
-    model_centers: &mut HashMap<Ref, Option<Vec3>>,
+    model_centers: &mut HashMap<Ref, Option<(Vec3, Vec3)>>,
 ) -> Option<(Target, [f32; 2], f32)> {
     let class = d.class_of(g)?;
     let adornee = match d.prop(g, "Adornee") {
@@ -3087,13 +3189,23 @@ fn place_3d(
         let spec = SurfaceSpec::read(d, g)?;
         return spec.place(d, cam);
     }
+    // BillboardGui.PlayerToHideFrom: hide from the specified player on their client.
+    if let Some(Variant::Ref(hide)) = d.prop(g, "PlayerToHideFrom") {
+        if hide.is_some() {
+            let local = d
+                .find_child(d.dom.root_ref(), "Players")
+                .and_then(|p| match d.prop(p, "LocalPlayer") {
+                    Some(Variant::Ref(lp)) => Some(lp),
+                    _ => None,
+                });
+            if local == Some(hide) {
+                return None;
+            }
+        }
+    }
     // BillboardGui: over a part, attachment or model.
-    let part_position = |r| match d.prop(r, "CFrame") {
-        Some(Variant::CFrame(cf)) => Some(Vec3::new(cf.position.x, cf.position.y, cf.position.z)),
-        _ => None,
-    };
-    let base = if doc::is_a(&host_class, "BasePart") {
-        part_position(host)?
+    let (base, half_extents) = if doc::is_a(&host_class, "BasePart") {
+        part_world_aabb(d, host)?
     } else if host_class == "Attachment" {
         let pxf = xform_of(d, d.dom.get_by_ref(host)?.parent())?;
         let cf = match d.prop(host, "CFrame") {
@@ -3103,22 +3215,34 @@ fn place_3d(
                 rot: Mat3::IDENTITY,
             },
         };
-        pxf.apply(cf.pos)
+        (pxf.apply(cf.pos), Vec3::ZERO)
     } else if doc::is_a(&host_class, "Model") {
-        (*model_centers.entry(host).or_insert_with(|| {
-            let (sum, count) = d.dom.descendants_of(host)
-                .filter(|i| doc::is_a(&i.class, "BasePart"))
-                .filter_map(|i| part_position(i.referent()))
-                .fold((Vec3::ZERO, 0u32), |(sum, count), pos| (sum + pos, count + 1));
-            (count > 0).then(|| sum / count as f32)
-        }))?
+        (*model_centers.entry(host).or_insert_with(|| model_world_aabb(d, host)))?
     } else {
         return None;
     };
+    let ext_world = vec3_of(d.prop(g, "ExtentsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
+    let ext_cam = vec3_of(d.prop(g, "ExtentsOffset")).unwrap_or(Vec3::ZERO);
+    let cam_right = cam.right();
+    let cam_up = cam.up();
+    let cam_back = -cam.forward();
+    let cam_ext_offset = if ext_cam != Vec3::ZERO && half_extents != Vec3::ZERO {
+        let ex = cam_right.abs().dot(half_extents);
+        let ey = cam_up.abs().dot(half_extents);
+        let ez = cam_back.abs().dot(half_extents);
+        cam_right * (ext_cam.x * ex) + cam_up * (ext_cam.y * ey) + cam_back * (ext_cam.z * ez)
+    } else {
+        Vec3::ZERO
+    };
     let world_off = vec3_of(d.prop(g, "StudsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
     let cam_off = vec3_of(d.prop(g, "StudsOffset")).unwrap_or(Vec3::ZERO);
-    let p = base + world_off + cam.right() * cam_off.x + cam.up() * cam_off.y
-        - cam.forward() * cam_off.z;
+    let p = base
+        + ext_world * half_extents
+        + cam_ext_offset
+        + world_off
+        + cam_right * cam_off.x
+        + cam_up * cam_off.y
+        + cam_back * cam_off.z;
     let dist = (p - cam.pos).length();
     let max = num(d, g, "MaxDistance", 0.0);
     if max > 0.0 && max.is_finite() && dist > max {
@@ -3137,16 +3261,24 @@ fn place_3d(
     // Size: scale in studs, offset in pixels.
     // (by view-space depth, not distance: Studio's 230 px at 10 studs
     // off-axis is depth's 229.76, distance's would be 229.46)
-    let depth = (p - cam.pos).dot(cam.forward());
+    let mut depth = (p - cam.pos).dot(cam.forward()).max(0.01);
+    let lower = num(d, g, "DistanceLowerLimit", 0.0);
+    if lower > 0.0 && lower.is_finite() {
+        depth = depth.max(lower);
+    }
+    let upper = num(d, g, "DistanceUpperLimit", -1.0);
+    if upper > 0.0 && upper.is_finite() {
+        depth = depth.min(upper);
+    }
     let px_per_stud =
-        rect.height() / (2.0 * depth.max(0.01) * (cam.fov_deg.to_radians() * 0.5).tan());
+        rect.height() / (2.0 * depth * (cam.fov_deg.to_radians() * 0.5).tan());
     // Whole pixels, rounded, as Studio's AbsoluteSize (Studio 2026-11-16, a
     // 4 x 0.75-stud tag: 80x15 at 30 studs, 7.5 → 8, 2.25 → 2, 0.9 → 1;
     // descendants lay out in the rounded box, and sub-pixel motion changes
     // nothing — the test place's 200 NPC name tags re-walked every frame on
     // ~1e-6 stud jitter).
     let canvas = [(s[0] * px_per_stud + s[1]).round(), (s[2] * px_per_stud + s[3]).round()];
-    if canvas[0] <= 0.0 || canvas[1] <= 0.0 || canvas[0] > 8192.0 || canvas[1] > 8192.0 {
+    if !canvas[0].is_finite() || !canvas[1].is_finite() || canvas[0] <= 0.0 || canvas[1] <= 0.0 || canvas[0] > 8192.0 || canvas[1] > 8192.0 {
         return None;
     }
     // SizeOffset shifts the billboard center in fractions of its rendered size
@@ -3171,8 +3303,10 @@ fn world_gui_light([li, bright]: [f32; 2], scene_light: impl FnOnce() -> f32) ->
 }
 
 /// A world GUI's LightInfluence (0..1) and Brightness (≥ 0).
+/// Roblox engine defaults (`Instance.new` / `rbx_reflection_database`) set
+/// LightInfluence to 0 and Brightness to 1 for both BillboardGui and SurfaceGui.
 fn light_props(d: &Document, g: Ref) -> [f32; 2] {
-    [num(d, g, "LightInfluence", 1.0).clamp(0.0, 1.0), num(d, g, "Brightness", 1.0).max(0.0)]
+    [num(d, g, "LightInfluence", 0.0).clamp(0.0, 1.0), num(d, g, "Brightness", 1.0).max(0.0)]
 }
 
 /// What a SurfaceGui's placement reads from itself and which part it is on
@@ -3259,7 +3393,7 @@ impl SurfaceSpec {
         }
         let max = self.max_distance;
         let dist = (mid - cam.pos).length();
-        if max > 0.0 && dist > max {
+        if max > 0.0 && max.is_finite() && dist > max {
             return None;
         }
         // SizingMode: FixedSize 0 (CanvasSize), PixelsPerStud 1.
@@ -3267,6 +3401,9 @@ impl SurfaceSpec {
             Some(pps) => [wr * 2.0 * pps, hu * 2.0 * pps],
             None => self.canvas_size,
         };
+        if !canvas[0].is_finite() || !canvas[1].is_finite() || canvas[0] <= 0.0 || canvas[1] <= 0.0 {
+            return None;
+        }
         let tl = xf.apply(centre - right * wr + up * hu);
         let tr = xf.apply(centre + right * wr + up * hu);
         let bl = xf.apply(centre - right * wr - up * hu);
@@ -3306,7 +3443,7 @@ impl SurfaceSpec {
         }
         let max = self.max_distance;
         let dist = (g.mid - cam.pos).length();
-        if max > 0.0 && dist > max {
+        if max > 0.0 && max.is_finite() && dist > max {
             return None;
         }
         Some((Target::Surface { tl: g.tl, tr: g.tr, bl: g.bl }, g.canvas, dist))
@@ -3559,6 +3696,9 @@ impl SurfaceGeo {
             Some(pps) => [wr * 2.0 * pps, hu * 2.0 * pps],
             None => spec.canvas_size,
         };
+        if !canvas[0].is_finite() || !canvas[1].is_finite() || canvas[0] <= 0.0 || canvas[1] <= 0.0 {
+            return None;
+        }
         Some(SurfaceGeo {
             key,
             facing: xf.rot * n,
@@ -3629,6 +3769,29 @@ mod surface_spec_tests {
     use super::*;
     use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
     use rbx_dom_weak::{ustr, InstanceBuilder};
+
+    #[test]
+    fn gui_image_prewarm_tracks_hidden_and_dynamic_images_without_hits() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let screen = doc.dom.insert(root, InstanceBuilder::new("ScreenGui").with_property("Enabled", false));
+        let image = doc.dom.insert(screen, InstanceBuilder::new("ImageLabel").with_property("Visible", false));
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut doc);
+        assert!(gui.image_warm_set.contains(&image));
+        assert!(gui.hits.is_empty());
+        gui.image_warm_queue.clear(); gui.image_warm_set.clear();
+        let nested = doc.dom.insert(screen, InstanceBuilder::new("Folder"));
+        let added = doc.dom.insert(nested, InstanceBuilder::new("ImageButton"));
+        doc.mark_tree(nested);
+        gui.sync_roots(&mut doc);
+        assert!(gui.image_warm_set.contains(&added));
+        gui.image_warm_queue.clear(); gui.image_warm_set.clear();
+        doc.mark_prop(image, ustr("Image"));
+        gui.sync_roots(&mut doc);
+        assert!(gui.image_warm_set.contains(&image));
+        assert!(gui.hits.is_empty());
+    }
 
     #[test]
     fn play_core_screen_guis_draw_and_hit_above_game_display_orders() {
@@ -4201,5 +4364,122 @@ mod ime_tests {
         assert!(!gui.keyboard(&ctx, &d));
         ctx.end_pass().textures_delta.clear();
         assert!(super::super::share().tb_live.is_none());
+    }
+}
+
+#[cfg(test)]
+mod world_gui_tests {
+    use super::*;
+    use rbx_dom_weak::types::{CFrame, Matrix3, UDim, UDim2, Vector2, Vector3};
+    use rbx_dom_weak::InstanceBuilder;
+
+    fn test_camera() -> (Camera, glam::Mat4, Rect) {
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0.0, 4.0, 20.0);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.fov_deg = 70.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let vp = cam.proj(rect.width() / rect.height()) * cam.view();
+        (cam, vp, rect)
+    }
+
+    #[test]
+    fn world_gui_light_defaults_match_roblox() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let bb = d.insert(root, InstanceBuilder::new("BillboardGui"));
+        let sg = d.insert(root, InstanceBuilder::new("SurfaceGui"));
+        assert_eq!(light_props(&d, bb), [0.0, 1.0]);
+        assert_eq!(light_props(&d, sg), [0.0, 1.0]);
+        d.dom
+            .get_by_ref_mut(sg)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("LightInfluence"), Variant::Float32(1.0));
+        assert_eq!(light_props(&d, sg), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn billboard_extents_offset_player_to_hide_and_distance_limits() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let players = d.insert(root, InstanceBuilder::new("Players"));
+        let local_player = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.dom
+            .get_by_ref_mut(players)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("LocalPlayer"), Variant::Ref(local_player));
+
+        let model = d.insert(ws, InstanceBuilder::new("Model"));
+        let _p1 = d.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(2.0, 4.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 2.0, 0.0), Matrix3::identity())),
+        );
+        let _p2 = d.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 7.0, 0.0), Matrix3::identity())),
+        );
+        // Model AABB: y in [0, 8] -> center y = 4, half_extents y = 4.
+        let bb = d.insert(
+            model,
+            InstanceBuilder::new("BillboardGui")
+                .with_property("Size", UDim2::new(UDim::new(4.0, 0), UDim::new(1.0, 0)))
+                .with_property("ExtentsOffsetWorldSpace", Vector3::new(0.0, 1.0, 0.0)),
+        );
+        let (cam, vp, rect) = test_camera();
+        let mut cache = HashMap::default();
+        let placed = place_3d(&d, &cam, &vp, rect, bb, &mut cache).expect("billboard placed");
+        match placed.0 {
+            Target::Billboard(_, world_pos) => {
+                assert!((world_pos.y - 8.0).abs() < 1e-4, "expected top of model AABB (y=8), got {world_pos:?}");
+            }
+            _ => panic!("expected billboard target"),
+        }
+
+        // DistanceUpperLimit clamps effective depth so canvas grows larger.
+        let base_w = placed.1[0];
+        d.dom
+            .get_by_ref_mut(bb)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("DistanceUpperLimit"), Variant::Float32(10.0));
+        let clamped = place_3d(&d, &cam, &vp, rect, bb, &mut cache).expect("clamped billboard");
+        assert!(clamped.1[0] > base_w, "DistanceUpperLimit=10 should enlarge billboard from {base_w} -> {}", clamped.1[0]);
+
+        // PlayerToHideFrom hides billboard from LocalPlayer.
+        d.dom
+            .get_by_ref_mut(bb)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("PlayerToHideFrom"), Variant::Ref(local_player));
+        assert!(place_3d(&d, &cam, &vp, rect, bb, &mut cache).is_none());
+    }
+
+    #[test]
+    fn surface_gui_rejects_zero_canvas_safely() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(4.0, 4.0, 1.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 4.0, 0.0), Matrix3::identity())),
+        );
+        let sg = d.insert(
+            part,
+            InstanceBuilder::new("SurfaceGui")
+                .with_property("CanvasSize", Vector2::new(0.0, 0.0)),
+        );
+        let (cam, vp, rect) = test_camera();
+        let mut cache = HashMap::default();
+        assert!(place_3d(&d, &cam, &vp, rect, sg, &mut cache).is_none());
     }
 }

@@ -88,6 +88,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
+pub(super) use nav::needs_step;
+
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     nav::step(lua, dt)?;
     Ok(())

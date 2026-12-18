@@ -729,7 +729,7 @@ fn beam_light(in: VOut) -> vec3<f32> {
     var voxel = 1.0;
     let q = (in.world * 0.25 - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(sun_grid));
     if (tone.grid.w > 0.0 && all(abs(q - vec3<f32>(0.5)) < vec3<f32>(0.4921875))) {
-        voxel = textureSampleLevel(sun_grid, samp, q, 0.0).g;
+        voxel = textureSampleLevel(sun_grid, sun_sampler, q, 0.0).g;
     }
     var visibility = voxel;
     if (visible >= 0.0) {
@@ -894,13 +894,16 @@ pub struct WorldGuiPass {
     /// Static textures' mip copies being made on another thread (None: the
     /// device refused the copy's memory).
     mips_making: std::collections::HashMap<wgpu::Texture, std::sync::mpsc::Receiver<Option<(wgpu::Texture, wgpu::TextureView)>>>,
-    /// Textures whose mip copy the device refused (out of memory, or over
-    /// [`mip_budget`]) and the frame it did: drawn from egui's own texture,
-    /// unmipped, until [`MIP_RETRY_FRAMES`] later — not asked again every
-    /// frame (a refused copy left in `mips` fails every view and bind group
-    /// made from it, and a phone's driver gives up the device after enough
-    /// of those: 2026-11-23 crash reports).
-    mips_refused: std::collections::HashMap<wgpu::Texture, u64>,
+    /// Non-owning identity of textures whose mip copy the device refused (out
+    /// of memory, or temporarily over [`mip_budget`]) and the frame it did:
+    /// drawn from egui's own texture, unmipped, until [`MIP_RETRY_FRAMES`]
+    /// later — not asked again every frame (a refused copy left in `mips`
+    /// fails every view and bind group made from it, and a phone's driver
+    /// gives up the device after enough of those: 2026-11-23 crash reports).
+    /// Keyed by `(hash(tex), width, height)` instead of a strong `wgpu::Texture`
+    /// so dead replaced textures (such as grown egui font atlases) are never
+    /// pinned in GPU VRAM for `MIP_RETRY_FRAMES`.
+    mips_refused: std::collections::HashMap<(u64, u32, u32), u64>,
     /// Let-go mip copies waiting to be freed a few at a time (and whether
     /// they may be destroyed).
     mips_release: std::collections::VecDeque<(wgpu::Texture, bool)>,
@@ -1126,6 +1129,16 @@ fn draw_mips(
     }
 }
 
+/// Non-owning identity key for [`WorldGuiPass::mips_refused`] so refused
+/// textures (such as grown egui font atlases) are never pinned in GPU memory.
+fn mip_refusal_key(tex: &wgpu::Texture) -> (u64, u32, u32) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tex.hash(&mut h);
+    let size = tex.size();
+    (h.finish(), size.width, size.height)
+}
+
 /// Frames a refused mip copy waits before it is asked for again (~30 s).
 const MIP_RETRY_FRAMES: u64 = 1800;
 
@@ -1137,7 +1150,16 @@ const MIP_RETRY_FRAMES: u64 = 1800;
 pub fn mip_budget() -> u64 {
     static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let default_mb: u64 = if cfg!(target_os = "android") { 64 } else { 512 };
+        // Tier-aware world GUI / particle mip cache budget: prevents duplicating
+        // egui's 32 MB font atlas into a 42 MB mipmapped copy on mobile while
+        // keeping mipmaps for normal world GUI and particle textures.
+        use rustudio_core::heap::MemoryTier;
+        let default_mb: u64 = match rustudio_core::heap::memory_tier() {
+            MemoryTier::UltraLow => 8,
+            MemoryTier::Low if cfg!(target_os = "android") => 16,
+            MemoryTier::Standard if cfg!(target_os = "android") => 24,
+            _ => 512,
+        };
         std::env::var("RUSTUDIO_GUI_MIP_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default_mb) << 20
     })
 }
@@ -1609,16 +1631,36 @@ impl WorldGuiPass {
         }
     }
 
-    /// Whether `tex`'s mip copy was refused lately (`mips_refused`).
+    /// Whether `tex`'s mip copy cannot fit in [`mip_budget`] or was refused
+    /// lately (`mips_refused`).
     fn mip_refused(&mut self, tex: &wgpu::Texture) -> bool {
+        let size = tex.size();
+        if mip_copy_bytes(size.width, size.height) > mip_budget() {
+            return true;
+        }
         let frame = self.frame;
-        match self.mips_refused.get(tex) {
+        let key = mip_refusal_key(tex);
+        match self.mips_refused.get(&key) {
             Some(at) if frame.saturating_sub(*at) < MIP_RETRY_FRAMES => true,
             Some(_) => {
-                self.mips_refused.remove(tex);
+                self.mips_refused.remove(&key);
                 false
             }
             None => false,
+        }
+    }
+
+    /// Immediately release cached mip resources for a texture that egui has
+    /// replaced (e.g. a grown font atlas) so dead copies are not pinned for
+    /// 600 frames.
+    fn release_replaced_texture(&mut self, old: &wgpu::Texture) {
+        self.mips_making.remove(old);
+        self.tex_groups.retain(|_, (s, _, _)| s != old);
+        if let Some((copy, view, ..)) = self.mips.remove(old) {
+            egui_wgpu::prewarm::drop_later(view);
+            // Keep `destroy = false` so any in-flight pass referencing the
+            // old texture completes safely before the driver reclaims it.
+            self.mips_release.push_back((copy, false));
         }
     }
 
@@ -1715,7 +1757,9 @@ impl WorldGuiPass {
             match made {
                 Some(t) => t,
                 None => {
-                    self.mips_refused.insert(tex.clone(), frame);
+                    if mip_copy_bytes(size.width, size.height) <= mip_budget() {
+                        self.mips_refused.insert(mip_refusal_key(tex), frame);
+                    }
                     return None;
                 }
             }
@@ -1834,6 +1878,7 @@ impl WorldGuiPass {
             } else {
                 TextureRevision::Static
             };
+            let mut replaced_tex = None;
             if let Some((t, bg, used)) = this.tex_groups.get_mut(&(id, wrap)) {
                 if *t == tex {
                     let bg = bg.clone();
@@ -1847,12 +1892,19 @@ impl WorldGuiPass {
                     if !remake {
                         return Some(bg);
                     }
+                } else {
+                    replaced_tex = Some(t.clone());
                 }
             }
+            if let Some(old) = replaced_tex {
+                this.release_replaced_texture(&old);
+            }
             // (a static image's mip copy is made on another thread the first
-            // time it is drawn; until it is, it draws as an image still
-            // loading does: not at all. Fixed-step runs make it here.)
+            // time it is drawn; while it builds, render with the resident
+            // unmipped texture without caching the temporary bind group so
+            // world GUIs never disappear or flicker under Android mip pressure.)
             let mut mipped = mipped;
+            let mut mips_pending = false;
             if mipped && revision == TextureRevision::Static && !this.mips.contains_key(&tex) && !rustudio_core::sim_clock::on() {
                 let size = tex.size();
                 if this.mip_refused(&tex) {
@@ -1865,15 +1917,20 @@ impl WorldGuiPass {
                         }
                         Some(Ok(None)) => {
                             this.mips_making.remove(&tex);
-                            this.mips_refused.insert(tex.clone(), frame);
+                            this.mips_refused.insert(mip_refusal_key(&tex), frame);
                             mipped = false;
                         }
-                        Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return None,
+                        Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                            mipped = false;
+                            mips_pending = true;
+                        }
                         Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                             this.mips_making.remove(&tex);
                         }
                         None if !this.mip_room_for(mip_copy_bytes(size.width, size.height)) => {
-                            this.mips_refused.insert(tex.clone(), frame);
+                            if mip_copy_bytes(size.width, size.height) <= mip_budget() {
+                                this.mips_refused.insert(mip_refusal_key(&tex), frame);
+                            }
                             mipped = false;
                         }
                         None => {
@@ -1908,7 +1965,8 @@ impl WorldGuiPass {
                             });
                             if made.is_ok() {
                                 this.mips_making.insert(tex.clone(), rx);
-                                return None;
+                                mipped = false;
+                                mips_pending = true;
                             }
                         }
                     }
@@ -1927,7 +1985,9 @@ impl WorldGuiPass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                 ],
             });
-            this.tex_groups.insert((id, wrap), (tex, bg.clone(), frame));
+            if !mips_pending {
+                this.tex_groups.insert((id, wrap), (tex, bg.clone(), frame));
+            }
             Some(bg)
         };
         let mut vertices: Vec<GuiVertex> = Vec::new();

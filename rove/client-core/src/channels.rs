@@ -7,7 +7,7 @@
 use std::fmt;
 
 pub const CONTROL_CHANNEL: u32 = 0x6374_726c;
-pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_DATAGRAM_PAYLOAD: usize = 1100;
 pub const MAX_RUPP_HEADER: usize = u16::MAX as usize;
 

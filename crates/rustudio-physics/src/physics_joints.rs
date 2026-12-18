@@ -120,9 +120,30 @@ impl Physics {
         self.hums.by_model.get(m)?.parts.iter().find(|p| p.part == r).map(|p| p.collider)
     }
 
+    /// All colliders representing `r`: its primary collider plus any ownership
+    /// ghost stand-in copies in `self.hums.ghosts`.
+    fn colliders_of_part(&self, r: Ref) -> Vec<rp::ColliderHandle> {
+        let mut out = Vec::new();
+        if let Some(c) = self.collider_of_part(r) {
+            out.push(c);
+            for gh in self.hums.ghosts.values() {
+                for &(orig, copy) in &gh.colliders {
+                    if orig == c {
+                        out.push(copy);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Creates, updates or drops the joints for the joint constraints.
     pub(super) fn apply_joints(&mut self, doc: &Document) {
+        self.no_collide_parts.clear();
         if self.joint_cons.is_empty() && self.live_joints.is_empty() {
+            if let Some(sv) = self.studio.as_mut() {
+                sv.contacts.no_collide.clear();
+            }
             return;
         }
         let Some(ws) = doc.workspace() else { return };
@@ -140,12 +161,24 @@ impl Physics {
             if self.studio.is_some() && class != "NoCollisionConstraint" && is_joint_constraint(&class) {
                 continue;
             }
-            if !is_joint_constraint(&class) || !doc.is_ancestor(ws, r) {
+            let in_ws = doc.is_ancestor(ws, r)
+                || (class == "NoCollisionConstraint"
+                    && joint_parts(doc, r)
+                        .is_some_and(|(p0, p1)| doc.is_ancestor(ws, p0) && doc.is_ancestor(ws, p1)));
+            if !is_joint_constraint(&class) || !in_ws {
                 self.joint_cons.remove(&r);
                 continue;
             }
             if matches!(class.as_str(), "SpringConstraint" | "TorsionSpringConstraint" | "LineForce") {
                 continue; // apply_springs
+            }
+            // Record active NoCollisionConstraint part pairs for BOTH Studio and
+            // Rapier solvers so humanoid ray/shape queries skip them as well.
+            if class == "NoCollisionConstraint" && bool_prop(doc, r, "Enabled", true) {
+                if let Some((p0, p1)) = joint_parts(doc, r) {
+                    self.no_collide_parts.insert((p0, p1));
+                    self.no_collide_parts.insert((p1, p0));
+                }
             }
             // RUSTUDIO_SOLVER=studio: the constraints are the solver's connectors
             // (studio_constraints); rapier keeps only NoCollisionConstraint's joint, as
@@ -154,14 +187,18 @@ impl Physics {
                 continue;
             }
             // Studio path: a NoCollisionConstraint removes the contact of its two parts
-            // (ContactStore::no_collide); it is no rapier joint (the collision pipeline
-            // ignores joints).
+            // (ContactStore::no_collide), including any ownership ghost copies.
             if self.studio.is_some() {
                 if bool_prop(doc, r, "Enabled", true) {
                     if let Some((p0, p1)) = joint_parts(doc, r) {
-                        if let (Some(c0), Some(c1)) = (self.collider_of_part(p0), self.collider_of_part(p1)) {
-                            let (a, b) = (c0.into_raw_parts().0, c1.into_raw_parts().0);
-                            no_collide.insert((a.min(b), a.max(b)));
+                        let c0s = self.colliders_of_part(p0);
+                        let c1s = self.colliders_of_part(p1);
+                        for &c0 in &c0s {
+                            let a = c0.into_raw_parts().0;
+                            for &c1 in &c1s {
+                                let b = c1.into_raw_parts().0;
+                                no_collide.insert((a.min(b), a.max(b)));
+                            }
                         }
                     }
                 }
@@ -506,6 +543,10 @@ use solver_joints::instance::Class as SClass;
 /// The last frame's connector descriptions (`studio_constraints`' change tracking).
 pub(super) struct SjCache {
     sig: (u64, usize, usize),
+    /// `Physics::bodies_removed` when the descriptions were read: only a body
+    /// that *left* can make a cached handle stale (see the add-only path in
+    /// `studio_constraints`).
+    removed: u64,
     refs: Vec<Ref>,
     known: HashSet<Ref>,
     descs: Vec<Option<solver_joints::Desc>>,
@@ -515,12 +556,76 @@ pub(super) struct SjCache {
     deps: HashMap<Ref, Vec<u32>>,
 }
 
+/// Produce exactly the sorted unique index list used by the connector sync.
+/// A replicated part can generate many marks for the same dependent joints;
+/// when the list is long, compact duplicates before sorting. The scratch is
+/// reused and grows only to the current connector count.
+fn unique_dirty_indices(dirty: &mut Vec<usize>, seen: &mut Vec<u8>, count: usize) {
+    if dirty.len() > count && count > 0 {
+        seen.resize(count, 0);
+        seen.fill(0);
+        dirty.retain(|&i| {
+            let first = seen[i] == 0;
+            seen[i] = 1;
+            first
+        });
+    }
+    if dirty.len() > 1 {
+        dirty.sort_unstable();
+        dirty.dedup();
+    }
+}
+
+// Match WeakDom::descendants_of's breadth-first order, but only visit branches
+// containing a candidate. Streaming can add a connector every frame; scanning
+// the entire Workspace for each addition scales with unrelated instances.
+fn ordered_workspace_candidates(doc: &Document, ws: Ref, candidates: &HashSet<Ref>) -> Vec<Ref> {
+    let mut paths = HashSet::default();
+    for &candidate in candidates {
+        let mut current = candidate;
+        while let Some(instance) = doc.dom.get_by_ref(current) {
+            if !paths.insert(current) || current == ws {
+                break;
+            }
+            current = instance.parent();
+        }
+    }
+    let mut queue = std::collections::VecDeque::from([ws]);
+    let mut ordered = Vec::new();
+    while let Some(r) = queue.pop_front() {
+        let Some(instance) = doc.dom.get_by_ref(r) else { continue };
+        if candidates.contains(&r) {
+            ordered.push(r);
+        }
+        queue.extend(instance.children().iter().copied().filter(|child| paths.contains(child)));
+    }
+    ordered
+}
+
 impl Physics {
     pub(super) fn studio_constraints(&mut self, doc: &Document, marks: doc::Marks) {
         if self.studio.is_none() {
             return;
         }
         let Some(ws) = doc.workspace() else { return };
+        // Idle fast path (Android idle CPU): nothing in the journal, the same constraint
+        // set and bodies, and nothing read every frame (no volatile ends, no foreign
+        // movers, no seat welds): last frame's connectors stand as they are. Sleeping,
+        // anchored and not-locally-owned assemblies make no marks, so they cost nothing here.
+        if let (Some(c), doc::Marks::Some(ms)) = (&self.sj_cache, &marks) {
+            let seated = self.hums.by_model.values().any(|hb| matches!(hb.seat, Some((_, Some(_)))));
+            if ms.is_empty()
+                && c.volatile.is_empty()
+                && self.hums.foreign_descs.is_empty()
+                && !seated
+                && c.sig == (self.dyn_version, self.world.bodies.len(), self.world.colliders.len())
+                && c.known.len() == self.joint_cons.len() + self.ropes.len() + self.movers.len()
+                && self.joint_cons.iter().chain(self.ropes.iter()).chain(self.movers.keys()).all(|r| c.known.contains(r))
+            {
+                rustudio_core::bench::add("sj_idle_skips", 0.0, 1);
+                return;
+            }
+        }
         // Fast path: when the candidate count matches `known` and every candidate
         // is already known, the set is identical to last step's — no `seen` set or
         // `refs` vector needs to be allocated at all (the common frame).
@@ -542,7 +647,7 @@ impl Physics {
                 refs.len() > c.known.len() || refs.iter().any(|r| !c.known.contains(r))
             });
             if new {
-                let ordered: Vec<Ref> = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
+                let ordered = ordered_workspace_candidates(doc, ws, &seen);
                 // Constraints outside Workspace (a character's ragdoll sockets kept in a
                 // Model, a destroyed original) are no connectors: forgotten here, or every
                 // frame finds them "new" and walks the Workspace again (round HANG: the
@@ -569,10 +674,36 @@ impl Physics {
         };
         // Change tracking: a description is read again only when a journal mark touches
         // the constraint, one of its attachments or their parts; all of them when the set
-        // of constraints, the bodies (dyn_version) or the collider / body counts change,
-        // or the journal was lost. Ends on a Humanoid's body and client-owned movers read
-        // live state: read every frame.
+        // of constraints changes, a body *left* the world, the body count shrank or the
+        // journal was lost — and none of them when bodies were only added (below). Ends
+        // on a Humanoid's body and client-owned movers read live state: read every frame.
         let sig = (self.dyn_version, self.world.bodies.len(), self.world.colliders.len());
+        // A frame that only *added* bodies cannot invalidate a cached
+        // description: one points at a body, and rapier's handles carry a
+        // generation, so a live handle stays the same body while a dead one
+        // reads as absent. A part's assembly is rebuilt by dropping its parts
+        // first (`Physics::drop_part`), so a part only changes which body it is
+        // on through `Physics::remove_body`, which is counted. Such a frame
+        // re-reads only the descriptions that went stale on their own instead of
+        // all of them — the 8–11 ms a streaming client spent in
+        // `pj_studio_constraints`.
+        //
+        // The one value a description takes from a collider is an anchored end's
+        // mass (`studio_mass`), so a frame that lost a collider keeps the full
+        // read; a *new* one (a streamed anchored part) does not, and a
+        // description picks up a replaced collider's mass on the next mark that
+        // touches it, as it did before this signature existed.
+        let add_only = match &self.sj_cache {
+            Some(c) => {
+                c.removed == self.bodies_removed
+                    && c.sig.1 <= self.world.bodies.len()
+                    && c.sig.2 <= self.world.colliders.len()
+                    && (c.sig.0 != self.dyn_version
+                        || c.sig.1 != self.world.bodies.len()
+                        || c.sig.2 != self.world.colliders.len())
+            }
+            None => false,
+        };
         let mut wake_joints = HashSet::default();
         let full = match (&self.sj_cache, &marks) {
             (Some(c), doc::Marks::Some(ms)) => {
@@ -598,7 +729,7 @@ impl Physics {
                         wake_joints.extend(indices.iter().map(|&i| c.refs[i as usize]));
                     }
                 }
-                c.sig != sig || new || refs_changed || rebound
+                (c.sig != sig && !add_only) || new || refs_changed || rebound
             }
             _ => true,
         };
@@ -621,6 +752,12 @@ impl Physics {
                 }
             }
         }
+        // (`sj_add_only` counts the frames that took the narrow path above:
+        // with `sj_full_bodies` at zero and this moving, the stream is add-only
+        // and no frame re-reads the whole graph.)
+        if add_only && !full {
+            rustudio_core::bench::add("sj_add_only", 1.0, 1);
+        }
         let mut dirty = std::mem::take(&mut self.sj_dirty);
         let mut upsert = std::mem::take(&mut self.sj_upsert);
         dirty.clear();
@@ -636,10 +773,32 @@ impl Physics {
                         dirty.extend(v.iter().map(|&i| i as usize));
                     }
                 }
-                if dirty.len() > 1 {
-                    dirty.sort_unstable();
-                    dirty.dedup();
+                if add_only {
+                    // Only a handle the world no longer holds is stale by itself.
+                    // An end *without* a body is not retried: it is either an
+                    // anchored part's (Studio's static side, `End::WORLD`) or a
+                    // Ref that has not replicated yet, and both are journal
+                    // marks — the constraint is a dep of its own attachments and
+                    // their parts, so an `Anchored` write, a re-parent or the
+                    // instance arriving marks it. A part that gains a body any
+                    // other way (welded into a dynamic assembly, unanchored, a
+                    // character's rig moved) rebuilds an assembly, which removes
+                    // the old body and took the full path above.
+                    let mut reread = 0u64;
+                    for (i, d) in c.descs.iter().enumerate() {
+                        let Some(d) = d else { continue };
+                        if [d.a.body, d.b.body]
+                            .into_iter()
+                            .flatten()
+                            .any(|h| self.world.bodies.get(h).is_none())
+                        {
+                            dirty.push(i);
+                            reread += 1;
+                        }
+                    }
+                    rustudio_core::bench::add("sj_add_only_reads", reread as f64, reread);
                 }
+                unique_dirty_indices(&mut dirty, &mut self.sj_seen, c.refs.len());
             }
         }
         let taken = self.sj_cache.take();
@@ -647,14 +806,36 @@ impl Physics {
         rustudio_core::bench::add("sj_dirty", dirty.len() as f64, dirty.len() as u64);
         let mut c = match taken {
             Some(mut c) if !full => {
+                // What a frame that is not a full read spends here: the descriptions
+                // it did re-read (the journal's, the volatile ends', and any handle
+                // that went stale). Read against `sj_dirty` it says whether the rest
+                // of `pj_studio_constraints` is these reads or the connector
+                // sweep below (`pj_keep`).
+                let _reread = rustudio_core::bench::scope("pj_refresh");
                 for &i in &dirty {
                     let r = c.refs[i];
                     let next = self.studio_desc_of(doc, ws, r);
                     // A volatile joint on a still / sleeping character (or a Tree
                     // mark that changed no frame) needs only `keep`, not `apply`.
                     if next != c.descs[i] {
+                        let became_active = c.descs[i].is_none() && next.is_some();
                         c.descs[i] = next;
                         upsert.push(i);
+                        if became_active && !c.volatile.contains(&i) {
+                            let parent = doc.dom.get_by_ref(r).map(|x| x.parent());
+                            let mut live = self.hums.owned_movers.contains(&r);
+                            for a in [ref_prop(doc, r, "Attachment0"), ref_prop(doc, r, "Attachment1")].into_iter().flatten() {
+                                if let Some(p) = attachment_part(doc, a) {
+                                    live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                                }
+                            }
+                            if let Some(p) = parent {
+                                live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                            }
+                            if live {
+                                c.volatile.push(i);
+                            }
+                        }
                     }
                 }
                 c
@@ -664,10 +845,11 @@ impl Physics {
                     Some(v) => v,
                     None => other.map(|c| c.refs).unwrap_or_default(),
                 };
-                let mut c = SjCache { sig, known: refs_vec.iter().copied().collect(), refs: refs_vec, descs: Vec::with_capacity(refs_len), volatile: Vec::new(), deps: HashMap::default() };
+                let mut c = SjCache { sig, removed: self.bodies_removed, known: refs_vec.iter().copied().collect(), refs: refs_vec, descs: Vec::with_capacity(refs_len), volatile: Vec::new(), deps: HashMap::default() };
                 for i in 0..c.refs.len() {
                     let r = c.refs[i];
                     let desc = self.studio_desc_of(doc, ws, r);
+                    let is_active = desc.is_some();
                     c.descs.push(desc);
                     // NoCollisionConstraint has no connector description: its
                     // Part0/Part1 collision filter is maintained separately by
@@ -677,19 +859,28 @@ impl Physics {
                         continue;
                     }
                     let mut dep = vec![r];
-                    let mut live = self.hums.owned_movers.contains(&r);
+                    let owned = self.hums.owned_movers.contains(&r);
+                    let mut live = owned;
                     let parent = doc.dom.get_by_ref(r).map(|x| x.parent());
                     for a in [ref_prop(doc, r, "Attachment0"), ref_prop(doc, r, "Attachment1")].into_iter().flatten() {
                         dep.push(a);
                         if let Some(p) = attachment_part(doc, a) {
                             dep.push(p);
-                            live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                            if is_active {
+                                live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                            }
                         }
                     }
                     if let Some(p) = parent {
                         dep.push(p);
-                        live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                        if is_active {
+                            live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                        }
                     }
+                    // Disabled or unsimulated character constraints (e.g. ragdoll
+                    // sockets on 40+ remote players) are still tracked in `c.deps`
+                    // so enabling them wakes immediately, without re-parsing all
+                    // their DOM properties every physics step while inactive.
                     if live {
                         c.volatile.push(i);
                     }
@@ -735,6 +926,9 @@ impl Physics {
             return;
         };
         sv.joints.begin_sync();
+        // Handing the frame's connectors to the solver: one `upsert` per changed
+        // description, one `keep` for every other tracked constraint.
+        let _keep = rustudio_core::bench::scope("pj_keep");
         // `upsert` is sorted (built from sorted `dirty`): merge-scan instead of
         // allocating and hashing a `HashSet<usize>` on every step.
         let mut ui = 0;
@@ -768,6 +962,7 @@ impl Physics {
         }
         sv.joints.end_sync();
         c.sig = sig;
+        c.removed = self.bodies_removed;
         self.sj_cache = Some(c);
         self.sj_dirty = dirty;
         self.sj_upsert = upsert;
@@ -1197,6 +1392,42 @@ mod tests {
         let b = pos(&doc, bob);
         assert!(b.x.abs() < 0.05 && b.z.abs() < 0.05, "stays on the axis: {b:?}");
         assert!((b.y - 296.0).abs() < 0.2, "rests on the 4-stud limit: {b:?}");
+    }
+
+    #[test]
+    fn ordered_workspace_candidates_matches_breadth_first_scan() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let a = doc.dom.insert(ws, InstanceBuilder::new("Folder"));
+        let b = doc.dom.insert(ws, InstanceBuilder::new("Folder"));
+        let a1 = doc.dom.insert(a, InstanceBuilder::new("Folder"));
+        let a2 = doc.dom.insert(a1, InstanceBuilder::new("HingeConstraint"));
+        let b1 = doc.dom.insert(b, InstanceBuilder::new("HingeConstraint"));
+        let outside = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Folder"));
+        let external = doc.dom.insert(outside, InstanceBuilder::new("HingeConstraint"));
+        let missing = Ref::new();
+        for candidates in [vec![], vec![a2, b1], vec![a, a2, b, b1, external, missing], vec![ws, b1]] {
+            let candidates: HashSet<Ref> = candidates.into_iter().collect();
+            let expected: Vec<Ref> = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| candidates.contains(r)).collect();
+            assert_eq!(ordered_workspace_candidates(&doc, ws, &candidates), expected);
+        }
+    }
+
+    #[test]
+    fn dirty_index_compaction_matches_sort_dedup() {
+        let mut scratch = Vec::new();
+        for count in [0, 1, 4, 305] {
+            for len in [0, 1, 50, 400, 4_000] {
+                if count == 0 && len > 0 { continue; }
+                let source: Vec<usize> = (0..len).map(|i| (i * 37 + i / 3) % count).collect();
+                let mut expected = source.clone();
+                expected.sort_unstable();
+                expected.dedup();
+                let mut actual = source;
+                unique_dirty_indices(&mut actual, &mut scratch, count);
+                assert_eq!(actual, expected, "{count} connectors, {len} marks");
+            }
+        }
     }
 
     #[test]

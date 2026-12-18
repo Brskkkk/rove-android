@@ -132,6 +132,15 @@ pub enum Xfer {
 }
 
 #[derive(Debug, Clone)]
+pub enum RightGripProp {
+    C0(rbx_dom_weak::types::CFrame),
+    C1(rbx_dom_weak::types::CFrame),
+    Part0(Ref),
+    Part1(Ref),
+    Enabled(bool),
+}
+
+#[derive(Debug, Clone)]
 pub enum RemoteKind {
     /// FireServer (→ OnServerEvent) or FireClient/FireAllClients (→ OnClientEvent).
     Event,
@@ -142,6 +151,26 @@ pub enum RemoteKind {
     /// A live client's answer to a server's `InvokeClient` (`OnClientInvoke`):
     /// `(wire_request_id, ok)` on `RemoteMsg::inst`. Play Solo uses `Reply`.
     ClientReply(i32, bool),
+    /// Local live Tool parent change; not a RemoteEvent.
+    ToolParent(Ref),
+    /// Native Humanoid.ServerEquipTool for a received Workspace tool.
+    ServerEquipTool(Ref),
+    /// Native Tool Activated / Deactivated for the locally equipped Tool.
+    ToolSignal(bool),
+    /// Client-created `RightGrip` Weld for the local live character; replicated
+    /// via `ID_DATA` NewInstance so the server welds `Handle` to the hand.
+    RightGripCreate {
+        tool: Ref,
+        hand: Ref,
+        handle: Ref,
+        c0: rbx_dom_weak::types::CFrame,
+        c1: rbx_dom_weak::types::CFrame,
+    },
+    /// Property edit (`C0`, `C1`, `Part0`, `Part1`, `Enabled`) on a client-created
+    /// replicated `RightGrip` Weld.
+    RightGripProp(RightGripProp),
+    /// Removal of a client-created replicated `RightGrip` Weld.
+    RightGripRemove,
 }
 
 /// A remote call waiting to be delivered to the other side.
@@ -157,6 +186,10 @@ pub struct RemoteMsg {
 pub struct World {
     /// A privileged DataModel:Shutdown call asks the host to end Play.
     pub shutdown_requested: bool,
+    /// A Roblox CoreScript reset (`Humanoid.Health = 0` or `Character:BreakJoints()`
+    /// on `Players.LocalPlayer.Character`) asks a live client host to send the
+    /// native server reset request.
+    pub reset_requested: bool,
     pub doc: Option<Document>,
     pub mode: RunMode,
     pub side: Side,
@@ -168,6 +201,9 @@ pub struct World {
     pub persistent_players: HashMap<Ref, HashSet<Ref>>,
     /// Remote calls waiting to cross to the other side.
     pub outbox: Vec<RemoteMsg>,
+    /// Client-created `RightGrip` Welds on the local live character whose
+    /// lifecycle and property changes replicate over `ID_DATA`.
+    pub replicated_right_grips: HashSet<Ref>,
     pub time: f64,
     /// Waits and delays also come due by wall time, as Roblox's scheduler
     /// counts them: Roblox caps the game's frame step at 1/15 s (time(),
@@ -260,7 +296,11 @@ pub struct World {
     /// queueing it. Kept after disconnect (a conservative superset of
     /// `is_listened`, including retired `AncestryChanged` handlers); removed
     /// with the instance in `collect`.
-    listened_events: rustc_hash::FxHashMap<Ref, Vec<rbx_dom_weak::Ustr>>,
+    listened_events: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<rbx_dom_weak::Ustr>>,
+    /// A HandleAdornment / HandlesBase mouse event has ever had a connection
+    /// or waiter. Monotonic like `listened_events`: lets GuiInput bypass its
+    /// per-frame 3D adornment hit tests in ordinary places with no such events.
+    adorn_events_seen: bool,
     /// Instances something ever connected to (or waited on) for a touch event
     /// (`TOUCH_EVENTS`): Studio gives such a part a TouchTransmitter and only then
     /// tests its overlaps; a Humanoid here wants its limbs' touches (Humanoid.Touched).
@@ -442,8 +482,8 @@ impl World {
         }
     }
 
-    /// Whether `r` is in the LocalPlayer's Character (client).
-    fn in_local_character(&self, r: Ref) -> bool {
+    /// The LocalPlayer's Character ref (client), if present in the document.
+    fn local_character(&self) -> Option<Ref> {
         let d = self.d();
         let root = d.dom.root_ref();
         d.find_child(root, "Players")
@@ -455,7 +495,12 @@ impl World {
                 Some(Variant::Ref(c)) if d.exists(c) => Some(c),
                 _ => None,
             })
-            .is_some_and(|c| d.is_ancestor(c, r))
+    }
+
+    /// Whether `r` is in the LocalPlayer's Character (client).
+    fn in_local_character(&self, r: Ref) -> bool {
+        let d = self.d();
+        self.local_character().is_some_and(|c| d.is_ancestor(c, r))
     }
 
     /// Queues scripts at and under `r` that now run here.
@@ -507,6 +552,13 @@ struct Sched {
 // Public Windows Studio uses 0.1 / 60 seconds by default.
 // Studio turns that interval into a deadline for the legacy queue.
 const LEGACY_TIMER_BUDGET: Duration = Duration::from_nanos(1_666_667);
+/// Modern task timers get a deadline of their own: a join's backlog of due
+/// `task.wait` resumes froze the frame for over a second (`rt_timers` read
+/// 1322 ms/frame in the join window). The rest runs next frame — `timers`
+/// is re-sorted into `ready` (legacy first, then due time) every step, so
+/// pushing back keeps the order. Deterministic runs (`fixed_step`, the sim
+/// clock) stay unbudgeted.
+const TIMER_BUDGET: Duration = Duration::from_millis(20);
 
 impl Sched {
     fn schedule(&mut self, now: f64, delay: f64, thread: Thread, args: Option<Vec<Value>>, legacy: bool) {
@@ -627,6 +679,21 @@ impl Signals {
     }
 }
 
+fn retire_ancestry(lua: &Lua) {
+    if !matches!(lua.try_app_data_ref::<World>(), Ok(Some(w)) if w.now.is_empty() && w.events.is_empty()) {
+        return;
+    }
+    if let Ok(Some(mut s)) = lua.try_app_data_mut::<Signals>() {
+        if s.destroyed_ancestry.is_empty() { return; }
+        for (r, (_, list)) in std::mem::take(&mut s.destroyed_ancestry) {
+            let key = (r, "AncestryChanged".to_string());
+            for conn in list {
+                s.forget_connection(&key, conn.owner);
+            }
+        }
+    }
+}
+
 fn prune_layout_listener(lua: &Lua, r: Ref) {
     if let Ok(mut w) = world(lua) {
         if (w.gui_listening.contains(&r) || w.layout_listening.contains(&r))
@@ -693,6 +760,8 @@ pub struct Runtime {
     shared: Table,
     /// This VM's lua_Callbacks (the watchdog arms its interrupt).
     callbacks: usize,
+    /// Last `rustudio_core::heap::memory_pressure_epoch()` handled by this VM.
+    gc_pressure_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for Runtime {
@@ -798,6 +867,36 @@ pub fn world(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, World>> {
         .ok_or_else(|| rt_err("the play session has ended"))
 }
 
+/// A Roblox CoreScript (e.g. `SettingsHub`'s `ResetCharacter` callback) resets
+/// the local character in a live game by writing `Humanoid.Health = 0` or
+/// calling `Character:BreakJoints()`. In a live client, local property writes
+/// do not replicate to the server, so record the intent for the host to send
+/// `Humanoid.ServerResetCharacter()` + `NetworkHumanoidState = Dead`.
+pub(crate) fn maybe_mark_core_character_reset(
+    lua: &Lua,
+    w: &mut World,
+    target: Ref,
+    is_humanoid: bool,
+) {
+    if w.mode != RunMode::Client || security::current(lua) < security::CORE {
+        return;
+    }
+    let Some(character) = w.local_character() else {
+        return;
+    };
+    let matches = if is_humanoid {
+        w.d()
+            .dom
+            .get_by_ref(target)
+            .is_some_and(|i| i.parent() == character)
+    } else {
+        target == character
+    };
+    if matches {
+        w.reset_requested = true;
+    }
+}
+
 fn cache(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, Cache>> {
     lua.app_data_mut::<Cache>()
         .ok_or_else(|| rt_err("runtime cache missing"))
@@ -819,6 +918,7 @@ impl World {
             signal_mode: signal_timing::SignalMode::of(&doc),
             doc: Some(doc),
             shutdown_requested: false,
+            reset_requested: false,
             mode,
             side: Side::Server,
             has_peer: false,
@@ -826,6 +926,7 @@ impl World {
             stream_requests: Vec::new(),
             persistent_players: HashMap::new(),
             outbox: Vec::new(),
+            replicated_right_grips: HashSet::new(),
             time: 0.0,
             realtime: false,
             events: Vec::new(),
@@ -862,6 +963,7 @@ impl World {
             avatar_descs: HashSet::new(),
             listening: Default::default(),
             listened_events: Default::default(),
+            adorn_events_seen: false,
             touch_refs: Default::default(),
             touch_rev: 0,
             item_changed: false,
@@ -937,10 +1039,24 @@ impl World {
 
     /// Mirrors `Signals::note_name`: a connection or waiter attached to `(r, name)`.
     pub(crate) fn note_event_name(&mut self, r: Ref, name: &str) {
-        let names = self.listened_events.entry(r).or_default();
-        if !names.iter().any(|n| n.as_str() == name) {
-            names.push(ustr(name));
-        }
+        let adorn_event = matches!(
+            name,
+            "MouseEnter" | "MouseLeave" | "MouseButton1Down" | "MouseButton1Up" | "MouseDrag"
+        );
+        let on_adorn = adorn_event
+            && self.d().class_of(r).is_some_and(|class| {
+                doc::is_a(&class, "HandleAdornment") || doc::is_a(&class, "HandlesBase")
+            });
+        self.listened_events
+            .entry(r)
+            .or_default()
+            .insert(ustr(name));
+        self.adorn_events_seen |= on_adorn;
+    }
+
+    /// Whether GuiInput's 3D adornment event path has ever been requested.
+    pub(crate) fn adorn_events_seen(&self) -> bool {
+        self.adorn_events_seen
     }
 
     /// Whether any connection or waiter ever attached to `(r, name)` on this
@@ -993,6 +1109,22 @@ impl World {
         self.layout_content.remove(&r);
         self.listen_new.remove(&r);
         self.abs_laid.remove(&r);
+    }
+
+    /// Queue a native Tool action only for a received Tool in our character.
+    pub(crate) fn queue_live_tool_signal(&mut self, tool: Ref, active: bool) {
+        let d = self.d();
+        if self.mode != RunMode::Client || !d.replicated_peer.contains_key(&tool)
+            || d.class_of(tool).as_deref() != Some("Tool") { return; }
+        let player = d.find_child(d.dom.root_ref(), "Players").and_then(|ps| match d.prop(ps, "LocalPlayer") {
+            Some(Variant::Ref(p)) if d.exists(p) => Some(p), _ => None,
+        });
+        let character = player.and_then(|p| match d.prop(p, "Character") {
+            Some(Variant::Ref(c)) if d.exists(c) => Some(c), _ => None,
+        });
+        if character.is_some_and(|c| d.dom.get_by_ref(tool).is_some_and(|i| i.parent() == c)) {
+            self.outbox.push(RemoteMsg { inst: tool, kind: RemoteKind::ToolSignal(active), args: Vec::new() });
+        }
     }
 
     pub fn fire(&mut self, r: Ref, name: &str, args: Vec<Value>) {
@@ -1098,6 +1230,12 @@ pub fn inst_value(lua: &Lua, r: Ref) -> mlua::Result<Value> {
     // collector looks at it if it's unparented then.
     c.fresh.push(r);
     Ok(Value::UserData(u))
+}
+
+pub(crate) fn cached_instance(lua: &Lua, r: Ref) -> Option<Value> {
+    let cache = lua.app_data_ref::<Cache>()?;
+    let value = cache.weak.as_ref()?.raw_get::<Value>(*cache.slots.get(&r)?).ok()?;
+    (!value.is_nil()).then_some(value)
 }
 
 /// An Instance's userdata, or an `LObj` for engine objects that aren't
@@ -1968,6 +2106,16 @@ pub fn class_signals(lua: &Lua, classes: Vec<String>) -> mlua::Result<(Value, Va
     ))
 }
 
+// Bounded, narrowly scoped trace for the supplied place's loading gate.
+fn trace_server_loaded(value: Option<&Variant>) {
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 3 || n.is_power_of_two() {
+        let state = match value { None => "absent", Some(Variant::Bool(true)) => "true", Some(Variant::Bool(false)) => "false", Some(_) => "non_boolean" };
+        log::info!("Live loading gate: Workspace ServerLoaded read {n} times, state={state}");
+    }
+}
+
 /// Whether `r` has a connection or a waiter on `event` (true when the
 /// signal tables are busy: then the fire is made and sorted out later).
 /// The events a part's touches fire (play.rs `fire_touches`, rig.rs
@@ -2082,21 +2230,12 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
         let class_u = i.class;
         let rt = routes::route(class_u, key, atom);
         let got = if rt.child_only {
-            // `inst.Child` (Studio: FindFirstChild after the
-            // member lookup misses): a stored non-reflected property of that
-            // name still wins, as in prop_get_plain; big child lists use
-            // the child index (find_named_child).
             let stored = rbx_dom_weak::Ustr::from_existing(key).is_some_and(|k| i.properties.contains_key(&k));
-            if stored || i.children().len() >= CHILD_INDEX_MIN {
+            if stored {
                 Got::Full(i.parent())
             } else {
                 let d = w.d();
-                let hide_core = d.dom.root_ref() == r && security::hides_core_services(lua);
-                match i.children().iter().copied().find(|c| {
-                    d.dom.get_by_ref(*c).is_some_and(|c| {
-                        c.name == key && !(hide_core && security::is_hidden_service_class(&c.class))
-                    })
-                }) {
+                match d.find_child_named_where(r, key, |child| !hidden_child(lua, d, r, child)) {
                     Some(c) => Got::Parent(c),
                     None => Got::Full(i.parent()),
                 }
@@ -2297,25 +2436,22 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
             _ => {}
         }
     }
-    if m == "FindFirstChild" && rt.method.core && instance.children().len() < CHILD_INDEX_MIN {
-        let child_name = str1()?;
-        if matches!(args.get(1), None | Some(NArg::Nil | NArg::Bool(false))) {
-            let is_root = w.d().dom.root_ref() == r;
-            let hide_core = is_root && security::hides_core_services(lua);
-            let child = instance.children().iter().copied().find(|c| {
-                w.d().dom.get_by_ref(*c).is_some_and(|i| {
-                    i.name == child_name && !(hide_core && security::is_hidden_service_class(&i.class))
-                })
-            });
-            // (`game:FindFirstChild("Run Service")`, a service by its
-            // Roblox name: find_named_child's alias, the slow way)
-            let aliased = child.is_none()
-                && mech::service_class_for_name(child_name).is_some()
-                && is_root;
-            if !aliased {
-                rustudio_core::telemetry::touch(class, name);
-                return Some(Ok((Fv::Inst(child.unwrap_or_else(Ref::none)), true)));
-            }
+    if rt.method.core && matches!(m, "FindFirstChild" | "FindFirstChildWhichIsA")
+        && matches!(args.get(1), None | Some(NArg::Nil | NArg::Bool(false)))
+    {
+        let key = str1()?;
+        let d = w.d();
+        let visible = |child| !hidden_child(lua, d, r, child);
+        let child = if m == "FindFirstChild" {
+            d.find_child_named_where(r, key, visible)
+        } else {
+            d.find_child_which_is_a(r, key, visible)
+        };
+        let aliased = m == "FindFirstChild" && child.is_none()
+            && d.dom.root_ref() == r && mech::service_class_for_name(key).is_some();
+        if !aliased {
+            rustudio_core::telemetry::touch(class, name);
+            return Some(Ok((Fv::Inst(child.unwrap_or_else(Ref::none)), true)));
         }
     }
     if m == "GetAttribute" && rt.method.core {
@@ -2325,6 +2461,9 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
             Some(Variant::Attributes(attributes)) => attributes.get(name),
             _ => None,
         };
+        if !cfg!(feature = "public-release") && class == "Workspace" && name == "ServerLoaded" {
+            trace_server_loaded(value);
+        }
         rustudio_core::telemetry::touch(class, m);
         return Some(match value {
             None => Ok((Fv::V(Value::Nil), true)),
@@ -2359,7 +2498,7 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
                 _ => return None,
             };
             let found = if rec {
-                find_child(lua, r, |i| i.name == n, true)
+                find_descendant(lua, r, |i| i.name == n)
             } else {
                 find_named_child(lua, r, n)
             };
@@ -2367,7 +2506,7 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
         }
         "FindFirstChildOfClass" => {
             let c = str1()?;
-            find_child(lua, r, |i| i.class == c, false).map(|f| (Fv::Inst(f.unwrap_or_else(Ref::none)), true))
+            find_class_child(lua, r, c).map(|f| (Fv::Inst(f.unwrap_or_else(Ref::none)), true))
         }
         "FindFirstAncestorOfClass" => {
             let c = str1()?;
@@ -2467,7 +2606,7 @@ fn brightness_write(lua: &Lua, r: Ref, atom: i32, value: f32) -> Option<mlua::Re
         return Some(Ok(no_dispatch));
     }
     let quiet = no_dispatch && !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on();
-    Some(store_prop_in_world(lua, w, r, info.canon, value, true).map(|_| quiet))
+    Some(store_prop_in_world(lua, w, r, info.canon, value, true, false).map(|_| quiet))
 }
 
 /// A written value read straight off the Lua stack (`typed_write`).
@@ -2484,6 +2623,17 @@ pub(crate) enum FastVal {
 }
 
 fn joint_pose_property(class: &str, name: &str) -> bool {
+    // WeldConstraint is a Constraint, not a JointInstance, so
+    // `poses_immediately` turns its class away — and it never has C0/C1:
+    // the wire and the files carry State, CFrame0 and Part0Internal
+    // (Studio raises State and CFrame0 together when a weld activates),
+    // and each of them re-poses the parts the weld holds.
+    if class == "WeldConstraint" {
+        return matches!(
+            name,
+            "Enabled" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "CFrame0" | "State"
+        );
+    }
     match name {
         "Anchored" => doc::is_a(class, "BasePart"),
         "C0" | "C1" | "Enabled" | "Part0" | "Part1" => domains::world::part::poses_immediately(class),
@@ -2548,10 +2698,13 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         if instance.properties.get(&*CFRAME) == Some(&value) {
             return Some(Ok(no_dispatch));
         }
-        return Some(store_prop_in_world(lua, w, r, *CFRAME, value, true).map(|_| no_dispatch));
+        return Some(store_prop_in_world(lua, w, r, *CFRAME, value, true, false).map(|_| no_dispatch));
     }
     let canon = info.canon.as_str();
     if key == "FontSize" || canon == "Disabled" || (matches!(canon, "Health" | "MaxHealth") && class == "Humanoid")
+        // Tool.Grip must go through store_prop_key, which also updates the
+        // held RightGrip.C1. The typed fast path bypasses that side effect.
+        || (canon == "Grip" && doc::is_a(class, "Tool"))
         || camera_zoom_opposite(class, canon).is_some()
     {
         return None;
@@ -2622,7 +2775,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         }
         return Some(Ok(true));
     }
-    let done = store_prop_in_world(lua, w, r, info.canon, value, true).map(|_| quiet);
+    let done = store_prop_in_world(lua, w, r, info.canon, value, true, false).map(|_| quiet);
     if done.is_ok() && carry.is_some() {
         return Some(carry_assembly(lua, r, carry).map(|_| quiet));
     }
@@ -3110,6 +3263,37 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
         if old.is_some() && w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "GuiBase2d") || doc::is_a(&c, "UIComponent")) {
             ext::invalidate_layout_parent(&mut w, old);
         }
+        // A network client may reparent its own received Tool between its
+        // Backpack and character. Keep this in the same ordered outbox as
+        // remote calls, and never echo a parent received from the server.
+        if w.mode == RunMode::Client && pose == domains::world::part::EnterPose::Full
+            && w.d().replicated_peer.contains_key(&r)
+            && w.d().class_of(r).is_some_and(|c| c == "Tool")
+        {
+            let d = w.d();
+            let player = d.find_child(d.dom.root_ref(), "Players").and_then(|p| match d.prop(p, "LocalPlayer") {
+                Some(Variant::Ref(p)) if d.exists(p) => Some(p), _ => None,
+            });
+            let character = player.and_then(|p| match d.prop(p, "Character") {
+                Some(Variant::Ref(c)) if d.exists(c) => Some(c), _ => None,
+            });
+            let backpack = player.and_then(|p| d.find_child(p, "Backpack"));
+            let allowed = |p| Some(p) == character || Some(p) == backpack;
+            if allowed(old) && allowed(new_parent) {
+                w.outbox.push(RemoteMsg { inst: r, kind: RemoteKind::ToolParent(new_parent), args: Vec::new() });
+            }
+        }
+        // When a client-replicated RightGrip leaves the local character (or is
+        // unparented / destroyed), remove it from the server too (or cancel its
+        // unsent create if it was torn down on the same frame).
+        if w.mode == RunMode::Client && w.replicated_right_grips.contains(&r) {
+            let stays_in_local_character = new_parent.is_some()
+                && local_player_character(w.d())
+                    .is_some_and(|c| new_parent == c || w.d().is_ancestor(c, new_parent));
+            if !stays_in_local_character {
+                queue_or_cancel_right_grip_remove(&mut w, r);
+            }
+        }
         w.dm().dom.transfer_within(r, new_parent);
         if new_parent.is_none() {
             w.orphans.insert(r);
@@ -3144,6 +3328,7 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
         let snaps = if enters_ws {
             let (snaps, activated) = weld_snaps(w.d(), &descendants);
             for (weld, rel) in activated {
+                log_weld_offset(w.d(), weld, "weld_snaps (entered Workspace)", &rel);
                 set_weld_offset(w.dm(), weld, Some(rel));
             }
             snaps
@@ -3192,44 +3377,8 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
             set_parent_opts(lua, weld, Ref::none(), replicate, false, domains::world::part::EnterPose::Full)?;
         }
     }
-    for g in gripped {
-        if g.turn_off_collide {
-            store_prop(lua, g.handle, "CanCollide", Variant::Bool(false))?;
-        }
-        let existing = {
-            let w = world(lua)?;
-            let d = w.d();
-            d.dom.get_by_ref(g.hand).and_then(|h| {
-                h.children().iter().copied().find(|c| {
-                    d.dom.get_by_ref(*c).is_some_and(|i| {
-                        i.name == "RightGrip"
-                            && doc::is_a(&i.class, "Weld")
-                            && matches!(d.prop(*c, "Part1"), Some(Variant::Ref(p1)) if p1 == g.handle)
-                    })
-                })
-            })
-        };
-        if let Some(weld) = existing {
-            store_prop(lua, weld, "Part0", Variant::Ref(g.hand))?;
-            store_prop(lua, weld, "C0", Variant::CFrame(g.c0))?;
-            store_prop(lua, weld, "C1", Variant::CFrame(g.c1))?;
-        } else {
-            let weld = {
-                let mut w = world(lua)?;
-                let b = rbx_dom_weak::InstanceBuilder::new("Weld")
-                    .with_name("RightGrip")
-                    .with_property("Part0", Variant::Ref(g.hand))
-                    .with_property("Part1", Variant::Ref(g.handle))
-                    .with_property("C0", Variant::CFrame(g.c0))
-                    .with_property("C1", Variant::CFrame(g.c1));
-                let root = w.d().dom.root_ref();
-                let wref = w.dm().dom.insert(root, b);
-                w.dm().dom.transfer_within(wref, Ref::none());
-                w.orphans.insert(wref);
-                wref
-            };
-            set_parent_opts(lua, weld, g.hand, replicate, false, domains::world::part::EnterPose::Full)?;
-        }
+    for candidate in gripped {
+        ensure_grip_for_candidate(lua, candidate, replicate)?;
     }
     if !stopped.is_empty() {
         signal_timing::flush_immediate(lua);
@@ -3238,6 +3387,234 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
     Ok(())
 }
 
+fn local_player_character(d: &Document) -> Option<Ref> {
+    let players = d.find_child(d.dom.root_ref(), "Players")?;
+    let player = match d.prop(players, "LocalPlayer") {
+        Some(Variant::Ref(p)) if d.exists(p) => p,
+        _ => return None,
+    };
+    match d.prop(player, "Character") {
+        Some(Variant::Ref(c)) if d.exists(c) => Some(c),
+        _ => None,
+    }
+}
+
+fn is_local_live_character_grip(w: &World, g: &crate::tool_grip::GrippedTool) -> bool {
+    if w.mode != RunMode::Client {
+        return false;
+    }
+    let d = w.d();
+    let Some(character) = local_player_character(d) else {
+        return false;
+    };
+    d.dom.get_by_ref(g.tool).is_some_and(|i| i.parent() == character)
+        && d.is_ancestor(character, g.hand)
+        && d.replicated_peer.contains_key(&g.tool)
+        && d.replicated_peer.contains_key(&g.hand)
+        && d.replicated_peer.contains_key(&g.handle)
+}
+
+fn queue_or_cancel_right_grip_remove(w: &mut World, weld: Ref) {
+    if !w.replicated_right_grips.remove(&weld) {
+        return;
+    }
+    let mut had_unsent_create = false;
+    w.outbox.retain(|m| {
+        if m.inst != weld {
+            return true;
+        }
+        match m.kind {
+            RemoteKind::RightGripCreate { .. } => {
+                had_unsent_create = true;
+                false
+            }
+            RemoteKind::RightGripProp(_) => false,
+            _ => true,
+        }
+    });
+    if !had_unsent_create {
+        w.outbox.push(RemoteMsg {
+            inst: weld,
+            kind: RemoteKind::RightGripRemove,
+            args: Vec::new(),
+        });
+    }
+}
+
+fn cframe_nearly_eq(a: rbx_dom_weak::types::CFrame, b: rbx_dom_weak::types::CFrame) -> bool {
+    const EPS: f32 = 1e-5;
+    (a.position.x - b.position.x).abs() <= EPS
+        && (a.position.y - b.position.y).abs() <= EPS
+        && (a.position.z - b.position.z).abs() <= EPS
+        && (a.orientation.x.x - b.orientation.x.x).abs() <= EPS
+        && (a.orientation.x.y - b.orientation.x.y).abs() <= EPS
+        && (a.orientation.x.z - b.orientation.x.z).abs() <= EPS
+        && (a.orientation.y.x - b.orientation.y.x).abs() <= EPS
+        && (a.orientation.y.y - b.orientation.y.y).abs() <= EPS
+        && (a.orientation.y.z - b.orientation.y.z).abs() <= EPS
+        && (a.orientation.z.x - b.orientation.z.x).abs() <= EPS
+        && (a.orientation.z.y - b.orientation.z.y).abs() <= EPS
+        && (a.orientation.z.z - b.orientation.z.z).abs() <= EPS
+}
+
+fn ensure_grip_for_candidate(
+    lua: &Lua,
+    candidate: crate::tool_grip::GrippedTool,
+    replicate: bool,
+) -> mlua::Result<()> {
+    // Immediate hierarchy listeners can move the Tool or replace its Handle
+    // before this deferred grip work runs. Re-read the current hierarchy;
+    // never weld a stale Handle to a character the Tool has already left.
+    let current = {
+        let w = world(lua)?;
+        crate::tool_grip::gripped_tools(w.d(), candidate.tool, false)
+            .into_iter()
+            .find(|g| g.hand == candidate.hand && g.handle == candidate.handle)
+    };
+    let Some(g) = current else { return Ok(()); };
+    if g.turn_off_collide {
+        store_prop(lua, g.handle, "CanCollide", Variant::Bool(false))?;
+    }
+    let existing = {
+        let w = world(lua)?;
+        let d = w.d();
+        d.dom.get_by_ref(g.hand).and_then(|h| {
+            h.children().iter().copied().find(|c| {
+                d.dom.get_by_ref(*c).is_some_and(|i| {
+                    i.name == "RightGrip"
+                        && doc::is_a(&i.class, "Weld")
+                        && matches!(d.prop(*c, "Part1"), Some(Variant::Ref(p1)) if p1 == g.handle)
+                })
+            })
+        })
+    };
+    if let Some(weld) = existing {
+        let is_server_owned = world(lua)?.d().replicated_peer.contains_key(&weld);
+        if !is_server_owned {
+            store_prop(lua, weld, "Part0", Variant::Ref(g.hand))?;
+            store_prop(lua, weld, "C0", Variant::CFrame(g.c0))?;
+            store_prop(lua, weld, "C1", Variant::CFrame(g.c1))?;
+        }
+    } else {
+        let weld = {
+            let mut w = world(lua)?;
+            let b = rbx_dom_weak::InstanceBuilder::new("Weld")
+                .with_name("RightGrip")
+                .with_property("Part0", Variant::Ref(g.hand))
+                .with_property("Part1", Variant::Ref(g.handle))
+                .with_property("C0", Variant::CFrame(g.c0))
+                .with_property("C1", Variant::CFrame(g.c1));
+            let root = w.d().dom.root_ref();
+            let wref = w.dm().dom.insert(root, b);
+            w.dm().dom.transfer_within(wref, Ref::none());
+            w.orphans.insert(wref);
+            // Queue wire creation BEFORE parenting so Immediate ChildAdded
+            // handlers that edit C1 or destroy RightGrip stay ordered after
+            // RightGripCreate (or cancel it before flush).
+            if is_local_live_character_grip(&w, &g) {
+                w.replicated_right_grips.insert(wref);
+                w.outbox.push(RemoteMsg {
+                    inst: wref,
+                    kind: RemoteKind::RightGripCreate {
+                        tool: g.tool,
+                        hand: g.hand,
+                        handle: g.handle,
+                        c0: g.c0,
+                        c1: g.c1,
+                    },
+                    args: Vec::new(),
+                });
+            }
+            wref
+        };
+        set_parent_opts(lua, weld, g.hand, replicate, false, domains::world::part::EnterPose::Full)?;
+    }
+    Ok(())
+}
+
+
+/// **The offset a template WeldConstraint takes when a Motor6D already says
+/// where its Part1 sits.** A game's saw arrives as one model: a Motor6D from the
+/// hand to its blade, and a WeldConstraint from the hand to the saw's Root that
+/// the wire cannot tell from a never-activated template (the wire replicates
+/// neither `State` nor an identity `CFrame0`). Taking `Part0⁻¹ · Part1` from the
+/// frames of the moment compares the *locally animated* hand with a Root the
+/// server placed against the hand it had then, so the saw is baked in rotated
+/// by however far the arm has swung since (measured, 2026-12-15 logs:
+/// `Right Arm -> Root offset=(-0.268,-1.081,-1.513) rot=57.1deg`, where the
+/// game's own `SetPrimaryPartCFrame(Right_Arm.CFrame)` makes it identity).
+///
+/// The Motor6D is authored and does not depend on the pose of the moment:
+/// `Part1 = Part0 · C0 · Transform · C1⁻¹`. The weld and the motor hold one
+/// rigid cluster, so the weld's offset is the motor's rest relation followed by
+/// the cluster's own layout, which came in from the server in one piece:
+/// `(C0 · Transform · C1⁻¹) · (Q⁻¹ · Part1)`.
+///
+/// The motor's `Part0` / `Part1` often arrive a packet *after* the weld enters
+/// (the log shows `Motor6D BuzzSaw: - -> -` while the weld takes its offset), so
+/// an unresolved motor is read by its frames alone: if some part that arrived
+/// with the weld sits against Part1 exactly where the motor's rest frame puts
+/// its Part1 against its Part0, that part is the blade and the hand is Part1:
+/// the offset is identity. `None` when no motor says anything, and the caller
+/// takes the live frames.
+fn motor_closed_weld_offset(d: &Document, p0: Ref, p1: Ref, subtree: &[Ref]) -> Option<Xform> {
+    let inside: HashSet<Ref> = subtree.iter().copied().collect();
+    if !inside.contains(&p1) {
+        return None;
+    }
+    let ident = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+    let cf_of = |x: Ref, k: &str| match d.prop(x, k) {
+        Some(Variant::CFrame(c)) => Some(Xform::from_cframe(&c)),
+        _ => None,
+    };
+    let end = |m: Ref, k: &str| match d.prop(m, k) {
+        Some(Variant::Ref(r)) if r.is_some() && d.exists(r) => Some(r),
+        _ => None,
+    };
+    let p1_at = cf_of(p1, "CFrame")?;
+    for m in subtree {
+        let Some(i) = d.dom.get_by_ref(*m) else { continue };
+        if i.class != "Motor6D" || !rustudio_core::body::joint_enabled(d, *m) {
+            continue;
+        }
+        let c0 = cf_of(*m, "C0").unwrap_or(ident);
+        let c1 = cf_of(*m, "C1").unwrap_or(ident);
+        let t = cf_of(*m, "Transform").unwrap_or(ident);
+        // Part0 → Part1 as the motor holds it; from Part1's side it is inverted.
+        let rest = compose(&c0, &compose(&t, &c1.inverse()));
+        // (the motor's rest from the weld's Part0 to the far end, and the far end if it is set)
+        let (p0_to_q, far) = match (end(*m, "Part0"), end(*m, "Part1")) {
+            (Some(a), Some(b)) if a == p0 => (rest, Some(b)),
+            (Some(a), Some(b)) if b == p0 => (rest.inverse(), Some(a)),
+            (Some(_), Some(_)) => continue,
+            (Some(a), None) if a == p0 => (rest, None),
+            (Some(_), None) => continue,
+            (None, far) => (rest, far),
+        };
+        match far {
+            Some(q) => {
+                if q == p0 || q == p1 || !inside.contains(&q) {
+                    continue;
+                }
+                let Some(q_at) = cf_of(q, "CFrame") else { continue };
+                return Some(compose(&p0_to_q, &compose(&q_at.inverse(), &p1_at)));
+            }
+            None => {
+                for q in subtree {
+                    if *q == p0 || *q == p1 || !d.class_of(*q).is_some_and(|c| doc::is_a(&c, "BasePart")) {
+                        continue;
+                    }
+                    let Some(q_at) = cf_of(*q, "CFrame") else { continue };
+                    let off = compose(&p0_to_q, &compose(&q_at.inverse(), &p1_at));
+                    if off.pos.length() < 5e-3 && off.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-3) {
+                        return Some(ident);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
 
 /// Parts of `r`'s tree that its saved WeldConstraints place as it enters the
 /// Workspace, and the welds of the tree that take their offset now. A
@@ -3284,7 +3661,10 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
                 Some(off) => welds.push((p0, p1, off)),
                 None => {
                     let (Some(a), Some(b)) = (cf(p0), cf(p1)) else { continue };
-                    let rel = compose(&a.inverse(), &b);
+                    // A Motor6D from Part0 into this subtree decides first:
+                    // the live frames would bake in the hand's pose of the moment.
+                    let rel = motor_closed_weld_offset(d, p0, p1, subtree)
+                        .unwrap_or_else(|| compose(&a.inverse(), &b));
                     activated.push((*x, rel));
                     welds.push((p0, p1, rel));
                 }
@@ -3343,13 +3723,100 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
     (out, activated)
 }
 
-/// A WeldConstraint's offset (Part0⁻¹ · Part1) if it has one: once a weld
-/// has been active Studio keeps the offset in CFrame0 and sets State bit 2
-/// (saved: 3 enabled, 0 disabled; a weld that was never in the Workspace
-/// saves State 1 and an identity CFrame0, which holds nothing). A stored
-/// CFrame0 that isn't identity counts too (the live wire carries State 1).
+/// A WeldConstraint's offset (`Part0⁻¹ · Part1`) if it has one: see
+/// `rustudio_core::body::weld_offset` for Roblox's `State` / `CFrame0` and
+/// wire default-elision rules (`State = 3` and `CFrame0 = Identity` are
+/// constructor defaults omitted on the live wire; unactivated templates carry
+/// `State = 1`).
 pub(crate) fn weld_offset(d: &Document, j: Ref) -> Option<Xform> {
     rustudio_core::body::weld_offset(d, j)
+}
+
+/// **Take a WeldConstraint's offset before the solver can move its parts.**
+///
+/// A weld with no stored offset holds the relative pose its parts have at the
+/// moment it becomes active — the `Weld` equivalent `C0 = Part0.CFrame⁻¹ ·
+/// Part1.CFrame` with an identity `C1` (`body::weld_live_offset`). Taken after
+/// the solver has stepped unanchored parts apart, that pose is the *fallen*
+/// one, and the weld then locks the parts together where they fell. So the
+/// offset is taken on the document as the frame settled it, before the physics
+/// step: `pose_streamed_enter` and `set_parent_opts` do it for a subtree that
+/// enters whole, and the live client retries every offset-less weld of its
+/// marks (plus the ones whose other endpoint had not arrived yet) here.
+///
+/// A weld outside the Workspace, or whose parts are not both in it, keeps no
+/// offset; it takes one from the frame that brings the joint and both parts in.
+/// Returns how many were taken.
+pub fn activate_weld_offsets(d: &mut Document, candidates: &[Ref]) -> usize {
+    let mut taken = 0;
+    for &j in candidates {
+        if d.class_of(j).as_deref() != Some("WeldConstraint")
+            || !rustudio_core::body::joint_enabled(d, j)
+            || rustudio_core::body::weld_offset(d, j).is_some()
+        {
+            continue;
+        }
+        let Some((p0, p1)) = rustudio_core::body::joint_parts(d, j) else { continue };
+        let live = |p: Ref| {
+            let mut cur = p;
+            while let Some(i) = d.dom.get_by_ref(cur) {
+                if matches!(i.class.as_str(), "Workspace" | "WorldModel") {
+                    return true;
+                }
+                cur = i.parent();
+            }
+            false
+        };
+        if p0 == p1 || !live(j) || !live(p0) || !live(p1) {
+            continue;
+        }
+        let Some(rel) = rustudio_core::body::weld_live_offset(d, j) else { continue };
+        log_weld_offset(d, j, "activate_weld_offsets", &rel);
+        set_weld_offset(d, j, Some(rel));
+        taken += 1;
+    }
+    if taken > 0 {
+        rustudio_core::bench::add("weld_activated_before_step", taken as f64, 1);
+    }
+    taken
+}
+
+/// Diagnostic: says which path took a WeldConstraint's offset, between which
+/// parts, and how far it is from identity. A weld whose parts were placed by a
+/// script on one frame and posed by an animation on another takes an offset
+/// that is not the one the script meant; the line shows the path, the parts and
+/// the rotation baked in so a run can tell the paths apart. Capped, because a
+/// big place activates thousands of welds as it streams in.
+fn log_weld_offset(d: &Document, j: Ref, source: &str, rel: &Xform) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) >= 400 {
+        return;
+    }
+    let name = |r: Ref| d.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
+    let (a, b) = rustudio_core::body::joint_parts(d, j).unwrap_or((Ref::none(), Ref::none()));
+    let trace = rel.rot.x_axis.x + rel.rot.y_axis.y + rel.rot.z_axis.z;
+    let angle = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees();
+    // What the weld arrived with: Studio's client builds a weld holding State 3
+    // and an identity CFrame0, so an absent State and an absent CFrame0 would be
+    // an active weld at identity, and only State 1 asks for a new offset.
+    let (state, cf0) = d
+        .dom
+        .get_by_ref(j)
+        .map(|i| {
+            let state = match i.properties.get(&ustr("State")) {
+                Some(Variant::Int32(s)) => s.to_string(),
+                Some(_) => "other".to_string(),
+                None => "absent".to_string(),
+            };
+            let cf0 = if i.properties.contains_key(&ustr("CFrame0")) { "present" } else { "absent" };
+            (state, cf0)
+        })
+        .unwrap_or_else(|| ("?".to_string(), "?"));
+    log::info!(
+        "Live: weld offset taken by {source}: {} -> {} offset=({:.3},{:.3},{:.3}) rot={:.1}deg state={state} cframe0={cf0}",
+        name(a), name(b), rel.pos.x, rel.pos.y, rel.pos.z, angle
+    );
 }
 
 /// Records a WeldConstraint's offset (`Some`: CFrame0 and State bit 2, as
@@ -3362,12 +3829,24 @@ fn set_weld_offset(d: &mut Document, j: Ref, rel: Option<Xform>) {
     match rel {
         Some(x) => {
             i.properties.insert(ustr("CFrame0"), Variant::CFrame(x.to_cframe()));
+            // A WeldConstraint's hold is the Weld-equivalent offset Part0⁻¹ ·
+            // Part1, and `CFrame1` is not part of it; a wire may still have
+            // carried one, so a re-derivation writes the canonical identity
+            // half rather than leaving a stray frame beside the new offset.
+            i.properties.insert(ustr("CFrame1"), Variant::CFrame(rbx_dom_weak::types::CFrame::identity()));
             i.properties.insert(ustr("State"), Variant::Int32(bit0 | 2));
         }
         None => {
             i.properties.insert(ustr("State"), Variant::Int32(bit0));
             i.properties.remove(&ustr("CFrame0"));
+            i.properties.remove(&ustr("CFrame1"));
         }
+    }
+    // These writes participate in the document journal, so Physics::sync
+    // (which runs after the pre-step activation pass) observes the saved hold
+    // rather than lazily caching a pose from after the parts have moved.
+    for name in ["CFrame0", "CFrame1", "State"] {
+        d.mark_prop(j, ustr(name));
     }
 }
 
@@ -3389,6 +3868,20 @@ fn weld_rejoined(w: &mut World, j: Ref) {
     } else {
         None
     };
+    // A re-derivation that discards a non-identity offset is the local
+    // script case rewriting what the wire delivered; the counter says how
+    // often it happens (wire sets must not reach here at all). The old
+    // offset is read through `weld_offset`, the same reading the rig uses.
+    if let Some(old) = rustudio_core::body::weld_offset(d, j) {
+        let identity = old.pos.length() < 1e-6 && old.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-6);
+        let kept = rel.is_some_and(|r| (r.pos - old.pos).length() < 1e-6 && r.rot.abs_diff_eq(old.rot, 1e-6));
+        if !identity && !kept {
+            rustudio_core::bench::add("weld_rejoin_clobber", 1.0, 1);
+        }
+    }
+    if let Some(r) = &rel {
+        log_weld_offset(w.d(), j, "weld_rejoined (script set Part0/Part1/Enabled)", r);
+    }
     set_weld_offset(w.dm(), j, rel);
 }
 
@@ -3672,12 +4165,41 @@ pub(crate) fn store_prop(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Res
 /// already posed them. Posing the joint here walked the whole assembly for
 /// every weld of a streaming map (a Play load freeze).
 pub(crate) fn store_prop_arrived(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Result<()> {
-    store_prop_in_world(lua, world(lua)?, r, ustr(name), v, false)
+    store_prop_in_world(lua, world(lua)?, r, ustr(name), v, false, true)
+}
+
+/// A property set arriving on the live wire: pose it like any other change
+/// (the server's part poses are authority), but never re-derive a
+/// WeldConstraint's offset from it. Part0, Part1 and Enabled from the wire
+/// arrive beside the server's own CFrame0 and State, and Studio's property
+/// setters do not rewrite those — only activation does. Re-deriving here
+/// replaced the delivered offset with the client's current part frames,
+/// which at join are the creation poses: every weld in the world held
+/// nothing.
+pub(crate) fn store_prop_wire(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Result<()> {
+    store_prop_in_world(lua, world(lua)?, r, ustr(name), v, true, true)
 }
 
 /// `store_prop` by an interned name.
 fn store_prop_key(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: Variant) -> mlua::Result<()> {
-    store_prop_in_world(lua, world(lua)?, r, key, v, true)
+    // Classic gear animates Tool.Grip while held. Keep the grip weld's C1
+    // in step; direct edits to RightGrip.C1 remain independently observable.
+    let grip = if key.as_str() == "Grip" {
+        if let Variant::CFrame(cf) = &v { Some(*cf) } else { None }
+    } else { None };
+    store_prop_in_world(lua, world(lua)?, r, key, v, true, false)?;
+    if let Some(cf) = grip {
+        let weld = {
+            let w = world(lua)?;
+            if w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "Tool")) {
+                crate::tool_grip::right_grip_of(w.d(), r)
+            } else { None }
+        };
+        if let Some(weld) = weld {
+            store_prop_key(lua, weld, ustr("C1"), Variant::CFrame(cf))?;
+        }
+    }
+    Ok(())
 }
 
 fn store_prop_in_world(
@@ -3687,6 +4209,7 @@ fn store_prop_in_world(
     key: rbx_dom_weak::Ustr,
     v: Variant,
     pose_joints: bool,
+    wire: bool,
 ) -> mlua::Result<()> {
     let name = key.as_str();
     if name == "Contents" {
@@ -3755,12 +4278,68 @@ fn store_prop_in_world(
             }
         }
     }
-    let changed = {
+    let weld_old_enabled = (name == "Enabled" && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint"))
+        .then(|| rustudio_core::body::joint_enabled(w.d(), r));
+    let weld_old_end = (matches!(name, "Part0" | "Part1") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint"))
+        .then(|| w.d().prop(r, name));
+    let (changed, cleared_ref_key) = {
         let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
             return Err(rt_err("the Instance no longer exists"));
         };
-        let old = inst.properties.insert(key, v.clone());
-        let unset = old.is_none();
+        let mut cleared_ref_key: Option<rbx_dom_weak::Ustr> = None;
+        let (old, unset) = if inst.class == "WeldConstraint"
+            && matches!(name, "Part0" | "Part1")
+            && weld_old_end.as_ref().is_some_and(|was| was.as_ref() == Some(&v))
+        {
+            // Studio's Part0/Part1 setters return immediately when assigned
+            // the same part (`if (result != a2)`): do not shadow or strip
+            // Part0Internal/Part1Internal on a no-op write.
+            (Some(v.clone()), false)
+        } else {
+            let old = inst.properties.insert(key, v.clone());
+            let unset = old.is_none();
+            if inst.class == "WeldConstraint" {
+                match (name, &v) {
+                    ("Enabled", Variant::Bool(b)) => {
+                        // Keep State bit 0 in step with Enabled so `joint_enabled`
+                        // (which gives canonical State precedence) sees the write
+                        // immediately in `weld_rejoined` and Play Solo replication.
+                        if let Some(Variant::Int32(s)) = inst.properties.get_mut(&ustr("State")) {
+                            *s = (*s & !1) | i32::from(*b);
+                        }
+                    }
+                    ("State", _) => {
+                        inst.properties.remove(&ustr("Enabled"));
+                    }
+                    ("Part0", _) => {
+                        let k = ustr("Part0Internal");
+                        if inst.properties.remove(&k).is_some() {
+                            cleared_ref_key = Some(k);
+                        }
+                    }
+                    ("Part1", _) => {
+                        let k = ustr("Part1Internal");
+                        if inst.properties.remove(&k).is_some() {
+                            cleared_ref_key = Some(k);
+                        }
+                    }
+                    ("Part0Internal", _) => {
+                        let k = ustr("Part0");
+                        if inst.properties.remove(&k).is_some() {
+                            cleared_ref_key = Some(k);
+                        }
+                    }
+                    ("Part1Internal", _) => {
+                        let k = ustr("Part1");
+                        if inst.properties.remove(&k).is_some() {
+                            cleared_ref_key = Some(k);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (old, unset)
+        };
         if let Some((twin, tv)) = doc::screen_insets_twin(inst.class.as_str(), name, &v) {
             inst.properties.insert(ustr(twin), tv);
         }
@@ -3782,13 +4361,23 @@ fn store_prop_in_world(
                 inst.properties.remove(&ustr(legacy));
             }
         }
-        (old.as_ref() != Some(&v), unset)
+        let changed = if let (Some(was), Variant::Bool(now)) = (weld_old_enabled, &v) {
+            (was != *now, false)
+        } else if let Some(was) = weld_old_end {
+            (was.as_ref() != Some(&v), was.is_none())
+        } else {
+            (old.as_ref() != Some(&v), unset)
+        };
+        (changed, cleared_ref_key)
     };
     let target = match &v {
         Variant::Ref(target) if target.is_some() => Some(*target),
         _ => None,
     };
     set_prop_ref_edge(&mut w, r, key, target);
+    if let Some(cleared) = cleared_ref_key {
+        set_prop_ref_edge(&mut w, r, cleared, None);
+    }
     // A property never set reads its default: writing that same value
     // changes nothing and fires nothing (Studio: Anchored = false on a new
     // Part fires no Changed, captures/misc2.txt).
@@ -3814,15 +4403,69 @@ fn store_prop_in_world(
         if w.side == Side::Server && w.has_peer {
             w.record(RepOp::Prop(r, name.to_string()));
         }
-        if matches!(name, "Part0" | "Part1" | "Enabled") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
+        // Weld replication evidence for the report: what the wire delivered
+        // (state_int32 says whether State decoded as an Int32, which is the
+        // type the offset's active bit reads) and what the pose walk did
+        // with it.
+        if w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
+            match name {
+                "State" => {
+                    rustudio_core::bench::add("weld_set_state", 1.0, 1);
+                    if matches!(&v, Variant::Int32(_)) {
+                        rustudio_core::bench::add("weld_state_int32", 1.0, 1);
+                    }
+                }
+                "CFrame0" => rustudio_core::bench::add("weld_set_cframe0", 1.0, 1),
+                "Part0" | "Part1" | "Part0Internal" | "Part1Internal" => {
+                    rustudio_core::bench::add("weld_set_endpoints", 1.0, 1);
+                }
+                "Enabled" => rustudio_core::bench::add("weld_set_enabled", 1.0, 1),
+                _ => {}
+            }
+        }
+        // Script sets only: a wire set must not re-derive the offset (see
+        // `store_prop_wire`).
+        if !wire && matches!(name, "Part0" | "Part1" | "Enabled") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
             weld_rejoined(&mut w, r);
+        }
+        // Replicate local edits to client-created RightGrip welds over ID_DATA.
+        if w.mode == RunMode::Client && !wire && w.replicated_right_grips.contains(&r) {
+            let prop = match (name, &v) {
+                ("C0", Variant::CFrame(cf))
+                    if !matches!(&old_frame, Some(Variant::CFrame(prev)) if cframe_nearly_eq(*prev, *cf)) =>
+                {
+                    Some(RightGripProp::C0(*cf))
+                }
+                ("C1", Variant::CFrame(cf))
+                    if !matches!(&old_frame, Some(Variant::CFrame(prev)) if cframe_nearly_eq(*prev, *cf)) =>
+                {
+                    Some(RightGripProp::C1(*cf))
+                }
+                ("Part0", Variant::Ref(p)) => Some(RightGripProp::Part0(*p)),
+                ("Part1", Variant::Ref(p)) => Some(RightGripProp::Part1(*p)),
+                ("Enabled", Variant::Bool(b)) => Some(RightGripProp::Enabled(*b)),
+                _ => None,
+            };
+            if let Some(prop) = prop {
+                w.outbox.push(RemoteMsg {
+                    inst: r,
+                    kind: RemoteKind::RightGripProp(prop),
+                    args: Vec::new(),
+                });
+            }
         }
         if pose_joints
             && w.mode != RunMode::Edit
-            && matches!(name, "Anchored" | "C0" | "C1" | "Enabled" | "Part0" | "Part1")
+            && matches!(
+                name,
+                "Anchored" | "C0" | "C1" | "Enabled" | "Part0" | "Part1" | "CFrame0" | "State" | "Part0Internal" | "Part1Internal"
+            )
             && w.d().class_of(r).is_some_and(|class| joint_pose_property(class.as_str(), name))
         {
             let moves = domains::world::part::joint_property_moves(w.d(), r, name, old_frame.as_ref());
+            if w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
+                rustudio_core::bench::add("weld_pose_writes", moves.len() as f64, 1);
+            }
             apply_assembly_pose(&mut w, moves);
         }
         // (Physics sees the change through the document's marks.)
@@ -4169,6 +4812,9 @@ fn newindex_routed(
         "Name" => {
             let s = match &value {
                 Value::String(s) => lua_text(s),
+                // Both backends can represent integral Luau numbers as
+                // Value::Integer. They must follow the same coercion as Number.
+                Value::Integer(n) => n.to_string(),
                 Value::Number(n) => n.to_string(),
                 _ => return Err(bad_assign("Name", "string", &value)),
             };
@@ -4427,6 +5073,9 @@ fn newindex_routed(
         };
         store_prop(lua, r, canon, Variant::Float32(new))?;
         let mut w = world(lua)?;
+        if new <= 0.0 {
+            maybe_mark_core_character_reset(lua, &mut w, r, true);
+        }
         w.fire(r, "HealthChanged", vec![Value::Number(new as f64)]);
         if new <= 0.0 && old > 0.0 {
             w.fire(r, "Died", vec![]);
@@ -4782,61 +5431,40 @@ fn list(lua: &Lua, refs: Vec<Ref>) -> mlua::Result<Table> {
     Ok(t)
 }
 
-fn find_child(
+fn find_descendant(
     lua: &Lua,
     r: Ref,
     pred: impl Fn(&rbx_dom_weak::Instance) -> bool,
-    recursive: bool,
 ) -> mlua::Result<Option<Ref>> {
     let w = world(lua)?;
     let d = w.d();
-    let hide_core = d.dom.root_ref() == r && security::hides_core_services(lua);
-    Ok(if recursive {
-        if hide_core {
-            let Some(top) = d.dom.get_by_ref(r) else { return Ok(None) };
-            top.children().iter().copied().find_map(|c| {
-                let ci = d.dom.get_by_ref(c)?;
-                if security::is_hidden_service_class(&ci.class) {
-                    return None;
-                }
-                d.dom.descendants_of(c).find(|i| pred(i)).map(|i| i.referent())
-            })
-        } else {
-            d.dom
-                .descendants_of(r)
-                .filter(|i| i.referent() != r)
-                .find(|i| pred(i))
-                .map(|i| i.referent())
-        }
-    } else {
-        d.dom.get_by_ref(r).and_then(|i| {
-            i.children().iter().copied().find(|c| {
-                d.dom
-                    .get_by_ref(*c)
-                    .is_some_and(|ci| !(hide_core && security::is_hidden_service_class(&ci.class)) && pred(ci))
-            })
+    Ok(if d.dom.root_ref() == r && security::hides_core_services(lua) {
+        let Some(top) = d.dom.get_by_ref(r) else { return Ok(None) };
+        top.children().iter().copied().find_map(|c| {
+            let ci = d.dom.get_by_ref(c)?;
+            if security::is_hidden_service_class(&ci.class) { return None; }
+            d.dom.descendants_of(c).find(|i| pred(i)).map(|i| i.referent())
         })
+    } else {
+        d.dom.descendants_of(r).skip(1).find(|i| pred(i)).map(|i| i.referent())
     })
 }
 
-/// Children by name for parents with many children (Place B's Workspace:
-/// FindFirstChild scanned thousands per call). Kept from the document's
-/// journal: a child added, moved in or renamed is added to its parent's
-/// lists; one that left is filtered out when looked up.
 /// Open debug.profilebegin markers per thread (by pointer), for the current
 /// resumption only: Studio's profiler stack doesn't survive a yield.
 #[derive(Default)]
 struct ProfileDepth(HashMap<usize, u32>);
 
-#[derive(Default)]
-struct ChildIndex {
-    doc_id: u64,
-    /// Parent → name → children that had that name there (maybe stale).
-    by_parent: HashMap<Ref, HashMap<String, Vec<Ref>>>,
+fn find_class_child(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Option<Ref>> {
+    let w = world(lua)?;
+    let d = w.d();
+    Ok(d.find_child(r, class).filter(|&child| !hidden_child(lua, d, r, child)))
 }
 
-/// Parents with fewer children are just scanned.
-const CHILD_INDEX_MIN: usize = 64;
+fn hidden_child(lua: &Lua, d: &Document, parent: Ref, child: Ref) -> bool {
+    d.dom.root_ref() == parent && security::hides_core_services(lua)
+        && d.class_of(child).is_some_and(|class| security::is_hidden_service_class(&class))
+}
 
 /// A child of `r` by name (`inst.Name`, FindFirstChild, WaitForChild).
 /// The DataModel's services answer to the Name Roblox's instance has
@@ -4848,11 +5476,13 @@ fn find_named_child(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<Ref>> 
     if let Some(c) = find_named_child_plain(lua, r, name)? {
         return Ok(Some(c));
     }
+    if world(lua)?.d().dom.root_ref() != r {
+        return Ok(None);
+    }
     let Some(service) = mech::service_class_for_name(name) else {
         return Ok(None);
     };
-    let is_game = world(lua)?.d().dom.root_ref() == r;
-    if !is_game || security::service_hidden(lua, service) {
+    if security::service_hidden(lua, service) {
         return Ok(None);
     }
     // (made if no script asked for it yet, as `game:GetService` does: the
@@ -4863,74 +5493,7 @@ fn find_named_child(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<Ref>> 
 fn find_named_child_plain(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<Ref>> {
     let w = world(lua)?;
     let d = w.d();
-    let Some(i) = d.dom.get_by_ref(r) else {
-        return Ok(None);
-    };
-    let hide_core = d.dom.root_ref() == r && security::hides_core_services(lua);
-    if i.children().len() < CHILD_INDEX_MIN {
-        return Ok(i.children().iter().copied().find(|c| {
-            d.dom
-                .get_by_ref(*c)
-                .is_some_and(|ci| ci.name == name && !(hide_core && security::is_hidden_service_class(&ci.class)))
-        }));
-    }
-    drop(w);
-    let mut w = world(lua)?;
-    let marks = w.dm().marks_for(doc::Reader::Children);
-    let d = w.d();
-    let mut ix = lua
-        .app_data_mut::<ChildIndex>()
-        .ok_or_else(|| rt_err("child index missing"))?;
-    match marks {
-        doc::Marks::Some(m) if ix.doc_id == d.id => {
-            for mark in m {
-                let c = match mark {
-                    doc::Mark::Tree(c) => c,
-                    doc::Mark::Prop(c, n) if n == "Name" => c,
-                    _ => continue,
-                };
-                let Some(ci) = d.dom.get_by_ref(c) else { continue };
-                if let Some(names) = ix.by_parent.get_mut(&ci.parent()) {
-                    let list = names.entry(ci.name.clone()).or_default();
-                    if !list.contains(&c) {
-                        list.push(c);
-                    }
-                }
-            }
-        }
-        doc::Marks::Some(_) => {}
-        doc::Marks::All => ix.by_parent.clear(),
-    }
-    if ix.doc_id != d.id {
-        ix.doc_id = d.id;
-        ix.by_parent.clear();
-    }
-    let Some(i) = d.dom.get_by_ref(r) else {
-        return Ok(None);
-    };
-    let names = ix.by_parent.entry(r).or_insert_with(|| {
-        let mut m: HashMap<String, Vec<Ref>> = HashMap::with_capacity(i.children().len());
-        for c in i.children() {
-            if let Some(ci) = d.dom.get_by_ref(*c) {
-                m.entry(ci.name.clone()).or_default().push(*c);
-            }
-        }
-        m
-    });
-    let Some(list) = names.get_mut(name) else {
-        return Ok(None);
-    };
-    // Still here under that name; with several, the first in child order.
-    list.retain(|c| {
-        d.dom.get_by_ref(*c).is_some_and(|ci| {
-            ci.parent() == r && ci.name == name && !(hide_core && security::is_hidden_service_class(&ci.class))
-        })
-    });
-    Ok(match list.len() {
-        0 => None,
-        1 => Some(list[0]),
-        _ => i.children().iter().copied().find(|c| list.contains(c)),
-    })
+    Ok(d.find_child_named_where(r, name, |child| !hidden_child(lua, d, r, child)))
 }
 
 fn find_ancestor(
@@ -5044,9 +5607,12 @@ pub fn process_start() -> Instant {
 }
 
 fn model_pivot(w: &World, r: Ref) -> Xform {
+    document_model_pivot(w.d(), r)
+}
+
+pub(crate) fn document_model_pivot(d: &Document, r: Ref) -> Xform {
     // Roblox: the PrimaryPart's pivot (CFrame · PivotOffset), else the
     // model's own WorldPivotData, else the centre of its parts' bounds.
-    let d = w.d();
     if let Some(Variant::Ref(pp)) = d.prop(r, "PrimaryPart") {
         if let Some(Variant::CFrame(cf)) = d.prop(pp, "CFrame") {
             let off = match d.prop(pp, "PivotOffset") {
@@ -5271,6 +5837,18 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     };
     // A destroyed MeshPart made from an EditableMesh leaves the link table.
     editable::forget_parts(std::iter::once(r).chain(order.iter().map(|x| x.0)));
+    // Any client-replicated RightGrip inside a bulk-destroyed subtree (such as
+    // Right Arm or Character) must leave the active set and replicate removal.
+    {
+        let mut w = world(lua)?;
+        if w.mode == RunMode::Client && !w.replicated_right_grips.is_empty() {
+            for d in std::iter::once(r).chain(order.iter().map(|x| x.0)) {
+                queue_or_cancel_right_grip_remove(&mut w, d);
+            }
+        }
+    }
+    // The GUI domain drops its references to exactly these (input_prune).
+    domains::gui_input::note_destroyed(lua, std::iter::once(r).chain(order.iter().map(|x| x.0)));
     // Connections go only when something in the subtree has any (a walk of
     // every connection in the DataModel otherwise: 125 us per Destroy in
     // Place E, 1.6 ms in a live Place A match, whose effect parts and
@@ -5620,7 +6198,7 @@ fn call_method_routed(
             let n = arg_str(&args, 1, "string")?;
             let rec = matches!(arg(&args, 2), Value::Boolean(true));
             let r = if rec {
-                find_child(lua, this, |i| i.name == n, rec)?
+                find_descendant(lua, this, |i| i.name == n)?
             } else {
                 find_named_child(lua, this, &n)?
             };
@@ -5628,18 +6206,23 @@ fn call_method_routed(
         }
         "FindFirstChildOfClass" => {
             let c = arg_str(&args, 1, "string")?;
-            let r = find_child(lua, this, |i| i.class == c.as_str(), false)?;
+            let r = find_class_child(lua, this, &c)?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstChildWhichIsA" => {
             let c = arg_str(&args, 1, "string")?;
             let rec = matches!(arg(&args, 2), Value::Boolean(true));
-            let r = find_child(lua, this, |i| doc::is_a(&i.class, &c), rec)?;
+            let r = if rec {
+                find_descendant(lua, this, |i| doc::is_a(&i.class, &c))?
+            } else {
+                let w = world(lua)?;
+                w.d().find_child_which_is_a(this, &c, |child| !hidden_child(lua, w.d(), this, child))
+            };
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstDescendant" => {
             let n = arg_str(&args, 1, "string")?;
-            let r = find_child(lua, this, |i| i.name == n, true)?;
+            let r = find_descendant(lua, this, |i| i.name == n)?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstAncestor" => {
@@ -5770,6 +6353,9 @@ fn call_method_routed(
                     _ => None,
                 }
             };
+            if !cfg!(feature = "public-release") && n == "ServerLoaded" && world(lua).is_ok_and(|w| w.d().class_of(this).as_deref() == Some("Workspace")) {
+                trace_server_loaded(v.as_ref());
+            }
             one(match v {
                 Some(v) => variant_to_lua(lua, &v, None)?,
                 None => Value::Nil,
@@ -6356,16 +6942,35 @@ fn lock_bridge(lua: &Lua) -> mlua::Result<()> {
 }
 
 /// Turns a Lua error into one Output line: `Script.Path:line: message`.
+/// Preserves short multi-line validation reasons (such as CorePackage `t`
+/// schema errors) joined with ` | `, stopping before any embedded stack trace.
 pub fn describe_error(e: &mlua::Error) -> String {
+    fn format_lines(m: &str) -> String {
+        let mut out = String::new();
+        for line in m
+            .lines()
+            .take_while(|l| !l.trim_start().starts_with("stack traceback:"))
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(4)
+        {
+            if !out.is_empty() {
+                out.push_str(" | ");
+            }
+            out.push_str(line);
+            if out.len() >= 384 {
+                break;
+            }
+        }
+        out
+    }
     fn cause_msg(e: &mlua::Error) -> String {
         match e {
-            mlua::Error::RuntimeError(m) => m.lines().next().unwrap_or("").to_string(),
-            mlua::Error::SyntaxError { message, .. } => {
-                message.lines().next().unwrap_or("").to_string()
-            }
+            mlua::Error::RuntimeError(m) => format_lines(m),
+            mlua::Error::SyntaxError { message, .. } => format_lines(message),
             mlua::Error::CallbackError { cause, .. } => cause_msg(cause),
             mlua::Error::WithContext { cause, .. } => cause_msg(cause),
-            other => other.to_string().lines().next().unwrap_or("").to_string(),
+            other => format_lines(&other.to_string()),
         }
     }
     // Errors raised from Rust callbacks are engine errors: the message
@@ -6415,7 +7020,7 @@ fn thread_arg(lua: &Lua, v: Option<Value>, what: &str) -> mlua::Result<Thread> {
 pub fn luau_flags() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        for f in ["LuauCompileReuseLocalRegs", "LuauCompileReuseLowersLimit"] {
+        for f in ["LuauCompileReuseLocalRegs", "LuauCompileReuseLowersLimit", "LuauConst2"] {
             if Lua::set_fflag(f, true).is_err() {
                 eprintln!("rustudio: Luau flag {f} missing");
             }
@@ -6443,6 +7048,13 @@ impl Runtime {
         domains::plugin_api::freeze();
         luau_flags();
         let lua = Lua::new();
+        // Tighten Luau's incremental GC on low-RAM devices so the Lua heap
+        // stays closer to live memory instead of defaulting to 200% headroom.
+        match rustudio_core::heap::memory_tier() {
+            rustudio_core::heap::MemoryTier::UltraLow => lua.gc_tune(140, 250),
+            rustudio_core::heap::MemoryTier::Low => lua.gc_tune(165, 220),
+            _ => {}
+        }
         // Scripts marked --!native (and @native functions) run as native
         // code, as in Roblox (vendor mlua state/raw.rs: other chunks are
         // interpreted). RUSTUDIO_NO_NATIVE=1: everything interpreted.
@@ -6495,7 +7107,6 @@ impl Runtime {
         sigs.set_metatable(Some(sig_mt)).map_err(|e| e.to_string())?;
         lua.set_app_data(Cache { weak: Some(weak), sigs: Some(sigs), ..Default::default() });
         lua.set_app_data(Budget { start: None, timed_out: false });
-        lua.set_app_data(ChildIndex::default());
         lua.set_app_data(ProfileDepth::default());
         security::install_thread_hook(&lua).map_err(|e| e.to_string())?;
         let callbacks = lua.interrupt_slot_ptr() as usize;
@@ -6554,7 +7165,14 @@ impl Runtime {
         let shared = lua.create_table().map_err(|e| e.to_string())?;
         crate::script_profiler::attach(&lua, lua.interrupt_slot_ptr());
         interrupt_watchdog::register(lua.interrupt_slot_ptr());
-        let rt = Runtime { lua, shared, callbacks };
+        let rt = Runtime {
+            lua,
+            shared,
+            callbacks,
+            gc_pressure_epoch: std::sync::atomic::AtomicU64::new(
+                rustudio_core::heap::memory_pressure_epoch(),
+            ),
+        };
         rustudio_core::load_trace::mark("runtime: hooks");
         rt.install().map_err(|e| describe_error(&e))?;
         rustudio_core::load_trace::mark("runtime: installed");
@@ -6844,6 +7462,9 @@ impl Runtime {
                     };
                     (id, pending)
                 };
+                if name == "OnClientEvent" && !pending.is_empty() {
+                    log::info!("Live remote runtime: listener connected; scheduling {} buffered OnClientEvent(s)", pending.len());
+                }
                 if let Some(mut w) = lua.app_data_mut::<World>() {
                     w.conn_seq = id;
                     w.item_changed |= name == "ItemChanged";
@@ -7104,10 +7725,10 @@ impl Runtime {
         g.set(
             "__rs_asset_ready",
             lua.create_function(|lua, id: f64| {
-                Ok(match rustudio_core::assets::public_prefetch(id as u64) {
-                    rustudio_core::assets::Fetch::Ready(_) => Value::Boolean(true),
-                    rustudio_core::assets::Fetch::Pending => Value::Boolean(false),
-                    rustudio_core::assets::Fetch::Unavailable(e) => Value::String(lua.create_string(&e)?),
+                Ok(match rustudio_core::assets::public_ready(id as u64) {
+                    Some(Ok(())) => Value::Boolean(true),
+                    None => Value::Boolean(false),
+                    Some(Err(e)) => Value::String(lua.create_string(&e)?),
                 })
             })?,
         )?;
@@ -7223,8 +7844,8 @@ impl Runtime {
                                 rustudio_core::collision_groups::MAX_GROUPS
                             )));
                         }
-                        let n = cg.names().get(id as usize).cloned().unwrap_or_default();
-                        Value::String(lua.create_string(&n)?)
+                        let n = cg.name_by_id(id as i32).unwrap_or_default();
+                        Value::String(lua.create_string(n)?)
                     }
                     "collidable" => Value::Boolean(cg.collidable(&a, &b)),
                     "registered" => Value::Boolean(cg.is_registered(&a)),
@@ -7233,7 +7854,7 @@ impl Runtime {
                         for (i, n) in cg.names().iter().enumerate() {
                             let e = lua.create_table()?;
                             e.set("name", n.as_str())?;
-                            e.set("id", i)?;
+                            e.set("id", cg.id(n).unwrap_or(i))?;
                             e.set("mask", (cg.bits(n).1) as f64)?;
                             t.set(i + 1, e)?;
                         }
@@ -7733,6 +8354,10 @@ impl Runtime {
         ext::warm_queries(&self.lua);
     }
 
+    pub fn queue_live_tool_signal(&self, tool: Ref, active: bool) {
+        if let Some(mut w) = self.lua.app_data_mut::<World>() { w.queue_live_tool_signal(tool, active); }
+    }
+
     pub fn fire(&self, r: Ref, name: &str, args: Vec<Value>) {
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
             // A native frame step that follows this RunService event
@@ -7852,6 +8477,19 @@ impl Runtime {
                     }
                 }
                 continue;
+            }
+            if budgeted && !t.legacy && started.elapsed() >= TIMER_BUDGET {
+                // A join's backlog of due task waits froze the frame for
+                // over a second: modern timers get a deadline too, and the
+                // rest runs next frame (`timers` is re-sorted into `ready`
+                // every step, so pushing back keeps the order).
+                if let Ok(mut s) = sched(lua) {
+                    s.timers.push(t);
+                    while let Some(next) = s.ready.pop_front() {
+                        s.timers.push(next);
+                    }
+                }
+                break;
             }
             let args = t
                 .args
@@ -8041,12 +8679,19 @@ impl Runtime {
             s.remote_queue.retain(|(r, _), _| !gone.contains(r));
             s.remote_queue_warned.retain(|(r, _)| !gone.contains(r));
         }
-        if let Some(mut ix) = lua.app_data_mut::<ChildIndex>() {
-            for r in &freed {
-                ix.by_parent.remove(r);
-            }
-        }
         freed
+    }
+
+    /// Runs a full Luau garbage collection and returns freed heap pages to the OS
+    /// under OS memory pressure (`onLowMemory` / low `MemAvailable`). Call on the
+    /// VM-owning thread; asynchronous notifications only increment the pressure epoch.
+    pub fn gc_pressure_collect(&self) {
+        self.gc_pressure_epoch.store(
+            rustudio_core::heap::memory_pressure_epoch(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let _ = self.lua.gc_collect();
+        rustudio_core::heap::trim();
     }
 
     /// Steps the Luau collector by this frame's share of a cycle. Roblox's
@@ -8065,20 +8710,41 @@ impl Runtime {
     /// Nothing to do while no unparented instance is watched.
     pub fn gc_step(&self, dt: f64) {
         let lua = &self.lua;
-        let Some(busy) = lua
+        // Cross-thread memory-pressure signal from Android `onLowMemory` / UI trim:
+        // collect on the VM thread cleanly without needing a lock or message.
+        let pressure_epoch = rustudio_core::heap::memory_pressure_epoch();
+        if self.gc_pressure_epoch.swap(pressure_epoch, std::sync::atomic::Ordering::Relaxed)
+            != pressure_epoch
+        {
+            let _ = lua.gc_collect();
+            rustudio_core::heap::trim();
+            return;
+        }
+        let low_ram = matches!(
+            rustudio_core::heap::memory_tier(),
+            rustudio_core::heap::MemoryTier::UltraLow | rustudio_core::heap::MemoryTier::Low
+        );
+        let Some((has_orphans, busy)) = lua
             .app_data_ref::<World>()
-            .filter(|w| w.doc.is_some() && !w.orphans.is_empty())
-            .map(|w| w.gc_busy)
+            .filter(|w| w.doc.is_some())
+            .map(|w| (!w.orphans.is_empty(), w.gc_busy))
         else {
             return;
         };
+        if !has_orphans && !low_ram {
+            return;
+        }
         let heap_kb = (lua.used_memory() / 1024) as f64;
-        let kb = if busy {
+        let kb = if has_orphans && busy {
             let pass_kb = (heap_kb / mech::GC_CYCLE_PASSES as f64)
                 .clamp(mech::GC_STEP_MIN_KB as f64, mech::GC_STEP_MAX_KB as f64);
             pass_kb * (dt / mech::GC_INTERVAL).clamp(0.0, 1.0)
-        } else {
+        } else if has_orphans {
             heap_kb * (dt / mech::GC_IDLE_CYCLE_S).clamp(0.0, 1.0)
+        } else {
+            // Low-RAM idle sweep: keep pure-Luau garbage (strings/tables) bounded
+            // even when no unparented Instances are pending collection.
+            heap_kb * (dt / (mech::GC_IDLE_CYCLE_S * 1.5)).clamp(0.0, 1.0)
         };
         let kb = kb.ceil().clamp(1.0, mech::GC_FRAME_MAX_KB);
         let _ = unsafe {
@@ -8148,6 +8814,14 @@ impl Runtime {
 
     /// Runs deferred threads and queued signal fires until both are empty.
     pub fn dispatch(&self) {
+        let lua = &self.lua;
+        let queued = lua.try_app_data_ref::<World>().is_ok_and(|w| {
+            w.is_some_and(|w| !w.to_start.is_empty() || !w.now.is_empty() || !w.events.is_empty())
+        }) || lua.try_app_data_ref::<Sched>().is_ok_and(|s| s.is_some_and(|s| !s.deferred.is_empty()));
+        if !queued {
+            retire_ancestry(lua);
+            return;
+        }
         // Frame-wide total over every `dispatch` call (a frame makes three: inside
         // a step, after the render events, and at the step's end), with the call
         // count beside it. `dis_immediate` and `sig_flush` accumulate under all of
@@ -8165,7 +8839,6 @@ impl Runtime {
         let _outer = OutermostDispatch(outermost);
         let _all = outermost.then(|| rustudio_core::bench::scope("dis_all"));
         rustudio_core::bench::add("dis_calls", 1.0, 1);
-        let lua = &self.lua;
         for _ in 0..mech::MAX_DISPATCH_ROUNDS {
             let starting: Vec<Ref> = lua
                 .app_data_mut::<World>()
@@ -8201,14 +8874,7 @@ impl Runtime {
                     || lua.app_data_ref::<World>().is_some_and(|w| !w.to_start.is_empty())
             };
             if deferred.is_empty() && events.is_empty() && !more() {
-                if let Ok(mut s) = signals(lua) {
-                    for (r, (_, list)) in std::mem::take(&mut s.destroyed_ancestry) {
-                        let key = (r, "AncestryChanged".to_string());
-                        for conn in list {
-                            s.forget_connection(&key, conn.owner);
-                        }
-                    }
-                }
+                retire_ancestry(lua);
                 return;
             }
             let _sc = rustudio_core::bench::scope("dis_deferred");
@@ -8947,10 +9613,8 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     // A module from Studio's data model patch (CorePackages, RobloxGui's
     // Modules): Roblox's own bytecode.
     if let Some(b) = core {
-        if lua.backend() == mlua::Backend::Luaur {
-            return Err(rt_err(format!("{name}: precompiled Roblox CoreScripts require the C++ Luau VM (RUSTUDIO_VM=mlua)")));
-        }
-        return lua.load(&b[..]).set_mode(mlua::chunk::ChunkMode::Binary)
+        let code = prepare_luaur_binary(lua, &b, &name)?;
+        return lua.load(&code[..]).set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name(place_chunk_name(&name))
             .set_environment(env)
             .into_function();
@@ -8968,17 +9632,15 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
             match text {
                 Some(text) => source = text.to_owned(),
                 None => {
-                    if lua.backend() == mlua::Backend::Luaur {
-                        return Err(rt_err(format!("{name}: replicated Roblox bytecode requires the C++ Luau VM (RUSTUDIO_VM=mlua)")));
-                    }
                     let bytes = cached_verified_live_script(&raw, session_code).map_err(|failure| {
                         note_live_script_rejection(lua, &failure);
                         rt_err(format!("{name}: replicated bytecode rejected ({})", failure.reason))
                     })?;
+                    let code = prepare_luaur_binary(lua, &bytes, &name)?;
                     if session_code && bytes.len() < 256 {
                         note_short_session_script(lua);
                     }
-                    return lua.load(&bytes[..]).set_mode(mlua::chunk::ChunkMode::Binary)
+                    return lua.load(&code[..]).set_mode(mlua::chunk::ChunkMode::Binary)
                         .set_name(place_chunk_name(&name)).set_environment(env).into_function();
                 }
             }
@@ -9026,6 +9688,17 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     result
 }
 
+/// Prepare bytecode only after its provenance/authentication policy has run.
+/// This compatibility pass is not a complete security verifier.
+fn prepare_luaur_binary<'a>(lua: &Lua, bytes: &'a [u8], name: &str) -> mlua::Result<std::borrow::Cow<'a, [u8]>> {
+    if lua.backend() == mlua::Backend::Luaur {
+        rustudio_join::bytecode_format::prepare_luaur_bytecode(bytes)
+            .map_err(|e| rt_err(format!("{name}: luaur bytecode compatibility check failed ({})", e.reason())))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(bytes))
+    }
+}
+
 /// Starts the CoreScript `name` of Studio's data model patch
 /// (`PatchRoot.CoreScripts`, core_scripts.rs) as a CoreScript instance under
 /// `parent` (none: parentless, as the engine's own StarterScript), at the
@@ -9060,6 +9733,7 @@ pub(crate) fn start_core_script(lua: &Lua, name: &str, parent: Ref) -> mlua::Res
         (r, code, full, args)
     };
     let env = crate::globals_parity::new_privileged_env(lua, Some(inst_value(lua, r)?))?;
+    let code = prepare_luaur_binary(lua, &code, &full)?;
     let f = lua.load(&code[..]).set_mode(mlua::chunk::ChunkMode::Binary).set_name(format!("={full}")).set_environment(env).into_function()?;
     let th = domains::assets_cloud::scene::create_thread(lua, f)?;
     security::set(&th, security::CORE);
@@ -9309,6 +9983,13 @@ impl Runtime {
                 Err(e) => report(lua, &e),
             }
         }
+        if !cfg!(feature = "public-release") && event == "OnClientEvent" {
+            static DELIVERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = DELIVERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 3 || n.is_power_of_two() {
+                log::info!("Live remote runtime: {n} OnClientEvent(s) reached runtime; listener_present={} (not confirmation of callback execution)", hears(lua, remote, event));
+            }
+        }
         // Roblox queues reliable RemoteEvent invocations arriving before any
         // script connects to OnClientEvent / OnServerEvent (up to 256 per
         // remote), flushing them FIFO when a listener attaches.
@@ -9548,7 +10229,7 @@ impl Runtime {
             _ => None,
         };
         let stored = if pose_joints {
-            store_prop(&self.lua, r, name, v)
+            store_prop_wire(&self.lua, r, name, v)
         } else {
             store_prop_arrived(&self.lua, r, name, v)
         };
@@ -9771,6 +10452,44 @@ impl Runtime {
         }
     }
 
+    /// Apply the hidden server TimePosition event to a replicated Sound.
+    /// This is an event, not a property write: no Played/Paused is
+    /// manufactured, but the value is stored like one so reads and the next
+    /// Play agree with the sender, and a playing or paused sound seeks there
+    /// at once — the position a late asset must start from.
+    pub fn notify_live_sound_time(&self, r: Ref, t: f64) {
+        if !t.is_finite() || t < 0.0 {
+            return;
+        }
+        let t = t.min(24.0 * 3600.0);
+        let moved = {
+            let Ok(mut w) = world(&self.lua) else { return };
+            if w.mode != RunMode::Client || !w.d().replicated_peer.contains_key(&r)
+                || w.d().class_of(r).as_deref() != Some("Sound") {
+                return;
+            }
+            let old = ext::sound_time(&w, r);
+            w.input.sound_pos.insert(r, t);
+            if w.input.sound_playing.contains(&r) || w.input.sound_paused.contains(&r) {
+                w.requests.sound_seeks.push((r, t));
+            }
+            if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+                i.properties.insert(ustr("TimePosition"), Variant::Float64(t));
+            }
+            w.dm().mark_prop(r, ustr("TimePosition"));
+            old != t
+        };
+        if moved {
+            if let Ok(mut w) = world(&self.lua) {
+                if let Ok(name) = self.lua.create_string("TimePosition") {
+                    w.fire(r, "Changed", vec![Value::String(name)]);
+                    w.fire(r, "Changed:TimePosition", vec![]);
+                }
+            }
+        }
+        log::info!("audio: server TimePosition -> {t:.3}s");
+    }
+
     /// Report an attribute already written by the live replication bridge.
     pub fn notify_attribute(&self, r: Ref, name: &str) {
         if let Ok(mut w) = world(&self.lua) {
@@ -9814,6 +10533,223 @@ impl Runtime {
         }
     }
 
+    /// A streamed subtree the document already holds (`live_bridge`): pose it
+    /// the way `set_parent_opts` poses a parent write into Workspace, because
+    /// `notify_parent` only reports the edge. Without this a clone the server
+    /// welds arrives at its creation frames and never moves — the first clone
+    /// can look right (its sent frames were already final) and the second not.
+    /// `old` is where it came from: only entering Workspace from outside it
+    /// poses, as `set_parent_opts` does.
+    pub fn pose_streamed_enter(&self, r: Ref, old: Ref) {
+        let (descendants, snaps) = {
+            let Ok(mut w) = world(&self.lua) else { return };
+            let in_ws = |d: &Document, p: Ref| {
+                p.is_some() && d.workspace().is_some_and(|ws| p == ws || d.is_ancestor(ws, p))
+            };
+            if in_ws(w.d(), old) || !in_ws(w.d(), r) {
+                return;
+            }
+            let descendants: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
+            if descendants.is_empty() {
+                return;
+            }
+            // `weld_snaps`, as `set_parent_opts` runs when a parent enters the
+            // Workspace: a weld with a stored or wire-default (`State = 3`,
+            // `CFrame0 = Identity`) offset keeps it; an unactivated template
+            // weld (`State = 1`) derives its offset from the parts' current
+            // frames (the activation the real client performs) and the snap
+            // moves the arrived side around the outside anchor (an item
+            // gripping the character's existing hand).
+            let (snaps, activated) = weld_snaps(w.d(), &descendants);
+            if !activated.is_empty() {
+                rustudio_core::bench::add("weld_snaps_activated", activated.len() as f64, 1);
+            }
+            for (weld, rel) in &activated {
+                log_weld_offset(w.d(), *weld, "weld_snaps (streamed enter)", rel);
+                set_weld_offset(w.dm(), *weld, Some(*rel));
+            }
+            (descendants, snaps)
+        };
+        for (part, xf) in &snaps {
+            if let Err(e) = store_prop(&self.lua, *part, "CFrame", Variant::CFrame(xf.to_cframe())) {
+                report(&self.lua, &e);
+            }
+        }
+        let Ok(mut w) = world(&self.lua) else { return };
+        let moves = domains::world::part::entering_joint_moves(
+            w.d(),
+            &descendants,
+            domains::world::part::EnterPose::Replicated,
+        );
+        if !moves.is_empty() {
+            rustudio_core::bench::add("weld_entered_writes", moves.len() as f64, 1);
+            apply_assembly_pose(&mut w, moves);
+        }
+    }
+
+    /// A received parent correction was already applied to the shared document.
+    /// Detach only client-created grips left on the old hand: server-owned
+    /// welds remain under server authority and must await their own removal.
+    /// When the server equips a Tool directly into `LocalPlayer.Character`
+    /// without supplying its own `RightGrip` (e.g. `ServerEquipTool` or server
+    /// `Humanoid:EquipTool`), create and replicate the local `RightGrip` so the
+    /// server welds `Handle` to the hand.
+    pub fn reconcile_received_tool_parent(&self, tool: Ref, old: Ref, new: Ref) {
+        if old == new { return; }
+        let (grips, equip_candidates) = match world(&self.lua) {
+            Ok(w) if w.d().dom.get_by_ref(tool).is_some_and(|i| i.parent() == new) => {
+                let d = w.d();
+                let grips = crate::tool_grip::ungripped_welds(d, tool, old).into_iter()
+                    .filter(|weld| !d.replicated_peer.contains_key(weld))
+                    .collect::<Vec<_>>();
+                let equip_candidates = if w.mode == RunMode::Client
+                    && local_player_character(d) == Some(new)
+                    && d.class_of(tool).is_some_and(|class| doc::is_a(&class, "Tool"))
+                {
+                    crate::tool_grip::gripped_tools(d, tool, false)
+                } else {
+                    Vec::new()
+                };
+                (grips, equip_candidates)
+            }
+            _ => return,
+        };
+        if let Ok(w) = world(&self.lua) {
+            if w.d().class_of(tool).is_some_and(|class| rustudio_core::doc::is_a(&class, "Tool")) {
+                static TOOL_MOVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let n = TOOL_MOVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 64 {
+                    let category = |id| match w.d().class_of(id).as_deref() {
+                        Some("Backpack") => "backpack",
+                        Some("Model") => "model",
+                        None => "missing",
+                        _ => "other",
+                    };
+                    log::info!("live: received tool parent {} -> {}; local grips detached={}",
+                        category(old), category(new), grips.len());
+                }
+            }
+        }
+        for grip in grips {
+            if let Err(error) = set_parent_opts(&self.lua, grip, Ref::none(), false, false, domains::world::part::EnterPose::Replicated) {
+                report(&self.lua, &error);
+            }
+        }
+        for candidate in equip_candidates {
+            if let Err(error) = ensure_grip_for_candidate(&self.lua, candidate, false) {
+                report(&self.lua, &error);
+            }
+        }
+    }
+
+    /// When a Tool's `Handle` streams in or reparents into a Tool that is
+    /// already equipped on `LocalPlayer.Character`, create and replicate the
+    /// local `RightGrip` if no weld for that `Handle` exists yet.
+    pub fn reconcile_received_tool_handle(&self, handle: Ref) {
+        let candidates = match world(&self.lua) {
+            Ok(w) if w.mode == RunMode::Client => {
+                let d = w.d();
+                let Some(inst) = d.dom.get_by_ref(handle) else { return; };
+                if inst.name != "Handle" || !doc::is_a(&inst.class, "BasePart") {
+                    return;
+                }
+                let tool = inst.parent();
+                if !d.class_of(tool).is_some_and(|c| doc::is_a(&c, "Tool")) {
+                    return;
+                }
+                let Some(character) = local_player_character(d) else { return; };
+                if d.dom.get_by_ref(tool).map(|t| t.parent()) != Some(character) {
+                    return;
+                }
+                crate::tool_grip::gripped_tools(d, tool, false)
+                    .into_iter()
+                    .filter(|g| g.handle == handle)
+                    .collect::<Vec<_>>()
+            }
+            _ => return,
+        };
+        for candidate in candidates {
+            if let Err(error) = ensure_grip_for_candidate(&self.lua, candidate, false) {
+                report(&self.lua, &error);
+            }
+        }
+    }
+
+    /// When the server replicates its own `RightGrip` Weld onto the local
+    /// character, detach any duplicate client-created `RightGrip` holding the
+    /// same `Part1` (cancelling its unsent create or replicating removal).
+    pub fn reconcile_received_right_grip(&self, weld: Ref) {
+        let duplicates = match world(&self.lua) {
+            Ok(w) if w.mode == RunMode::Client => {
+                let d = w.d();
+                if !d.replicated_peer.contains_key(&weld) {
+                    return;
+                }
+                let Some(inst) = d.dom.get_by_ref(weld) else { return; };
+                if inst.name != "RightGrip" || !doc::is_a(&inst.class, "Weld") {
+                    return;
+                }
+                let hand = inst.parent();
+                let Some(character) = local_player_character(d) else { return; };
+                if hand.is_none() || (hand != character && !d.is_ancestor(character, hand)) {
+                    return;
+                }
+                let handle = match d.prop(weld, "Part1") {
+                    Some(Variant::Ref(p)) if p.is_some() => p,
+                    _ => return,
+                };
+                let Some(hand_inst) = d.dom.get_by_ref(hand) else { return; };
+                hand_inst
+                    .children()
+                    .iter()
+                    .copied()
+                    .filter(|&c| {
+                        c != weld
+                            && !d.replicated_peer.contains_key(&c)
+                            && d.dom.get_by_ref(c).is_some_and(|i| {
+                                i.name == "RightGrip" && doc::is_a(&i.class, "Weld")
+                            })
+                            && matches!(d.prop(c, "Part1"), Some(Variant::Ref(p)) if p == handle)
+                    })
+                    .collect::<Vec<_>>()
+            }
+            _ => return,
+        };
+        for dup in duplicates {
+            if let Err(error) = set_parent_opts(&self.lua, dup, Ref::none(), false, false, domains::world::part::EnterPose::Replicated) {
+                report(&self.lua, &error);
+            }
+        }
+    }
+
+    /// When the server replicates a `Tool.Grip` change on an equipped Tool,
+    /// mirror it onto a client-owned `RightGrip.C1` without echoing back.
+    pub fn reconcile_received_tool_grip(&self, tool: Ref) {
+        let update = match world(&self.lua) {
+            Ok(w) if w.mode == RunMode::Client => {
+                let d = w.d();
+                if !d.class_of(tool).is_some_and(|c| doc::is_a(&c, "Tool")) {
+                    return;
+                }
+                let cf = match d.prop(tool, "Grip") {
+                    Some(Variant::CFrame(cf)) => cf,
+                    _ => return,
+                };
+                let Some(weld) = crate::tool_grip::right_grip_of(d, tool) else { return; };
+                if d.replicated_peer.contains_key(&weld) {
+                    return;
+                }
+                Some((weld, cf))
+            }
+            _ => return,
+        };
+        if let Some((weld, cf)) = update {
+            if let Err(error) = store_prop_wire(&self.lua, weld, "C1", Variant::CFrame(cf)) {
+                report(&self.lua, &error);
+            }
+        }
+    }
+
     /// Replay a streamed-out subtree already detached by the live bridge.
     /// Keep it available to callbacks and scripts holding Lua references, and
     /// let the usual orphan collector free it when it is no longer reachable.
@@ -9821,6 +10757,9 @@ impl Runtime {
         let (descendants, stopped) = match world(&self.lua) {
             Ok(mut w) if w.d().exists(r) => {
                 let descendants: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
+                for d in &descendants {
+                    w.replicated_right_grips.remove(d);
+                }
                 let stopped: HashSet<Ref> = descendants.iter().copied()
                     .filter(|d| w.started.contains(d) && !w.runs_here(*d)).collect();
                 w.structure_changed = true;
@@ -9885,6 +10824,218 @@ mod tests {
     use super::*;
 
     #[test]
+    fn server_tool_parent_correction_removes_only_local_grips() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let _humanoid = d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        let hand = d.dom.insert(character, InstanceBuilder::new("Part").with_name("Right Arm"));
+        let backpack = d.dom.insert(ws, InstanceBuilder::new("Backpack"));
+        let tool = d.dom.insert(backpack, InstanceBuilder::new("Tool"));
+        let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+        let make_grip = || InstanceBuilder::new("Weld").with_name("RightGrip").with_property("Part1", Variant::Ref(handle));
+        let local_grip = d.dom.insert(hand, make_grip());
+        let server_grip = d.dom.insert(hand, make_grip());
+        d.replicated_peer.insert(server_grip, 1);
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.reconcile_received_tool_parent(tool, character, backpack);
+        let w = rt.world_mut().unwrap();
+        assert_ne!(w.d().dom.get_by_ref(local_grip).map(|i| i.parent()), Some(hand));
+        assert_eq!(w.d().dom.get_by_ref(server_grip).map(|i| i.parent()), Some(hand));
+        assert!(w.outbox.is_empty(), "server correction must not be echoed");
+    }
+
+    #[test]
+    fn live_tool_signal_queues_only_owned_received_equipped_tool() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let ws = d.workspace().unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player"));
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let backpack = d.dom.insert(player, InstanceBuilder::new("Backpack"));
+        let owned = d.dom.insert(character, InstanceBuilder::new("Tool"));
+        let local = d.dom.insert(character, InstanceBuilder::new("Tool"));
+        let stored = d.dom.insert(backpack, InstanceBuilder::new("Tool"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.set_prop_live(player, ustr("Character"), Variant::Ref(character));
+        d.replicated_peer.insert(owned, 1);
+        d.replicated_peer.insert(stored, 2);
+        let mut w = World::new(d, RunMode::Client);
+        w.queue_live_tool_signal(local, true);
+        w.queue_live_tool_signal(stored, true);
+        w.queue_live_tool_signal(owned, true);
+        w.queue_live_tool_signal(owned, false);
+        assert_eq!(w.outbox.len(), 2);
+        assert!(matches!(&w.outbox[0].kind, RemoteKind::ToolSignal(true)));
+        assert!(matches!(&w.outbox[1].kind, RemoteKind::ToolSignal(false)));
+    }
+
+    #[test]
+    fn live_tool_parent_outbox_ignores_replicated_and_foreign_moves() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let ws = d.workspace().unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player"));
+        let backpack = d.dom.insert(player, InstanceBuilder::new("Backpack"));
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let other = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let tool = d.dom.insert(backpack, InstanceBuilder::new("Tool"));
+        let local_tool = d.dom.insert(backpack, InstanceBuilder::new("Tool"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.set_prop_live(player, ustr("Character"), Variant::Ref(character));
+        d.replicated_peer.insert(tool, 1);
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        set_parent(&rt.lua, tool, character).unwrap();
+        {
+            let mut w = rt.world_mut().unwrap();
+            assert_eq!(w.outbox.len(), 1);
+            assert!(matches!(&w.outbox[0].kind, RemoteKind::ToolParent(p) if *p == character));
+            w.outbox.clear();
+        }
+        set_parent_opts(&rt.lua, tool, backpack, true, true, domains::world::part::EnterPose::Replicated).unwrap();
+        assert!(rt.world_mut().unwrap().outbox.is_empty(), "server changes must not echo");
+        set_parent(&rt.lua, local_tool, character).unwrap();
+        set_parent(&rt.lua, tool, other).unwrap();
+        assert!(rt.world_mut().unwrap().outbox.is_empty(), "only owned replicated tools may be sent");
+    }
+
+    #[test]
+    fn live_right_grip_outbox_create_prop_remove_and_dedup() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let ws = d.workspace().unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player"));
+        let backpack = d.dom.insert(player, InstanceBuilder::new("Backpack"));
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let _hum = d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        let hand = d.dom.insert(character, InstanceBuilder::new("Part").with_name("Right Arm"));
+        let tool = d.dom.insert(backpack, InstanceBuilder::new("Tool"));
+        let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.set_prop_live(player, ustr("Character"), Variant::Ref(character));
+        for r in [player, backpack, character, hand, tool, handle] {
+            d.replicated_peer.insert(r, 1);
+        }
+
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+
+        // 1. Equipping emits ToolParent(character) followed by RightGripCreate.
+        set_parent(&rt.lua, tool, character).unwrap();
+        let weld = {
+            let mut w = rt.world_mut().unwrap();
+            assert_eq!(w.outbox.len(), 2);
+            assert!(matches!(&w.outbox[0].kind, RemoteKind::ToolParent(p) if *p == character));
+            assert!(matches!(
+                &w.outbox[1].kind,
+                RemoteKind::RightGripCreate { tool: t, hand: h, handle: hd, .. }
+                    if *t == tool && *h == hand && *hd == handle
+            ));
+            let weld = w.outbox[1].inst;
+            assert!(w.replicated_right_grips.contains(&weld));
+            w.outbox.clear();
+            weld
+        };
+
+        // 2. Local Tool.Grip edit updates RightGrip.C1 and queues RightGripProp.
+        let new_cf = Xform { pos: glam::Vec3::new(1.0, 2.0, 3.0), rot: glam::Mat3::IDENTITY }.to_cframe();
+        store_prop(&rt.lua, tool, "Grip", Variant::CFrame(new_cf)).unwrap();
+        {
+            let mut w = rt.world_mut().unwrap();
+            assert_eq!(w.outbox.len(), 1);
+            assert_eq!(w.outbox[0].inst, weld);
+            assert!(matches!(&w.outbox[0].kind, RemoteKind::RightGripProp(RightGripProp::C1(_))));
+            w.outbox.clear();
+        }
+
+        // 3. Server Tool.Grip update mirrors onto local RightGrip.C1 without echoing.
+        let srv_cf = Xform { pos: glam::Vec3::new(4.0, 5.0, 6.0), rot: glam::Mat3::IDENTITY }.to_cframe();
+        {
+            let mut w = rt.world_mut().unwrap();
+            w.dm().set_prop_live(tool, ustr("Grip"), Variant::CFrame(srv_cf));
+        }
+        rt.reconcile_received_tool_grip(tool);
+        {
+            let w = rt.world_mut().unwrap();
+            assert!(w.outbox.is_empty(), "server Tool.Grip sync must not echo");
+            assert_eq!(w.d().prop(weld, "C1"), Some(Variant::CFrame(srv_cf)));
+        }
+
+        // 4. Unequipping emits ToolParent(backpack) followed by RightGripRemove.
+        set_parent(&rt.lua, tool, backpack).unwrap();
+        {
+            let mut w = rt.world_mut().unwrap();
+            assert_eq!(w.outbox.len(), 2);
+            assert!(matches!(&w.outbox[0].kind, RemoteKind::ToolParent(p) if *p == backpack));
+            assert_eq!(w.outbox[1].inst, weld);
+            assert!(matches!(&w.outbox[1].kind, RemoteKind::RightGripRemove));
+            assert!(w.replicated_right_grips.is_empty());
+            w.outbox.clear();
+        }
+
+        // 5. Same-frame RightGrip destruction cancels its unsent RightGripCreate.
+        set_parent(&rt.lua, tool, character).unwrap();
+        let weld2 = {
+            let w = rt.world_mut().unwrap();
+            crate::tool_grip::right_grip_of(w.d(), tool).unwrap()
+        };
+        destroy_inst(&rt.lua, weld2).unwrap();
+        {
+            let mut w = rt.world_mut().unwrap();
+            assert!(!w.outbox.iter().any(|m| matches!(
+                m.kind,
+                RemoteKind::RightGripCreate { .. }
+                    | RemoteKind::RightGripProp(_)
+                    | RemoteKind::RightGripRemove
+            )));
+            assert!(w.replicated_right_grips.is_empty());
+            w.outbox.clear();
+        }
+
+        // 6. Server-initiated equip creates local RightGrip; if a server RightGrip
+        // arrives in the same batch, the local duplicate is detached and cancelled.
+        {
+            let mut w = rt.world_mut().unwrap();
+            w.dm().dom.transfer_within(tool, backpack);
+            w.dm().dom.transfer_within(tool, character);
+        }
+        rt.reconcile_received_tool_parent(tool, backpack, character);
+        let local_weld = {
+            let w = rt.world_mut().unwrap();
+            assert_eq!(w.outbox.len(), 1);
+            assert!(matches!(&w.outbox[0].kind, RemoteKind::RightGripCreate { .. }));
+            w.outbox[0].inst
+        };
+        let server_weld = {
+            let mut w = rt.world_mut().unwrap();
+            let sw = w.dm().dom.insert(
+                hand,
+                InstanceBuilder::new("Weld")
+                    .with_name("RightGrip")
+                    .with_property("Part0", Variant::Ref(hand))
+                    .with_property("Part1", Variant::Ref(handle)),
+            );
+            w.dm().replicated_peer.insert(sw, 1);
+            sw
+        };
+        rt.reconcile_received_right_grip(server_weld);
+        {
+            let w = rt.world_mut().unwrap();
+            assert_ne!(w.d().dom.get_by_ref(local_weld).map(|i| i.parent()), Some(hand));
+            assert_eq!(w.d().dom.get_by_ref(server_weld).map(|i| i.parent()), Some(hand));
+            assert!(w.outbox.is_empty(), "unsent local RightGripCreate must cancel when server sends RightGrip");
+        }
+    }
+
+    #[test]
     fn core_error_hints_expose_only_fixed_categories() {
         let frames = vec![("CorePackages.Packages.DevConsoleMaster".to_owned(), 42, None)];
         assert_eq!(core_error_hint(&frames, "attempt to index nil with 'private text'"), Some(("DevConsole", 42, "nil-index")));
@@ -9914,6 +11065,21 @@ mod tests {
     // Its opcode is multiplied by 227, inverse of the network decoder's 203.
     fn short_session_fixture() -> Vec<u8> {
         vec![13, 3, 0, 0, 1, 18, 1, 0, 0, 0, 0, 0, 1, 130, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn luaur_executes_verified_short_session_bytecode() {
+        let raw = short_session_fixture();
+        assert!(verified_live_script(&raw, false).is_err());
+        let prepared = cached_verified_live_script(&raw, true).unwrap();
+        let lua = Lua::new_with_backend(mlua::Backend::Luaur);
+        let prepared = prepare_luaur_binary(&lua, &prepared, "session fixture").unwrap();
+        let env = lua.create_table().unwrap();
+        env.set_safeenv(true);
+        let f = lua.load(&prepared[..]).set_mode(mlua::chunk::ChunkMode::Binary)
+            .set_environment(env).into_function().unwrap();
+        f.call::<()>(()).unwrap();
+        assert!(prepare_luaur_binary(&lua, &prepared[..2], "bad fixture").is_err());
     }
 
     #[test]
@@ -12271,6 +13437,44 @@ mod legacy_tests {
     }
 
     #[test]
+    fn gui_prompt_ui_retries_when_the_source_arrives_late() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            attempts = 0
+            now = 0
+            __test_gui_input_glue.time = function() return now end
+            __test_gui_input_glue.prompt_ui = function()
+                attempts += 1
+                if attempts == 1 then return nil end
+                return function() end
+            end
+        "#).exec().unwrap();
+        // The ordinary GUI step binds its cached game/workspace roots before
+        // invoking the prompt substep. Do the same before testing it directly.
+        rt.step(1.0 / 60.0);
+        let module: Table = rt.lua.named_registry_value("rs_gui_input").unwrap();
+        let step: Function = module.get("test_prompt_candidate").unwrap();
+        step.call::<()>(()).unwrap();
+        step.call::<()>(()).unwrap();
+        assert_eq!(rt.lua.load("return attempts").eval::<u32>().unwrap(), 1);
+        rt.lua.load("now = 5").exec().unwrap();
+        step.call::<()>(()).unwrap();
+        step.call::<()>(()).unwrap();
+        assert_eq!(rt.lua.load("return attempts").eval::<u32>().unwrap(), 2);
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
+    #[test]
     fn gui_prompt_selection_shows_hides_and_ends_holds() {
         let mut d = Document::new_place();
         let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
@@ -12329,6 +13533,52 @@ mod legacy_tests {
         assert_eq!(rt.lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "shown,triggered,ended,hidden,shown,hidden,triggered,ended");
         let out = rt.leave().output;
         assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn gui_prompt_shown_reports_device_input_type() {
+        for (touch, expected) in [(false, "Keyboard"), (true, "Touch")] {
+            crate::touch_input::TEST_GAME_TOUCH.with(|c| c.set(Some(touch)));
+            let mut d = Document::new_place();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+            d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+            d.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+            let ws = d.workspace().unwrap();
+            let camera = d.find_child(ws, "Camera").unwrap();
+            d.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(camera));
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(d, RunMode::Play);
+            w.side = Side::Client;
+            w.input.view_size = [800.0, 600.0];
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            rt.lua.load(r#"
+                local player = game:GetService("Players").LocalPlayer
+                local character = Instance.new("Model", workspace)
+                local root = Instance.new("Part", character)
+                root.Name = "HumanoidRootPart"
+                player.Character = character
+                workspace.CurrentCamera.CFrame = CFrame.new(0, 0, 0)
+                local pps = game:GetService("ProximityPromptService")
+                pps.Enabled = true
+                seen_service, seen_prompt = nil, nil
+                pps.PromptShown:Connect(function(p, input) seen_service = input.Name end)
+                local holder = Instance.new("Part", workspace)
+                holder.CFrame = CFrame.new(0, 0, -5)
+                local prompt = Instance.new("ProximityPrompt", holder)
+                prompt.RequiresLineOfSight = false
+                prompt.MaxActivationDistance = 10
+                prompt.PromptShown:Connect(function(input) seen_prompt = input.Name end)
+            "#).exec().unwrap();
+            for _ in 0..3 { rt.step(1.0 / 60.0); }
+            let (service, prompt): (String, String) = rt.lua.load("return seen_service, seen_prompt").eval().unwrap();
+            assert_eq!(service, expected);
+            assert_eq!(prompt, expected);
+            let out = rt.leave().output;
+            assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+            crate::touch_input::TEST_GAME_TOUCH.with(|c| c.set(None));
+        }
     }
 
     #[test]
@@ -12392,7 +13642,7 @@ mod legacy_tests {
     }
 
     #[test]
-    fn gui_prompt_idle_publication_visits_service_every_step() {
+    fn gui_prompt_idle_publication_preserves_lazy_service_creation() {
         let rt = Runtime::new().unwrap();
         let mut w = World::new(Document::new_place(), RunMode::Client);
         w.side = Side::Client;
@@ -12412,7 +13662,8 @@ mod legacy_tests {
         let enabled_before = rustudio_core::bench::section_total("input_prompt_enabled").1;
         step.call::<()>(()).unwrap();
         step.call::<()>(()).unwrap();
-        assert_eq!(rustudio_core::bench::section_total("input_prompt_service").1 - services_before, 2);
+        assert_eq!(rustudio_core::bench::section_total("input_prompt_service").1 - services_before, 0,
+            "idle steps should skip the protected lookup while the service exists");
         assert_eq!(rustudio_core::bench::section_total("input_prompt_enabled").1 - enabled_before, 0,
             "an idle empty publication does not need to read Enabled");
         {
@@ -13105,6 +14356,38 @@ mod weld_offset_tests {
         assert_eq!(line(&out, "OFFSETS"), "7.00 9.00 3.00 3.00 15.00", "{out:?}");
     }
 
+    /// **The offset is taken before the solver can move the parts.** A
+    /// WeldConstraint the wire delivered with no stored offset holds the
+    /// relative pose its parts have when it is completed — `Part0⁻¹ · Part1`,
+    /// the frame the equivalent `Weld` would be given — and once taken it is
+    /// kept: a part the solver would have dropped away does not re-derive it
+    /// into the fallen pose.
+    #[test]
+    fn weld_offset_is_taken_before_the_step_and_kept() {
+        let cf = |x: f32, y: f32| Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+            rbx_dom_weak::types::Vector3::new(x, y, 0.0),
+            rbx_dom_weak::types::Matrix3::identity(),
+        ));
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let a = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf(0.0, 50.0)));
+        let b = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf(4.0, 50.0)));
+        let w = d.dom.insert(ws, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(a))
+            .with_property("Part1", Variant::Ref(b))
+            .with_property("State", Variant::Int32(1)));
+        assert!(rustudio_core::body::weld_offset(&d, w).is_none(), "a template holds nothing");
+        assert_eq!(activate_weld_offsets(&mut d, &[w]), 1, "the offset was not taken");
+        let taken = rustudio_core::body::weld_offset(&d, w).expect("the weld holds its offset");
+        assert!((taken.pos - Vec3::new(4.0, 0.0, 0.0)).length() < 1e-4, "{:?}", taken.pos);
+        // Part1 falls four studs: the weld keeps the pose it was given, it
+        // does not follow the part into the fallen position.
+        d.dom.get_by_ref_mut(b).unwrap().properties.insert(ustr("CFrame"), cf(4.0, 42.0));
+        assert_eq!(activate_weld_offsets(&mut d, &[w]), 0, "an activated weld takes no new offset");
+        let kept = rustudio_core::body::weld_offset(&d, w).expect("still held");
+        assert!((kept.pos - Vec3::new(4.0, 0.0, 0.0)).length() < 1e-4, "{:?}", kept.pos);
+    }
+
     /// a game's hunter rigs were built in ReplicatedStorage: their welds are
     /// saved with State 1 and an identity CFrame0 (what a Studio save writes
     /// for a weld that was never active). A clone parented into the
@@ -13135,6 +14418,235 @@ mod weld_offset_tests {
         "#);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "SAVED"), "0.45 2.00", "{out:?}");
+    }
+
+    /// A game's saw: a Motor6D from the hand to its blade and a WeldConstraint
+    /// from the hand to its Root, cloned in with the hand already swung away from
+    /// where the server placed the saw. The weld takes the offset the Motor6D
+    /// states (identity here: the Root was made to sit on the hand), not the
+    /// rotation between the swung hand and the Root.
+    #[test]
+    fn template_weld_beside_a_motor_takes_the_motors_offset() {
+        let out = run(|_| {}, r#"
+            local arm = Instance.new("Part") arm.Name = "Arm" arm.Anchored = true
+            arm.CFrame = CFrame.new(0, 500, 0) * CFrame.Angles(math.rad(40), 0, 0) arm.Parent = workspace
+            local saw = Instance.new("Model") saw.Name = "Saw"
+            local root = Instance.new("Part") root.Name = "Root" root.Anchored = true root.CFrame = CFrame.new(0, 500, 0) root.Parent = saw
+            local blade = Instance.new("Part") blade.Name = "Blade" blade.Anchored = true blade.CFrame = root.CFrame * CFrame.new(0, -1.5, 0) blade.Parent = saw
+            local m = Instance.new("Motor6D") m.Name = "BuzzSaw" m.Part0 = arm m.Part1 = blade m.C0 = CFrame.new(0, -1.5, 0) m.C1 = CFrame.new() m.Parent = saw
+            local w = Instance.new("WeldConstraint") w.Part0 = arm w.Part1 = root w.Parent = root
+            saw.Parent = workspace
+            local rx = arm.CFrame:ToObjectSpace(root.CFrame):ToEulerAnglesXYZ()
+            print("REL", string.format("%.1f", math.abs(math.deg(rx))))
+        "#);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "REL"), "0.0", "{out:?}");
+    }
+
+    /// The same saw when the Motor6D's `Part0` / `Part1` arrive after the weld
+    /// has entered (the live wire sends them a packet later): the motor's
+    /// frames alone say the hand sits on the Root.
+    #[test]
+    fn template_weld_beside_an_unresolved_motor_takes_identity() {
+        let out = run(|_| {}, r#"
+            local arm = Instance.new("Part") arm.Name = "Arm" arm.Anchored = true
+            arm.CFrame = CFrame.new(0, 500, 0) * CFrame.Angles(math.rad(40), 0, 0) arm.Parent = workspace
+            local saw = Instance.new("Model") saw.Name = "Saw"
+            local root = Instance.new("Part") root.Name = "Root" root.Anchored = true root.CFrame = CFrame.new(0, 500, 0) root.Parent = saw
+            local blade = Instance.new("Part") blade.Name = "Blade" blade.Anchored = true blade.CFrame = root.CFrame * CFrame.new(0, -1.5, 0) blade.Parent = saw
+            local m = Instance.new("Motor6D") m.Name = "BuzzSaw" m.C0 = CFrame.new(0, -1.5, 0) m.C1 = CFrame.new() m.Parent = saw
+            local w = Instance.new("WeldConstraint") w.Part0 = arm w.Part1 = root w.Parent = root
+            saw.Parent = workspace
+            m.Part0 = arm m.Part1 = blade
+            local rx = arm.CFrame:ToObjectSpace(root.CFrame):ToEulerAnglesXYZ()
+            print("REL", string.format("%.1f", math.abs(math.deg(rx))))
+        "#);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "REL"), "0.0", "{out:?}");
+    }
+
+    /// A replicated WeldConstraint's hidden properties re-poses its parts:
+    /// the wire carries CFrame0 / State / Part0Internal (never C0/C1 or
+    /// Enabled), so each of those has to reach the assembly pose walk,
+    /// whose offset for a WeldConstraint comes from CFrame0 — not from a
+    /// C0/C1 pair the class does not have (which read as identity and
+    /// snapped the held part onto Part0).
+    #[test]
+    fn received_weld_cframe0_reposes_the_held_part() {
+        let cf = |x: f32, y: f32, z: f32| {
+            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(x, y, z),
+                rbx_dom_weak::types::Matrix3::identity(),
+            ))
+        };
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let a = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("A").with_property("Anchored", true).with_property("CFrame", cf(0.0, 500.0, 0.0)));
+        let b = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("B").with_property("CFrame", cf(3.0, 500.0, 0.0)));
+        let w = d.dom
+            .insert(
+                b,
+                InstanceBuilder::new("WeldConstraint")
+                    .with_property("Part0", Variant::Ref(a))
+                    .with_property("Part1", Variant::Ref(b))
+                    .with_property("State", 3i32)
+                    .with_property("CFrame0", cf(3.0, 0.0, 0.0)),
+            );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        // The server moves the held part: the received CFrame0 alone has
+        // to re-pose it (B starts at (3, 500, 0); without the pose the
+        // walk never runs and it stays there).
+        rt.apply_prop(w, "CFrame0", cf(10.0, 1.0, 0.0));
+        let world = rt.leave();
+        let pos = |r: Ref| match world.d().prop(r, "CFrame") {
+            Some(Variant::CFrame(c)) => (c.position.x, c.position.y, c.position.z),
+            other => panic!("no CFrame on {r:?}: {other:?}"),
+        };
+        assert_eq!(pos(b), (10.0, 501.0, 0.0), "held part re-posed from the received CFrame0");
+        assert_eq!(pos(a), (0.0, 500.0, 0.0), "the anchored Part0 stays put");
+    }
+
+    /// Reproduces the live tool-equip bug: an active WeldConstraint welded at
+    /// Identity (`Right Arm -> Root`) arrives on the wire with only
+    /// `Part0Internal` / `Part1Internal` (`State = 3` and `CFrame0 = Identity`
+    /// elided as constructor defaults), while the local character's arm is
+    /// already rotated by an equip animation relative to the server's lagged
+    /// `Root` CFrame. `pose_streamed_enter` and `activate_weld_offsets` must
+    /// honor the elided Identity offset instead of snapping the arm's animated
+    /// angle into `CFrame0`.
+    #[test]
+    fn streamed_active_identity_weld_keeps_identity_not_animated_hand_pose() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let arm_rot = glam::Mat3::from_rotation_x(23.2f32.to_radians());
+        let arm_xf = Xform { pos: Vec3::new(0.0, 500.0, 0.0), rot: arm_rot };
+        let arm = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Right Arm")
+                .with_property("Anchored", true)
+                .with_property("CFrame", Variant::CFrame(arm_xf.to_cframe())),
+        );
+        let saw = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Saw"));
+        // Server's lagged Root CFrame differs from the locally animated arm by
+        // 23.2° and ~0.72 studs.
+        let lagged_root_xf = Xform { pos: Vec3::new(-0.08, 499.95, -0.72), rot: glam::Mat3::IDENTITY };
+        let root = d.dom.insert(
+            saw,
+            InstanceBuilder::new("Part")
+                .with_name("Root")
+                .with_property("CFrame", Variant::CFrame(lagged_root_xf.to_cframe())),
+        );
+        let bar_off = Xform { pos: Vec3::new(0.0, -0.35, -1.8), rot: glam::Mat3::IDENTITY };
+        let bar = d.dom.insert(
+            saw,
+            InstanceBuilder::new("Part")
+                .with_name("Bar")
+                .with_property("CFrame", Variant::CFrame(compose(&lagged_root_xf, &bar_off).to_cframe())),
+        );
+        // Active identity weld on the wire: Part0Internal + Part1Internal ONLY.
+        let w_arm = d.dom.insert(
+            root,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0Internal", Variant::Ref(arm))
+                .with_property("Part1Internal", Variant::Ref(root)),
+        );
+        // Sibling active non-identity weld on the wire: CFrame0 sent, State elided.
+        let _w_bar = d.dom.insert(
+            bar,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0Internal", Variant::Ref(root))
+                .with_property("Part1Internal", Variant::Ref(bar))
+                .with_property("CFrame0", Variant::CFrame(bar_off.to_cframe())),
+        );
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Client));
+        rt.pose_streamed_enter(saw, Ref::none());
+        let mut world = rt.leave();
+
+        // Pre-step activation must not re-derive an already-active identity weld.
+        assert_eq!(activate_weld_offsets(world.dm(), &[w_arm]), 0);
+        let off = rustudio_core::body::weld_offset(world.d(), w_arm).expect("active identity weld");
+        assert!(off.pos.length() < 1e-5, "unexpected offset pos {:?}", off.pos);
+        assert!(off.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-5), "unexpected offset rot {:?}", off.rot);
+
+        // Root must sit squarely on the animated Right Arm, and Bar at Right Arm * bar_off.
+        let read_xf = |r: Ref| match world.d().prop(r, "CFrame") {
+            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
+            other => panic!("missing CFrame on {r:?}: {other:?}"),
+        };
+        let got_root = read_xf(root);
+        let got_bar = read_xf(bar);
+        let want_bar = compose(&arm_xf, &bar_off);
+        assert!((got_root.pos - arm_xf.pos).length() < 1e-4, "root pos {:?} vs {:?}", got_root.pos, arm_xf.pos);
+        assert!(got_root.rot.abs_diff_eq(arm_xf.rot, 1e-4), "root rot diverged from arm");
+        assert!((got_bar.pos - want_bar.pos).length() < 1e-4, "bar pos {:?} vs {:?}", got_bar.pos, want_bar.pos);
+        assert!(got_bar.rot.abs_diff_eq(want_bar.rot, 1e-4), "bar rot diverged from arm");
+    }
+
+    /// A replicated template WeldConstraint carries explicit `State = 1`
+    /// (differing from constructor default 3) and must still take its live
+    /// relative pose when activated.
+    #[test]
+    fn streamed_template_weld_with_explicit_state_1_still_activates() {
+        let cf = |x: f32| {
+            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(x, 50.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            ))
+        };
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let a = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf(1.0)));
+        let b = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf(6.0)));
+        let w = d.dom.insert(
+            ws,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0Internal", Variant::Ref(a))
+                .with_property("Part1Internal", Variant::Ref(b))
+                .with_property("State", Variant::Int32(1)),
+        );
+        assert!(rustudio_core::body::weld_offset(&d, w).is_none());
+        assert_eq!(activate_weld_offsets(&mut d, &[w]), 1);
+        let taken = rustudio_core::body::weld_offset(&d, w).expect("template activated");
+        assert!((taken.pos - Vec3::new(5.0, 0.0, 0.0)).length() < 1e-4, "{:?}", taken.pos);
+    }
+
+    /// Enabling a wire-disabled WeldConstraint (`State = 0`, no stored
+    /// `Enabled` property) from Lua must detect the state change, update
+    /// `State` bit 0, and capture the parts' current relative offset.
+    #[test]
+    fn script_enabling_wire_disabled_weld_recomputes_offset() {
+        let cf = |x: f32| {
+            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(x, 50.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            ))
+        };
+        let out = run(|d| {
+            let ws = d.workspace().unwrap();
+            let a = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("A").with_property("Anchored", true).with_property("CFrame", cf(2.0)));
+            let b = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("B").with_property("Anchored", false).with_property("CFrame", cf(9.0)));
+            d.dom.insert(
+                ws,
+                InstanceBuilder::new("WeldConstraint")
+                    .with_name("W")
+                    .with_property("Part0Internal", Variant::Ref(a))
+                    .with_property("Part1Internal", Variant::Ref(b))
+                    .with_property("State", Variant::Int32(0)),
+            );
+        }, r#"
+            local w = workspace.W
+            assert(w.Enabled == false, "wire State=0 must read Enabled == false")
+            w.Enabled = true
+            assert(w.Enabled == true, "Enabled write must stick")
+            workspace.A.CFrame = CFrame.new(10, 50, 0)
+            print("POS", string.format("%.1f", workspace.B.CFrame.Position.X))
+        "#);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "POS"), "17.0", "{out:?}");
     }
 
     #[test]
@@ -13278,6 +14790,30 @@ mod weld_offset_tests {
         "#);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "CPP"), "nil", "{out:?}");
+    }
+
+    #[test]
+    fn client_bindables_dispatch_locally_without_network_outbox() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Client);
+        w.side = Side::Client;
+        w.has_peer = true;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.install_side().unwrap();
+        rt.lua.load(r#"
+            local event = Instance.new("BindableEvent")
+            _G.bindableResult = nil
+            event.Event:Connect(function(value) _G.bindableResult = value end)
+            event:Fire("local")
+            local fn = Instance.new("BindableFunction")
+            fn.OnInvoke = function(value) return value + 1 end
+            assert(fn:Invoke(41) == 42)
+        "#).exec().unwrap();
+        rt.dispatch();
+        let g: mlua::Table = rt.lua.globals().get("_G").unwrap();
+        assert_eq!(g.get::<String>("bindableResult").unwrap(), "local");
+        assert!(rt.world_mut().unwrap().outbox.is_empty(), "bindables must not use the network outbox");
     }
 
     #[test]
@@ -13514,6 +15050,100 @@ mod weld_offset_tests {
                 "{out:?}"
             );
         }
+    }
+
+    #[test]
+    fn can_collide_with_and_team_get_players_and_sparse_cg_ids() {
+        let out = run(|d| {
+            let root = d.dom.root_ref();
+            let teams = d.find_child(root, "Teams").unwrap_or_else(|| {
+                d.dom.insert(root, InstanceBuilder::new("Teams").with_name("Teams"))
+            });
+            let players = d.find_child(root, "Players").unwrap_or_else(|| {
+                d.dom.insert(root, InstanceBuilder::new("Players").with_name("Players"))
+            });
+            let red = d.dom.insert(teams, InstanceBuilder::new("Team").with_name("Red"));
+            d.dom.insert(
+                players,
+                InstanceBuilder::new("Player")
+                    .with_name("P1")
+                    .with_property("Neutral", false)
+                    .with_property("Team", red),
+            );
+            d.dom.insert(
+                players,
+                InstanceBuilder::new("Player")
+                    .with_name("P2")
+                    .with_property("Neutral", true)
+                    .with_property("Team", red),
+            );
+        }, r#"
+            local physics = game:GetService("PhysicsService")
+            local teams = game:GetService("Teams")
+            local players = game:GetService("Players")
+
+            -- BasePart:CanCollideWith respects CanCollide, CollisionGroups, NoCollisionConstraint,
+            -- and errors on non-BasePart arguments.
+            local a = Instance.new("Part", workspace)
+            local b = Instance.new("Part", workspace)
+            assert(a:CanCollideWith(b) == true)
+            local ok = pcall(function() a:CanCollideWith(workspace) end)
+            assert(not ok, "CanCollideWith must reject non-BasePart")
+
+            b.CanCollide = false
+            assert(a:CanCollideWith(b) == false)
+            b.CanCollide = true
+            assert(a:CanCollideWith(b) == true)
+
+            physics:RegisterCollisionGroup("Humans")
+            physics:RegisterCollisionGroup("Barrier")
+            physics:CollisionGroupSetCollidable("Humans", "Barrier", false)
+            a.CollisionGroup = "Humans"
+            b.CollisionGroup = "Barrier"
+            assert(a:CanCollideWith(b) == false)
+            b.CollisionGroup = "Default"
+            assert(a:CanCollideWith(b) == true)
+
+            local ncc = Instance.new("NoCollisionConstraint")
+            ncc.Part0 = a
+            ncc.Part1 = b
+            ncc.Parent = a
+            assert(a:CanCollideWith(b) == false)
+            ncc.Enabled = false
+            assert(a:CanCollideWith(b) == true)
+
+            -- Team:GetPlayers filters out Neutral players (even when Team ref is set in DOM).
+            local red = teams:FindFirstChild("Red")
+            local p1 = players:FindFirstChild("P1")
+            local p2 = players:FindFirstChild("P2")
+            assert(red and p1 and p2)
+            local list = red:GetPlayers()
+            assert(#list == 1 and list[1] == p1, "Neutral player must not appear in Team:GetPlayers()")
+            p1.Neutral = true
+            assert(#red:GetPlayers() == 0, "Setting Neutral=true must remove player from Team:GetPlayers()")
+            p2.Team = red
+            local list2 = red:GetPlayers()
+            assert(#list2 == 1 and list2[1] == p2, "Setting Team must clear Neutral and include player")
+
+            -- Sparse collision group IDs after unregistering an earlier group.
+            physics:UnregisterCollisionGroup("Humans")
+            local bid = physics:GetCollisionGroupId("Barrier")
+            assert(physics:GetCollisionGroupName(bid) == "Barrier")
+            local found_barrier = false
+            for _, g in ipairs(physics:GetCollisionGroups()) do
+                if g.name == "Barrier" then
+                    assert(g.id == bid, "list id must match sparse slot id")
+                    found_barrier = true
+                end
+            end
+            assert(found_barrier)
+            local found_reg = false
+            for _, g in ipairs(physics:GetRegisteredCollisionGroups()) do
+                if g.name == "Barrier" then found_reg = true end
+            end
+            assert(found_reg)
+        "#);
+        assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
     }
 
     #[test]
@@ -14196,6 +15826,22 @@ mod weld_offset_tests {
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "OK"), "", "{out:?}");
+    }
+
+    #[test]
+    fn describe_error_preserves_multiline_validation_without_traceback() {
+        let err = mlua::Error::RuntimeError(
+            "ExpChat.mountClientApp:1705: Bad settings object passed to Chat:SetBubbleChatSettings:\n\
+             [interface] bad value for Font:\n\
+             (optional) EnumItem expected, got Font\n\
+             stack traceback:\n\
+             \t[C]: in function 'error'".into(),
+        );
+        let msg = describe_error(&err);
+        assert!(msg.contains("Bad settings object passed to Chat:SetBubbleChatSettings:"), "{msg}");
+        assert!(msg.contains("[interface] bad value for Font:"), "{msg}");
+        assert!(msg.contains("EnumItem expected, got Font"), "{msg}");
+        assert!(!msg.contains("stack traceback"), "{msg}");
     }
 }
 

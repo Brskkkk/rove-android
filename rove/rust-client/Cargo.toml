@@ -7,14 +7,16 @@ publish = false
 
 [dependencies]
 animation-codec = { path = "../animation-codec" }
+symphonia = { version = "=0.5.5", optional = true, default-features = false, features = ["pcm", "wav", "ogg", "vorbis", "mp3", "flac", "aac", "isomp4"] }
 hashbrown = { version = "=0.16.1", default-features = false, optional = true }
+foldhash = { version = "=0.2.0", optional = true }
 mlua = { version = "=0.12.2", optional = true, features = ["luau", "serialize"] }
 mlua-sys = { version = "=0.13.0", optional = true, features = ["luau", "external"] }
 rove-runtime-sys = { path = "../rust-runtime-sys", optional = true }
 rove-client-core = { path = "../client-core", features = ["transport"] }
 mimalloc = { version = "=0.1.52", optional = true, default-features = false }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip", "raw_value"] }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.229", features = ["derive", "rc"] }
 base64 = "=0.22.1"
 blake2 = "=0.10.6"
 blake3 = "=1.8.7"
@@ -32,6 +34,14 @@ ofb = { version = "=0.6.1", optional = true }
 ureq = "=2.9.7"
 tungstenite = { version = "=0.29.0", features = ["native-tls"] }
 url = "=2.5.8"
+# Same version client-core uses for the wire format; also compresses stored script bytecode.
+zstd = "=0.13.4"
+# Save-game sessions: Studio place files and the zip they are packaged in.
+rbx_binary = "=3.0.1"
+rbx_dom_weak = "=4.2.0"
+rbx_xml = "=3.0.1"
+flate2 = "=1.1.10"
+crc32fast = "1.5"
 unicode-segmentation = "=1.13.3"
 unicode-bidi = "=0.3.18"
 unicode-linebreak = "=0.1.5"
@@ -39,12 +49,19 @@ unicode-script = "=0.5.9"
 harfrust = "=0.16.0"
 libc = "=0.2.191"
 tokio = { version = "=1.50.0", features = ["rt", "net", "time"] }
+unicode-normalization = "=0.1.26"
 
 [features]
 default = ["rust-host"]
-rust-host = ["dep:hashbrown", "allocator-mimalloc-native", "rove-client-core/paged-properties", "dep:mlua", "dep:mlua-sys", "dep:rove-runtime-sys", "dep:sha3", "dep:aes", "dep:aes-gcm", "dep:cbc", "dep:cfb-mode", "dep:ctr", "dep:ecb", "dep:ofb"]
+rust-host = ["dep:hashbrown", "dep:foldhash", "allocator-mimalloc-native", "rove-client-core/paged-properties", "dep:mlua", "dep:mlua-sys", "dep:rove-runtime-sys", "dep:sha3", "dep:aes", "dep:aes-gcm", "dep:cbc", "dep:cfb-mode", "dep:ctr", "dep:ecb", "dep:ofb", "dep:symphonia"]
 allocator-mimalloc = ["dep:mimalloc"]
 allocator-mimalloc-native = ["allocator-mimalloc", "mimalloc/override", "mimalloc/v2"]
+# Off by default. Heap profiling only (heaptrack): leave mimalloc unlinked so every
+# allocation goes through the system malloc that the profiler intercepts.
+system-allocator = []
+
+[build-dependencies]
+serde_json = "=1.0.154"
 
 [profile.release]
 lto = "thin"
@@ -59,8 +76,11 @@ codegen-units = 1
 windows-sys = { version = "=0.61.2", features = ["Win32_System_Time"] }
 
 [patch.crates-io]
+# Small JSON objects as sorted vectors instead of B-tree leaves (see its src/compact.rs).
+serde_json = { path = "../vendor/serde_json" }
 quinn-proto = { path = "../vendor/quinn-proto" }
 mlua-sys = { path = "../rust-runtime-sys/vendor/mlua-sys" }
+mlua = { path = "../rust-runtime-sys/vendor/mlua" }
 
 # Local macOS page reclamation fix; other platforms use upstream behavior.
 libmimalloc-sys = { path = "vendor/libmimalloc-sys" }

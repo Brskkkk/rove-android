@@ -14,18 +14,24 @@ thread_local! {
 /// the profiler records.
 pub struct Scope {
     name: &'static str,
-    t0: Instant,
+    t0: Option<Instant>,
     i0: u64,
-    _prof: crate::profiler::Guard,
+    _prof: Option<crate::profiler::Guard>,
 }
 
 #[track_caller]
+#[inline]
 pub fn scope(name: &'static str) -> Scope {
+    // Stats.PhysicsStepTime is a script-visible API, not just a diagnostic.
+    // Preserve its one timing scope even in a public build.
+    if cfg!(feature = "public-release") && name != "p3_physics_step" {
+        return Scope { name, t0: None, i0: 0, _prof: None };
+    }
     Scope {
         name,
-        t0: Instant::now(),
+        t0: Some(Instant::now()),
         i0: if instr_on() { instructions() } else { 0 },
-        _prof: crate::profiler::scope(name, crate::profiler::Cat::Auto),
+        _prof: (!cfg!(feature = "public-release")).then(|| crate::profiler::scope(name, crate::profiler::Cat::Auto)),
     }
 }
 
@@ -95,10 +101,11 @@ fn instr_note() -> Option<&'static str> {
 
 impl Drop for Scope {
     fn drop(&mut self) {
+        let Some(t0) = self.t0 else { return };
         let ms = if instr_on() {
             instructions().saturating_sub(self.i0) as f64 / 1e6
         } else {
-            self.t0.elapsed().as_secs_f64() * 1000.0
+            t0.elapsed().as_secs_f64() * 1000.0
         };
         SECTIONS.with(|s| {
             let mut s = s.borrow_mut();
@@ -359,6 +366,7 @@ pub fn now() -> f64 {
 /// milliseconds, or millions of instructions under RUSTUDIO_BENCH_INSTR
 /// (work done on a helper thread, credited to the caller's section by `add`).
 pub fn measure<R>(f: impl FnOnce() -> R) -> (R, f64) {
+    if cfg!(feature = "public-release") { return (f(), 0.0); }
     let (t0, i0) = (Instant::now(), if instr_on() { instructions() } else { 0 });
     let r = f();
     let v = if instr_on() {
@@ -369,7 +377,9 @@ pub fn measure<R>(f: impl FnOnce() -> R) -> (R, f64) {
     (r, v)
 }
 
+#[inline]
 pub fn add(name: &'static str, ms: f64, calls: u64) {
+    if cfg!(feature = "public-release") { return; }
     SECTIONS.with(|s| {
         let mut s = s.borrow_mut();
         match s.iter_mut().find(|e| std::ptr::eq(e.0, name) || e.0 == name) {
@@ -815,5 +825,24 @@ pub mod perf {
 
     pub fn contacts(doc: u64) -> usize {
         CONTACTS.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&doc).copied())).unwrap_or(0)
+    }
+}
+
+#[cfg(all(test, feature = "public-release"))]
+mod public_release_tests {
+    #[test]
+    fn public_release_removes_diagnostics_but_keeps_physics_stat() {
+        let before = super::section_total("public_test_suppressed");
+        { let _scope = super::scope("public_test_suppressed"); }
+        super::add("public_test_suppressed", 99.0, 1);
+        assert_eq!(super::section_total("public_test_suppressed"), before);
+        let physics_before = super::section_total("p3_physics_step");
+        { let _scope = super::scope("p3_physics_step"); }
+        let physics_after = super::section_total("p3_physics_step");
+        assert_eq!(physics_after.1, physics_before.1 + 1);
+        let mut ran = false;
+        let (value, timing) = super::measure(|| { ran = true; 42 });
+        assert!(ran);
+        assert_eq!((value, timing), (42, 0.0));
     }
 }

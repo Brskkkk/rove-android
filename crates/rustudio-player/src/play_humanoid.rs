@@ -73,6 +73,10 @@ pub(crate) struct HumDyn {
     /// A server CFrame / PivotTo of the root waiting for the next frame's
     /// Humanoid step (`hum_server_root`): the server copy holds it meanwhile.
     deferred_server_root: Option<Xform>,
+    /// Cached rest pose (`rig.solve(ident, &empty)`), cleared whenever `ch.rig`
+    /// is rebuilt or refreshed so `hum_pose` does not re-solve the constant
+    /// rest pose every frame.
+    pub(crate) rest_pose: Option<Vec<(Ref, Xform)>>,
 }
 
 /// Frames from a character part entering a Seat to the Humanoid being
@@ -87,7 +91,7 @@ impl Default for HumDyn {
     /// A new character is in the air (it spawns above its SpawnLocation).
     fn default() -> Self {
         let hum = Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() };
-        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), swim_vy: None, seat_wait: None, seat_left: None, roots_seen: None, script_root: None, deferred_server_root: None }
+        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), swim_vy: None, seat_wait: None, seat_left: None, roots_seen: None, script_root: None, deferred_server_root: None, rest_pose: None }
     }
 }
 
@@ -104,6 +108,8 @@ pub(super) struct HumFrameOut {
     pub limbs_off: bool,
     /// This batch advances a local movement or jump request.
     pub active_input: bool,
+    /// Live-client prediction rewind input snapshot `(StepInput, dt)` captured in `hum_pre`.
+    pub pred_input: Option<(crate::live_prediction::StepInput, f32)>,
 }
 
 impl Default for HumFrameOut {
@@ -118,6 +124,7 @@ impl Default for HumFrameOut {
             floor_changed: None,
             limbs_off: false,
             active_input: false,
+            pred_input: None,
         }
     }
 }
@@ -358,14 +365,36 @@ impl Game {
     /// count (a server character that is a Torso and a root; the client
     /// adds the limbs): read on the server, there were none, the full hip
     /// came out 2 studs short and the character sank to its torso.
-    fn owned_r6_legs(&self, model: Ref) -> f32 {
+    fn owned_r6_legs(&self, model: Ref, explicit_hip: f32, rig_joints_empty: bool) -> f32 {
+        let live = self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client);
         let legs = |d: &Document, m: Ref| {
-            ["Left Leg", "Right Leg"]
-                .iter()
-                .filter_map(|n| d.find_named(m, n))
-                .filter_map(|r| rustudio_render::scene::vec3_of(d.prop(r, "Size")))
-                .map(|s| s.y)
-                .fold(0.0f32, f32::max)
+            let mut found = false;
+            let mut max_y = 0.0f32;
+            for n in ["Left Leg", "Right Leg"] {
+                if let Some(r) = d.find_named(m, n) {
+                    found = true;
+                    // On live Roblox servers, default R6 leg size (1, 2, 1)
+                    // may be omitted from replication; treat an unsized R6 leg
+                    // as 2 studs tall rather than 0 so the character never sinks.
+                    let y = rustudio_render::scene::vec3_of(d.prop(r, "Size"))
+                        .map(|s| s.y)
+                        .unwrap_or(if live { 2.0 } else { 0.0 });
+                    max_y = max_y.max(y);
+                }
+            }
+            if found {
+                max_y
+            } else if live
+                && explicit_hip <= 0.0
+                && (d.find_named(m, "Torso").is_some() || rig_joints_empty)
+            {
+                // Live standard R6 rig whose legs have not streamed in yet:
+                // keep the 2-stud placeholder only when no custom HipHeight was
+                // authored and the model still looks like a streaming R6 rig.
+                2.0
+            } else {
+                0.0
+            }
         };
         let client = self
             .play
@@ -604,9 +633,12 @@ impl Game {
         // The character collides as its HumanoidRootPart's CollisionGroup.
         {
             let s = self.play.as_mut().expect("playing");
-            let from = |d: &Document, r: Ref| match d.prop(r, "CollisionGroup") {
-                Some(Variant::String(g)) if !g.is_empty() => Some(g),
-                _ => None,
+            let from = |d: &Document, r: Ref| {
+                s.physics
+                    .groups
+                    .lock()
+                    .ok()
+                    .map(|g| g.resolve_part_group(d, r))
             };
             let g = s
                 .map
@@ -637,7 +669,16 @@ impl Game {
                 && seat_root.is_none()
                 && rustudio_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.grounded(&self.doc, root)));
         let hip_height = self.owned_humanoid_f32(humanoid, "HipHeight", 0.0);
-        let legs = if rig_type == RigType::R6 { self.owned_r6_legs(model) } else { 0.0 };
+        let rig_joints_empty = self
+            .play
+            .as_ref()
+            .and_then(|s| s.character.as_ref())
+            .is_none_or(|ch| ch.rig.joints.is_empty());
+        let legs = if rig_type == RigType::R6 {
+            self.owned_r6_legs(model, hip_height, rig_joints_empty)
+        } else {
+            0.0
+        };
         let s = self.play.as_mut().expect("playing");
         s.physics.sync_gravity(&self.doc);
         let doc = &self.doc;
@@ -713,11 +754,22 @@ impl Game {
             torso_up: Some(root_xf.rot.y_axis),
         };
         out.active_input = !anchored && health > 0.0 && (mag > 0.0 || jump_req);
+        if s.mode == RunMode::Client {
+            out.pred_input = Some((
+                crate::live_prediction::StepInput {
+                    move_dir: if anchored || health <= 0.0 { Vec3::ZERO } else { dir },
+                    walk_speed: speed,
+                    jump: !anchored && health > 0.0 && jump_req,
+                    jump_velocity,
+                    gravity,
+                },
+                dt,
+            ));
+        }
         let controller = rustudio_core::bench::scope("hum_controller");
         // A forced state (ChangeState) replaces this frame's transition.
         let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
         let change = match forced {
-            Some(State::Dead) => None,
             Some(st) => {
                 // ChangeState swaps the state when it is called; the frame's
                 // step then runs on the new state (its update, Studio).
@@ -931,6 +983,7 @@ impl Game {
 
     /// The colliders follow each part's CanCollide (the owning client's copy).
     fn hum_sync_collide(&mut self, model: Ref) {
+        if !self.doc.exists(model) { return; }
         let Some(s) = self.play.as_mut() else { return };
         let mut collide: HashMap<Ref, bool> = HashMap::new();
         for i in self.doc.dom.descendants_of(model) {
@@ -960,6 +1013,7 @@ impl Game {
 
     /// Builds the character's body when it has none (spawn, a rebuilt world).
     fn ensure_hum_body(&mut self, model: Ref, root: Ref) {
+        if !self.doc.exists(model) { return; }
         let mut parts: Vec<(Ref, Xform)> = self
             .doc
             .dom
@@ -984,7 +1038,9 @@ impl Game {
             s.physics.skip.extend(late.iter().copied());
             if let Some(ch) = s.character.as_mut() {
                 ch.carried.extend(late.iter().copied());
-                ch.rig.refresh_attached(&self.doc, model);
+                let outside = ch.live_outside_joints.clone();
+                ch.rig.refresh_attached_with(&self.doc, model, &outside);
+                ch.dynamic.rest_pose = None;
             }
             s.physics.refresh(late);
         }
@@ -1067,18 +1123,71 @@ impl Game {
         // colliders follow it relative to the root like the rig's, at rest too,
         // so the assembly's mass and centre of mass count the tool where it is
         // held, not where its parts were before it was equipped.
-        let (local, rest) = {
-            let Some(ch) = self.play.as_ref().and_then(|s| s.character.as_ref()) else { return };
-            let mut local = ch.rig.solve(ident, &transforms);
-            let mut rest = ch.rig.solve(ident, &HashMap::new());
-            local.extend(self.tool_pose(&local));
-            rest.extend(self.tool_pose(&rest));
-            (local.into_iter().collect::<HashMap<Ref, Xform>>(), rest.into_iter().collect::<HashMap<Ref, Xform>>())
+        let (mut local, mut rest) = {
+            let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) else { return };
+            let local = ch.rig.solve(ident, &transforms);
+            let rest = ch
+                .dynamic
+                .rest_pose
+                .get_or_insert_with(|| ch.rig.solve(ident, &HashMap::new()))
+                .clone();
+            (local, rest)
         };
+        local.extend(self.tool_pose(&local));
+        rest.extend(self.tool_pose(&rest));
+        let local: HashMap<Ref, Xform> = local.into_iter().collect();
+        let rest: HashMap<Ref, Xform> = rest.into_iter().collect();
         let Some(s) = self.play.as_mut() else { return };
         let Some(ch) = s.character.as_mut() else { return };
         s.physics.set_humanoid_pose(ch.model, &local, &rest);
         ch.dynamic.transforms = transforms;
+    }
+
+    /// The client Animator runs in the later client-script phase. In Studio,
+    /// Motor6D.Transform is consumed by the joint stage after that Animator
+    /// update; our physics preparation above has already happened by then.
+    /// Re-solve the locally owned live character for presentation here so the
+    /// current frame's transform is not deferred to the next physics tick.
+    /// Server-owned bodies remain strictly replication-driven.
+    pub(super) fn hum_late_pose(&mut self) {
+        if !self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client)
+            || !self.live_character_owned()
+        {
+            return;
+        }
+        let transforms = self.joint_transforms();
+        let Some((model, mut pose)) = (|| {
+            let ch = self.play.as_ref()?.character.as_ref()?;
+            let root = rustudio_render::scene::xform_of(&self.doc, ch.rig.root)?;
+            let root_same = ch.last_root.is_some_and(|prev| {
+                (prev.pos - root.pos).length_squared() <= 1e-10
+                    && prev.rot.abs_diff_eq(root.rot, 1e-5)
+            });
+            let transforms_same = transforms.len() == ch.dynamic.transforms.len()
+                && transforms.iter().all(|(k, v)| {
+                    ch.dynamic.transforms.get(k).is_some_and(|o| {
+                        (o.pos - v.pos).length_squared() <= 1e-10
+                            && o.rot.abs_diff_eq(v.rot, 1e-5)
+                    })
+                });
+            let has_loose = ch.rig.attached.iter().any(|a| a.loose);
+            if root_same && transforms_same && !has_loose {
+                return None;
+            }
+            let mut pose = ch.rig.solve(root, &transforms);
+            ch.rig.place_loose(&self.doc, &mut pose);
+            Some((ch.model, pose))
+        })() else {
+            return;
+        };
+        pose.extend(self.tool_pose(&pose));
+        pose.extend(self.client_tool_pose(&pose));
+        rig::write_pose(&mut self.doc, &pose, None);
+        if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+            if ch.model == model {
+                ch.dynamic.transforms = transforms;
+            }
+        }
     }
 
     /// After the world steps: the body's pose written to both DataModels,
@@ -1105,7 +1214,12 @@ impl Game {
                 ch.dynamic.deferred_server_root = Some(xf);
             }
         }
-        let pose = ch.rig.solve(root_xf, &ch.dynamic.transforms);
+        let mut pose = ch.rig.solve(root_xf, &ch.dynamic.transforms);
+        // Welded parts whose base the rig does not pose (a saw Motor6D'd to the
+        // hand from the Workspace, its parts held by its own WeldConstraints)
+        // follow that base's current CFrame: the animation and the simulation
+        // carry the saw, the rig carries what hangs off it.
+        ch.rig.place_loose(&self.doc, &mut pose);
         // (the server copy keeps a server write until the body has gone there,
         // `hum_server_root`; the stepped pose is the client's)
         let server_pose = ch.dynamic.deferred_server_root.map(|xf| ch.rig.solve(xf, &ch.dynamic.transforms));
@@ -1114,6 +1228,8 @@ impl Game {
         ch.yaw = rustudio_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
         ch.velocity = s.physics.humanoid_com_velocity(model).unwrap_or(v);
         ch.body.grounded = ch.dynamic.had_floor;
+        let pred_vel = ch.velocity;
+        let pred_grounded = ch.body.grounded;
         let state = ch.state;
         // Humanoid.FloorMaterial: the floor's material in the floor states,
         // else Air (Seated, PlatformStanding, FallingDown…).
@@ -1182,6 +1298,18 @@ impl Game {
         // so it is asked in one place.
         if !live_client || self.live_character_owned() {
             rig::write_pose(&mut self.doc, server_pose.as_ref().unwrap_or(&pose), None);
+            if live_client {
+                if let Some((step_input, step_dt)) = out.pred_input {
+                    self.live_prediction.record_local_frame(
+                        model,
+                        root_xf,
+                        pred_vel,
+                        pred_grounded,
+                        step_input,
+                        step_dt,
+                    );
+                }
+            }
         } else {
             // Limbs come from the server, but held tools must still follow the
             // replicated hand rather than staying at their spawn frame.

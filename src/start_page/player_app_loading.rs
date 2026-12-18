@@ -105,6 +105,14 @@ impl PlayerAppLoading {
         true
     }
 
+    /// Resets a failed preparation so the next frame retries once connectivity returns.
+    pub(super) fn retry_if_failed(&mut self) {
+        if matches!(self.state, State::Failed(_)) {
+            self.rx = None;
+            self.state = State::NotStarted;
+        }
+    }
+
     pub(super) fn status(&self) -> Option<&'static str> {
         match self.state {
             State::Prepared => Some("Player app content was verified, but Roblox Home is not connected yet. Showing the current start page."),

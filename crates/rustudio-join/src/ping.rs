@@ -25,6 +25,8 @@ pub const MAX_PING_PACKET_BYTES: usize = 4096;
 pub const MAX_PING_ITEMS: usize = 64;
 pub const PING_APPLICATION: u8 = 4;
 pub const PING_CHANNEL: u32 = 3;
+/// Reliable replies use the replication stream, not the datagram channel.
+pub const PING_RELIABLE_CHANNEL: u32 = 1;
 
 /// The packet header every ping starts with: `0x83`, which is 131.
 ///
@@ -446,6 +448,14 @@ pub struct ReplicationPingStats {
 pub enum DeliveryRoute {
     Reliable,
     Unreliable,
+}
+
+/// Map a response's transport route to its application channel.
+pub fn reply_channel(route: DeliveryRoute) -> u32 {
+    match route {
+        DeliveryRoute::Reliable => PING_RELIABLE_CHANNEL,
+        DeliveryRoute::Unreliable => PING_CHANNEL,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -923,6 +933,12 @@ mod tests {
             None,
             "a reply is not answered: that would be a loop"
         );
+    }
+
+    #[test]
+    fn ping_reply_channels_match_the_transport_route() {
+        assert_eq!(reply_channel(DeliveryRoute::Reliable), 1);
+        assert_eq!(reply_channel(DeliveryRoute::Unreliable), 3);
     }
 
     #[test]

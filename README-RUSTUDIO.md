@@ -8,6 +8,11 @@
   <a href="https://discord.gg/pdVZpADpWr"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
 </p>
 
+> **In this repository** rustudio is the *client shell* of Rove, a native
+> Roblox client: the browser below and the editor it advertises are upstream
+> rustudio's, kept because the client is built on the same document, engine and
+> renderer. What the client runs and what was pruned: [docs/CLIENT.md](docs/CLIENT.md).
+
 **A native Linux/Windows/macOS/Android Roblox Studio, written in Rust.** Open, edit and save
 Roblox places, press Play and run them with real Luau, physics, characters
 and GUIs, without Wine — on a desktop, or on a phone or tablet with a touch

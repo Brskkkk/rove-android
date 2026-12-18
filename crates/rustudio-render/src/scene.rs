@@ -748,9 +748,23 @@ impl Scene {
         // Parts whose SurfaceAppearance Color changed: only the tint is re-read.
         let mut retinted = std::mem::take(&mut self.scratch_retinted);
         let cframe = rbx_dom_weak::ustr("CFrame");
-        // A Bone / joint / FaceControls added, removed, renamed or re-pointed:
-        // skinned parts look their Bones up again and are redrawn.
-        let mut rig = false;
+        // Bone/FaceControls changes require rebuilding the document-wide RigIndex;
+        // rigid-joint changes (Motor6D/Weld/etc.) only invalidate the touched
+        // Model's ModelRig and skinned parts, avoiding full-DOM rescans and
+        // redrawing every other player's skinned rig on a crowded server.
+        let mut bone_rig = false;
+        let mut joint_rig_global = false;
+        let mut joint_rig_models: HashSet<Ref> = HashSet::new();
+        let ancestor_model = |r: Ref| -> Option<Ref> {
+            let mut cur = doc.dom.get_by_ref(r)?.parent();
+            while let Some(inst) = doc.dom.get_by_ref(cur) {
+                if doc::is_a(&inst.class, "Model") {
+                    return Some(cur);
+                }
+                cur = inst.parent();
+            }
+            None
+        };
         let mut skipped_dependencies = 0usize;
         let mut skipped_pose_dependencies = 0usize;
         // What the marks were, which says why the frame re-read what it did:
@@ -776,10 +790,18 @@ impl Scene {
                     self.terrain_dirty = true;
                 }
                 doc::Mark::Prop(r, name) => {
-                    if matches!(name.as_str(), "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
-                        && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
-                    {
-                        rig = true;
+                    if matches!(name.as_str(), "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1") {
+                        if let Some(c) = doc.class_of(r) {
+                            if crate::skin::bone_rig_class(&c) {
+                                bone_rig = true;
+                            } else if crate::skin::rig_class(&c) {
+                                if let Some(model) = ancestor_model(r) {
+                                    joint_rig_models.insert(model);
+                                } else {
+                                    joint_rig_global = true;
+                                }
+                            }
+                        }
                     }
                     marks_typed += 1;
                     if self.index.contains_key(&r) {
@@ -837,8 +859,18 @@ impl Scene {
                 doc::Mark::Tree(r) => {
                     marks_trees += 1;
                     for d in doc.subtree(r) {
-                        if !rig && doc.class_any(d).is_some_and(|c| crate::skin::rig_class(&c)) {
-                            rig = true;
+                        if !bone_rig {
+                            if let Some(c) = doc.class_any(d) {
+                                if crate::skin::bone_rig_class(&c) {
+                                    bone_rig = true;
+                                } else if !joint_rig_global && crate::skin::rig_class(&c) {
+                                    if let Some(model) = ancestor_model(d) {
+                                        joint_rig_models.insert(model);
+                                    } else {
+                                        joint_rig_global = true;
+                                    }
+                                }
+                            }
                         }
                         if self.index.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| self.is_part_class(c))
@@ -878,10 +910,28 @@ impl Scene {
         drop(marks_scope);
         rustudio_core::bench::add("ss_dep_physics_skipped", skipped_dependencies as f64, 1);
         rustudio_core::bench::add("ss_dep_pose_skipped", skipped_pose_dependencies as f64, 1);
-        if rig {
+        if bone_rig {
             crate::skin::rig_changed();
             for p in &self.parts {
                 if p.skinned {
+                    full.insert(p.r);
+                }
+            }
+        } else if joint_rig_global {
+            crate::skin::joint_rig_changed(doc.id, None);
+            for p in &self.parts {
+                if p.skinned {
+                    full.insert(p.r);
+                }
+            }
+        } else if !joint_rig_models.is_empty() {
+            for &model in &joint_rig_models {
+                crate::skin::joint_rig_changed(doc.id, Some(model));
+            }
+            for p in &self.parts {
+                if p.skinned
+                    && ancestor_model(p.r).is_some_and(|m| joint_rig_models.contains(&m))
+                {
                     full.insert(p.r);
                 }
             }
@@ -956,6 +1006,10 @@ impl Scene {
                 self.changes.restyled.push(r);
             }
         }
+        // (`moved` is a set: one dirty mark per part per frame.) A move below 1e-5 in
+        // position and rotation leaves the matrix and draw buffer alone.
+        const MOVE_EPS: f32 = 1e-5;
+        let mut moved_skipped = 0u64;
         for r in moved.iter().copied() {
             if full.contains(&r) {
                 continue;
@@ -964,6 +1018,10 @@ impl Scene {
                 continue;
             };
             let p = &mut self.parts[i];
+            if (xf.pos - p.xf.pos).abs().max_element() < MOVE_EPS && xf.rot.abs_diff_eq(p.xf.rot, MOVE_EPS) {
+                moved_skipped += 1;
+                continue;
+            }
             p.xf = xf;
             p.draw.xf = Xform {
                 pos: xf.pos + xf.rot * p.draw_offset,
@@ -972,6 +1030,7 @@ impl Scene {
             self.bounds[i] = bound_of(p);
             self.changes.moved.push(r);
         }
+        rustudio_core::bench::add("ss_moved_skipped", moved_skipped as f64, 1);
         // Retain normal-frame allocations, but do not permanently hold a
         // huge table after an unusually large initial replication burst.
         fn recycle(mut set: HashSet<Ref>) -> HashSet<Ref> {
@@ -1831,6 +1890,17 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    // A CFrame mark alone is not a movement: exercise the renderer with an
+    // actual position change, including when the original CFrame is defaulted.
+    fn move_test_part(doc: &mut Document, part: rbx_dom_weak::types::Ref) {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3, Variant};
+        let mut cf = match doc.prop(part, "CFrame") {
+            Some(Variant::CFrame(cf)) => cf,
+            _ => CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()),
+        };
+        cf.position.x += 1.0;
+        doc.set_prop_live(part, rbx_dom_weak::ustr("CFrame"), Variant::CFrame(cf));
+    }
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
 
@@ -2009,6 +2079,7 @@ mod tests {
         assert_eq!(rustudio_core::bench::section_total("ss_dep_physics_skipped").0 - before, marks.len() as f64);
         // The same dependency still redraws for its pose and colour: joints,
         // fitted garments and R15 body colours must not become stale.
+        move_test_part(&mut doc, source);
         scene.apply(&doc, &[doc::Mark::Prop(source, ustr("CFrame"))]);
         let changes = scene.take_changes();
         assert!(changes.changed.contains(&dependent));
@@ -2052,6 +2123,7 @@ mod tests {
         assert!(skinned.deps.contains(&source));
         skinned.pose_deps.push(source);
         scene.insert(skinned);
+        move_test_part(&mut doc, source);
         scene.apply(&doc, &[doc::Mark::Prop(source, ustr("CFrame"))]);
         let changes = scene.take_changes();
         assert!(changes.moved.contains(&source));
@@ -2093,6 +2165,7 @@ mod tests {
             assert!(p.pose_deps.is_empty());
             assert!(p.deps.iter().filter(|d| parts.contains(d)).count() >= parts.len() - 1);
         }
+        for &part in &parts { move_test_part(&mut doc, part); }
         scene.apply(&doc, &marks);
         let changes = scene.take_changes();
         assert!(changes.changed.is_empty(), "moving colour-only siblings must not resolve draws");
@@ -2111,11 +2184,16 @@ mod tests {
         assert!(scene.index.contains_key(&first) && scene.index.contains_key(&second));
         scene.take_changes();
         let cframe = rbx_dom_weak::ustr("CFrame");
+        // An unchanged transform is intentionally suppressed.
+        scene.apply(&doc, &[doc::Mark::Prop(first, cframe)]);
+        assert!(scene.take_changes().moved.is_empty());
+        move_test_part(&mut doc, first);
         scene.apply(&doc, &[doc::Mark::Prop(first, cframe)]);
         assert_eq!(scene.take_changes().moved, vec![first]);
         let capacity = scene.scratch_moved.capacity();
         assert!(capacity > 0);
         assert!(scene.scratch_moved.is_empty());
+        move_test_part(&mut doc, second);
         scene.apply(&doc, &[doc::Mark::Prop(second, cframe)]);
         assert_eq!(scene.take_changes().moved, vec![second]);
         assert_eq!(scene.scratch_moved.capacity(), capacity);
@@ -2150,7 +2228,7 @@ mod tests {
         // Ownership is ignored only for drawing; motion must still update the
         // transform, and Name can change character meshes.
         doc.mark_prop(part, ustr("NetworkOwnerV3"));
-        doc.mark_prop(part, ustr("CFrame"));
+        move_test_part(&mut doc, part);
         scene.sync(&mut doc);
         assert_eq!(scene.take_changes().moved, vec![part]);
         doc.rename(part, "Head");

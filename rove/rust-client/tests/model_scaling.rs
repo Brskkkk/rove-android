@@ -110,7 +110,8 @@ fn joints_bones_effects_and_mesh_dimensions_scale_once() {
  same(bone.Transform.Position,Vector3.new(4,6,8));same(motor.C0.Position,Vector3.new(4,6,8));same(motor.C1.Position,Vector3.new(-2,-4,-6));same(motor.Transform.Position,Vector3.new(1,0,0))
  same(file.Scale,Vector3.new(4,6,8));same(box.Scale,Vector3.new(3,4,5));assert(emitter.Size.Keypoints[1].Value==4 and emitter.Size.Keypoints[1].Envelope==1)
  assert(emitter.Speed.Min==4 and emitter.Speed.Max==12 and beam.Width0==6 and beam.CurveSize1==8 and sound.RollOffMaxDistance==200)
- m:ScaleTo(1);assert(a.CFrame==before)
+ -- Attachment.CFrame is rebuilt from its axes; float32 storage leaves at most one ulp.
+ m:ScaleTo(1);same(a.CFrame,before,1e-6)
 "#);
 }
 #[test]
@@ -124,18 +125,62 @@ fn callbacks_observe_complete_geometry_and_scaled_mass() {
 "#);
 }
 #[test]
-fn invalid_arguments_overflow_and_unsupported_geometry_are_atomic() {
+fn nested_scale_underflow_cannot_leave_a_child_with_unreadable_scale() {
+    run(r#"
+ m.WorldPivot=CFrame.new()
+ local child=Instance.new("Model",m)
+ child.WorldPivot=CFrame.new(3,2,1)
+ child:ScaleTo(1e-200)
+ local ok=pcall(function() m:ScaleTo(1e-200) end)
+ assert(not ok, "parent accepted zero child scale")
+ assert(m:GetScale()==1 and child:GetScale()==1e-200)
+ assert(child.WorldPivot==CFrame.new(3,2,1))
+ child:ScaleTo(1)
+ m:ScaleTo(2)
+ assert(child:GetScale()==2 and child.WorldPivot==CFrame.new(6,4,2))
+"#);
+}
+#[test]
+fn scale_does_not_publish_zero_size_to_vector3_readers() {
+    run(r#"
+ m.WorldPivot=CFrame.new()
+ local a=part(nil,CFrame.new(4,5,6))
+ local cf,sz=a.CFrame,a.Size
+ assert(not pcall(function() m:ScaleTo(1e-60) end), "zero Vector3 size")
+ assert(a.Size==sz and a.CFrame==cf and m:GetScale()==1)
+ m:ScaleTo(2)
+ assert(a.Size==sz*2)
+"#);
+}
+#[test]
+fn invalid_arguments_and_overflow_are_atomic() {
     run(r#"
  m.WorldPivot=CFrame.new();local a=part();local cf,sz=a.CFrame,a.Size
- for _,v in {0,-1,math.huge,0/0,"2",{},false} do assert(not pcall(function() m:ScaleTo(v) end)) end
- assert(not pcall(function() m:ScaleTo() end));assert(not pcall(function() m:ScaleTo(2,3) end))
- assert(not pcall(function() return m:GetScale(2) end));assert(not pcall(function() return m.Scale end));assert(not pcall(function() m.Scale=2 end))
+ for _,v in {0,-1,math.huge,0/0,"bad",{},false} do assert(not pcall(function() m:ScaleTo(v) end)) end
+ assert(not pcall(function() m:ScaleTo() end))
+ m:ScaleTo("2",3);assert(m:GetScale(2)==2 and a.Size==sz*2);m:ScaleTo(1)
+ assert(not pcall(function() return m.Scale end));assert(not pcall(function() m.Scale=2 end))
  assert(not pcall(function() m:ScaleTo(1e38) end));assert(a.Size==sz and a.CFrame==cf and m:GetScale()==1)
  local animator=Instance.new("Animator",Instance.new("AnimationController",m))
- assert(not pcall(function() m:ScaleTo(2) end));assert(a.Size==sz and m:GetScale()==1);animator:Destroy()
- local mesh=Instance.new("SpecialMesh",a);mesh.MeshType=Enum.MeshType.Head
- assert(not pcall(function() m:ScaleTo(2) end));assert(a.Size==sz and m:GetScale()==1);mesh:Destroy()
- m:Destroy();assert(not pcall(function() m:ScaleTo(2) end))
+ m:ScaleTo(2);assert(a.Size==sz*2 and m:GetScale()==2);m:ScaleTo(1);animator:Destroy()
+ m:Destroy();m:ScaleTo(2);assert(m:GetScale()==2)
+"#);
+}
+#[test]
+fn special_mesh_keeps_primitive_multipliers_and_scales_offsets_and_file_geometry() {
+    run(r#"
+ local a=part(); local sz=a.Size
+ for _,kind in Enum.MeshType:GetEnumItems() do
+    local mesh=Instance.new("SpecialMesh",a);mesh.MeshType=kind
+    local scale,offset=Vector3.new(2,3,4),Vector3.new(-1,2,3)
+    mesh.Scale=scale;mesh.Offset=offset
+    for _,factor in {2,0.5,1} do
+       m:ScaleTo(factor)
+       assert(a.Size==sz*factor and mesh.Offset==offset*factor,kind.Name)
+       assert(mesh.Scale==scale*(kind==Enum.MeshType.FileMesh and factor or 1),kind.Name)
+    end
+    mesh:Destroy()
+ end
 "#);
 }
 #[test]

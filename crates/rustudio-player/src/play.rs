@@ -54,13 +54,24 @@ fn live_root_is_owned(doc: &Document, part: Ref, root: Ref) -> bool {
         && doc.owner().is_none_or(|owner| owner.owns(doc, part, root))
 }
 
+/// Find a server-replicated `TouchTransmitter` child on `part`, if any.
+fn replicated_touch_transmitter(doc: &Document, part: Ref) -> Option<Ref> {
+    doc.dom.get_by_ref(part)?.children().iter().copied().find(|&child| {
+        doc.class_of(child).as_deref() == Some("TouchTransmitter")
+            && doc.replicated_peer.contains_key(&child)
+    })
+}
+
 /// Keep only actual contacts whose two parts and listener were received from
 /// the server. The caller also requires ownership of the local character.
+/// Either touched part may carry the server's `TouchTransmitter` (e.g. a world
+/// hazard on `other`, or an equipped weapon `Handle` / character limb on `part`).
 fn observed_received_contacts(doc: &Document, contacts: &[(Ref, Ref, bool)]) -> Vec<(Ref, Ref, Ref, bool)> {
     contacts.iter().filter_map(|&(part, other, began)| {
         if !doc.replicated_peer.contains_key(&part) || !doc.replicated_peer.contains_key(&other) { return None; }
-        let listener = doc.find_child(other, "TouchTransmitter")?;
-        doc.replicated_peer.contains_key(&listener).then_some((part, other, listener, began))
+        let listener = replicated_touch_transmitter(doc, other)
+            .or_else(|| replicated_touch_transmitter(doc, part))?;
+        Some((part, other, listener, began))
     }).collect()
 }
 
@@ -83,8 +94,7 @@ fn live_terrain_owner(doc: &Document) -> Option<Variant> {
 /// A received root pose, rather than the reflection database's default at the
 /// origin. A character can arrive before its parts or their CFrames.
 fn live_character_root_pose(doc: &Document, model: Ref) -> Option<Xform> {
-    let root = rustudio_core::default_scripts::child_named(doc, model, "HumanoidRootPart")
-        .or_else(|| rustudio_core::default_scripts::child_named(doc, model, "Torso"))?;
+    let root = doc.character_root(model)?;
     let instance = doc.dom.get_by_ref(root)?;
     if !doc::is_a(&instance.class, "BasePart") { return None; }
     let Variant::CFrame(frame) = instance.properties.get(&ustr("CFrame"))? else { return None };
@@ -639,7 +649,7 @@ pub struct Character {
     /// Membership at the last live rig read, including removed/reparented
     /// descendants that can no longer be found by walking the current tree.
     live_rig_members: HashSet<Ref>,
-    live_rig_diagnostic: Option<(Ref, bool, bool)>,
+    live_rig_diagnostic: Option<(Ref, bool, bool, usize, usize, usize)>,
     pub rig_type: RigType,
     pub body: CharBody,
     /// HumanoidRootPart centre above the capsule centre.
@@ -658,7 +668,7 @@ pub struct Character {
     last_speed: f32,
     /// Where the controller last put the HumanoidRootPart (a script moving
     /// it elsewhere teleports the character).
-    last_root: Option<Xform>,
+    pub(crate) last_root: Option<Xform>,
     /// The Seat / VehicleSeat it sits in (server ref).
     pub seat: Option<Ref>,
     /// The client copy's Humanoid.Sit last frame (the client owns its
@@ -691,6 +701,13 @@ pub struct Character {
     /// Parts welded onto the body after it spawned (play_npc.rs `npc_journal`):
     /// taken out of the loose simulation while they hang from it.
     pub(crate) carried: HashSet<Ref>,
+    /// Rigid joints a live reader met in its marks that touch this rig but are
+    /// filed outside the model: a game clones its saw into the Workspace and
+    /// Motor6Ds it to the hand, so the joint that carries the rest of it is
+    /// never under the character model, and `Rig::read` would not see it. The
+    /// marks are the only place such a joint shows up; they are kept here and
+    /// handed to the next read.
+    live_outside_joints: Vec<Ref>,
 }
 
 /// FindLadder's period in a state, vtable : Running (and Landed,
@@ -770,8 +787,15 @@ impl PlaySession {
     /// question (it reads `NetworkOwnerV3` from the replicated world, which this
     /// struct does not hold) and the pose is a *solver* question.
     pub(super) fn owned_root_pose(&self) -> Option<OwnedRoot> {
+        let Some(physics) = self.physics.0.as_deref() else {
+            return self
+                .pending_frame
+                .as_ref()
+                .and_then(|pending| pending.owned_root)
+                .or_else(|| self.presentation.as_ref().and_then(|view| view.owned_root));
+        };
         let ch = self.character.as_ref().filter(|c| !c.dead)?;
-        let (root_xf, velocity, _) = self.physics.humanoid_root(ch.model)?;
+        let (root_xf, velocity, _) = physics.humanoid_root(ch.model)?;
         Some(OwnedRoot {
             root: ch.rig.root,
             model: ch.model,
@@ -792,6 +816,8 @@ impl PlaySession {
             ],
             velocity: [velocity.x as f64, velocity.y as f64, velocity.z as f64],
             grounded: ch.body.grounded,
+            humanoid_state: ch.state.wire_value(),
+            produced_at: self.last_physics_pose_at.unwrap_or_else(std::time::Instant::now),
         })
     }
 
@@ -868,6 +894,7 @@ struct PendingPlayFrame {
     ready: Option<PhysicsFrame>,
     deferred_dt: f32,
     skip: rustc_hash::FxHashSet<Ref>,
+    owned_root: Option<OwnedRoot>,
 }
 
 /// What the server half of a finished Play tick hands its client half
@@ -1033,6 +1060,11 @@ pub struct OwnedRoot {
     pub rotation: [f64; 9],
     pub velocity: [f64; 3],
     pub grounded: bool,
+    /// Numeric `Enum.HumanoidStateType` value produced by the solver.
+    pub humanoid_state: u8,
+    /// Monotonic instant when this pose was produced by a completed physics step,
+    /// used to timestamp uplink frames accurately and avoid re-sending reused poses.
+    pub produced_at: std::time::Instant,
 }
 
 pub struct PlaySession {
@@ -1115,6 +1147,8 @@ pub struct PlaySession {
     pub map: RepMap,
     pub physics: PlayPhysics,
     pending_frame: Option<PendingPlayFrame>,
+    /// Instant the last physics step finished updating the character root pose.
+    last_physics_pose_at: Option<std::time::Instant>,
     /// A tick whose server half the gameplay worker already ran while it
     /// waited for the display boundary (`play_worker_idle`), with the
     /// elapsed time its step deferred.
@@ -1192,6 +1226,18 @@ pub struct PlaySession {
 }
 
 impl PlaySession {
+    /// Collects Luau garbage on inline runtimes under OS memory pressure.
+    /// Background `play_worker` runtimes receive the same signal via
+    /// `rustudio_core::heap::memory_pressure_epoch()`.
+    pub fn trim_memory(&self) {
+        if let Some(side) = self.server.as_ref() {
+            side.runtime.gc_pressure_collect();
+        }
+        if let Some(side) = self.client.as_ref() {
+            side.runtime.gc_pressure_collect();
+        }
+    }
+
     pub(super) fn new(mode: RunMode, saved_doc: Document, saved_cam: Camera, saved_sel: Vec<Ref>) -> Self {
         Self {
             npcs: Default::default(),
@@ -1238,6 +1284,7 @@ impl PlaySession {
             map: Default::default(),
             physics: PlayPhysics(None),
             pending_frame: None,
+            last_physics_pose_at: None,
             closing: None,
             close_done: false,
             server_phase: None,
@@ -1469,6 +1516,9 @@ impl Game {
         if s.mode != RunMode::Client {
             return None;
         }
+        if let Some(view) = s.presentation.as_ref() {
+            return view.owned_root;
+        }
         let ch = s.character.as_ref()?;
         if ch.dead || !self.live_character_owned() {
             return None;
@@ -1659,6 +1709,7 @@ impl Game {
         if self.play.is_some() {
             return;
         }
+        self.weld_pending.clear();
         self.edit_audio.stop_playback();
         {
             let mut sh = rustudio_engine::gui::share();
@@ -2016,6 +2067,9 @@ impl Game {
         // set it, the client's queries and the physics read it.
         let mut client = client;
         let groups = rustudio_core::collision_groups::shared();
+        if let Ok(mut g) = groups.lock() {
+            g.sync_from_document(&self.doc);
+        }
         for w in [
             server.as_mut().and_then(|s| s.world.as_mut()),
             client.as_mut().and_then(|c| c.world.as_mut()),
@@ -2032,6 +2086,7 @@ impl Game {
             w.realtime = self.fixed_dt.is_none();
         }
         physics.groups = groups;
+        physics.sync_collision_groups(&self.doc);
         if network_client {
             // **A live client runs the physics it owns, and only that.** Never
             // "nothing" and never "everything": Roblox's network ownership says
@@ -2927,9 +2982,7 @@ impl Game {
             return;
         }
         // **The rig the server made**, not the one the setting asks for.
-        let rig_type = if self.doc.find_named(character, "UpperTorso").is_some()
-            || self.doc.find_named(character, "LowerTorso").is_some()
-        {
+        let rig_type = if self.doc.character_is_r15(character) {
             RigType::R15
         } else {
             RigType::R6
@@ -2978,17 +3031,8 @@ impl Game {
         };
         // Lifecycle events were delivered as soon as the model arrived, above;
         // they do not wait for this Humanoid/physics binding to become ready.
-        let owner_root = self.doc.prop(humanoid, "RootPart")
-            .and_then(|v| match v {
-                Variant::Ref(r) if !r.is_none() && self.doc.exists(r) => Some(r),
-                _ => None,
-            })
-            .or_else(|| self.doc.find_named(character, "HumanoidRootPart"))
-            .or_else(|| self.doc.find_named(character, "Torso"));
-        let assembly_root = owner_root.and_then(|r| match self.doc.prop(r, "AssemblyRootPart") {
-            Some(Variant::Ref(a)) if !a.is_none() && self.doc.exists(a) => Some(a),
-            _ => Some(r),
-        });
+        let owner_root = self.doc.character_root(character);
+        let assembly_root = owner_root.map(|r| self.doc.character_assembly_root(character, r));
         log::info!(
             "Live: character ownership: peer={:?} root={owner_root:?} root_owner={:?} assembly={assembly_root:?} assembly_owner={:?} locally_owned={}",
             self.doc.self_peer,
@@ -3156,9 +3200,9 @@ impl Game {
         );
     }
 
-    /// Process only subtrees newly entering Workspace. An existing part or any
-    /// ancestor of one may have left or moved, so those marks deliberately
-    /// use the full reconciliation path instead.
+    /// Process only subtrees newly entering Workspace and prune vanished refs
+    /// incrementally instead of triggering a full Workspace traversal whenever
+    /// any child under Workspace or an existing container is added or removed.
     fn claim_streamed_additions(
         &mut self,
         ws: Ref,
@@ -3170,48 +3214,71 @@ impl Game {
         // the dedupe below walks the document and the walk after it needs
         // `self.play` mutable, and holding both is what made the borrow checker
         // want a clone of a 4,887-entry set every frame.
-        let mut roots = {
+        let (mut roots, need_prune) = {
             let Some(s) = self.play.as_ref() else { return false };
             if !s.live_claimed_tree.is_some_and(|(id, old_ws, _)| id == self.doc.id && old_ws == ws) {
                 return false;
             }
             let Some(marks) = self.doc.marks_since(s.live_claimed_journal) else { return false };
             let mut roots = Vec::new();
+            let mut need_prune = false;
             for mark in marks {
                 let doc::Mark::Tree(r) = *mark else { continue };
-                if s.live_claimed_ancestors.contains(&r) {
-                    return false;
+                if r == ws {
+                    // Adding/removing a direct child of Workspace marks each
+                    // child individually; never force a full Workspace rescan
+                    // just because Workspace itself was touched.
+                    continue;
                 }
+                if !self.doc.exists(r) {
+                    if s.live_claimed.contains(&r) || s.live_claimed_ancestors.contains(&r) {
+                        need_prune = true;
+                    }
+                    continue;
+                }
+                let mut in_ws = false;
                 let mut at = r;
                 while let Some(i) = self.doc.dom.get_by_ref(at) {
                     if at == ws {
-                        roots.push(r);
+                        in_ws = true;
                         break;
                     }
                     at = i.parent();
                 }
+                if !in_ws {
+                    if s.live_claimed.contains(&r) || s.live_claimed_ancestors.contains(&r) {
+                        need_prune = true;
+                    }
+                    continue;
+                }
+                // An already-claimed BasePart (e.g. renamed or reparented within
+                // Workspace) does not need a fresh subtree claim walk unless it
+                // has unclaimed children; containers that already held claimed
+                // parts have their new children marked individually.
+                if s.live_claimed_ancestors.contains(&r) {
+                    continue;
+                }
+                roots.push(r);
             }
-            roots
+            (roots, need_prune)
         };
-        // **How far a streaming step's roots are spread.** A step that claims
-        // parts from a handful of trees is cheap whatever its count; one that
-        // claims them from hundreds of separate subtrees walks a subtree per
-        // part, and the step's cost is in the walk, not the parts. This is the
-        // number that says which kind of step is arriving while a person moves
-        // through the map, so the claim path can be fixed where it is hot
-        // instead of guessed at.
-        // Count in the amount slot, the convention the report reads
-        // (`section_total(name).0`); `calls` is the third argument and is a
-        // `u64`, which is what the compiler caught here.
+        if need_prune {
+            if let Some(s) = self.play.as_mut() {
+                let doc = &self.doc;
+                s.live_claimed.retain(|r| doc.exists(*r) && doc.is_ancestor(ws, *r));
+                s.live_claimed_ancestors
+                    .retain(|r| doc.exists(*r) && (*r == ws || doc.is_ancestor(ws, *r)));
+            }
+        }
+        if roots.is_empty() {
+            if let Some(s) = self.play.as_mut() {
+                s.live_claimed_tree = Some(tree);
+                s.live_claimed_journal = journal_end;
+            }
+            return true;
+        }
         rustudio_core::bench::add("p1_streamed_roots", roots.len() as f64, roots.len() as u64);
         let scan = rustudio_core::bench::scope("p1_streamed_incremental");
-        // **One walk per tree, and only the outermost.** The marks are per
-        // instance, so a burst that names a model and its parts gives a root
-        // per instance, and `descendants_of` on each then walks the same
-        // subtree once per part: a 7-part model cost 7 walks of 7 instances.
-        // Sorted by depth first, keeping a root only when it is not already
-        // inside a kept one, leaves exactly the trees this step has to look at.
-        // (`seen` below made the *result* correct; this makes the walk cheap.)
         if roots.len() > 1 {
             let depth = |r: Ref| {
                 let mut n = 0u32;
@@ -3241,6 +3308,9 @@ impl Game {
         let mut fresh = Vec::new();
         let mut ancestors = HashSet::new();
         for root in roots {
+            if !self.doc.exists(root) {
+                continue;
+            }
             for i in self.doc.dom.descendants_of(root) {
                 if !doc::is_a(&i.class, "BasePart") || i.class == "Terrain" {
                     continue;
@@ -3333,31 +3403,157 @@ impl Game {
         let marks = self.doc.marks_for(doc::Reader::LiveCharacterRig);
         let Some(ch) = self.play.as_ref().and_then(|s| s.character.as_ref()) else { return };
         let model = ch.model;
+        // Joints that name one of this rig's parts but are filed outside the
+        // model. A Tree mark can name the *container* that streamed in, not
+        // each Motor6D/WeldConstraint underneath it; inspect that marked
+        // subtree so the first arriving joint is not missed until some later
+        // property write. On a reader rebuild, scan Workspace once to recover
+        // external joints after journal overflow too.
+        let mut marked_joints: HashSet<Ref> = HashSet::new();
+        match &marks {
+            doc::Marks::All => {
+                if let Some(ws) = self.doc.workspace() {
+                    for i in self.doc.dom.descendants_of(ws) {
+                        if rustudio_core::body::is_rigid_joint(i.class.as_str()) {
+                            marked_joints.insert(i.referent());
+                        }
+                    }
+                }
+            }
+            doc::Marks::Some(list) => for mark in list {
+                match mark {
+                    doc::Mark::Tree(r) if self.doc.exists(*r) => {
+                        if self.doc.class_of(*r).is_some_and(|k| rustudio_core::body::is_rigid_joint(&k)) {
+                            marked_joints.insert(*r);
+                        }
+                        for i in self.doc.dom.descendants_of(*r) {
+                            if rustudio_core::body::is_rigid_joint(i.class.as_str()) {
+                                marked_joints.insert(i.referent());
+                            }
+                        }
+                    }
+                    doc::Mark::Prop(r, name) if matches!(name.as_str(),
+                        "Name" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
+                        | "Attachment0" | "Attachment1" | "Enabled" | "State"
+                        | "C0" | "C1" | "CFrame0" | "CFrame1") => {
+                            if self.doc.class_of(*r).is_some_and(|k| rustudio_core::body::is_rigid_joint(&k)) {
+                                marked_joints.insert(*r);
+                            }
+                        },
+                    _ => {}
+                }
+            }
+        }
+        let touch = |r: Ref| -> bool {
+            if !self.doc.class_of(r).is_some_and(|c| rustudio_core::body::is_rigid_joint(&c)) {
+                return false;
+            }
+            // A changed endpoint can stop naming the rig; retain its previously
+            // adopted identity as evidence that this property mark is relevant.
+            ch.live_outside_joints.contains(&r)
+                || rustudio_core::body::joint_parts(&self.doc, r).is_some_and(|(a, b)| {
+                    [a, b].iter().any(|p| ch.live_rig_members.contains(p) || ch.carried.contains(p))
+                })
+        };
+        // A streamed model can contain a chain of outside constraints: only
+        // its first edge touches a current rig part, but every downstream edge
+        // is needed to carry the rest of the object. Keep the connected closure
+        // of the joints in the changed subtree, not just that first edge.
+        let mut reachable = ch.live_rig_members.clone();
+        reachable.extend(ch.carried.iter().copied());
+        let mut outside_new = Vec::new();
+        loop {
+            let mut grew = false;
+            for &r in &marked_joints {
+                if !r.is_some() || ch.live_outside_joints.contains(&r) || outside_new.contains(&r)
+                    || self.doc.is_ancestor(model, r)
+                {
+                    continue;
+                }
+                let Some((a, b)) = rustudio_core::body::joint_parts(&self.doc, r) else { continue };
+                if reachable.contains(&a) || reachable.contains(&b) {
+                    outside_new.push(r);
+                    reachable.insert(a);
+                    reachable.insert(b);
+                    grew = true;
+                }
+            }
+            if !grew { break; }
+        }
+        let marked_joint_touch = marked_joints.iter().copied().any(touch);
+        let lost_outside_joint = ch.live_outside_joints.iter().any(|r| !self.doc.exists(*r));
         let dirty = match marks {
             doc::Marks::All => true,
-            doc::Marks::Some(list) => list.into_iter().any(|mark| match mark {
-                doc::Mark::Tree(r) => ch.live_rig_members.contains(&r) || self.doc.is_ancestor(model, r),
-                doc::Mark::Prop(r, name) => {
-                    let key = name.as_str();
-                    matches!(key, "Name" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
-                        | "Attachment0" | "Attachment1" | "Enabled" | "C0" | "C1" | "CFrame0" | "CFrame1" | "CFrame")
-                        && (key == "Name" || self.doc.class_of(r).is_some_and(|class| {
-                            (rustudio_core::body::is_rigid_joint(&class) || class == "AnimationConstraint")
-                                && key != "CFrame"
-                            || class == "Attachment" && key == "CFrame"
-                        }))
-                        && (ch.live_rig_members.contains(&r) || self.doc.is_ancestor(model, r))
-                }
-            }),
+            doc::Marks::Some(list) => {
+                // A joint outside the body that touches a part this rig
+                // carries (a saw's own welds, a gear's) changes the rig too:
+                // `live_rig_members` holds the character's own subtree only.
+                list.into_iter().any(|mark| match mark {
+                    doc::Mark::Tree(r) => {
+                        ch.live_rig_members.contains(&r)
+                            || self.doc.is_ancestor(model, r)
+                            || ch.carried.contains(&r)
+                    }
+                    doc::Mark::Prop(r, name) => {
+                        let key = name.as_str();
+                        let character_member = ch.live_rig_members.contains(&r) || self.doc.is_ancestor(model, r);
+                        (matches!(key, "Name" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
+                            | "Attachment0" | "Attachment1" | "Enabled" | "State" | "C0" | "C1" | "CFrame0" | "CFrame1" | "CFrame")
+                            && (key == "Name" || self.doc.class_of(r).is_some_and(|class| {
+                                (rustudio_core::body::is_rigid_joint(&class) || class == "AnimationConstraint")
+                                    && key != "CFrame"
+                                || class == "Attachment" && key == "CFrame"
+                            }))
+                            && character_member)
+                            || (matches!(
+                                key,
+                                "RigType" | "HipHeight" | "RootPart" | "PrimaryPart" | "Size" | "RootPriority" | "Massless"
+                            ) && (r == model || character_member))
+                            || (matches!(key, "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
+                                | "Enabled" | "State" | "C0" | "C1" | "CFrame0" | "CFrame1")
+                                && touch(r))
+                    }
+                }) || marked_joint_touch || !outside_new.is_empty() || lost_outside_joint
+            }
         };
-        if dirty && self.doc.exists(model) {
-            let rig = Rig::read(&self.doc, model);
+        // Asked before the mutable borrow below: whether the body is this
+        // client's to simulate decides whether a newly welded part is carried.
+        let locally_owned = self.live_character_owned();
+        if !outside_new.is_empty() {
+            if let Some(c) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+                c.live_outside_joints.retain(|r| self.doc.exists(*r));
+                for r in outside_new {
+                    if c.live_outside_joints.len() < 256 && !c.live_outside_joints.contains(&r) {
+                        c.live_outside_joints.push(r);
+                    }
+                }
+            }
+        }
+        // When network ownership transitions `false -> true`, re-sync the rig
+        // and `physics.skip`/`ch.carried` so accessories or external welded
+        // models that streamed in while unowned are immediately carried instead
+        // of remaining loose in Rapier.
+        let ownership_gained = locally_owned
+            && self
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .is_some_and(|ch| ch.live_rig_diagnostic.is_none_or(|d| !d.2));
+        if (dirty || ownership_gained) && self.doc.exists(model) {
+            let outside: Vec<Ref> = self
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .map(|c| c.live_outside_joints.clone())
+                .unwrap_or_default();
+            let rig = Rig::read_with(&self.doc, model, &outside);
             let members = self.doc.dom.descendants_of(model).map(|i| i.referent()).chain([model]).collect();
             let lift = rig::root_height(&self.doc, model)
                 - (mech::CHARACTER_HALF_HEIGHT + mech::CHARACTER_RADIUS + mech::CHARACTER_HOVER);
             let shape = hum_shape(&self.doc, model, lift);
             if let Some(s) = self.play.as_mut() {
                 if let Some(ch) = s.character.as_mut() {
+                    ch.live_outside_joints.retain(|r| self.doc.exists(*r));
                     if ch.rig.root != rig.root {
                         // A body made for the old root cannot be reused for a
                         // replacement. Its next owned step builds from the new pose.
@@ -3365,25 +3561,225 @@ impl Game {
                         ch.last_root = None;
                     }
                     ch.rig = rig;
+                    ch.dynamic.rest_pose = None;
                     ch.live_rig_members = members;
                     ch.root_lift = lift;
                     ch.shape = shape;
-                    if self.doc.find_named(model, "UpperTorso").is_some()
-                        || self.doc.find_named(model, "LowerTorso").is_some() {
-                        ch.rig_type = RigType::R15;
+                    ch.rig_type = if self.doc.character_is_r15(model) {
+                        RigType::R15
+                    } else {
+                        RigType::R6
+                    };
+                    // A part welded to the body since the last read — a gear
+                    // handle, a gown, a tool the server equipped — rides the
+                    // character at its weld offset: out of the loose
+                    // simulation, as every part was at spawn. Left loose it
+                    // was simulated on its own and fell away from the body,
+                    // which is what "the welds are broken" looks like.
+                    // (play_npc.rs does the same for its own rigs; a body the
+                    // server owns is not simulated here at all.)
+                    if !ch.dead && locally_owned {
+                        // (A `loose` base — an equipped Tool's handle, another
+                        // character's part — is that grip's and that rig's to
+                        // carry: taking it out of the loose simulation here
+                        // would freeze the very part its welds follow.)
+                        //
+                        // The parts the rig poses as chain joints from outside
+                        // the model ride it too: a saw Motor6D'd to the hand
+                        // from the Workspace is placed by the pose now, so the
+                        // solver must not also write it (it would fight the
+                        // hand and drag the saw's welds with it).
+                        let posed_outside = ch.rig.joints_outside(&self.doc, model);
+                        let now: HashSet<Ref> = ch
+                            .rig
+                            .attached
+                            .iter()
+                            .filter(|a| !a.loose)
+                            .map(|a| a.handle)
+                            .chain(posed_outside)
+                            .collect();
+                        let mut changed = Vec::new();
+                        for r in &now {
+                            if !s.physics.skip.contains(r) {
+                                s.physics.skip.insert(*r);
+                                ch.carried.insert(*r);
+                                changed.push(*r);
+                            }
+                        }
+                        // A part that left the character (an unequipped tool's
+                        // handle, a removed accessory) goes back to the loose
+                        // simulation. The body's own parts stay in its body.
+                        let gone: Vec<Ref> = ch.carried.iter().copied()
+                            .filter(|r| !now.contains(r) && !self.doc.is_ancestor(model, *r))
+                            .collect();
+                        for r in gone {
+                            ch.carried.remove(&r);
+                            s.physics.skip.remove(&r);
+                            if self.doc.exists(r) {
+                                changed.push(r);
+                            }
+                        }
+                        if !changed.is_empty() {
+                            s.physics.refresh(changed);
+                        }
                     }
                 }
             }
         }
         // Log only changes: distinguish a missing cached root, missing pose and
         // missing grant without exposing payloads or manufacturing ownership.
-        let owned = self.live_character_owned();
+        let owned = locally_owned;
         let root = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.rig.root).unwrap_or_else(Ref::none);
         let pose = live_character_root_pose(&self.doc, model).is_some();
-        let diagnostic = (root, pose, owned);
+        // Fast structural check: only walk descendants, solve the rig, and emit
+        // the diagnostic log when the rig's structure or ownership changes (not
+        // on steady-state walking frames where `off_pose` fluctuates).
+        let fast_diagnostic = self
+            .play
+            .as_ref()
+            .and_then(|s| s.character.as_ref())
+            .map(|c| {
+                (
+                    root,
+                    pose,
+                    owned,
+                    c.rig.joints.len(),
+                    c.rig.attached.len(),
+                    c.rig.frozen_attached(),
+                )
+            });
+        if let Some(fast_key) = fast_diagnostic {
+            if self
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .is_some_and(|ch| ch.live_rig_diagnostic == Some(fast_key))
+            {
+                return;
+            }
+        }
+        // The welds the server built for this character: how many reached
+        // the document, how many still name a part that has not, how many
+        // accessories ride along, and what the rig made of them. The
+        // "welds are broken / accessories off" report is answered with
+        // counts, not guesses.
+        let (mut welds, mut weld_open, mut acc) = (0usize, 0usize, 0usize);
+        for i in self.doc.dom.descendants_of(model) {
+            if doc::is_a(&i.class, "Accoutrement") {
+                acc += 1;
+            }
+            if matches!(i.class.as_str(), "Weld" | "WeldConstraint" | "ManualWeld" | "Motor6D") {
+                welds += 1;
+                let open = ["Part0", "Part1"].iter().any(|p| match self.doc.prop(i.referent(), p) {
+                    Some(Variant::Ref(r)) => !self.doc.exists(r),
+                    _ => true,
+                });
+                if open {
+                    weld_open += 1;
+                }
+            }
+        }
+        // What the rig makes of those parts, and whether the pose write reached
+        // them: `frozen` counts attached parts no solve can place (their base is
+        // not in the joint chain), `off_pose` counts attached parts whose
+        // document CFrame is not where the rig puts them. Zero `off_pose` with
+        // `attached` non-zero means the pose is written and something downstream
+        // draws it wrong; non-zero means the write is being overridden.
+        let (joints_n, attached_n, frozen_n, off_pose) = self
+            .play
+            .as_ref()
+            .and_then(|s| s.character.as_ref())
+            .map(|c| {
+                let solved = live_character_root_pose(&self.doc, model)
+                    .map(|xf| c.rig.solve(xf, &c.dynamic.transforms))
+                    .unwrap_or_default();
+                let handles: std::collections::HashSet<Ref> =
+                    c.rig.attached.iter().map(|a| a.handle).collect();
+                let off = solved
+                    .iter()
+                    .filter(|(r, xf)| {
+                        handles.contains(r)
+                            && rustudio_render::scene::xform_of(&self.doc, *r)
+                                .is_some_and(|now| (now.pos - xf.pos).length() > 1e-3)
+                    })
+                    .count();
+                (c.rig.joints.len(), c.rig.attached.len(), c.rig.frozen_attached(), off)
+            })
+            .unwrap_or((0, 0, 0, 0));
+        let diagnostic = (root, pose, owned, joints_n, attached_n, frozen_n);
         if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
             if ch.live_rig_diagnostic != Some(diagnostic) {
-                log::info!("Live: character rig status: root={root:?} received_pose={pose} locally_owned={owned} joints={}", ch.rig.joints.len());
+                log::info!("Live: character rig status: root={root:?} received_pose={pose} locally_owned={owned} joints={joints_n} welds={welds} open={weld_open} acc={acc} attached={attached_n} frozen={frozen_n} off_pose={off_pose}");
+                // What the rig holds, by name. A welded part that does not
+                // follow is one of three things, and the numbers above cannot
+                // tell them apart: a joint whose far end the rig never read
+                // (`none`), a joint the rig read but could not carry
+                // (`open`/`off`), or a part it carried at the wrong offset
+                // (`via`). Printed when the counts change, not per frame.
+                let doc = &self.doc;
+                let name = |r: Ref| {
+                    doc.dom
+                        .get_by_ref(r)
+                        .map(|i| i.name.chars().take(24).collect::<String>())
+                        .unwrap_or_else(|| "-".to_string())
+                };
+                let mut lines = 0;
+                for i in doc.dom.descendants_of(model) {
+                    if lines >= 24 {
+                        break;
+                    }
+                    if !matches!(
+                        i.class.as_str(),
+                        "Weld"
+                            | "WeldConstraint"
+                            | "ManualWeld"
+                            | "Snap"
+                            | "Glue"
+                            | "ManualGlue"
+                            | "Motor6D"
+                            | "AnimationConstraint"
+                            | "RigidConstraint"
+                    ) {
+                        continue;
+                    }
+                    let j = i.referent();
+                    let (a, b) = rustudio_core::body::joint_parts(doc, j).unwrap_or((Ref::none(), Ref::none()));
+                    let on = match doc.prop(j, "Enabled") {
+                        Some(Variant::Bool(false)) => "off",
+                        _ => "on",
+                    };
+                    let open = [a, b].iter().filter(|r| !r.is_some() || !doc.exists(**r)).count();
+                    let held = if ch.rig.joints.iter().any(|x| x.motor == j) {
+                        "joint"
+                    } else if ch.rig.attached.iter().any(|x| x.handle == b) {
+                        "carried"
+                    } else if ch.rig.attached.iter().any(|x| x.handle == a) {
+                        "carried0"
+                    } else {
+                        "none"
+                    };
+                    lines += 1;
+                    log::info!(
+                        "Live: rig joint {} {}: {} -> {} {on} open={open} {held}",
+                        i.class,
+                        name(j),
+                        name(a),
+                        name(b)
+                    );
+                }
+                for a in ch.rig.attached.iter().take(12) {
+                    lines += 1;
+                    log::info!(
+                        "Live: rig carried {} on {} via={} offset=({:.2},{:.2},{:.2}) loose={}",
+                        name(a.handle),
+                        name(a.part),
+                        a.via,
+                        a.offset.pos.x,
+                        a.offset.pos.y,
+                        a.offset.pos.z,
+                        a.loose
+                    );
+                }
                 ch.live_rig_diagnostic = Some(diagnostic);
             }
         }
@@ -3398,7 +3794,7 @@ impl Game {
     /// Play Solo's character is local by construction. In a joined client,
     /// missing ownership is not a grant: integrating it could fight a server
     /// pose, and sending that result would claim authority we have not seen.
-    fn live_character_owned(&self) -> bool {
+    pub(crate) fn live_character_owned(&self) -> bool {
         let Some(s) = self.play.as_ref() else { return true };
         if s.mode != RunMode::Client {
             return true;
@@ -3406,13 +3802,7 @@ impl Game {
         let Some(ch) = s.character.as_ref() else { return false };
         let root = self
             .doc
-            .prop(ch.humanoid, "RootPart")
-            .and_then(|v| match v {
-                Variant::Ref(r) if !r.is_none() && self.doc.exists(r) => Some(r),
-                _ => None,
-            })
-            .or_else(|| self.doc.find_named(ch.model, "HumanoidRootPart"))
-            .or_else(|| self.doc.find_named(ch.model, "Torso"))
+            .character_root(ch.model)
             .unwrap_or(ch.rig.root);
         // The rig solver and uplink must use the very root whose authority we
         // checked, not an absent/stale or different cached root.
@@ -3421,10 +3811,7 @@ impl Game {
         }
         // Ownership belongs to the assembly root, which can differ from the
         // humanoid root (and is also what the physics solver checks).
-        let assembly_root = match self.doc.prop(root, "AssemblyRootPart") {
-            Some(Variant::Ref(r)) if !r.is_none() && self.doc.exists(r) => r,
-            _ => root,
-        };
+        let assembly_root = self.doc.character_assembly_root(ch.model, root);
         live_root_is_owned(&self.doc, root, assembly_root)
     }
 
@@ -3812,11 +4199,25 @@ impl Game {
             }
             return;
         }
+        let player = player_ref.expect("successful bind has a Player");
+        // If the replicated join snapshot already set `Player.Character` before
+        // `PlayerScripts` start, scripts like `RbxCharacterSounds` immediately
+        // bind `player.Character` on startup; firing `CharacterAdded` again on
+        // the very next `bind_live_character()` call double-binds the same root
+        // and hits `AtomicBinding:114: assertion failed!`. Record the already-
+        // present character as notified and start its own scripts directly.
+        let initial_char = match self.doc.prop(player, "Character") {
+            Some(Variant::Ref(c)) if self.doc.exists(c) => Some(c),
+            _ => None,
+        };
         if let Some(s) = self.play.as_mut() {
             // In a real join this is the replicated client-side Player, not a
             // Play Solo server-side player. Character binding and the live
             // signal bridge both use this ref.
-            s.player = player_ref.expect("successful bind has a Player");
+            s.player = player;
+            if initial_char.is_some() {
+                s.live_notified_character = initial_char;
+            }
             if live_templates.is_some() || s.live_templates.is_none() {
                 s.live_templates = live_templates;
             }
@@ -3828,6 +4229,10 @@ impl Game {
         self.with_side(Side::Client, |rt, _, _| {
             for r in local {
                 rt.start_collected(r);
+            }
+            if let Some(character) = initial_char {
+                rt.spawn_global("__rs_character_appearance_loaded", vec![rt.inst(player), rt.inst(character)]);
+                rt.start_scripts_in(character);
             }
             rt.dispatch();
         });
@@ -4194,9 +4599,37 @@ impl Game {
         }
         // A live client has no in-process server to receive this Play Solo
         // forwarding. Its LocalScripts receive the GUI events above and can
-        // send RemoteEvents through the live transport. Do not invent a wire
-        // signal for this local-Play behavior.
+        // send RemoteEvents through the live transport. Replicated legacy
+        // button signals also go through the schema-validated native path.
         if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+            for event in buttons {
+                let GuiEvent::Fire(button, name, args) = event else { continue };
+                let replicated = self.doc.replicated_peer.contains_key(&button);
+                let is_button = self.doc.class_of(button).is_some_and(|class| doc::is_a(&class, "GuiButton"));
+                if name == "MouseButton1Click" {
+                    // Counts only: do not record the button's identity, text, or coordinates.
+                    static CLICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if CLICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                        log::info!("live: GUI primary click produced; gui_button={is_button}; replicated={replicated}");
+                    }
+                }
+                if !replicated || !is_button { continue; }
+                let mut numbers = Vec::new();
+                let mut valid = true;
+                for arg in args {
+                    match arg {
+                        GuiArg::Num(n) if n.is_finite() && n >= i32::MIN as f64 && n <= i32::MAX as f64 => numbers.push(n as i32),
+                        _ => { valid = false; break; }
+                    }
+                }
+                if valid {
+                    if let Some(play) = self.play.as_mut() {
+                        if play.game.live_interactions.len() < 256 {
+                            play.game.live_interactions.push((button, name, numbers));
+                        }
+                    }
+                }
+            }
             return;
         }
         let Some(gui) = self.play.as_ref()
@@ -4290,7 +4723,14 @@ impl Game {
                             RemoteKind::Invoke(id) => {
                                 rt.serve_invoke(remote, player, id, &msg.args, &c2s)
                             }
-                            RemoteKind::Reply(..) | RemoteKind::ClientReply(..) => {}
+                            RemoteKind::Reply(..)
+                            | RemoteKind::ClientReply(..)
+                            | RemoteKind::ToolParent(..)
+                            | RemoteKind::ServerEquipTool(..)
+                            | RemoteKind::ToolSignal(..)
+                            | RemoteKind::RightGripCreate { .. }
+                            | RemoteKind::RightGripProp(..)
+                            | RemoteKind::RightGripRemove => {}
                         }
                     }
                     rt.dispatch();
@@ -4329,7 +4769,13 @@ impl Game {
                             }
                         }
                         RemoteKind::Reply(id, ok) => rt.finish_invoke(id, ok, &msg.args, &s2c),
-                        RemoteKind::ClientReply(..) => {}
+                        RemoteKind::ClientReply(..)
+                        | RemoteKind::ToolParent(..)
+                        | RemoteKind::ServerEquipTool(..)
+                        | RemoteKind::ToolSignal(..)
+                        | RemoteKind::RightGripCreate { .. }
+                        | RemoteKind::RightGripProp(..)
+                        | RemoteKind::RightGripRemove => {}
                         RemoteKind::Invoke(id) => {
                             if let Some(remote) = m.s2c.get(&msg.inst).copied() {
                                 rt.serve_client_invoke(remote, id, &msg.args, &s2c);
@@ -4917,6 +5363,7 @@ impl Game {
             ladder_wait: 0,
             dynamic: Default::default(),
             carried: HashSet::new(),
+            live_outside_joints: Vec::new(),
         }
     }
 
@@ -5002,17 +5449,16 @@ impl Game {
                     .find(|c| self.doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
             })
             .unwrap_or_else(Ref::none);
-        let root = self.doc.find_named(m, "HumanoidRootPart");
+        let root = self.doc.character_root(m);
         let root_xf = root.and_then(|r| rustudio_render::scene::xform_of(&self.doc, r));
         let name = self.doc.dom.get_by_ref(m).map(|i| i.name.clone()).unwrap_or_default();
         match (humanoid.is_some(), root_xf) {
             (true, Some(root_xf)) => {
                 // R15 by its Humanoid.RigType, else by its torso.
-                let rig_type = match rustudio_render::scene::enum_u32(self.doc.prop(humanoid, "RigType")) {
-                    Some(0) => RigType::R6,
-                    Some(1) => RigType::R15,
-                    _ if self.doc.find_named(m, "UpperTorso").is_some() => RigType::R15,
-                    _ => RigType::R6,
+                let rig_type = if self.doc.character_is_r15(m) {
+                    RigType::R15
+                } else {
+                    RigType::R6
                 };
                 // Studio's limb collisions for the parts of its rigs; a custom
                 // rig's other parts keep what they were saved with.
@@ -5171,7 +5617,7 @@ impl Game {
             self.doc.dom.get_by_ref(*c).is_some_and(|i| i.name == "StarterCharacter" && i.class == "Model")
         })?;
         self.doc.dom.descendants_of(sc).find(|i| i.class == "Humanoid")?;
-        let r15 = self.doc.find_named(sc, "UpperTorso").is_some();
+        let r15 = self.doc.character_is_r15(sc);
         Some((sc, if r15 { RigType::R15 } else { RigType::R6 }))
     }
 
@@ -5624,19 +6070,35 @@ impl Game {
         };
         for j in &ch.rig.joints {
             let client = s.other_doc.as_ref().zip(s.map.s2c.get(&j.motor).copied());
-            let v = match client {
-                Some((cd, m)) => cd
-                    .dom
-                    .get_by_ref(m)
-                    .and_then(|i| i.properties.get(&ustr("Transform")).cloned()),
-                None => self
-                    .doc
-                    .dom
-                    .get_by_ref(j.motor)
-                    .and_then(|i| i.properties.get(&ustr("Transform")).cloned()),
+            let inst = match client {
+                Some((cd, m)) => cd.dom.get_by_ref(m),
+                None => self.doc.dom.get_by_ref(j.motor),
             };
-            if let Some(Variant::CFrame(cf)) = v {
-                out.insert(j.motor, Xform::from_cframe(&cf));
+            let Some(inst) = inst else { continue };
+            let transform = match inst.properties.get(&ustr("Transform")) {
+                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(cf)),
+                _ => None,
+            };
+            let angle = if matches!(inst.class.as_str(), "Motor" | "Motor6D") {
+                match inst.properties.get(&ustr("CurrentAngle")) {
+                    Some(Variant::Float32(a)) if a.is_finite() && a.abs() > 1e-7 => Some(*a),
+                    Some(Variant::Float64(a)) if a.is_finite() && a.abs() > 1e-7 => Some(*a as f32),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let motion = match (angle, transform) {
+                (Some(a), Some(t)) => {
+                    let rz = Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(a) };
+                    Some(Xform { pos: rz.apply(t.pos), rot: rz.rot * t.rot })
+                }
+                (Some(a), None) => Some(Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(a) }),
+                (None, Some(t)) => Some(t),
+                (None, None) => None,
+            };
+            if let Some(m) = motion {
+                out.insert(j.motor, m);
             }
         }
         out
@@ -6194,10 +6656,15 @@ impl Game {
             }
         }
         self.server_front();
-        let reset_requested = self
-            .play
-            .as_mut()
-            .is_some_and(|s| std::mem::take(&mut s.game.reset_request));
+        let reset_requested = self.play.as_mut().is_some_and(|s| {
+            let menu = std::mem::take(&mut s.game.reset_request);
+            let core = s
+                .client
+                .as_mut()
+                .and_then(|vm| vm.world.as_mut())
+                .is_some_and(|w| std::mem::take(&mut w.reset_requested));
+            menu || core
+        });
         // `RunMode::Client` is a join (`network_client`, start_play): Play Solo
         // is `RunMode::Play` with two DataModels, and there the server is this
         // process, so its reset is a local death.
@@ -6281,6 +6748,14 @@ impl Game {
         // writes the document and that block holds `self.play`.
         if mode == RunMode::Client {
             self.claim_streamed_parts();
+        }
+        // Take arriving / previously-created WeldConstraint offsets before
+        // physics.sync can first inspect (and cache) their frames. If taken
+        // after the solver, the equivalent Weld's C0 would bake in the fallen
+        // pose instead of the pose in which the parts arrived.
+        {
+            let _w = rustudio_core::bench::scope("p1_weld_activation");
+            self.activate_weld_offsets();
         }
         // 1. Server script changes from last frame reach physics.
         let sc = rustudio_core::bench::scope("p1_physics_sync");
@@ -6399,6 +6874,11 @@ impl Game {
             }
         }
         // Changes from Stepped / PreSimulation reach this frame's solve.
+        // Take new weld offsets before sync can cache their first frames.
+        {
+            let _w = rustudio_core::bench::scope("p2_weld_activation");
+            self.activate_weld_offsets();
+        }
         {
             let _s = rustudio_core::bench::scope("p2_stepped_sync");
             if let Some(s) = self.play.as_mut() {
@@ -6442,6 +6922,13 @@ impl Game {
         drop(sc);
         // Keep the rendered document on the UI thread while the solver works
         // on its owned world. Commit and replicate at the next frame boundary.
+        // **A WeldConstraint's offset is taken before the solver can move its
+        // parts** (see `activate_weld_offsets`): derived after the step, a
+        // weld would lock its parts together where the solver let them fall.
+        {
+            let _w = rustudio_core::bench::scope("p3_weld_activation");
+            self.activate_weld_offsets();
+        }
         let sc = rustudio_core::bench::scope("p3_physics_step");
         {
             let _t = rustudio_core::bench::scope("p3_touch_interest");
@@ -6451,6 +6938,7 @@ impl Game {
             mode, dt, realtime, humanoid: hum_out, local_input_edge: self.play_input_pose_due,
         };
         let s = self.play.as_mut().expect("playing");
+        let owned_root = s.owned_root_pose();
         let mut physics = s.physics.0.take().expect("physics is ready");
         physics.set_realtime(realtime);
         let queued = if realtime {
@@ -6462,7 +6950,7 @@ impl Game {
         match queued {
             Ok((job, skip)) => {
                 s.pending_frame = Some(PendingPlayFrame {
-                    input, job: Some(job), ready: None, deferred_dt: 0.0, skip,
+                    input, job: Some(job), ready: None, deferred_dt: 0.0, skip, owned_root,
                 });
                 self.shown_front();
             }
@@ -6475,6 +6963,105 @@ impl Game {
             }
         }
         true
+    }
+
+    /// **A WeldConstraint holds the relative pose its parts had when it became
+    /// active, and that pose is taken before the solver can pull them apart.**
+    /// The `Weld` equivalent is `C0 = Part0.CFrame:Inverse() * Part1.CFrame`
+    /// with an identity `C1`; computed after a step, it is the pose the solver
+    /// already fell into, and the weld locks the parts there. So every
+    /// offset-less WeldConstraint this client meets — from the wire, or a
+    /// script's — is completed here, on the settled document of the frame,
+    /// before `physics.step`, and one whose parts arrive in different batches
+    /// waits in `weld_pending` for the frame that brings the other.
+    fn activate_weld_offsets(&mut self) {
+        let marks = self.doc.marks_for(doc::Reader::WeldActivation);
+        let weld = |r: Ref| self.doc.class_of(r).as_deref() == Some("WeldConstraint");
+        let mut found: Vec<Ref> = Vec::new();
+        match marks {
+            doc::Marks::All => {
+                if let Some(ws) = self.doc.workspace() {
+                    let ws = self.doc.dom.descendants_of(ws);
+                    for i in ws {
+                        if i.class == "WeldConstraint" {
+                            found.push(i.referent());
+                        }
+                    }
+                }
+                let root = self.doc.dom.root_ref();
+                let ws = self.doc.workspace();
+                if let Some(root_inst) = self.doc.dom.get_by_ref(root) {
+                    for &service in root_inst.children() {
+                        if Some(service) == ws {
+                            continue;
+                        }
+                        for i in self.doc.dom.descendants_of(service) {
+                            if i.class == "WorldModel" {
+                                for desc in self.doc.dom.descendants_of(i.referent()) {
+                                    if desc.class == "WeldConstraint" {
+                                        found.push(desc.referent());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            doc::Marks::Some(list) => {
+                for mark in list.iter() {
+                    match mark {
+                        doc::Mark::Tree(r) => {
+                            // Removal leaves a Tree mark for a referent that is
+                            // no longer in the DOM. Never pass that stale ref
+                            // to descendants_of (which asserts membership).
+                            if !self.doc.exists(*r) {
+                                continue;
+                            }
+                            if weld(*r) {
+                                found.push(*r);
+                            }
+                            for i in self.doc.dom.descendants_of(*r) {
+                                if i.class == "WeldConstraint" {
+                                    found.push(i.referent());
+                                }
+                            }
+                        }
+                        doc::Mark::Prop(r, name) => {
+                            if matches!(name.as_str(), "Part0" | "Part1" | "Part0Internal"
+                                | "Part1Internal" | "Enabled" | "State" | "CFrame0")
+                                && weld(*r)
+                            {
+                                found.push(*r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for r in found {
+            let d = &self.doc;
+            if self.weld_pending.len() >= 4096 || self.weld_pending.contains(&r) {
+                continue;
+            }
+            if rustudio_core::body::weld_offset(d, r).is_none()
+                && rustudio_core::body::joint_enabled(d, r)
+            {
+                self.weld_pending.push(r);
+            }
+        }
+        if self.weld_pending.is_empty() {
+            return;
+        }
+        let taken = rustudio_engine::runtime::activate_weld_offsets(&mut self.doc, &self.weld_pending);
+        if taken > 0 {
+            log::info!("Live: took {taken} weld offset(s) before the step");
+        }
+        let d = &self.doc;
+        self.weld_pending.retain(|w| {
+            d.exists(*w)
+                && d.class_of(*w).as_deref() == Some("WeldConstraint")
+                && rustudio_core::body::weld_offset(d, *w).is_none()
+        });
     }
 
     fn finish_play_tick(&mut self, host: &mut dyn GameHost, input: PlayFrameInput, result: StepResult, display_keys: &mut PlayKeys) {
@@ -6509,10 +7096,25 @@ impl Game {
         if let Some(mut o) = hum_out {
             let _s = rustudio_core::bench::scope("p3a_humanoid_post");
             self.hum_post(&mut o);
+            if let Some(s) = self.play.as_mut() {
+                s.last_physics_pose_at = Some(std::time::Instant::now());
+            }
             char_touches = std::mem::take(&mut o.touches);
             state_change = o.state_change;
             if let (Some((_, next)), Some(s)) = (state_change, self.play.as_mut()) {
                 s.state_log.push(next.enum_name().to_string());
+                // hum_out exists in client mode only when the locally owned
+                // character was stepped. Capture the root before a Dead
+                // transition clears the separately published pose.
+                if mode == RunMode::Client {
+                    if let (Some(ch), Some(item)) = (s.character.as_ref(), LEnumItem::from_name("HumanoidStateType", next.enum_name())) {
+                        if s.game.live_humanoid_states.len() < 128 {
+                            s.game.live_humanoid_states.push((o.humanoid, ch.rig.root, item.value));
+                        } else {
+                            log::warn!("Live: humanoid state transition buffer full");
+                        }
+                    }
+                }
             }
             seat_change = o.seat_change.take();
             move_event = o.move_event;
@@ -6872,7 +7474,7 @@ impl Game {
                     None => Default::default(),
                 };
             let server_buttons = gui_events.iter()
-                .filter(|event| matches!(event, GuiEvent::Fire(_, "MouseButton1Down" | "MouseButton1Click", _)))
+                .filter(|event| matches!(event, GuiEvent::Fire(_, "MouseButton1Down" | "MouseButton1Up" | "MouseButton1Click" | "MouseButton2Down" | "MouseButton2Up" | "MouseButton2Click", _)))
                 .cloned()
                 .collect();
             // The game's fingers and their gestures (touch screens).
@@ -7439,29 +8041,32 @@ impl Game {
                 self.deliver_remotes();
             }
             // Client -> Server Animator replication for the local player's character
-            // (in Studio, the owning client drives its character's Animator and
-            // replicates those tracks back to the server Animator).
-            if let Some((s_anim, c_anim)) = self.play.as_ref().and_then(|s| {
-                let hum = s.character.as_ref()?.humanoid;
-                let sa = self
-                    .doc
-                    .dom
-                    .get_by_ref(hum)?
-                    .children()
-                    .iter()
-                    .copied()
-                    .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"))?;
-                let ca = if live { sa } else { s.map.s2c.get(&sa).copied()? };
-                Some((sa, ca))
-            }) {
-                let snaps = self
-                    .with_side(Side::Client, |rt, _, _| {
-                        rustudio_engine::anim_replicate::collect_client_tracks(&rt.lua, c_anim)
-                    })
-                    .unwrap_or_default();
-                self.with_side(Side::Server, |rt, _, _| {
-                    rustudio_engine::anim_replicate::sync_from_client(&rt.lua, s_anim, &snaps);
-                });
+            // (in Play Solo, the owning client drives its character's Animator and
+            // replicates those tracks back to the local server Animator; live client
+            // sessions have no local Side::Server runtime).
+            if !live {
+                if let Some((s_anim, c_anim)) = self.play.as_ref().and_then(|s| {
+                    let hum = s.character.as_ref()?.humanoid;
+                    let sa = self
+                        .doc
+                        .dom
+                        .get_by_ref(hum)?
+                        .children()
+                        .iter()
+                        .copied()
+                        .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"))?;
+                    let ca = s.map.s2c.get(&sa).copied()?;
+                    Some((sa, ca))
+                }) {
+                    let snaps = self
+                        .with_side(Side::Client, |rt, _, _| {
+                            rustudio_engine::anim_replicate::collect_client_tracks(&rt.lua, c_anim)
+                        })
+                        .unwrap_or_default();
+                    self.with_side(Side::Server, |rt, _, _| {
+                        rustudio_engine::anim_replicate::sync_from_client(&rt.lua, s_anim, &snaps);
+                    });
+                }
             }
             drop(req);
             // Pose only remote rigs with active mirrored tracks, then carry
@@ -7473,11 +8078,21 @@ impl Game {
             } else { Default::default() };
             if let Some(s) = self.play.as_mut() {
                 if live {
-                    if let Some(character) = &s.character { animated.remove(&character.model); }
-                    s.client_joints.solve_live_animated(&mut self.doc, &animated);
+                    let local_model = s.character.as_ref().map(|c| c.model);
+                    if let Some(model) = local_model {
+                        animated.remove(&model);
+                    }
+                    s.client_joints.solve_live(&mut self.doc, &animated, local_model);
                 } else if let Some(cd) = s.other_doc.as_mut() {
                     s.client_joints.solve(cd, &s.map.c2s);
                 }
+            }
+            // Animator.Transform was written in this client phase. The owner's
+            // rig was intentionally excluded from the generic live-rig pass;
+            // apply that fresh pose once now, as Studio's Motor6D joint stage
+            // does after Animator, rather than displaying last tick's sample.
+            if live {
+                self.hum_late_pose();
             }
             drop(_cj);
             let _cp = rustudio_core::bench::scope("p6e_client_physics");
@@ -8018,7 +8633,7 @@ fn character_pose(ch: &Character, transforms: &HashMap<Ref, Xform>) -> Vec<(Ref,
 /// root fill in the root's frame, from the root's bottom up (Studio's limbs
 /// don't collide; anything under the root's bottom is the floor rays' job).
 fn hum_shape(doc: &Document, model: Ref, root_lift: f32) -> rustudio_physics::physics::HumShape {
-    let root = doc.find_named(model, "HumanoidRootPart");
+    let root = doc.character_root(model);
     let root_xf = root.and_then(|r| rustudio_render::scene::xform_of(doc, r));
     let size = root.and_then(|r| rustudio_render::scene::vec3_of(doc.prop(r, "Size"))).unwrap_or(Vec3::new(2.0, 2.0, 1.0));
     let hip = rig::root_height(doc, model) - size.y * 0.5;
@@ -8059,7 +8674,7 @@ fn hum_shape(doc: &Document, model: Ref, root_lift: f32) -> rustudio_physics::ph
             }
         }
     }
-    let r6 = doc.find_named(model, "UpperTorso").is_none() && doc.find_named(model, "Torso").is_some();
+    let r6 = !doc.character_is_r15(model);
     rustudio_physics::physics::HumShape { hip, root_size: size, box_lo: lo, box_hi: hi, root_lift, mass, parts, r6 }
 }
 
@@ -8513,7 +9128,8 @@ mod client_start_order_tests {
 #[cfg(test)]
 mod character_weld_and_fall_tests {
     use crate::game::Game;
-    use rbx_dom_weak::InstanceBuilder;
+    use rbx_dom_weak::{ustr, InstanceBuilder};
+    use rustudio_core::doc;
     use rustudio_engine::runtime::{RunMode, Side};
 
     fn tick(game: &mut Game, n: usize) {
@@ -8531,6 +9147,171 @@ mod character_weld_and_fall_tests {
             .with_property("Size", rbx_dom_weak::types::Vector3::new(200.0, 2.0, 200.0))
             .with_property("CFrame", rbx_dom_weak::types::CFrame::new(rbx_dom_weak::types::Vector3::new(0.0, -1.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
         game
+    }
+
+    #[test]
+    fn live_owned_character_uses_animator_transform_in_the_same_render_phase() {
+        use glam::{Mat3, Vec3};
+        use rbx_dom_weak::types::{CFrame, Matrix3, Variant, Vector3};
+        use rustudio_core::math::Xform;
+
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root_frame = Xform { pos: Vec3::new(3.0, 8.0, -2.0), rot: Mat3::IDENTITY };
+        let root = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart")
+            .with_property("CFrame", root_frame.to_cframe())
+            .with_property("NetworkOwnerV3", Variant::Int64(42)));
+        let torso = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Torso"));
+        let arm = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Right Arm"));
+        game.doc.dom.insert(model, InstanceBuilder::new("Humanoid").with_property("RootPart", Variant::Ref(root)));
+        let ident = CFrame::identity();
+        game.doc.dom.insert(model, InstanceBuilder::new("Motor6D").with_name("RootJoint")
+            .with_property("Part0", Variant::Ref(root)).with_property("Part1", Variant::Ref(torso))
+            .with_property("C0", ident).with_property("C1", ident));
+        let shoulder_c0 = CFrame::new(Vector3::new(0.0, 1.0, 0.0), Matrix3::identity());
+        let shoulder = game.doc.dom.insert(model, InstanceBuilder::new("Motor6D").with_name("Right Shoulder")
+            .with_property("Part0", Variant::Ref(torso)).with_property("Part1", Variant::Ref(arm))
+            .with_property("C0", shoulder_c0).with_property("C1", ident));
+        game.doc.self_peer = Some(42);
+        game.doc.replicated_peer.insert(root, 1);
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(model));
+        game.play.as_mut().unwrap().player = player;
+        game.bind_live_character();
+        assert!(game.live_character_owned(), "the test character must have a confirmed local owner");
+
+        // Stand in for this frame's Animator, which runs after physics in the
+        // live-client loop: the late joint stage must consume this new Transform.
+        let swing = Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(0.65) };
+        game.doc.set_prop_live(shoulder, ustr("Transform"), Variant::CFrame(swing.to_cframe()));
+        game.hum_late_pose();
+        let expected = game.play.as_ref().unwrap().character.as_ref().unwrap()
+            .rig.solve(root_frame, &std::collections::HashMap::from([(shoulder, swing)]))
+            .into_iter().collect::<std::collections::HashMap<_, _>>();
+        let actual = rustudio_render::scene::xform_of(&game.doc, arm).unwrap();
+        assert!((actual.pos - expected[&arm].pos).length() < 1e-4,
+            "late Animator pose not presented: actual={actual:?} expected={:?}", expected[&arm]);
+        assert!(actual.rot.abs_diff_eq(expected[&arm].rot, 1e-4),
+            "late Animator rotation not presented: actual={actual:?} expected={:?}", expected[&arm]);
+
+        let before = actual;
+        game.doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(7));
+        game.doc.set_prop_live(shoulder, ustr("Transform"), Variant::CFrame(Xform {
+            pos: Vec3::ZERO, rot: Mat3::from_rotation_x(-0.8),
+        }.to_cframe()));
+        game.hum_late_pose();
+        assert_eq!(rustudio_render::scene::xform_of(&game.doc, arm).unwrap(), before,
+            "a server-owned character must stay replication-driven");
+    }
+
+    #[test]
+    fn live_rig_finds_weldconstraints_inside_a_streamed_container() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Variant, Vector3};
+
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        game.doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let arm = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Right Arm"));
+        game.doc.dom.insert(model, InstanceBuilder::new("Motor6D").with_name("RootJoint")
+            .with_property("Part0", Variant::Ref(root))
+            .with_property("Part1", Variant::Ref(arm))
+            .with_property("C0", CFrame::identity())
+            .with_property("C1", CFrame::identity()));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(model));
+        game.play.as_mut().unwrap().player = player;
+        game.bind_live_character();
+        game.refresh_live_character_rig(); // establish the reader before arrival
+
+        // The server streams a container with a joint to the character under
+        // that container, rather than parenting the WeldConstraint beneath an
+        // endpoint Part. The marked Tree is the container, not the joint.
+        let equipment = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Equipment"));
+        let part = game.doc.dom.insert(equipment, InstanceBuilder::new("Part").with_name("Plate"));
+        let offset = CFrame::new(Vector3::new(0.0, 0.0, -2.0), Matrix3::identity());
+        let weld = game.doc.dom.insert(equipment, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(arm))
+            .with_property("Part1", Variant::Ref(part))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", offset));
+        game.doc.mark_tree(equipment);
+        game.refresh_live_character_rig();
+
+        let ch = game.play.as_ref().unwrap().character.as_ref().unwrap();
+        assert!(ch.live_outside_joints.contains(&weld), "streamed container joint was not indexed");
+        assert!(ch.rig.attached.iter().any(|a| a.handle == part && a.part == arm && !a.loose),
+            "the external WeldConstraint was not included in the rig pose: {:?}", ch.rig.attached);
+    }
+
+    #[test]
+    fn weld_activation_skips_tree_marks_for_destroyed_instances() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        let gone = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        game.doc.dom.insert(gone, InstanceBuilder::new("WeldConstraint"));
+        // Initialize this reader before queuing the removal mark; subsequent
+        // journal reads receive the stale Tree ref, as on a live stream-out.
+        let _ = game.doc.marks_for(doc::Reader::WeldActivation);
+        game.doc.dom.destroy(gone);
+        game.doc.mark_tree(gone);
+        game.activate_weld_offsets();
+        assert!(game.weld_pending.is_empty());
+    }
+
+    /// Two unanchored parts receive a WeldConstraint with no stored offset.
+    /// The different velocities would pull them apart in the first solver
+    /// frame; the pre-step activation must take the arrival offset first, so
+    /// the pair stays at the relative pose it had when received.
+    #[test]
+    fn weld_constraint_takes_arrival_pose_before_unanchored_parts_move() {
+        use glam::Vec3;
+        use rbx_dom_weak::types::{CFrame, Matrix3, Variant, Vector3};
+        use rustudio_core::math::Xform;
+
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let frame = |x: f32| CFrame::new(Vector3::new(x, 100.0, 0.0), Matrix3::identity());
+        let p0 = game.doc.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Anchored", false)
+            .with_property("CanCollide", false)
+            .with_property("CFrame", frame(0.0))
+            .with_property("AssemblyLinearVelocity", Vector3::new(0.0, 0.0, 0.0)));
+        let p1 = game.doc.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Anchored", false)
+            .with_property("CanCollide", false)
+            .with_property("CFrame", frame(4.0))
+            .with_property("AssemblyLinearVelocity", Vector3::new(120.0, 0.0, 0.0)));
+        let weld = game.doc.dom.insert(ws, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(p0))
+            .with_property("Part1", Variant::Ref(p1))
+            .with_property("State", Variant::Int32(1)));
+        for r in [p0, p1, weld] {
+            game.doc.mark_tree(r);
+        }
+        tick(&mut game, 1);
+
+        let pose = |r| match game.doc.prop(r, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("missing CFrame for {r:?}: {other:?}"),
+        };
+        let a = pose(p0);
+        let b = pose(p1);
+        let delta = a.inverse().apply(b.pos);
+        assert!((delta - Vec3::new(4.0, 0.0, 0.0)).length() < 0.05,
+            "the WeldConstraint must keep the arrival offset, got {delta:?}");
+        let saved = rustudio_core::body::weld_offset(&game.doc, weld).expect("pre-step offset stored");
+        assert!((saved.pos - Vec3::new(4.0, 0.0, 0.0)).length() < 1e-4,
+            "the offset must come from arrival, not the fallen pose: {saved:?}");
     }
 
     /// A part a server script welds onto the character after it spawned
@@ -9298,6 +10079,15 @@ mod character_set_tests {
         assert_eq!(observed_received_contacts(&doc, &observed), vec![(character, other, listener, true), (character, other, listener, false)]);
         doc.replicated_peer.remove(&listener);
         assert!(observed_received_contacts(&doc, &observed).is_empty());
+
+        // Character/tool-side TouchTransmitter (e.g. equipped weapon Handle or
+        // Smiler limb carrying the server's TouchInterest) must also be accepted.
+        let weapon_listener = doc.dom.insert(character, InstanceBuilder::new("TouchTransmitter").with_name("TouchInterest"));
+        doc.replicated_peer.insert(weapon_listener, 1);
+        assert_eq!(
+            observed_received_contacts(&doc, &observed),
+            vec![(character, other, weapon_listener, true), (character, other, weapon_listener, false)],
+        );
     }
 
     #[test]
@@ -9491,6 +10281,24 @@ mod character_set_tests {
             "a reset that cannot be sent is reported: {:?}",
             game.log.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn live_forced_dead_enters_state_instead_of_discarding_request() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart")
+            .with_property("CFrame", Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()));
+        let hum = game.doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let ch = game.character_at(model, rustudio_engine::rig::RigType::R6, hum, Vec3::new(0.0, 5.0, 0.0), 0.0);
+        game.play.as_mut().unwrap().character = Some(ch);
+        game.play.as_mut().unwrap().game.forced_state = Some("Dead".into());
+        let output = game.hum_pre(1.0 / 60.0);
+        assert!(matches!(output.state_change, Some((_, rustudio_core::body::State::Dead))));
+        assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().dead);
+        assert!(game.doc.exists(root));
     }
 
     #[test]
@@ -9820,6 +10628,83 @@ mod character_set_tests {
                 assert(s.humanoid, "the handler's character has no Humanoid")
             "#),
             None
+        );
+    }
+
+    #[test]
+    fn live_custom_rig_welded_assembly_owner_and_rig_type_resync() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        if let Some(session) = game.play.as_mut() {
+            session.player = player;
+            session.live_bound = true;
+        }
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Mech"));
+        let hum = game.doc.dom.insert(
+            model,
+            InstanceBuilder::new("Humanoid")
+                .with_property("RigType", rbx_dom_weak::types::Enum::from_u32(0))
+                .with_property("HipHeight", 1.5f32),
+        );
+        let frame = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let hrp = game.doc.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
+                .with_property("CFrame", frame.to_cframe()),
+        );
+        // Giant welded hull receives the server's NetworkOwnerV3 (AssemblyRootPart is NotReplicated).
+        let hull = game.doc.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Hull")
+                .with_property("Size", Vector3::new(6.0, 6.0, 6.0))
+                .with_property("CFrame", frame.to_cframe()),
+        );
+        let weld = game.doc.dom.insert(
+            model,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", hrp)
+                .with_property("Part1", hull),
+        );
+        for r in [model, hum, hrp, hull, weld] {
+            game.doc.replicated_peer.insert(r, 1);
+            game.doc.mark_tree(r);
+        }
+        game.doc.self_peer = Some(42);
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(model));
+        game.bind_live_character();
+        assert!(!game.live_character_owned(), "no grant on either root or welded hull yet");
+
+        // Grant ownership on the larger welded Hull, not on HumanoidRootPart.
+        game.doc.set_prop_live(hull, ustr("NetworkOwnerV3"), Variant::Int64(42));
+        game.bind_live_character();
+        assert!(
+            game.live_character_owned(),
+            "welded assembly root carrying NetworkOwnerV3 must grant local character ownership"
+        );
+
+        // Revoking NetworkOwnerV3 on the Hull must revoke local ownership.
+        game.doc.set_prop_live(hull, ustr("NetworkOwnerV3"), Variant::Int64(7));
+        assert!(!game.live_character_owned(), "revoking Hull owner must stop local ownership");
+
+        // RigType / HipHeight property updates resync rig_type and shape without a tree mark.
+        assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().rig_type, rustudio_engine::rig::RigType::R6);
+        let before_lift = game.play.as_ref().unwrap().character.as_ref().unwrap().root_lift;
+        game.doc.set_prop_live(hum, ustr("RigType"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)));
+        game.doc.set_prop_live(hum, ustr("HipHeight"), Variant::Float32(4.0));
+        game.bind_live_character();
+        let ch = game.play.as_ref().unwrap().character.as_ref().unwrap();
+        assert_eq!(ch.rig_type, rustudio_engine::rig::RigType::R15, "explicit RigType=R15 update must resync ch.rig_type");
+        assert!(
+            (ch.root_lift - before_lift - 2.5).abs() < 1e-3,
+            "HipHeight 1.5 -> 4.0 must update root_lift by +2.5 (before={before_lift}, after={})",
+            ch.root_lift
         );
     }
 }

@@ -9,7 +9,7 @@
 
 use std::sync::Mutex;
 
-use jni::objects::{JObject, JValue};
+use jni::objects::{JObject, JObjectArray, JValue};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -140,6 +140,100 @@ pub fn display_refresh_rate() -> Result<f32> {
         }
         env.call_method(&display, jni_str!("getRefreshRate"), jni_sig!("()F"), &[])?.f()
     })
+}
+
+/// The panel's highest mode in Hz (`Display.Mode.getRefreshRate` over
+/// `Display.getSupportedModes`), beside the current rate. `None` when the
+/// device cannot list modes (pre-23/the framework answers nothing).
+///
+/// The current rate alone is what a panel that switches answers: on a phone
+/// left at 60 it says 60 whether the panel can do 144 or not, so the Frame
+/// Rate Cap's offer is checked against this.
+pub fn display_refresh_modes() -> Result<(f32, Option<f32>)> {
+    with_activity(|env, activity| {
+        let display = if sdk_int() >= 30 {
+            env.call_method(activity, jni_str!("getDisplay"), jni_sig!(
+                "()Landroid/view/Display;"
+            ), &[])?.l()?
+        } else {
+            let wm = env.call_method(activity, jni_str!("getWindowManager"), jni_sig!(
+                "()Landroid/view/WindowManager;"
+            ), &[])?.l()?;
+            if wm.is_null() {
+                return Ok((0.0, None));
+            }
+            env.call_method(&wm, jni_str!("getDefaultDisplay"), jni_sig!(
+                "()Landroid/view/Display;"
+            ), &[])?.l()?
+        };
+        if display.is_null() {
+            return Ok((0.0, None));
+        }
+        let current = env.call_method(&display, jni_str!("getRefreshRate"), jni_sig!("()F"), &[])?.f()?;
+        // Display.getSupportedModes() -> Mode[]; Mode.getRefreshRate() -> F
+        let modes = env.call_method(&display, jni_str!("getSupportedModes"), jni_sig!(
+            "()[Landroid/view/Display$Mode;"
+        ), &[]);
+        let top = modes.ok().and_then(|v| v.l().ok()).and_then(|arr| {
+            if arr.is_null() {
+                return None;
+            }
+            // getSupportedModes returns Display.Mode[], an Object[] subtype.
+            let arr = unsafe { JObjectArray::<JObject>::from_raw(env, arr.into_raw() as _) };
+            let n = arr.len(env).ok()?;
+            let mut best: f32 = 0.0;
+            for i in 0..n {
+                let m = arr.get_element(env, i).ok()?;
+                if m.is_null() {
+                    continue;
+                }
+                if let Ok(hz) = env.call_method(&m, jni_str!("getRefreshRate"), jni_sig!("()F"), &[]).and_then(|v| v.f()) {
+                    if hz > best {
+                        best = hz;
+                    }
+                }
+            }
+            (best > 1.0).then_some(best)
+        });
+        Ok((current, top))
+    })
+}
+
+/// Ask Android for a window refresh rate. The system may choose another mode;
+/// this is a preference, not a guarantee. Window attributes are updated on the
+/// Java main thread, as with the other window operations in this module.
+pub fn preferred_display_rate(rate: f32) {
+    if !rate.is_finite() || rate <= 0.0 {
+        return;
+    }
+    let Some(app) = super::app() else {
+        log::warn!("display: no activity to request refresh rate");
+        return;
+    };
+    app.run_on_java_main_thread(Box::new(move || {
+        let result = with_activity(|env, activity| {
+            let window = env.call_method(activity, jni_str!("getWindow"), jni_sig!(
+                "()Landroid/view/Window;"
+            ), &[])?.l()?;
+            if window.is_null() {
+                return Ok(());
+            }
+            let params = env.call_method(&window, jni_str!("getAttributes"), jni_sig!(
+                "()Landroid/view/WindowManager$LayoutParams;"
+            ), &[])?.l()?;
+            if params.is_null() {
+                return Ok(());
+            }
+            env.set_field(&params, jni_str!("preferredRefreshRate"), jni_sig!("F"), JValue::Float(rate))?;
+            env.call_method(&window, jni_str!("setAttributes"), jni_sig!(
+                "(Landroid/view/WindowManager$LayoutParams;)V"
+            ), &[JValue::Object(&params)])?;
+            Ok(())
+        });
+        if let Err(e) = result {
+            log::warn!("display: refresh rate request failed: {e}");
+        }
+    }));
 }
 
 /// `context.getSystemService(name)` (null when the device has none).

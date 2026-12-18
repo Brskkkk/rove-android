@@ -17,10 +17,20 @@ use std::collections::{HashMap, HashSet, VecDeque};
 const MAX_PENDING: usize = 512;
 const MAX_QUEUE: usize = 512;
 const MAX_ARGS: usize = 256;
-const MAX_DEPTH: usize = 16;
+/// How deep an outgoing value may nest: above the VM's own limit for
+/// FireServer/InvokeServer (remotes.rs SEND_MAX_DEPTH, 100).
+const MAX_DEPTH: usize = 128;
 const MAX_VALUE_ITEMS: usize = 10_000;
 const MAX_TUPLE: usize = 262_144;
 const MAX_REMOTE_CALL: usize = 65_536;
+/// A FireServer/InvokeServer as a Roblox client sends it: any number of
+/// arguments (the Lua C stack holds at most 8,000), up to 5,000,000 values
+/// (DFIntClientSendEventVariantCountLimit), and as many bytes as one
+/// reliable frame carries. The VM's remote bridge checks all of these, with
+/// a smaller wire budget, before it queues a call.
+const SEND_MAX_ARGS: usize = 8_192;
+const SEND_VALUE_ITEMS: usize = 5_000_001;
+const SEND_MAX_BODY: usize = crate::channels::MAX_FRAME - 4096;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RpcError {
@@ -138,12 +148,12 @@ pub fn encode_server_event(
             "RemoteEvent reliability does not match its received class".into(),
         ));
     }
-    if event.arguments.len() > MAX_ARGS {
+    if event.arguments.len() > SEND_MAX_ARGS {
         return Err(RpcError::Invalid("Invalid remote event tuple".into()));
     }
     let descriptor = find_event(schema, class, "OnRemoteServerEvent", &[29])?;
     let mut body = varuint(event.arguments.len() as u64);
-    let mut budget = MAX_VALUE_ITEMS;
+    let mut budget = SEND_VALUE_ITEMS;
     for value in &event.arguments {
         body.extend(variant_with_schema(
             value,
@@ -153,7 +163,7 @@ pub fn encode_server_event(
             &mut budget,
         )?);
     }
-    if body.len() > MAX_REMOTE_CALL {
+    if body.len() > SEND_MAX_BODY {
         return Err(RpcError::Invalid("Remote event tuple exceeds limit".into()));
     }
     if unreliable && body.len() > 1000 {
@@ -261,6 +271,63 @@ pub(crate) fn typed_property_value(
     view: &WorldView,
 ) -> Result<Vec<u8>, RpcError> {
     typed_signal_value(schema, type_id, value, view)
+}
+
+/// A property value as a client's New Instance item writes it. A
+/// SharedString-typed value is its 16-byte key; its bytes follow the property
+/// lists (returned second). A type-27 CFrame is its position and the id of its
+/// axis-aligned rotation.
+pub(crate) fn new_instance_value(
+    schema: &Schema,
+    type_id: u8,
+    value: &Value,
+    view: &WorldView,
+) -> Result<(Vec<u8>, Option<([u8; 16], Vec<u8>)>), RpcError> {
+    match type_id {
+        46 => {
+            let bytes = text_or_bytes(value, "Expected a string")?;
+            let key = crate::shared_payload::digest_raw(&bytes);
+            Ok((key.to_vec(), Some((key, bytes))))
+        }
+        // A name (Instance.Name): an index into the schema's name table when
+        // the string is there (marker 128 + index, 255 + varuint past 126),
+        // else its bytes behind a length marker (127 + varuint from 127).
+        49 => {
+            let text = text_or_bytes(value, "Expected a string")?;
+            if let Some(i) = schema.names.iter().position(|n| n.as_bytes() == text.as_slice()) {
+                if i < 127 {
+                    return Ok((vec![0x80 | i as u8], None));
+                }
+                let mut out = vec![0xff];
+                out.extend(varuint((i - 127) as u64));
+                return Ok((out, None));
+            }
+            let mut out = if text.len() < 127 {
+                vec![text.len() as u8]
+            } else {
+                let mut out = vec![127];
+                out.extend(varuint(text.len() as u64));
+                out
+            };
+            out.extend(text);
+            Ok((out, None))
+        }
+        27 => {
+            let inner = value
+                .get("$cframe")
+                .ok_or_else(|| RpcError::Invalid("Expected a CFrame".into()))?;
+            // Position, rotation id, and the packed quaternion when the
+            // rotation is not axis-aligned (without the variant's type byte).
+            let mut out = encode_cframe(inner)?;
+            out.remove(0);
+            Ok((out, None))
+        }
+        _ => Ok((typed_signal_value(schema, type_id, value, view)?, None)),
+    }
+}
+
+pub(crate) fn encode_varuint(v: u64) -> Vec<u8> {
+    varuint(v)
 }
 
 pub(crate) fn encode_guid(node: &str) -> Result<Vec<u8>, RpcError> {
@@ -627,7 +694,7 @@ impl RpcSession {
         self.check_scope(scope)?;
         if call.request_id == 0
             || call.request_id >= (1u64 << 63)
-            || call.arguments.len() > MAX_ARGS
+            || call.arguments.len() > SEND_MAX_ARGS
         {
             return Err(RpcError::Invalid(
                 "Invalid remote invocation tuple or token".into(),
@@ -652,7 +719,7 @@ impl RpcSession {
 
     pub fn queue_server_event(&mut self, scope: u64, event: ServerEvent) -> Result<(), RpcError> {
         self.check_scope(scope)?;
-        if event.arguments.len() > MAX_ARGS {
+        if event.arguments.len() > SEND_MAX_ARGS {
             return Err(RpcError::Invalid("Invalid remote event tuple".into()));
         }
         if self.server_events.len() >= MAX_QUEUE {
@@ -842,7 +909,7 @@ impl RpcSession {
     ) -> Result<Vec<u8>, RpcError> {
         self.bind(scope, view)?;
         if call.request_id == 0 || call.request_id >= (1u64 << 63)
-            || call.arguments.len() > MAX_ARGS
+            || call.arguments.len() > SEND_MAX_ARGS
         {
             return Err(RpcError::Invalid("Invalid remote invocation tuple or token".into()));
         }
@@ -1050,7 +1117,7 @@ impl RpcSession {
             .filter(|v| *v < (1u32 << 31))
             .ok_or_else(|| RpcError::Invalid("Remote invocation wire counter exhausted".into()))?;
         let mut body = varuint(call.arguments.len() as u64);
-        let mut budget = MAX_VALUE_ITEMS;
+        let mut budget = SEND_VALUE_ITEMS;
         for value in &call.arguments {
             body.extend(variant_with_schema(
                 value,
@@ -1060,7 +1127,7 @@ impl RpcSession {
                 &mut budget,
             )?);
         }
-        if body.len() > MAX_REMOTE_CALL {
+        if body.len() > SEND_MAX_BODY {
             return Err(RpcError::Invalid(
                 "Remote invocation tuple exceeds limit".into(),
             ));

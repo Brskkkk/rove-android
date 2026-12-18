@@ -39,7 +39,7 @@
 //! and `mark_all()` is never called, because a full rebuild every frame is the
 //! opposite of a live session.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value as J;
@@ -54,6 +54,9 @@ pub struct ContactTransition {
     pub began: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptAction { HoldBegan, HoldEnded, Triggered, TriggerEnded }
+
 #[derive(Debug, Clone)]
 pub(crate) enum ClientRemote {
     Event(ServerEvent),
@@ -65,7 +68,15 @@ pub(crate) enum ClientRemote {
     ResetCharacter(String),
     /// Ordered physics contacts, rechecked against the canonical session world.
     Contacts(Vec<ContactTransition>),
+    PromptAction { prompt: String, action: PromptAction },
+    NativeInteraction { target: String, action: String, coords: Vec<i32> },
     CharacterAnimation(Vec<CharacterAnimation>),
+    ToolParent { tool: String, parent: String },
+    RightGripCreate { guid: String, tool: String, hand: String, handle: String, c0: J, c1: J },
+    RightGripChange { guid: String, property: String, value: J },
+    RightGripRemove { guid: String },
+    WorkspaceToolEquip { humanoid: String, tool: String },
+    HumanoidState { humanoid: String, root: String, state: u32 },
 }
 
 /// One locally played character Animator update. The session rechecks the
@@ -101,6 +112,32 @@ pub struct Batch {
     pub published_at: Option<std::time::Instant>,
 }
 
+struct QueuedBatch {
+    actions: std::collections::VecDeque<J>,
+    counters: Counters,
+    initial_world_tag: bool,
+    /// True once `take_replication_step` / `take_replication_chunk` has drained
+    /// a prefix of this batch. Coalescing and overflow shedding must never
+    /// mutate or drop a partially applied batch.
+    partial: bool,
+    published_at: std::time::Instant,
+}
+
+/// A bounded, ordered prefix of one batch and its trailing metadata.
+pub struct ReplicationChunk {
+    pub actions: Vec<J>,
+    pub published_at: std::time::Instant,
+    pub completed: Option<(Counters, bool)>,
+}
+
+/// One action and, when it finishes its batch, that batch's trailing metadata.
+/// A marker-only batch returns a step with no action.
+pub struct ReplicationStep {
+    pub action: Option<J>,
+    pub published_at: std::time::Instant,
+    pub completed: Option<(Counters, bool)>,
+}
+
 /// What the overlay shows about the session, as opposed to the world.
 #[derive(Clone, Debug, Default)]
 pub struct Counters {
@@ -121,10 +158,10 @@ pub struct Counters {
     pub sync_replies: usize,
     /// Journal rows the session has read.
     pub rows: usize,
-    /// Marker round-trips (`132` requests) and the replies written back. A
-    /// session with markers and no replies is one the server will throttle, and
-    /// the two numbers next to each other are how that is seen.
+    /// Marker requests received and replies moved to the outbound queue.
+    /// Queued replies are not confirmation of a successful network write.
     pub markers: usize,
+    pub marker_replies_queued: usize,
     /// The journal sequence acknowledged, and the retained record count. A
     /// session whose retained count climbs while `acked` stands still is one
     /// whose journal is about to refuse packets.
@@ -205,7 +242,7 @@ impl Counters {
     pub fn line(&self) -> String {
         let line = format!(
             "{} · {} pkt ({} rep) · {} inst · {} held→{} · {} refused · {} rows · \
-             acked {}/{} held · markers {}/{} · stream {}/{} {} · \
+             acked {}/{} held · markers {} received/{} queued · stream {}/{} {} · \
              dgram {}/{} on {} ch · acks {} · ping {}/{} ({} blocked) · sync {}/{} · phys {} · \
              focus {} · {} s · {}{}",
             if self.stage.is_empty() { "join" } else { &self.stage },
@@ -219,7 +256,7 @@ impl Counters {
             self.acked,
             self.journal,
             self.markers,
-            self.replies_sent,
+            self.marker_replies_queued,
             self.regions,
             self.focus_sent,
             if self.streaming_ready { "acked" } else { "no-ack" },
@@ -312,6 +349,15 @@ pub struct CharacterPose {
     /// position — the reason this is carried and not omitted.
     pub velocity: [f64; 3],
     pub grounded: bool,
+    /// Numeric `Enum.HumanoidStateType` byte (8 = Running, 5 = Freefall, 3 = Jumping, ...).
+    pub humanoid_state: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PoseSlot {
+    at: std::time::Instant,
+    pose: CharacterPose,
+    unsent: bool,
 }
 
 /// The channel between the join's worker thread and the editor.
@@ -330,7 +376,7 @@ struct LiveWorldInner {
     /// never be told about again. Bounded (see [`BATCH_BACKLOG`]) so a renderer
     /// that has stopped cannot grow it without limit — what is dropped is
     /// counted, and a non-zero count means the editor fell behind.
-    pending: Mutex<std::collections::VecDeque<Batch>>,
+    pending: Mutex<std::collections::VecDeque<QueuedBatch>>,
     /// Calls and events share a FIFO so reliable calls do not overtake events.
     remote_outgoing: Mutex<std::collections::VecDeque<(ClientRemote, usize)>>,
     /// Active coroutine tokens belong only to this handover/session.
@@ -339,6 +385,13 @@ struct LiveWorldInner {
     /// Set by the editor to end the session.
     stop: AtomicBool,
     dropped_batches: AtomicU64,
+    /// Next queue length at which `coalesce_spatial_sets` should run (amortizes
+    /// scans to O(N) on large non-spatial bursts instead of O(N^2) every 8 pushes).
+    next_coalesce_at: AtomicUsize,
+    /// Reused scratch allocations for `coalesce_spatial_sets` so sustained
+    /// physics bursts do not allocate a fresh `HashMap` + `Vec<bool>` every pass.
+    /// Value is `(seen_any, seen_authoritative)` bitmasks per instance id.
+    coalesce_scratch: Mutex<(std::collections::HashMap<String, (u16, u16)>, Vec<bool>)>,
     /// How many stop requests were honoured, for the overlay.
     stopped: AtomicBool,
     /// Set only after the allocated server's certificate pin and bytecode
@@ -369,7 +422,7 @@ struct LiveWorldInner {
     /// The age is kept as an [`Instant`] rather than a number so that the
     /// staleness rule does not depend on two clocks with different origins
     /// agreeing about what "now" is.
-    pose: Mutex<Option<(std::time::Instant, CharacterPose)>>,
+    pose: Mutex<Option<PoseSlot>>,
 }
 
 /// How old a character pose may be before the session stops sending it.
@@ -396,10 +449,395 @@ pub const POSE_STALE_MS: u64 = 250;
 /// is exactly what this number was.
 ///
 /// The queue is bounded rather than unbounded because the alternative is a
-/// renderer that has stopped growing it without limit. 4096 batches is the
-/// whole of a place's patch with room to spare, and the drop path still counts
-/// (see `dropped()`), so a wedged editor is still visible as a number.
-pub const BATCH_BACKLOG: usize = 4096;
+/// renderer that has stopped growing it without limit. 16384 batches is a
+/// crowded place's initial patch with room to spare, and the drop path still
+/// counts (see `dropped()`), so a wedged editor is still visible as a number.
+pub const BATCH_BACKLOG: usize = 16384;
+
+/// Effective queue cap adapted to Android device memory tier. Desktop/CI keeps
+/// the full `BATCH_BACKLOG` (16384), while low-RAM Android tiers cap queued
+/// JSON batches earlier to prevent Scudo/32-bit VA exhaustion under stalled frames.
+fn effective_batch_backlog() -> usize {
+    #[cfg(target_os = "android")]
+    {
+        use rustudio_core::heap::MemoryTier;
+        return match rustudio_core::heap::memory_tier() {
+            MemoryTier::UltraLow => 4096,
+            MemoryTier::Low => 8192,
+            _ => BATCH_BACKLOG,
+        };
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        BATCH_BACKLOG
+    }
+}
+
+/// Backlog size at which `publish_with_initial_tag` starts coalescing
+/// superseded continuous spatial `"set"` updates. Coalescing these under
+/// backlog prevents sustained physics replication from piling up millions of
+/// duplicate `serde_json::Map`s and triggering Android Scudo OOM.
+fn coalesce_backlog_threshold() -> usize {
+    if rustudio_core::heap::memory_tier() == rustudio_core::heap::MemoryTier::UltraLow {
+        4
+    } else {
+        6
+    }
+}
+
+/// Continuous spatial/kinematic fields whose older queued `"set"` values are
+/// completely superseded by a newer `"set"` for the same `(id, field)` when no
+/// causal barrier (`"event"`, `"create"`, `"remove"`, `initial_world_tag`)
+/// intervenes. Mapped to a single `u16` bitmask so coalescing performs zero
+/// field-name allocations under backlog.
+///
+/// Includes `ReplicationPV` (emitted on every ISR 161 physics record alongside
+/// its derived `CFrame` and velocities) as well as Roblox 0.735 ISR kinematic
+/// `Motor6D`/`Motor` fields (`ReplicateCurrentOffset6D`,
+/// `ReplicateCurrentAngle6D`, `ReplicateCurrentAngle`). Previously
+/// `ReplicationPV` returned `0`, which forced every ISR 161 movement packet to
+/// look non-spatial and disabled coalescing completely.
+fn continuous_spatial_bit(key: &str) -> u16 {
+    match key {
+        "CFrame" => 1 << 0,
+        "AssemblyLinearVelocity" => 1 << 1,
+        "AssemblyAngularVelocity" => 1 << 2,
+        "Velocity" => 1 << 3,
+        "RotVelocity" => 1 << 4,
+        "Transform" => 1 << 5,
+        "Position" => 1 << 6,
+        "Orientation" => 1 << 7,
+        "ReplicationPV" => 1 << 8,
+        "ReplicateCurrentOffset6D" => 1 << 9,
+        "ReplicateCurrentAngle6D" => 1 << 10,
+        "ReplicateCurrentAngle" => 1 << 11,
+        _ => 0,
+    }
+}
+
+/// Whether a property key is a structural or lifecycle field that should act as
+/// a global ordering barrier for coalescing and be preserved during overflow shedding.
+fn is_structural_field(key: &str) -> bool {
+    matches!(
+        key,
+        "Parent"
+            | "Character"
+            | "PrimaryPart"
+            | "NetworkOwnerV3"
+            | "PhysicsRepRootPart"
+            | "Part0"
+            | "Part1"
+            | "HumanoidRootPart"
+            | "RigType"
+            | "HipHeight"
+            | "Anchored"
+            | "CanCollide"
+            | "Value"
+            | "Playing"
+            | "SoundId"
+    )
+}
+
+/// Bitmask of continuous spatial fields explicitly tagged as datagram physics
+/// writes in `_physics_fields`.
+fn physics_spatial_mask(obj: &serde_json::Map<String, J>) -> u16 {
+    let Some(arr) = obj.get("_physics_fields").and_then(J::as_array) else {
+        return 0;
+    };
+    let mut mask = 0u16;
+    for item in arr {
+        if let Some(name) = item.as_str() {
+            mask |= continuous_spatial_bit(name);
+        }
+    }
+    mask
+}
+
+/// Clears reliable authoritative (`0x83`) coalescing state across a causal
+/// barrier while allowing unreliable unordered `_physics_fields` datagrams for
+/// unrelated instances to keep coalescing. Any barrier targeting `id` also
+/// clears unreliable state for that exact instance.
+fn clear_authoritative_barriers(
+    seen: &mut std::collections::HashMap<String, (u16, u16)>,
+    id: Option<&str>,
+) {
+    if let Some(id) = id {
+        seen.remove(id);
+    }
+    seen.retain(|_, (any, auth)| {
+        *auth = 0;
+        *any != 0
+    });
+}
+
+/// Drops superseded continuous spatial `"set"` fields across queued batches
+/// while strictly preserving causal ordering for reliable authoritative `0x83`
+/// writes across `"event"`, `"create"`, `"remove"`, `initial_world_tag`,
+/// partially consumed batches (`partial`), and non-spatial edge-triggered
+/// fields (such as `Playing` or `Value`).
+///
+/// Uses a per-instance `(seen_any, seen_authoritative)` `u16` bitmask pair so
+/// coalescing under sustained live backlog performs zero field-name allocations:
+/// - a newer datagram physics write (`_physics_fields`) may supersede an older
+///   datagram physics write even across unrelated `"event"` / `"create"` /
+///   `"remove"` batches (mirroring Roblox's unreliable physics channel), but
+///   never drops an older authoritative `0x83` write or crosses a same-instance
+///   structural/lifecycle barrier;
+/// - a newer authoritative `0x83` write supersedes both older datagram and older
+///   authoritative writes for the same field within the same causal segment.
+fn coalesce_spatial_sets(
+    queue: &mut std::collections::VecDeque<QueuedBatch>,
+    seen: &mut std::collections::HashMap<String, (u16, u16)>,
+    keep: &mut Vec<bool>,
+) {
+    seen.clear();
+    let mut removed_any_batch = false;
+
+    for batch in queue.iter_mut().rev() {
+        if batch.partial {
+            // Never mutate a batch the editor has already started draining.
+            seen.clear();
+            continue;
+        }
+        if batch.initial_world_tag {
+            seen.clear();
+        }
+        let batch_len = batch.actions.len();
+        keep.clear();
+        for (idx, action) in batch.actions.iter_mut().enumerate().rev() {
+            let Some(obj) = action.as_object_mut() else {
+                continue;
+            };
+            let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "event" | "create" | "remove" => {
+                    // Reliable remote/server events, creates, and removes keep
+                    // strict causal boundaries for authoritative `0x83` writes
+                    // and for the target instance itself, while unreliable
+                    // `_physics_fields` datagrams on unrelated parts continue
+                    // coalescing so frequent VFX/sound events do not stall the
+                    // physics queue.
+                    let barrier_id = obj.get("id").and_then(|v| v.as_str());
+                    clear_authoritative_barriers(seen, barrier_id);
+                }
+                "set" => {
+                    let Some(id_str) = obj.get("id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let has_extra_keys = obj.keys().any(|k| {
+                        !matches!(k.as_str(), "kind" | "id" | "fields" | "_physics_fields")
+                    });
+                    let mut has_non_spatial = has_extra_keys;
+                    let mut has_structural = has_extra_keys;
+                    if let Some(fields) = obj.get("fields").and_then(|v| v.as_object()) {
+                        for k in fields.keys() {
+                            if continuous_spatial_bit(k) == 0 {
+                                has_non_spatial = true;
+                                if is_structural_field(k) {
+                                    has_structural = true;
+                                }
+                            }
+                        }
+                    } else {
+                        continue;
+                    }
+                    // A `"set"` carrying any non-spatial field or extra key
+                    // (e.g. `attribute_snapshot`) is a causal barrier: scripts
+                    // observing its property change must see the exact spatial
+                    // state at that point, so never strip its fields or
+                    // coalesce older spatial writes across it.
+                    if has_non_spatial {
+                        if has_structural {
+                            clear_authoritative_barriers(seen, Some(id_str));
+                        } else {
+                            seen.remove(id_str);
+                        }
+                        continue;
+                    }
+
+                    let phys_mask = physics_spatial_mask(obj);
+                    let (existing_any, existing_auth) = seen.get(id_str).copied().unwrap_or((0, 0));
+                    let mut kept_any: u16 = 0;
+                    let mut kept_auth: u16 = 0;
+                    let mut dropped_bits: u16 = 0;
+
+                    let Some(fields) = obj.get_mut("fields").and_then(|v| v.as_object_mut()) else {
+                        continue;
+                    };
+                    fields.retain(|k, _| {
+                        let bit = continuous_spatial_bit(k);
+                        if bit == 0 {
+                            return true;
+                        }
+                        let is_phys = (phys_mask & bit) != 0;
+                        let superseded = if is_phys {
+                            ((existing_any | kept_any) & bit) != 0
+                        } else {
+                            ((existing_auth | kept_auth) & bit) != 0
+                        };
+                        if superseded {
+                            dropped_bits |= bit;
+                            false
+                        } else {
+                            kept_any |= bit;
+                            if !is_phys {
+                                kept_auth |= bit;
+                            }
+                            true
+                        }
+                    });
+                    let fields_empty = fields.is_empty();
+
+                    // Strip coalesced spatial keys from `_physics_fields` (and
+                    // remove the array entirely if empty or no fields remain)
+                    // so empty datagram skeletons collapse cleanly.
+                    if fields_empty {
+                        obj.remove("_physics_fields");
+                    } else if dropped_bits != 0 {
+                        if let Some(arr) = obj.get_mut("_physics_fields").and_then(J::as_array_mut) {
+                            arr.retain(|entry| {
+                                entry
+                                    .as_str()
+                                    .map(|name| (continuous_spatial_bit(name) & dropped_bits) == 0)
+                                    .unwrap_or(true)
+                            });
+                            if arr.is_empty() {
+                                obj.remove("_physics_fields");
+                            }
+                        }
+                    }
+
+                    if kept_any != 0 || kept_auth != 0 {
+                        let id_owned_needed = existing_any == 0 && existing_auth == 0;
+                        let id_ref = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        if id_owned_needed {
+                            seen.insert(id_ref.to_owned(), (kept_any, kept_auth));
+                        } else if let Some(entry) = seen.get_mut(id_ref) {
+                            entry.0 |= kept_any;
+                            entry.1 |= kept_auth;
+                        }
+                    }
+                    if fields_empty && !has_extra_keys {
+                        if keep.is_empty() {
+                            keep.resize(batch_len, true);
+                        }
+                        keep[idx] = false;
+                    }
+                }
+                _ => {
+                    seen.clear();
+                }
+            }
+        }
+        if !keep.is_empty() {
+            let mut i = 0usize;
+            batch.actions.retain(|_| {
+                let k = keep[i];
+                i += 1;
+                k
+            });
+            if batch.actions.is_empty() && !batch.initial_world_tag && !batch.partial {
+                removed_any_batch = true;
+            }
+        }
+        if batch.initial_world_tag {
+            seen.clear();
+        }
+    }
+
+    if removed_any_batch {
+        queue.retain(|b| !b.actions.is_empty() || b.initial_world_tag || b.partial);
+    }
+}
+
+/// Overflow shedding priority for a queued batch when the FIFO exceeds
+/// `effective_batch_backlog()`. Lower tier numbers are shed first.
+///
+/// Never classifies a `partial` or `initial_world_tag` batch into tiers 1–4.
+fn shed_victim_index(queue: &std::collections::VecDeque<QueuedBatch>) -> usize {
+    let is_pure_spatial_action = |a: &J, require_physics: bool| -> bool {
+        let Some(obj) = a.as_object() else { return false };
+        if obj.get("kind").and_then(J::as_str) != Some("set") {
+            return false;
+        }
+        if obj.keys().any(|k| !matches!(k.as_str(), "kind" | "id" | "fields" | "_physics_fields")) {
+            return false;
+        }
+        if require_physics && obj.get("_physics_fields").and_then(J::as_array).is_none_or(|v| v.is_empty()) {
+            return false;
+        }
+        let Some(fields) = obj.get("fields").and_then(J::as_object) else {
+            return false;
+        };
+        !fields.is_empty() && fields.keys().all(|k| continuous_spatial_bit(k) != 0)
+    };
+    let is_non_structural_set_action = |a: &J| -> bool {
+        let Some(obj) = a.as_object() else { return false };
+        if obj.get("kind").and_then(J::as_str) != Some("set") {
+            return false;
+        }
+        if obj.contains_key("attribute_snapshot") {
+            return false;
+        }
+        let Some(fields) = obj.get("fields").and_then(J::as_object) else {
+            return false;
+        };
+        !fields.keys().any(|k| is_structural_field(k))
+    };
+
+    let mut tier2 = None;
+    let mut tier3 = None;
+    let mut tier4 = None;
+    let mut tier5_non_initial = None;
+    let mut tier5_non_partial = None;
+
+    for (idx, b) in queue.iter().enumerate() {
+        if b.partial {
+            continue;
+        }
+        if tier5_non_partial.is_none() {
+            tier5_non_partial = Some(idx);
+        }
+        if b.initial_world_tag {
+            continue;
+        }
+        if tier5_non_initial.is_none() {
+            tier5_non_initial = Some(idx);
+        }
+        if b.actions.is_empty() {
+            continue;
+        }
+        // Tier 1: pure datagram `_physics_fields` spatial set batch (cheapest to drop).
+        if b.actions.iter().all(|a| is_pure_spatial_action(a, true)) {
+            return idx;
+        }
+        // Tier 2: pure continuous spatial set batch.
+        if tier2.is_none() && b.actions.iter().all(|a| is_pure_spatial_action(a, false)) {
+            tier2 = Some(idx);
+            continue;
+        }
+        // Tier 3: non-structural `"set"` batch (e.g. Transparency, Color).
+        if tier3.is_none() && b.actions.iter().all(is_non_structural_set_action) {
+            tier3 = Some(idx);
+            continue;
+        }
+        // Tier 4: any `"set"`-only batch.
+        if tier4.is_none()
+            && b.actions
+                .iter()
+                .all(|a| a.get("kind").and_then(J::as_str) == Some("set"))
+        {
+            tier4 = Some(idx);
+        }
+    }
+
+    tier2
+        .or(tier3)
+        .or(tier4)
+        .or(tier5_non_initial)
+        .or(tier5_non_partial)
+        .unwrap_or(0)
+}
 
 impl LiveWorld {
     pub fn new() -> Self {
@@ -443,21 +881,36 @@ impl LiveWorld {
             return;
         }
         if let Ok(mut queue) = self.inner.pending.lock() {
-            if queue.len() >= BATCH_BACKLOG {
-                // Drop the *oldest*, not the newest: the newest is the state a
-                // person is looking at, and the next `create` for anything
-                // dropped is not coming. Counted, because this is a real loss
-                // and the report must say so rather than present a world that
-                // is quietly missing a piece of itself.
-                queue.pop_front();
-                self.inner.dropped_batches.fetch_add(1, Ordering::Relaxed);
-            }
-            queue.push_back(Batch {
-                actions,
+            queue.push_back(QueuedBatch {
+                actions: actions.into(),
                 counters: counters.clone(),
                 initial_world_tag,
-                published_at: Some(std::time::Instant::now()),
+                partial: false,
+                published_at: std::time::Instant::now(),
             });
+            let backlog_cap = effective_batch_backlog();
+            let next_at = self
+                .inner
+                .next_coalesce_at
+                .load(Ordering::Relaxed)
+                .max(coalesce_backlog_threshold());
+            if queue.len() >= next_at || queue.len() > backlog_cap {
+                if let Ok(mut scratch) = self.inner.coalesce_scratch.lock() {
+                    let (seen, keep) = &mut *scratch;
+                    coalesce_spatial_sets(&mut queue, seen, keep);
+                }
+                let stride = (queue.len() / 4).max(4);
+                self.inner
+                    .next_coalesce_at
+                    .store(queue.len().saturating_add(stride), Ordering::Relaxed);
+            }
+            while queue.len() > backlog_cap {
+                // Five-tier shedding: datagram physics spatial -> pure spatial ->
+                // non-structural set -> any set -> oldest non-partial batch.
+                let idx = shed_victim_index(&queue);
+                queue.remove(idx);
+                self.inner.dropped_batches.fetch_add(1, Ordering::Relaxed);
+            }
         }
         self.set_counters(counters);
     }
@@ -478,16 +931,111 @@ impl LiveWorld {
             Ok(queue) => queue,
             Err(poisoned) => poisoned.into_inner(),
         };
-        queue.drain(..).collect()
+        let out = queue.drain(..).map(|batch| Batch {
+            actions: batch.actions.into(),
+            counters: batch.counters,
+            initial_world_tag: batch.initial_world_tag,
+            published_at: Some(batch.published_at),
+        }).collect();
+        let threshold = coalesce_backlog_threshold();
+        self.inner
+            .next_coalesce_at
+            .store(threshold, Ordering::Relaxed);
+        if queue.capacity() > 64 {
+            queue.shrink_to(64);
+        }
+        if let Ok(mut scratch) = self.inner.coalesce_scratch.try_lock() {
+            if scratch.0.capacity() > 256 {
+                scratch.0.clear();
+                scratch.0.shrink_to(64);
+            }
+            if scratch.1.capacity() > 256 {
+                scratch.1.clear();
+                scratch.1.shrink_to(64);
+            }
+        }
+        out
     }
 
-    /// How many batches are waiting. Zero means the editor has caught up.
+    /// Take at most one action. Leave the unconsumed tail in the bounded FIFO
+    /// and deliver the batch boundary only with its last action (or by itself).
+    pub fn take_replication_step(&self, deadline: std::time::Instant) -> Option<ReplicationStep> {
+        let mut queue = self.inner.pending.lock().unwrap_or_else(|err| err.into_inner());
+        // Lock contention counts against the deadline. **A drop is a counted
+        // loss, not an off switch**: gating here on `dropped() != 0` froze the
+        // drain for the rest of any session that overflowed once (capture
+        // 2026-12-08: 4096 batches waiting, minutes-old data, and no local
+        // character), because the producer had already discarded the oldest
+        // batches and nothing here would ever see zero again.
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let batch = queue.front_mut()?;
+        let action = batch.actions.pop_front();
+        let published_at = batch.published_at;
+        let completed = if batch.actions.is_empty() {
+            queue.pop_front().map(|batch| (batch.counters, batch.initial_world_tag))
+        } else {
+            batch.partial = true;
+            None
+        };
+        let threshold = coalesce_backlog_threshold();
+        if queue.len() < threshold {
+            self.inner
+                .next_coalesce_at
+                .store(threshold, Ordering::Relaxed);
+        }
+        if queue.is_empty() && queue.capacity() > 64 {
+            queue.shrink_to(64);
+        }
+        Some(ReplicationStep { action, published_at, completed })
+    }
+
+    /// Take a bounded prefix from one batch. A partially consumed batch retains
+    /// its timestamp and marker; no action or batch boundary is reordered.
+    pub fn take_replication_chunk(&self, deadline: std::time::Instant, limit: usize) -> Option<ReplicationChunk> {
+        if limit == 0 { return None; }
+        let mut queue = self.inner.pending.lock().unwrap_or_else(|err| err.into_inner());
+        if std::time::Instant::now() >= deadline { return None; }
+        let batch = queue.front_mut()?;
+        let count = limit.min(batch.actions.len());
+        let actions = batch.actions.drain(..count).collect();
+        let published_at = batch.published_at;
+        let completed = if batch.actions.is_empty() {
+            queue.pop_front().map(|batch| (batch.counters, batch.initial_world_tag))
+        } else {
+            batch.partial = true;
+            None
+        };
+        let threshold = coalesce_backlog_threshold();
+        if queue.len() < threshold {
+            self.inner
+                .next_coalesce_at
+                .store(threshold, Ordering::Relaxed);
+        }
+        if queue.is_empty() && queue.capacity() > 64 {
+            queue.shrink_to(64);
+        }
+        Some(ReplicationChunk { actions, published_at, completed })
+    }
+
+    /// How many batches are waiting, including any partially consumed batch.
     pub fn pending(&self) -> usize {
         self.inner
             .pending
             .lock()
             .map(|queue| queue.len())
             .unwrap_or(0)
+    }
+
+    /// Age of the oldest waiting batch in the queue, mirroring Roblox 0.735
+    /// `ProcessPacketsJob` head-wait-time catch-up escalation.
+    pub fn oldest_batch_age(&self) -> Option<std::time::Duration> {
+        self.inner
+            .pending
+            .lock()
+            .ok()
+            .and_then(|queue| queue.front().map(|b| b.published_at.elapsed()))
     }
 
     /// Queue a remote message for this handover only. The worker validates the
@@ -501,9 +1049,60 @@ impl LiveWorld {
                 let values = serde_json::to_vec(&reply.values).map_err(|_| "invalid remote arguments")?.len();
                 values + reply.error.as_ref().map_or(0, |e| e.chars().take(4096).count())
             }
+            ClientRemote::HumanoidState { humanoid, root, .. } => {
+                if humanoid.len() > 32 || root.len() > 32 { return Err("invalid humanoid state reference"); }
+                humanoid.len() + root.len() + 4
+            }
+            ClientRemote::WorkspaceToolEquip { humanoid, tool } => {
+                if humanoid.is_empty() || humanoid.len() > 32 || tool.is_empty() || tool.len() > 32 {
+                    return Err("invalid workspace tool equip");
+                }
+                humanoid.len() + tool.len()
+            }
+            ClientRemote::ToolParent { tool, parent } => {
+                if tool.len() > 32 || parent.len() > 32 { return Err("invalid tool reference"); }
+                tool.len() + parent.len()
+            }
+            ClientRemote::RightGripCreate { guid, tool, hand, handle, c0, c1 } => {
+                if guid.is_empty() || guid.len() > 32
+                    || tool.is_empty() || tool.len() > 32
+                    || hand.is_empty() || hand.len() > 32
+                    || handle.is_empty() || handle.len() > 32
+                {
+                    return Err("invalid right grip reference");
+                }
+                let c0_len = serde_json::to_vec(c0).map_err(|_| "invalid right grip c0")?.len();
+                let c1_len = serde_json::to_vec(c1).map_err(|_| "invalid right grip c1")?.len();
+                guid.len() + tool.len() + hand.len() + handle.len() + c0_len + c1_len
+            }
+            ClientRemote::RightGripChange { guid, property, value } => {
+                if guid.is_empty() || guid.len() > 32
+                    || !matches!(property.as_str(), "C0" | "C1" | "Part0" | "Part1" | "Enabled")
+                {
+                    return Err("invalid right grip change");
+                }
+                let val_len = serde_json::to_vec(value).map_err(|_| "invalid right grip value")?.len();
+                guid.len() + property.len() + val_len
+            }
+            ClientRemote::RightGripRemove { guid } => {
+                if guid.is_empty() || guid.len() > 32 { return Err("invalid right grip reference"); }
+                guid.len()
+            }
             ClientRemote::ResetCharacter(character) => {
                 if character.len() > 32 { return Err("invalid character reference"); }
                 character.len()
+            }
+            ClientRemote::NativeInteraction { target, action, coords } => {
+                if target.is_empty() || target.len() > 32 || coords.len() > 2 || !matches!(action.as_str(),
+                    "DetectorClick" | "ToolActivated" | "ToolDeactivated" | "MouseButton1Down" | "MouseButton1Up" | "MouseButton1Click" |
+                    "MouseButton2Down" | "MouseButton2Up" | "MouseButton2Click") {
+                    return Err("invalid native interaction");
+                }
+                target.len() + action.len() + coords.len() * 4
+            }
+            ClientRemote::PromptAction { prompt, .. } => {
+                if prompt.is_empty() || prompt.len() > 32 { return Err("invalid prompt reference"); }
+                prompt.len() + 1
             }
             ClientRemote::Contacts(contacts) => {
                 if contacts.is_empty() || contacts.len() > 64 || contacts.iter().any(|c| {
@@ -527,6 +1126,44 @@ impl LiveWorld {
         }
         queue.push_back((message, bytes));
         Ok(())
+    }
+
+    /// A state transition observed while stepping our owned character.
+    pub fn queue_humanoid_state(&self, humanoid: String, root: String, state: u32) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::HumanoidState { humanoid, root, state })
+    }
+
+    pub fn queue_workspace_tool_equip(&self, humanoid: String, tool: String) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::WorkspaceToolEquip { humanoid, tool })
+    }
+
+    pub fn queue_tool_parent(&self, tool: String, parent: String) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::ToolParent { tool, parent })
+    }
+
+    pub fn queue_right_grip_create(
+        &self,
+        guid: String,
+        tool: String,
+        hand: String,
+        handle: String,
+        c0: J,
+        c1: J,
+    ) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::RightGripCreate { guid, tool, hand, handle, c0, c1 })
+    }
+
+    pub fn queue_right_grip_change(
+        &self,
+        guid: String,
+        property: String,
+        value: J,
+    ) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::RightGripChange { guid, property, value })
+    }
+
+    pub fn queue_right_grip_remove(&self, guid: String) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::RightGripRemove { guid })
     }
 
     pub fn queue_remote_event(&self, event: ServerEvent) -> Result<(), &'static str> {
@@ -556,6 +1193,16 @@ impl LiveWorld {
 
     /// Queue only observed physical transitions; the receiver validates them
     /// against the current session's player, character, and listener.
+    /// Only local prompt input causes this; the session checks the received
+    /// target, local player and negotiated descriptor before encoding.
+    pub fn queue_native_interaction(&self, target: String, action: String, coords: Vec<i32>) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::NativeInteraction { target, action, coords })
+    }
+
+    pub fn queue_prompt_action(&self, prompt: String, action: PromptAction) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::PromptAction { prompt, action })
+    }
+
     pub fn queue_contacts(&self, contacts: Vec<ContactTransition>) -> Result<(), &'static str> {
         self.queue_remote(ClientRemote::Contacts(contacts))
     }
@@ -578,6 +1225,23 @@ impl LiveWorld {
 
     pub fn pending_client_replies(&self) -> usize {
         self.inner.remote_outgoing.lock().map(|q| q.iter().filter(|(m, _)| matches!(m, ClientRemote::Reply(_))).count()).unwrap_or(0)
+    }
+
+    pub fn pending_right_grip_ops(&self) -> (usize, usize, usize) {
+        self.inner.remote_outgoing.lock().map(|q| {
+            let mut creates = 0;
+            let mut changes = 0;
+            let mut removes = 0;
+            for (m, _) in q.iter() {
+                match m {
+                    ClientRemote::RightGripCreate { .. } => creates += 1,
+                    ClientRemote::RightGripChange { .. } => changes += 1,
+                    ClientRemote::RightGripRemove { .. } => removes += 1,
+                    _ => {}
+                }
+            }
+            (creates, changes, removes)
+        }).unwrap_or((0, 0, 0))
     }
 
     pub(crate) fn take_client_remotes(&self) -> Vec<ClientRemote> {
@@ -647,7 +1311,37 @@ impl LiveWorld {
         velocity: [f64; 3],
         grounded: bool,
     ) -> bool {
+        self.set_character_pose_with_state_at(
+            root,
+            position,
+            rotation,
+            velocity,
+            grounded,
+            if grounded { 8 } else { 5 },
+            std::time::Instant::now(),
+        )
+    }
+
+    /// Publish a stepped character pose with its exact `Enum.HumanoidStateType`
+    /// byte and the instant the physics step produced it.
+    ///
+    /// Re-publishing the exact same `produced_at` instant (for example on a UI
+    /// frame that reused the previous play presentation while the worker is
+    /// still stepping) does NOT re-arm the uplink, preventing duplicate frozen
+    /// poses from being sent to the server with advancing wire timestamps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_character_pose_with_state_at(
+        &self,
+        root: u64,
+        position: [f32; 3],
+        rotation: [f64; 9],
+        velocity: [f64; 3],
+        grounded: bool,
+        humanoid_state: u8,
+        produced_at: std::time::Instant,
+    ) -> bool {
         if root == 0
+            || humanoid_state > 18
             || !position.iter().all(|v| v.is_finite())
             || !rotation.iter().all(|v| v.is_finite())
             || !velocity.iter().all(|v| v.is_finite())
@@ -660,10 +1354,20 @@ impl LiveWorld {
             rotation,
             velocity,
             grounded,
+            humanoid_state,
         };
         match self.inner.pose.lock() {
             Ok(mut slot) => {
-                *slot = Some((std::time::Instant::now(), pose));
+                if let Some(existing) = slot.as_ref() {
+                    if existing.at == produced_at && existing.pose == pose {
+                        return true;
+                    }
+                }
+                *slot = Some(PoseSlot {
+                    at: produced_at,
+                    pose,
+                    unsent: true,
+                });
                 true
             }
             Err(_) => false,
@@ -680,14 +1384,25 @@ impl LiveWorld {
 
     /// The last pose, if one is younger than [`POSE_STALE_MS`].
     ///
-    /// `None` before the editor has written one, and after it stops writing:
-    /// a session that kept sending an old pose would be telling the server about
-    /// a character that is no longer where the frame says it is, which is the
-    /// one thing a client's own root frame must not do.
+    /// Non-consuming peek used by contact/event helpers and ownership checks.
     pub fn character_pose(&self) -> Option<CharacterPose> {
         let slot = self.inner.pose.lock().ok()?;
-        let (at, pose) = (*slot)?;
-        (at.elapsed() <= std::time::Duration::from_millis(POSE_STALE_MS)).then_some(pose)
+        let entry = (*slot)?;
+        (entry.at.elapsed() <= std::time::Duration::from_millis(POSE_STALE_MS)).then_some(entry.pose)
+    }
+
+    /// Consume the latest unsent character pose for the physics uplink,
+    /// returning `(produced_at, pose)` so the sender stamps the frame with its
+    /// true simulation time and never resends the same frozen pose across
+    /// multiple 50 Hz ticks when frame rate is below 50 FPS.
+    pub fn take_unsent_character_pose(&self) -> Option<(std::time::Instant, CharacterPose)> {
+        let mut slot = self.inner.pose.lock().ok()?;
+        let entry = slot.as_mut()?;
+        if !entry.unsent || entry.at.elapsed() > std::time::Duration::from_millis(POSE_STALE_MS) {
+            return None;
+        }
+        entry.unsent = false;
+        Some((entry.at, entry.pose))
     }
 
     pub fn request_stop(&self) {
@@ -773,6 +1488,59 @@ mod tests {
     }
 
     #[test]
+    fn replication_deadline_preserves_a_partial_batch_and_its_marker() {
+        use std::time::{Duration, Instant};
+
+        let live = LiveWorld::new();
+        let expired = Instant::now();
+        let next = || live.take_replication_step(Instant::now() + Duration::from_secs(1));
+        live.publish_with_initial_tag(vec![create("a"), create("b")], counters(2), true);
+        assert!(live.take_replication_step(expired).is_none());
+
+        let first = next().unwrap();
+        assert_eq!(first.action.unwrap()["id"], "a");
+        assert!(first.completed.is_none());
+        assert_eq!(live.pending(), 1);
+        assert!(live.take_replication_step(expired).is_none());
+
+        live.publish_with_initial_tag(Vec::new(), counters(2), true);
+        live.publish(vec![create("c")], counters(3));
+        let last = next().unwrap();
+        assert_eq!(last.action.unwrap()["id"], "b");
+        assert_eq!(last.published_at, first.published_at);
+        let (counters, marker) = last.completed.unwrap();
+        assert_eq!(counters.instances, 2);
+        assert!(marker);
+
+        let marker_only = next().unwrap();
+        assert!(marker_only.action.is_none());
+        assert!(marker_only.completed.unwrap().1);
+        assert_eq!(next().unwrap().action.unwrap()["id"], "c");
+        assert!(next().is_none());
+    }
+
+    #[test]
+    fn bounded_chunks_preserve_order_partial_batches_and_markers() {
+        use std::time::{Duration, Instant};
+        let live = LiveWorld::new();
+        live.publish_with_initial_tag(vec![create("a"), create("b"), create("c")], counters(3), true);
+        live.publish_with_initial_tag(Vec::new(), counters(3), true);
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        assert!(live.take_replication_chunk(deadline(), 0).is_none());
+        assert!(live.take_replication_chunk(Instant::now(), 2).is_none());
+        let a = live.take_replication_chunk(deadline(), 2).unwrap();
+        assert_eq!(a.actions.iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(a.completed.is_none());
+        let b = live.take_replication_chunk(deadline(), 2).unwrap();
+        assert_eq!(b.actions[0]["id"], "c");
+        assert_eq!(a.published_at, b.published_at);
+        assert!(b.completed.unwrap().1);
+        let marker = live.take_replication_chunk(deadline(), 2).unwrap();
+        assert!(marker.actions.is_empty() && marker.completed.unwrap().1);
+        assert!(live.take_replication_chunk(deadline(), 2).is_none());
+    }
+
+    #[test]
     fn taking_empties_the_queue_and_the_second_take_is_empty() {
         let live = LiveWorld::new();
         live.publish(vec![create("a")], counters(1));
@@ -802,6 +1570,26 @@ mod tests {
         let taken = live.take();
         let last = taken.last().expect("a batch");
         assert_eq!(last.actions[0]["id"], format!("p{}", BATCH_BACKLOG + 2));
+    }
+
+    #[test]
+    fn backlog_sheds_pure_set_batches_before_dropping_creates() {
+        let live = LiveWorld::new();
+        live.publish(vec![create("hero")], counters(0));
+        // Use a non-spatial field so `coalesce_spatial_sets` does not drop
+        // empty/superseded spatial batches before the backlog cap is reached.
+        let set_action = serde_json::json!({"kind": "set", "id": "hero", "fields": {"Transparency": 0.5}});
+        for i in 1..BATCH_BACKLOG {
+            live.publish(vec![set_action.clone()], counters(i));
+        }
+        // Queue is now full: 1 create + (BATCH_BACKLOG - 1) set-only batches.
+        // Publishing one more create must evict an old set batch, keeping "hero".
+        live.publish(vec![create("newest")], counters(BATCH_BACKLOG));
+        assert_eq!(live.pending(), BATCH_BACKLOG);
+        assert_eq!(live.dropped(), 1);
+        let taken = live.take();
+        assert_eq!(taken.first().unwrap().actions[0]["id"], "hero");
+        assert_eq!(taken.last().unwrap().actions[0]["id"], "newest");
     }
 
     #[test]
@@ -861,6 +1649,21 @@ mod tests {
         assert!(matches!(&live.take_client_remotes()[0], ClientRemote::Contacts(c) if c.len() == 1 && c[0].began));
         live.request_stop();
         assert!(live.queue_contacts(vec![ContactTransition { part: "1:2".into(), other: "1:3".into(), listener: "1:4".into(), began: false }]).is_err());
+    }
+
+    #[test]
+    fn humanoid_state_queue_is_session_local_and_ordered() {
+        let first = LiveWorld::new();
+        let other = LiveWorld::new();
+        first.queue_humanoid_state("1:3".into(), "1:4".into(), 8).unwrap();
+        first.queue_humanoid_state("1:3".into(), "1:4".into(), 15).unwrap();
+        assert!(first.queue_humanoid_state("x".repeat(33), "1:4".into(), 15).is_err());
+        assert!(other.take_client_remotes().is_empty());
+        let batch = first.take_client_remotes();
+        assert!(matches!(&batch[0], ClientRemote::HumanoidState { state: 8, .. }));
+        assert!(matches!(&batch[1], ClientRemote::HumanoidState { state: 15, .. }));
+        first.request_stop();
+        assert!(first.queue_humanoid_state("1:3".into(), "1:4".into(), 8).is_err());
     }
 
     #[test]
@@ -942,5 +1745,285 @@ mod tests {
         assert!(stalled.stalled());
         assert!(stalled.line().contains("1353"), "{}", stalled.line());
         assert!(!counters(1).stalled(), "a world with instances is not stalled");
+    }
+
+    #[test]
+    fn coalesces_superseded_spatial_sets_under_backlog_without_crossing_barriers() {
+        let live = LiveWorld::new();
+        // Publish 24 batches of continuous spatial updates with an event barrier
+        // and an edge-triggered non-spatial property (`Playing`) in the middle.
+        for i in 0..10u32 {
+            live.publish(
+                vec![serde_json::json!({
+                    "kind": "set",
+                    "id": "1:5",
+                    "fields": {"CFrame": i, "AssemblyLinearVelocity": [i, 0, 0]}
+                })],
+                counters(i as usize),
+            );
+        }
+        // Edge-triggered sound toggle must never be dropped.
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:9", "fields": {"Playing": false}})],
+            counters(10),
+        );
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:9", "fields": {"Playing": true}})],
+            counters(11),
+        );
+        // Causal event barrier: spatial state before the event must stay intact.
+        live.publish(
+            vec![serde_json::json!({"kind": "event", "id": "1:2", "name": "Fire", "arguments": []})],
+            counters(12),
+        );
+        for i in 13..32u32 {
+            live.publish(
+                vec![serde_json::json!({
+                    "kind": "set",
+                    "id": "1:5",
+                    "fields": {"CFrame": i, "AssemblyLinearVelocity": [i, 0, 0]}
+                })],
+                counters(i as usize),
+            );
+        }
+        // Coalescing triggered at >= 16 batches: dropped older CFrame duplicates,
+        // kept the pre-event CFrame (9), both Playing toggles, the event, and
+        // the latest post-event CFrame (31).
+        assert_eq!(live.dropped(), 0, "coalescing must not count as dropped batches");
+        let actions: Vec<J> = live.take().into_iter().flat_map(|b| b.actions).collect();
+        let cframes: Vec<u64> = actions
+            .iter()
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        assert_eq!(cframes.first().copied(), Some(9), "pre-event latest CFrame preserved: {cframes:?}");
+        assert_eq!(cframes.last().copied(), Some(31), "post-event latest CFrame preserved: {cframes:?}");
+        assert!(cframes.len() <= 8, "duplicate spatial updates should be collapsed: {cframes:?}");
+        let playings: Vec<bool> = actions
+            .iter()
+            .filter_map(|a| a.get("fields")?.get("Playing")?.as_bool())
+            .collect();
+        assert_eq!(playings, vec![false, true], "edge-triggered Playing writes must never coalesce");
+        assert!(actions.iter().any(|a| a["kind"] == "event"), "event barrier preserved");
+    }
+
+    #[test]
+    fn coalesces_physics_fields_without_dropping_authoritative_cframe_or_partial_batch() {
+        let live = LiveWorld::new();
+        // Front batch has two actions; partially consume the first so `partial = true`.
+        live.publish(
+            vec![
+                serde_json::json!({"kind": "set", "id": "1:5", "fields": {"CFrame": 100}}),
+                serde_json::json!({"kind": "set", "id": "1:5", "fields": {"CFrame": 101}}),
+            ],
+            counters(0),
+        );
+        let step = live
+            .take_replication_step(std::time::Instant::now() + std::time::Duration::from_secs(1))
+            .expect("first step");
+        assert_eq!(step.action.unwrap()["fields"]["CFrame"], 100);
+        assert!(step.completed.is_none(), "front batch should now be partial");
+
+        // Publish an authoritative reliable 0x83 CFrame (no _physics_fields),
+        // followed by 20 datagram physics CFrames tagged with _physics_fields.
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:5", "fields": {"CFrame": 200}})],
+            counters(1),
+        );
+        for i in 1..=28u32 {
+            live.publish(
+                vec![serde_json::json!({
+                    "kind": "set",
+                    "id": "1:5",
+                    "_physics_fields": ["ReplicationPV", "CFrame"],
+                    "fields": {"CFrame": 300 + i}
+                })],
+                counters(1 + i as usize),
+            );
+        }
+
+        let actions: Vec<J> = live.take().into_iter().flat_map(|b| b.actions).collect();
+        let cframes: Vec<u64> = actions
+            .iter()
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        assert_eq!(cframes.first().copied(), Some(101), "partial front batch preserved: {cframes:?}");
+        assert!(cframes.contains(&200), "authoritative non-physics CFrame never dropped by _physics_fields: {cframes:?}");
+        assert_eq!(cframes.last().copied(), Some(328), "latest datagram CFrame kept: {cframes:?}");
+        assert!(
+            actions.iter().all(|a| !a["fields"].as_object().unwrap().is_empty()),
+            "empty _physics_fields skeletons must be removed: {actions:?}"
+        );
+        assert!(cframes.len() <= 8, "duplicate _physics_fields batches must collapse: {cframes:?}");
+    }
+
+    #[test]
+    fn non_spatial_set_is_barrier_and_shedding_prefers_physics_sets() {
+        let live = LiveWorld::new();
+        // Pre-anchor CFrame (1) -> CFrame (2) -> Anchored=true -> CFrame (3..22)
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:7", "fields": {"CFrame": 1}})],
+            counters(0),
+        );
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:7", "fields": {"CFrame": 2}})],
+            counters(1),
+        );
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:7", "fields": {"Anchored": true}})],
+            counters(2),
+        );
+        for i in 3..25u32 {
+            live.publish(
+                vec![serde_json::json!({"kind": "set", "id": "1:7", "fields": {"CFrame": i}})],
+                counters(i as usize),
+            );
+        }
+        let actions: Vec<J> = live.take().into_iter().flat_map(|b| b.actions).collect();
+        let cframes: Vec<u64> = actions
+            .iter()
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        assert_eq!(cframes.first().copied(), Some(2), "pre-Anchored CFrame preserved: {cframes:?}");
+        assert_eq!(cframes.last().copied(), Some(24), "post-Anchored latest CFrame preserved: {cframes:?}");
+
+        // Shedding tier order: _physics_fields spatial < pure spatial < non-structural set < structural set < create.
+        let mut q = std::collections::VecDeque::new();
+        let push = |q: &mut std::collections::VecDeque<QueuedBatch>, action: J, partial: bool| {
+            q.push_back(QueuedBatch {
+                actions: vec![action].into(),
+                counters: counters(0),
+                initial_world_tag: false,
+                partial,
+                published_at: std::time::Instant::now(),
+            });
+        };
+        push(&mut q, serde_json::json!({"kind": "set", "id": "1:1", "_physics_fields": ["CFrame"], "fields": {"CFrame": 0}}), true);
+        push(&mut q, create("hero"), false);
+        push(&mut q, serde_json::json!({"kind": "set", "id": "1:1", "fields": {"Parent": "1:0"}}), false);
+        push(&mut q, serde_json::json!({"kind": "set", "id": "1:1", "fields": {"Transparency": 0.5}}), false);
+        push(&mut q, serde_json::json!({"kind": "set", "id": "1:1", "fields": {"CFrame": 1}}), false);
+        push(&mut q, serde_json::json!({"kind": "set", "id": "1:1", "_physics_fields": ["CFrame"], "fields": {"CFrame": 2}}), false);
+
+        // Tier 1 picks index 5 (non-partial _physics_fields), never partial index 0.
+        assert_eq!(shed_victim_index(&q), 5);
+        q.remove(5);
+        // Tier 2 picks index 4 (pure spatial).
+        assert_eq!(shed_victim_index(&q), 4);
+        q.remove(4);
+        // Tier 3 picks index 3 (non-structural Transparency).
+        assert_eq!(shed_victim_index(&q), 3);
+        q.remove(3);
+        // Tier 4 picks index 2 (structural Parent set).
+        assert_eq!(shed_victim_index(&q), 2);
+        q.remove(2);
+        // Tier 5 picks index 1 (create), still skipping partial index 0.
+        assert_eq!(shed_victim_index(&q), 1);
+    }
+
+    #[test]
+    fn datagram_physics_coalesces_across_unrelated_events_while_preserving_reliable_barriers() {
+        let live = LiveWorld::new();
+        // Reliable 0x83 CFrame on 1:6 before an event must stay intact across
+        // the event barrier, while interleaved unreliable _physics_fields on
+        // 1:5 collapse across unrelated events/creates.
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:6", "fields": {"CFrame": 10}})],
+            counters(0),
+        );
+        for i in 1..=12u32 {
+            live.publish(
+                vec![serde_json::json!({
+                    "kind": "set",
+                    "id": "1:5",
+                    "_physics_fields": ["ReplicationPV", "CFrame"],
+                    "fields": {"CFrame": i}
+                })],
+                counters(i as usize * 2 - 1),
+            );
+            live.publish(
+                vec![serde_json::json!({
+                    "kind": "event",
+                    "id": format!("1:{}", 20 + i),
+                    "name": "SoundSync",
+                    "arguments": []
+                })],
+                counters(i as usize * 2),
+            );
+        }
+        live.publish(
+            vec![serde_json::json!({"kind": "set", "id": "1:6", "fields": {"CFrame": 99}})],
+            counters(25),
+        );
+        let actions: Vec<J> = live.take().into_iter().flat_map(|b| b.actions).collect();
+        let phys_cframes: Vec<u64> = actions
+            .iter()
+            .filter(|a| a.get("id").and_then(J::as_str) == Some("1:5"))
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        let reliable_cframes: Vec<u64> = actions
+            .iter()
+            .filter(|a| a.get("id").and_then(J::as_str) == Some("1:6"))
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        let events = actions.iter().filter(|a| a["kind"] == "event").count();
+        assert_eq!(events, 12, "all reliable events must be preserved");
+        assert_eq!(reliable_cframes, vec![10, 99], "reliable 0x83 CFrames must not cross event barriers");
+        assert_eq!(phys_cframes.last().copied(), Some(12), "latest datagram physics CFrame preserved: {phys_cframes:?}");
+        assert!(
+            phys_cframes.len() <= 5,
+            "unreliable _physics_fields should coalesce across unrelated events: {phys_cframes:?}"
+        );
+    }
+
+    #[test]
+    fn isr_replication_pv_and_motor6d_kinematics_coalesce_under_backlog() {
+        let live = LiveWorld::new();
+        assert!(live.oldest_batch_age().is_none());
+        for i in 1..=14u32 {
+            live.publish(
+                vec![
+                    serde_json::json!({
+                        "kind": "set",
+                        "id": "1:50",
+                        "_physics_fields": ["ReplicationPV", "CFrame", "AssemblyLinearVelocity"],
+                        "fields": {
+                            "ReplicationPV": {"position": [i, 0, 0]},
+                            "CFrame": i,
+                            "AssemblyLinearVelocity": {"$vector3": [1.0, 0.0, 0.0]}
+                        }
+                    }),
+                    serde_json::json!({
+                        "kind": "set",
+                        "id": "1:51",
+                        "_physics_fields": ["ReplicateCurrentOffset6D", "ReplicateCurrentAngle6D"],
+                        "fields": {
+                            "ReplicateCurrentOffset6D": {"$vector3": [0.0, i as f64, 0.0]},
+                            "ReplicateCurrentAngle6D": {"$vector3": [0.0, 0.1 * i as f64, 0.0]}
+                        }
+                    }),
+                ],
+                counters(i as usize),
+            );
+        }
+        assert!(live.oldest_batch_age().is_some());
+        let actions: Vec<J> = live.take().into_iter().flat_map(|b| b.actions).collect();
+        let pv_writes: Vec<u64> = actions
+            .iter()
+            .filter(|a| a.get("id").and_then(J::as_str) == Some("1:50"))
+            .filter_map(|a| a.get("fields")?.get("CFrame")?.as_u64())
+            .collect();
+        let motor_writes: usize = actions
+            .iter()
+            .filter(|a| a.get("id").and_then(J::as_str) == Some("1:51"))
+            .count();
+        assert_eq!(pv_writes.last().copied(), Some(14));
+        assert!(
+            pv_writes.len() <= 5,
+            "ISR ReplicationPV+CFrame sets must coalesce instead of acting as barriers: {pv_writes:?}"
+        );
+        assert!(
+            motor_writes <= 5,
+            "ISR Motor6D ReplicateCurrent* sets must coalesce under backlog: {motor_writes}"
+        );
     }
 }

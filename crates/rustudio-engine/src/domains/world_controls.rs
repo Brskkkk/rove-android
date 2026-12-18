@@ -433,7 +433,7 @@ fn skateboards(lua: &Lua) -> mlua::Result<()> {
             // A humanoid's root over the board, its feet on it.
             for h in d.dom.descendants().filter(|i| i.class == "Humanoid").map(|i| i.referent()) {
                 let model = d.dom.get_by_ref(h).map(|i| i.parent()).unwrap_or_else(Ref::none);
-                let Some(root) = d.dom.get_by_ref(model).and_then(|m| m.children().iter().copied().find(|c| d.dom.get_by_ref(*c).is_some_and(|i| i.name == "HumanoidRootPart"))) else { continue };
+                let Some(root) = d.character_root(model) else { continue };
                 let Some(rx) = xf(d, root, "CFrame") else { continue };
                 let local = bx.rot.transpose() * (rx.pos - bx.pos);
                 let hip = f32p(d, h, "HipHeight", 2.0);

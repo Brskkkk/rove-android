@@ -26,6 +26,7 @@ pub use rustudio_account::studio_target;
 
 pub mod grass_stream;
 pub mod sim_clock;
+pub mod client_flags;
 pub mod heap;
 pub mod load_trace;
 pub mod log;

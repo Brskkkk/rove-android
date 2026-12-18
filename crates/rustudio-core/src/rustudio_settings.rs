@@ -250,6 +250,8 @@ pub const OPTS: &[Opt] = &[
     Opt { key: "shadows", cat: "Performance", label: "Shadow quality", desc: "Reduced draws smaller sun shadow tiles. Off also disables local light shadows.", env: "RUSTUDIO_PERF_SHADOWS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "grass", cat: "Performance", label: "Grass detail", desc: "Reduced grows fewer blades over a shorter distance.", env: "RUSTUDIO_PERF_GRASS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "bloom", cat: "Performance", label: "Glow effects", desc: "Controls the bloom glow around bright surfaces.", env: "RUSTUDIO_PERF_BLOOM", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
+    Opt { key: "game_fps_on", cat: "Performance", label: "Cap game frame rate", desc: "Caps a playing game, as the official client does. Uncapped, a phone builds frames no screen shows and charges them to the simulation (2026-12-08 capture: 4.9-28 fps).", env: "RUSTUDIO_GAME_FPS_ON", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
+    Opt { key: "game_fps", cat: "Performance", label: "Game frame rate cap", desc: "The rate a playing game steps and draws at, like the official client's Frame Rate Cap (also a row in the in-game menu): 60, 90, 120, 144 - the rates phones present at.", env: "RUSTUDIO_GAME_FPS", kind: OptKind::Choice(GAME_FPS_CHOICES) },
     Opt { key: "fps", cat: "Performance", label: "Editor frame limit", desc: "Limits scheduled editor and playtest redraws. Input and window changes can redraw immediately.", env: "RUSTUDIO_PERF_FPS", kind: OptKind::Choice(FPS_PRESETS) },
     Opt { key: "present", cat: "Performance", label: "Presentation", desc: "Low latency shows each finished frame at the next screen refresh without waiting for one, like Studio, and paces redraws to the frame limit (the screen's refresh rate when Unlimited). Wait for vsync blocks each frame on the refresh. Applies after a restart.", env: "RUSTUDIO_PERF_PRESENT", kind: OptKind::Choice(&[("mailbox", "Low latency"), ("fifo", "Wait for vsync")]) },
     Opt { key: "idle", cat: "Performance", label: "Idle grass animation", desc: "Pauses grass animation redraws while the editor is idle.", env: "RUSTUDIO_PERF_IDLE", kind: OptKind::Choice(&[("animate", "Animate"), ("pause", "Pause when idle")]) },
@@ -488,6 +490,19 @@ pub fn tick() {
 
 fn env(name: &str) -> Option<String> {
     std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
+
+fn resolve_pin_big(android: bool, env: Option<&str>) -> bool {
+    android && !env.is_some_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+    })
+}
+
+/// Prefer the fast cores for the Android frame thread unless
+/// `RUSTUDIO_PIN_BIG=0` (`false`, `off`) explicitly disables pinning.
+pub fn pin_big() -> bool {
+    resolve_pin_big(cfg!(target_os = "android"), env("RUSTUDIO_PIN_BIG").as_deref())
 }
 
 /// The solver: `RUSTUDIO_SOLVER` (as before: unset/empty/studio, rapier,
@@ -845,18 +860,29 @@ pub fn weak_gpu() -> bool {
 
 /// A Performance row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
-    choice_default_for(key, weak_gpu(), cfg!(target_os = "android"))
+    choice_default_for(
+        key,
+        weak_gpu(),
+        cfg!(target_os = "android"),
+        crate::heap::memory_tier(),
+    )
 }
 
 /// `choice_default` by its inputs: Graphics quality is Automatic on a weak
 /// GPU (and every phone counts as one: gpu_caps.rs `weak_reason`); on
-/// Android the 3D resolution starts at 75% — the first phone measurements
-/// fell well under the display's rate at full resolution, and at a phone's
-/// pixel density three quarters reads as sharp — until the dialog says
-/// otherwise.
-fn choice_default_for(key: &str, weak: bool, android: bool) -> Option<&'static str> {
+/// Android the 3D resolution starts at 75% (or 50% on UltraLow / 32-bit
+/// <= 3.5 GB devices such as 2048×1536 tablets, cutting HDR/depth/PostFX
+/// VRAM and GPU fillrate 2.25× while keeping 2D GUI text at native sharpness)
+/// — until the dialog says otherwise.
+fn choice_default_for(
+    key: &str,
+    weak: bool,
+    android: bool,
+    tier: crate::heap::MemoryTier,
+) -> Option<&'static str> {
     match key {
         "quality" if weak => Some("automatic"),
+        "resolution" if android && tier == crate::heap::MemoryTier::UltraLow => Some("50"),
         "resolution" if android => Some("75"),
         _ => None,
     }
@@ -947,6 +973,79 @@ pub fn fps_limit() -> Option<f32> {
     parse_fps(&v)
 }
 
+pub const GAME_FPS_DEFAULT: &str = "60";
+/// The official client's Frame Rate Cap row: the rates phones present at (a
+/// 165 Hz panel is served by 144, a 48 Hz one by 60).
+pub const GAME_FPS_CHOICES: &[(&str, &str)] = &[
+    ("60", "60 FPS"),
+    ("90", "90 FPS"),
+    ("120", "120 FPS"),
+    ("144", "144 FPS"),
+];
+pub const GAME_FPS_DEFAULT_CAPPED: u32 = 60;
+
+/// The highest of the four a cap may be.
+pub fn game_fps_max() -> u32 {
+    GAME_FPS_CHOICES.last().and_then(|(k, _)| k.parse().ok()).unwrap_or(144)
+}
+
+/// The cap a panel actually presents at, of the four; a rate between two
+/// choices caps at the lower one, anything above the tallest at it.
+pub fn game_fps_nearest(rate: f64) -> u32 {
+    let mut best = GAME_FPS_DEFAULT_CAPPED;
+    for (key, _) in GAME_FPS_CHOICES {
+        let fps = key.parse::<f32>().unwrap_or(60.0) as f64;
+        if fps <= rate + 0.5 {
+            best = fps as u32;
+        }
+    }
+    best
+}
+
+/// The cap is on when nothing says otherwise: the official client caps a game,
+/// and the capture's 4.9-28 fps were frames no screen showed, charged to the
+/// simulation.
+fn game_cap_on_default() -> bool {
+    !std::env::var("RUSTUDIO_GAME_UNCAPPED").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// The game's frame-rate cap: RUSTUDIO_GAME_FPS, then saved `game_fps` (a rate
+/// or "off"), then `game_fps_on`, then on at 60. 0 means uncapped.
+pub fn game_cap_fps() -> u32 {
+    if let Ok(v) = std::env::var("RUSTUDIO_GAME_FPS") {
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("unlimited") || t.eq_ignore_ascii_case("off") || t == "0" {
+            return 0;
+        }
+        if let Some(f) = parse_fps(t) {
+            return (f.round() as u32).clamp(1, game_fps_max());
+        }
+        return GAME_FPS_DEFAULT_CAPPED;
+    }
+    if let Some(v) = saved("game_fps") {
+        if let Some(s) = v.as_str() {
+            if s.trim().eq_ignore_ascii_case("off")
+                || s.trim().eq_ignore_ascii_case("unlimited")
+                || s == "0"
+            {
+                return 0;
+            }
+            if let Some(f) = parse_fps(s) {
+                return (f.round() as u32).clamp(1, game_fps_max());
+            }
+        } else if let Some(n) = v.as_u64() {
+            return if n == 0 { 0 } else { (n as u32).min(game_fps_max()) };
+        }
+    }
+    match saved("game_fps_on") {
+        Some(v) if v.as_bool() == Some(false) => return 0,
+        Some(v) if v.as_bool() == Some(true) => {}
+        _ if !game_cap_on_default() => return 0,
+        _ => {}
+    }
+    GAME_FPS_DEFAULT_CAPPED
+}
+
 /// "144", "144 FPS", "97.5" → frames per second; "unlimited", 0 or junk → None.
 pub fn parse_fps(v: &str) -> Option<f32> {
     let t = v.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace());
@@ -970,23 +1069,40 @@ mod tests {
     use serde_json::json;
 
     /// The Performance rows' platform defaults: Automatic quality on a weak
-    /// GPU, 75% 3D resolution on a phone, the first choice otherwise.
+    /// GPU, 75% 3D resolution on a phone (50% on UltraLow / 32-bit Android),
+    /// the first choice otherwise.
     #[test]
     fn performance_defaults_follow_the_platform() {
-        assert_eq!(choice_default_for("quality", false, false), None);
-        assert_eq!(choice_default_for("quality", true, false), Some("automatic"));
-        assert_eq!(choice_default_for("quality", true, true), Some("automatic"));
-        assert_eq!(choice_default_for("resolution", false, false), None);
-        assert_eq!(choice_default_for("resolution", false, true), Some("75"));
-        assert_eq!(choice_default_for("detail", true, true), None);
+        use crate::heap::MemoryTier;
+        assert_eq!(choice_default_for("quality", false, false, MemoryTier::High), None);
+        assert_eq!(choice_default_for("quality", true, false, MemoryTier::High), Some("automatic"));
+        assert_eq!(choice_default_for("quality", true, true, MemoryTier::Standard), Some("automatic"));
+        assert_eq!(choice_default_for("resolution", false, false, MemoryTier::High), None);
+        assert_eq!(choice_default_for("resolution", false, true, MemoryTier::Standard), Some("75"));
+        assert_eq!(choice_default_for("resolution", false, true, MemoryTier::Low), Some("75"));
+        assert_eq!(choice_default_for("resolution", false, true, MemoryTier::UltraLow), Some("50"));
+        assert_eq!(choice_default_for("detail", true, true, MemoryTier::UltraLow), None);
         // Every default is one of its row's choices.
         for key in ["quality", "resolution"] {
             let OptKind::Choice(items) = opt(key).kind else { panic!("{key} is a choice") };
-            for (weak, android) in [(false, false), (true, false), (false, true), (true, true)] {
-                if let Some(d) = choice_default_for(key, weak, android) {
-                    assert!(items.iter().any(|(id, _)| *id == d), "{key}: {d}");
+            for tier in [MemoryTier::UltraLow, MemoryTier::Low, MemoryTier::Standard, MemoryTier::High] {
+                for (weak, android) in [(false, false), (true, false), (false, true), (true, true)] {
+                    if let Some(d) = choice_default_for(key, weak, android, tier) {
+                        assert!(items.iter().any(|(id, _)| *id == d), "{key}: {d}");
+                    }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn big_core_pinning_defaults_on_only_on_android() {
+        assert!(!resolve_pin_big(false, None));
+        for value in [None, Some(""), Some("1"), Some("on")] {
+            assert!(resolve_pin_big(true, value));
+        }
+        for value in ["0", "false", " Off "] {
+            assert!(!resolve_pin_big(true, Some(value)));
         }
     }
 

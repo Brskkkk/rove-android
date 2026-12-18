@@ -190,6 +190,69 @@ fn cloned_models_preserve_automatic_and_explicit_identity_pivot_modes() {
 }
 
 #[test]
+fn rotated_moves_preserve_relative_spacing_from_distant_coordinates() {
+    run(r#"
+    local rotation=CFrame.Angles(.31,.72,-.41)
+    local shift=Vector3.new(2^27,-2^27,2^27)
+    local offset=Vector3.new(32,16,-64)
+    for _,legacy in {false,true} do
+        local model=Instance.new("Model",workspace)
+        local a=part(model,CFrame.new(shift)*rotation)
+        local b=part(model,CFrame.new(shift+offset)*rotation)
+        model.PrimaryPart=a
+        local target=CFrame.new(3,4,5)*CFrame.Angles(-.4,.2,.1)
+        if legacy then model:SetPrimaryPartCFrame(target) else model:PivotTo(target) end
+        same(a.CFrame,target)
+        local expected=target:PointToWorldSpace(rotation:VectorToObjectSpace(offset))
+        assert((b.Position-expected).Magnitude<.0001,tostring(b.Position).." vs "..tostring(expected))
+    end
+"#);
+}
+
+#[test]
+fn bounds_preserve_extents_after_large_world_translations() {
+    run(r#"
+    local rotation=CFrame.Angles(.31,.72,-.41)
+    local a=part(nil,rotation,Vector3.new(2,6,8))
+    local b=part(nil,CFrame.new(32,16,-64)*CFrame.Angles(.2,-.3,.7),Vector3.new(3,4,7))
+    m.PrimaryPart=a
+    local _,expected=m:GetBoundingBox()
+    local shift=Vector3.new(2^27,-2^27,2^27)
+    a.CFrame+=shift
+    b.CFrame+=shift
+    local _,size=m:GetBoundingBox()
+    assert((size-expected).Magnitude<.0001,tostring(size).." vs "..tostring(expected))
+    assert((m:GetExtentsSize()-expected).Magnitude<.0001)
+    b:Destroy()
+    a.CFrame=CFrame.new(1e24,-1e24,1e24)*rotation
+    local box,extent=m:GetBoundingBox()
+    assert(box.Position==a.Position)
+    assert((extent-a.Size).Magnitude<.0001,tostring(extent))
+"#);
+}
+
+#[test]
+fn distant_world_pivot_does_not_erase_local_bounds() {
+    run(r#"
+    local p=part(nil,CFrame.new(3,4,5),Vector3.new(2,6,8))
+    local q=part(nil,CFrame.new(9,4,5),Vector3.new(2,2,2))
+    local distant=CFrame.new(1e24,-1e24,1e24)
+    for _,rotation in {CFrame.new(), CFrame.Angles(.3,.4,.7)} do
+        m.WorldPivot=rotation
+        local expected,extent=m:GetBoundingBox()
+        m.WorldPivot=distant*rotation
+        local actual,size=m:GetBoundingBox()
+        same(actual,expected)
+        assert((size-extent).Magnitude<.0001,tostring(size))
+        assert((m:GetExtentsSize()-extent).Magnitude<.0001)
+    end
+    p:Destroy();q:Destroy()
+    local empty,size=m:GetBoundingBox()
+    same(empty,m.WorldPivot);assert(size==Vector3.zero)
+"#);
+}
+
+#[test]
 fn rotated_bounds_match_an_independent_eight_corner_reference() {
     run(r#"
     local parts={part(nil,CFrame.new(-3,5,2)*CFrame.Angles(.2,.4,.6),Vector3.new(4,2,6)),
@@ -238,15 +301,16 @@ fn invalid_transforms_receivers_and_external_primaries_do_not_mutate() {
     for _,call in {
         function() m:PivotTo(Vector3.zero) end,
         function() m:PivotTo(CFrame.new(0/0,0,0)) end,
-        function() m:PivotTo(CFrame.new(0,0,0,2,0,0,0,1,0,0,0,1)) end,
         function() m.WorldPivot=Vector3.zero end,
         function() p.PivotOffset=CFrame.new(math.huge,0,0) end,
-        function() m:GetPivot(1) end,
         function() m:GetPrimaryPartCFrame() end,
     } do assert(not pcall(call));same(p.CFrame,before) end
+    same(m:GetPivot(1),m:GetPivot());same(p.CFrame,before)
+    -- Roblox accepts a scaled rotation (checked on a live server, 2 Dec 2026).
+    assert(pcall(function() m:PivotTo(CFrame.new(0,0,0,2,0,0,0,1,0,0,0,1)) end));m:PivotTo(before)
     local outside=part(workspace,CFrame.new(90,0,0));m.PrimaryPart=outside
     assert(not pcall(function() m:PivotTo(CFrame.new()) end));same(p.CFrame,before)
-    m:Destroy();assert(not pcall(function() m:GetPivot() end))
+    m:Destroy();assert(pcall(function() return m:GetPivot() end)) -- Roblox reads a destroyed model's last pivot
 "#);
 }
 
@@ -258,6 +322,33 @@ fn nested_automatic_pivots_fold_bounds_without_quadratic_world_scans() {
     local p=part(child,CFrame.new(30,40,50));near(m:GetPivot().X,30)
     m:PivotTo(CFrame.new(2,3,4));same(p.CFrame,CFrame.new(2,3,4));same(child:GetPivot(),CFrame.new(2,3,4))
 "#);
+}
+
+#[test]
+fn oversized_pivot_cache_does_not_reject_an_otherwise_valid_move() {
+    // Parent IDs count toward the cache, but folders produce no pose writes.
+    // Keep the mutation journal small while exceeding the 4 MiB cache.
+    let folder = "f".repeat(4096);
+    let mut nodes = vec![
+        json!({"id":"workspace","class_name":"Workspace","name":"Workspace","properties":{}}),
+        json!({"id":"m","class_name":"Model","name":"Mover","parent":"workspace","properties":{
+            "WorldPivot":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}),
+        json!({"id":folder,"class_name":"Folder","name":"Parts","parent":"m","properties":{}}),
+    ];
+    for i in 0..1024 {
+        nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","name":format!("P{i}"),
+            "parent":folder,"properties":{"CFrame":{"$cframe":{"position":[i,0,0],
+            "rotation":[1,0,0,0,1,0,0,0,1]}}}}));
+    }
+    let mut r = Runtime::new(json!({"version":1,"sequence":1,
+        "services":{"Workspace":"workspace"},"nodes":nodes}),32).unwrap();
+    execute(&mut r,r#"
+        local m=workspace.Mover
+        m:PivotTo(CFrame.new(20,0,0))
+        assert(m.Parts.P0.Position.X==20 and m.Parts.P1023.Position.X==1043)
+        m:PivotTo(CFrame.new())
+        assert(m.Parts.P0.Position.X==0 and m.Parts.P1023.Position.X==1023)
+    "#);
 }
 
 #[test]
@@ -320,7 +411,7 @@ fn received_creates_moves_and_removals_change_bounds_and_invalidate_cache() {
 }
 
 #[test]
-fn an_unreceived_pivot_stays_unknown_when_a_received_model_is_cloned() {
+fn an_unreceived_empty_model_pivot_is_the_origin_and_survives_clone() {
     let mut r=Runtime::new(json!({"version":1,"sequence":1,"services":{"Workspace":"workspace"},"nodes":[
         {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":null,"properties":{}},
         {"id":"model","class_name":"Model","name":"Received","parent":"workspace","properties":{"PrimaryPart":null,"Archivable":true}}
@@ -328,10 +419,12 @@ fn an_unreceived_pivot_stays_unknown_when_a_received_model_is_cloned() {
     execute(
         &mut r,
         r#"
+        -- Roblox (checked): a Model with no parts and no pivot data answers the
+        -- origin, it doesn't error (every character's Humanoid.Status is one).
         local m=workspace.Received
-        assert(not pcall(function() m:GetPivot() end))
+        assert(m:GetPivot()==CFrame.new())
         local clone=m:Clone()
-        assert(not pcall(function() clone:GetPivot() end))
+        assert(clone:GetPivot()==CFrame.new())
         clone.WorldPivot=CFrame.new(20,0,0);assert(clone:GetPivot().X==20)
     "#,
     );
@@ -349,5 +442,55 @@ fn shipped_pivot_smoke_runs_through_the_official_vm() {
         result["values"][0]["passed"].as_f64(),
         Some(12.),
         "{result}"
+    );
+}
+
+#[test]
+fn destroyed_models_retain_pivot_writes_without_moving_their_former_parts() {
+    run(r#"
+    local d=Instance.new("Model",workspace);local former=part(d,CFrame.new(5,0,0))
+    near(d:GetPivot().X,5);d:Destroy()
+    local ok,v=pcall(function() return d.WorldPivot end);assert(ok and typeof(v)=="CFrame",tostring(v))
+    ok,v=pcall(function() return d:GetPivot() end);assert(ok and typeof(v)=="CFrame",tostring(v))
+    d:PivotTo(CFrame.new(8,2,1));same(d:GetPivot(),CFrame.new(8,2,1))
+    d.WorldPivot=CFrame.new(9,3,2);same(d:GetPivot(),CFrame.new(9,3,2))
+    same(former.CFrame,CFrame.new(5,0,0))
+    local e=Instance.new("Model",workspace);part(e,CFrame.new(1,0,0));e.WorldPivot=CFrame.new(7,0,0)
+    e:Destroy();near(e.WorldPivot.X,7);near(e:GetPivot().X,7)
+    local f=Instance.new("Model",workspace);local fp=part(f,CFrame.new(9,0,0));f.PrimaryPart=fp
+    f:Destroy();assert(pcall(function() return f:GetPivot() end))
+"#);
+}
+
+#[test]
+fn received_models_with_an_empty_status_model_still_pivot() {
+    // Every character's Humanoid holds an empty "Status" Model that arrives without
+    // WorldPivot. Roblox (checked): an empty Model's GetPivot is the origin and it
+    // follows its parent's PivotTo. Rove used to fail Character:PivotTo here with
+    // "model pivot is unavailable in the snapshot".
+    let mut r = Runtime::new(
+        json!({"version":1,"sequence":1,"services":{"Workspace":"workspace"},"nodes":[
+        {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":null,"properties":{}},
+        {"id":"char","class_name":"Model","name":"Char","parent":"workspace","properties":{"PrimaryPart":{"$ref":"root"}}},
+        {"id":"root","class_name":"Part","name":"HumanoidRootPart","parent":"char","properties":{
+            "Anchored":true,"Size":{"$vector3":[2,2,1]},
+            "CFrame":{"$cframe":{"position":[0,10,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PivotOffset":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+        {"id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"char","properties":{}},
+        {"id":"status","class_name":"Model","name":"Status","parent":"hum","properties":{}}
+    ]}),
+        32,
+    )
+    .unwrap();
+    execute(
+        &mut r,
+        r#"
+        local c = workspace.Char
+        local status = c.Humanoid.Status
+        assert(status:GetPivot().Position == Vector3.zero, tostring(status:GetPivot()))
+        c:PivotTo(c:GetPivot() + Vector3.new(0, 0, 8))
+        assert(c.HumanoidRootPart.Position == Vector3.new(0, 10, 8), tostring(c.HumanoidRootPart.Position))
+        assert(status:GetPivot().Position == Vector3.new(0, 0, 8), tostring(status:GetPivot()))
+    "#,
     );
 }

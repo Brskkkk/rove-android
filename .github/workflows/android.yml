@@ -1,15 +1,17 @@
 name: Android
 
-# APKs for aarch64 (arm64-v8a) and x86_64 (the emulator), debug and release,
-# built with xbuild (https://github.com/rust-mobile/xbuild): `x build
-# -p rustudio-android --platform android --arch <arm64|x64> --format apk`.
+# APKs for aarch64 (arm64-v8a), armv7 (armeabi-v7a) and x86_64 (the emulator),
+# debug and release. arm64 and x64 build with xbuild (https://github.com/rust-mobile/xbuild):
+# `x build -p rustudio-android --platform android --arch <arm64|x64> --format apk`.
+# arm32 builds via the Android NDK + aapt2/zipalign/apksigner (tools/android/build-arm32-apk.sh)
+# because xbuild e67b501 supports arm64 and x64 only.
 # crates/rustudio-android is the cdylib NativeActivity loads; its
 # manifest.yaml is the AndroidManifest. Nothing here touches the desktop
 # builds (ci.yml).
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, dev]
     # A v* tag (ci.yml's release) also gets the release APKs; path filters
     # don't apply to tag pushes.
     tags: ["v*"]
@@ -17,6 +19,7 @@ on:
       - "src/**"
       - "crates/**"
       - "vendor/**"
+      - "rove/**"
       - "assets/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -30,6 +33,7 @@ on:
       - "src/**"
       - "crates/**"
       - "vendor/**"
+      - "rove/**"
       - "assets/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -46,18 +50,41 @@ on:
         default: "release"
         type: choice
         options: [release, debug, both]
+      diagnostics:
+        description: "Diagnostic APK retains profiling and verbose logs; public APK compiles them out (warnings and crash reports remain)"
+        required: false
+        default: "diagnostic"
+        type: choice
+        options: [diagnostic, public]
       release_optimization:
         description: "Release build experiment: standard (thin LTO/default codegen units), thin LTO/1 unit, or fat LTO/1 unit"
         required: false
         default: "standard"
         type: choice
         options: [standard, thin-cgu1, fat-cgu1]
-      architecture:
-        description: "Build both APK architectures, or just one for a device experiment"
+      vm:
+        description: "Default game VM when debug.rustudio.env omits RUSTUDIO_VM (both VMs are compiled in, with luaur JIT enabled)"
         required: false
-        default: "both"
+        default: "mlua"
         type: choice
-        options: [both, arm64, x64]
+        options: [mlua, luaur]
+      pgo:
+        description: "Android PGO mode: off (default), generate (instrumented APK writing /data/local/tmp/rustudio-pgo/*.profraw), or use (apply pgo_profile_url)"
+        required: false
+        default: "off"
+        type: choice
+        options: [off, generate, use]
+      pgo_profile_url:
+        description: "URL to a merged LLVM .profdata file (required when pgo=use)"
+        required: false
+        default: ""
+        type: string
+      architecture:
+        description: "Build all APK architectures (arm64, arm32, x64), or just one for a device experiment"
+        required: false
+        default: "all"
+        type: choice
+        options: [all, arm64, arm32, x64]
       turnip:
         description: "Ship the Turnip (Mesa) Vulkan driver + libadrenotools in the arm64 APK (docs/ANDROID.md, Turnip driver)"
         required: false
@@ -85,7 +112,9 @@ on:
         type: string
 
 concurrency:
-  group: android-${{ github.ref }}
+  # Public and diagnostic builds can run side by side; one must not cancel
+  # the other while a phone regression is being investigated.
+  group: android-${{ github.ref }}-${{ github.event_name }}-${{ github.event.inputs.diagnostics || 'diagnostic' }}
   cancel-in-progress: true
 
 env:
@@ -123,9 +152,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Tags and normal builds always include both; a manual device
-        # experiment can avoid building the unrelated emulator APK.
-        arch: ${{ fromJSON(github.event.inputs.architecture == 'arm64' && '["arm64"]' || github.event.inputs.architecture == 'x64' && '["x64"]' || '["arm64", "x64"]') }}
+        # Tags and normal builds include arm64, arm32 and x64; a manual device
+        # experiment can build just one ABI.
+        arch: ${{ fromJSON(github.event.inputs.architecture == 'arm64' && '["arm64"]' || github.event.inputs.architecture == 'arm32' && '["arm32"]' || github.event.inputs.architecture == 'x64' && '["x64"]' || '["arm64", "arm32", "x64"]') }}
         # Release only, for every push, pull request, tag and manual run
         # unless a manual run asks for debug explicitly
         # (github.event.inputs is empty outside workflow_dispatch). Debug
@@ -150,12 +179,24 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-33"
+          packages: "platform-tools platforms;android-33 build-tools;33.0.2"
+
+      - name: Ensure Android NDK (arm32)
+        if: matrix.arch == 'arm32'
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME:-}}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            yes | sdkmanager "ndk;27.2.12479018" >/dev/null
+            ndk="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "Using Android NDK: $ndk"
 
       - name: Rust toolchain with Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - name: Build dependencies (clang / lld for the NDK targets, ALSA headers for the host build scripts, zstd for xbuild's sysroot tarball)
         run: |
@@ -166,16 +207,17 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust-all-crates
-          key: android-${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.profile == 'release' && github.event.inputs.release_optimization || 'standard' }}
+          key: android-${{ matrix.arch }}-${{ matrix.profile }}-${{ startsWith(github.ref, 'refs/tags/v') && 'public' || github.event.inputs.diagnostics || 'diagnostic' }}-${{ matrix.profile == 'release' && github.event.inputs.release_optimization || 'standard' }}-${{ github.event.inputs.vm || 'mlua' }}-${{ github.event.inputs.pgo || 'off' }}
           cache-on-failure: true
           cache-all-crates: true
           cache-workspace-crates: true
-          # xbuild builds into target/x/<profile>/android/<arch>/cargo.
-          workspaces: ". -> target/x/${{ matrix.profile }}/android/${{ matrix.arch }}/cargo"
+          # xbuild builds into target/x/<profile>/android/<arch>/cargo; arm32 builds directly into target/.
+          workspaces: ${{ matrix.arch == 'arm32' && '. -> target' || format('. -> target/x/{0}/android/{1}/cargo', matrix.profile, matrix.arch) }}
           cache-directories: |
             ~/.cache/x
 
       - name: Restore xbuild binary
+        if: matrix.arch != 'arm32'
         id: xbuild-cache
         uses: actions/cache/restore@v4
         with:
@@ -183,19 +225,20 @@ jobs:
           key: xbuild-${{ runner.os }}-${{ env.XBUILD_REV }}
 
       - name: Install xbuild
-        if: steps.xbuild-cache.outputs.cache-hit != 'true'
-        run: cargo install --git https://github.com/rust-mobile/xbuild --rev "$XBUILD_REV" xbuild
+        if: matrix.arch != 'arm32' && steps.xbuild-cache.outputs.cache-hit != 'true'
+        run: cargo install --force --git https://github.com/rust-mobile/xbuild --rev "$XBUILD_REV" xbuild
 
       # Save immediately after a successful install, so a later APK failure
       # does not discard the binary. Never cache a failed installation.
       - name: Save xbuild binary
-        if: steps.xbuild-cache.outputs.cache-hit != 'true'
+        if: matrix.arch != 'arm32' && steps.xbuild-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cargo/bin/x
           key: xbuild-${{ runner.os }}-${{ env.XBUILD_REV }}
 
       - name: x doctor
+        if: matrix.arch != 'arm32'
         run: x doctor
 
       # The arm64 APK carries the Mesa Vulkan drivers (Turnip for Adreno,
@@ -242,6 +285,10 @@ jobs:
           # release profile is left as it is for desktop builds).
           CARGO_PROFILE_RELEASE_LTO: thin
           RELEASE_OPTIMIZATION: ${{ github.event.inputs.release_optimization || 'standard' }}
+          BUILD_KIND: ${{ startsWith(github.ref, 'refs/tags/v') && 'public' || github.event.inputs.diagnostics || 'diagnostic' }}
+          VM_DEFAULT: ${{ github.event.inputs.vm || 'mlua' }}
+          PGO_MODE: ${{ github.event.inputs.pgo || 'off' }}
+          PGO_PROFILE_URL: ${{ github.event.inputs.pgo_profile_url || '' }}
         run: |
           set -euo pipefail
           if [ "${{ matrix.profile }}" = "release" ]; then
@@ -260,41 +307,117 @@ jobs:
             export X_PEM="$SIGNING_PEM"
             echo "Signing the release APK with the provided key"
           fi
-          # `--features live`: the player join (M2c) — rustudio-join's
-          # WebTransport, HTTPS sign in and src/join_window.rs. Off by default
-          # so a source build without it is unchanged.
-          args=(build -p rustudio-android --features live --platform android --arch "${{ matrix.arch }}" --format apk)
-          if [ "${{ matrix.profile }}" = "release" ]; then
-            args+=(--release)
+          # `--features live,luaur-jit`: the player join (M2c) plus native JIT
+          # codegen for the pure-Rust luaur VM on 64-bit Android (aarch64 & x86_64,
+          # TouseefX/luaur b4263520). 32-bit ARM omits luaur-jit (interpreter only).
+          if [ "${{ matrix.arch }}" = "arm32" ]; then
+            case "$BUILD_KIND" in
+              diagnostic) features=live ;;
+              public) features=live,public-release ;;
+              *) echo "Invalid diagnostics build kind: $BUILD_KIND" >&2; exit 1 ;;
+            esac
           else
-            # A debug build's full DWARF is most of its size (314 MB APK,
-            # ~1 GB installed): line tables only keep backtraces useful and
-            # the APK an ordinary size.
-            export CARGO_PROFILE_DEV_DEBUG=1
+            case "$BUILD_KIND" in
+              diagnostic) features=live,luaur-jit ;;
+              public) features=live,luaur-jit,public-release ;;
+              *) echo "Invalid diagnostics build kind: $BUILD_KIND" >&2; exit 1 ;;
+            esac
           fi
-          # Through a log, and annotated on failure: `x build` exits 1 with the
-          # reason in the middle of a long log, and this job's log cannot be
-          # fetched back. A red APK step that says only "Process completed with
-          # exit code 1" costs a whole rebuild to diagnose.
-          set +e
-          x "${args[@]}" 2>&1 | tee build.log
-          status=${PIPESTATUS[0]}
-          set -e
-          cp build.log out-build.log
-          if [ "$status" -ne 0 ]; then
-            echo "=== where the build stopped"
-            grep -nE "(^| )error(\[|:)|^Error|panicked|FAILED" build.log | tail -20 || true
-            echo "=== the last 40 lines"
-            tail -40 build.log || true
-            for page in 0; do
-              python3 tools/ci/annotate.py build.log "$page" || true
-            done
-            exit "$status"
+          if [ "$VM_DEFAULT" = "luaur" ]; then
+            features="${features},default-luaur"
           fi
-          apk="target/x/${{ matrix.profile }}/android/rustudio-android.apk"
-          test -f "$apk"
+          if [ "$BUILD_KIND" = public ] && [ "${{ matrix.profile }}" != release ]; then
+            echo "Public APK requires the release profile" >&2; exit 1
+          fi
+          case "${{ matrix.arch }}" in
+            arm64) target_env=CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS ;;
+            arm32) target_env=CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS ;;
+            x64) target_env=CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS ;;
+            *) echo "Unknown Android arch: ${{ matrix.arch }}" >&2; exit 1 ;;
+          esac
+          case "$PGO_MODE" in
+            off) ;;
+            generate)
+              if [ "${{ matrix.profile }}" != "release" ]; then
+                echo "Android PGO requires the release profile" >&2; exit 1
+              fi
+              export "$target_env=${!target_env:-} -Cprofile-generate=/data/local/tmp/rustudio-pgo"
+              echo "Android PGO: generating raw profiles under /data/local/tmp/rustudio-pgo"
+              ;;
+            use)
+              if [ "${{ matrix.profile }}" != "release" ]; then
+                echo "Android PGO requires the release profile" >&2; exit 1
+              fi
+              if [ -z "$PGO_PROFILE_URL" ]; then
+                echo "Android PGO mode 'use' requires pgo_profile_url" >&2; exit 1
+              fi
+              mkdir -p "$RUNNER_TEMP/pgo"
+              curl -fsSL "$PGO_PROFILE_URL" -o "$RUNNER_TEMP/pgo/merged.profdata"
+              test -s "$RUNNER_TEMP/pgo/merged.profdata"
+              export "$target_env=${!target_env:-} -Cprofile-use=$RUNNER_TEMP/pgo/merged.profdata -Cllvm-args=-pgo-warn-missing-function"
+              echo "Android PGO: using merged profile from $PGO_PROFILE_URL"
+              ;;
+            *) echo "Unknown Android PGO mode: $PGO_MODE" >&2; exit 1 ;;
+          esac
+          echo "APK kind: $BUILD_KIND; default VM: $VM_DEFAULT; PGO: $PGO_MODE; Cargo features: $features"
           mkdir -p dist
-          cp "$apk" "dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk"
+          if [ "${{ matrix.arch }}" = "arm32" ]; then
+            if [ "${{ matrix.profile }}" != "release" ]; then
+              export CARGO_PROFILE_DEV_DEBUG=1
+            fi
+            set +e
+            PROFILE="${{ matrix.profile }}" \
+              CARGO_FEATURES="$features" \
+              OUT_APK="dist/rustudio-arm32-${{ matrix.profile }}.apk" \
+              bash tools/android/build-arm32-apk.sh 2>&1 | tee build.log
+            status=${PIPESTATUS[0]}
+            set -e
+            cp build.log out-build.log
+            if [ "$status" -ne 0 ]; then
+              echo "=== where the build stopped"
+              grep -nE "(^| )error(\[|:)|^Error|panicked|FAILED" build.log | tail -20 || true
+              echo "=== the last 40 lines"
+              tail -40 build.log || true
+              for page in 0; do
+                python3 tools/ci/annotate.py build.log "$page" || true
+              done
+              exit "$status"
+            fi
+            apk="dist/rustudio-arm32-${{ matrix.profile }}.apk"
+            test -f "$apk"
+          else
+            args=(build -p rustudio-android --features "$features" --platform android --arch "${{ matrix.arch }}" --format apk)
+            if [ "${{ matrix.profile }}" = "release" ]; then
+              args+=(--release)
+            else
+              # A debug build's full DWARF is most of its size (314 MB APK,
+              # ~1 GB installed): line tables only keep backtraces useful and
+              # the APK an ordinary size.
+              export CARGO_PROFILE_DEV_DEBUG=1
+            fi
+            # Through a log, and annotated on failure: `x build` exits 1 with the
+            # reason in the middle of a long log, and this job's log cannot be
+            # fetched back. A red APK step that says only "Process completed with
+            # exit code 1" costs a whole rebuild to diagnose.
+            set +e
+            x "${args[@]}" 2>&1 | tee build.log
+            status=${PIPESTATUS[0]}
+            set -e
+            cp build.log out-build.log
+            if [ "$status" -ne 0 ]; then
+              echo "=== where the build stopped"
+              grep -nE "(^| )error(\[|:)|^Error|panicked|FAILED" build.log | tail -20 || true
+              echo "=== the last 40 lines"
+              tail -40 build.log || true
+              for page in 0; do
+                python3 tools/ci/annotate.py build.log "$page" || true
+              done
+              exit "$status"
+            fi
+            apk="target/x/${{ matrix.profile }}/android/rustudio-android.apk"
+            test -f "$apk"
+            cp "$apk" "dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk"
+          fi
           ls -l dist
           size=$(stat -c %s "dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk")
           echo "rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk: $((size / 1048576)) MB ($size bytes)"
@@ -302,12 +425,19 @@ jobs:
           # What fills it, biggest first (lib/ is the app plus the Mesa
           # drivers, assets/ carries api-dump.json): a number in the log,
           # since an artifact is not readable from here.
-          unzip -l "$apk" | awk 'NR>3 && $1 ~ /^[0-9]+$/ {printf "%10d  %s\n", $1, $4}' | sort -rn | head -12
+          unzip -l "dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk" | awk 'NR>3 && $1 ~ /^[0-9]+$/ {printf "%10d  %s\n", $1, $4}' | sort -rn | head -12
 
       - name: APK contents
         run: |
           apk="dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk"
           unzip -l "$apk" | grep -E "lib/|assets/|AndroidManifest" || true
+          if [ "${{ matrix.arch }}" = "arm32" ]; then
+            unzip -p "$apk" "lib/armeabi-v7a/librustudio_android.so" > /tmp/librustudio_android.so || { echo "::error::lib/armeabi-v7a/librustudio_android.so is not in the APK"; exit 1; }
+            if ! readelf -h /tmp/librustudio_android.so | grep -q 'Machine:.*ARM'; then
+              echo "::error::librustudio_android.so in the arm32 APK is not an ARM32 ELF library"; exit 1
+            fi
+            echo "::notice::APK contains armeabi-v7a librustudio_android.so"
+          fi
           # The drivers the arm64 build fetched must have made it in.
           if [ "${{ matrix.arch }}" = "arm64" ] && [ "${{ github.event.inputs.turnip }}" != "false" ]; then
             libs=(libadrenotools.so libhook_impl.so libmain_hook.so libgsl_alloc_hook.so libfile_redirect_hook.so libbytehook.so libshadowhook.so libvulkan_freedreno.so)
@@ -342,7 +472,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-${{ matrix.arch }}-${{ matrix.profile }}${{ matrix.profile == 'release' && github.event.inputs.release_optimization && github.event.inputs.release_optimization != 'standard' && format('-{0}', github.event.inputs.release_optimization) || '' }}.apk
+          name: rustudio-${{ matrix.arch }}-${{ matrix.profile }}-${{ startsWith(github.ref, 'refs/tags/v') && 'public' || github.event.inputs.diagnostics || 'diagnostic' }}${{ matrix.profile == 'release' && github.event.inputs.release_optimization && github.event.inputs.release_optimization != 'standard' && format('-{0}', github.event.inputs.release_optimization) || '' }}${{ github.event.inputs.vm == 'luaur' && '-luaur' || '' }}${{ github.event.inputs.pgo && github.event.inputs.pgo != 'off' && format('-pgo-{0}', github.event.inputs.pgo) || '' }}.apk
           path: dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk
           if-no-files-found: error
           retention-days: 14
@@ -367,6 +497,7 @@ jobs:
         run: |
           mkdir -p dist
           cp apks/rustudio-arm64-release.apk dist/rustudio-android-arm64-v8a.apk
+          cp apks/rustudio-arm32-release.apk dist/rustudio-android-armeabi-v7a.apk
           cp apks/rustudio-x64-release.apk dist/rustudio-android-x86_64.apk
           cp apks/rove-android-source.tar.gz apks/LICENSE apks/LICENSE-MIT apks/LICENSE-APACHE apks/UPSTREAM-NOTICES.md dist/
           cd dist && sha256sum * | tee SHA256SUMS-android
@@ -405,3 +536,43 @@ jobs:
       # (libudev-dev: gilrs, the gamepad crate, links libudev on Linux)
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
       - run: cargo check --workspace --all-targets
+
+  prompt-regression:
+    name: Prompt behavior (both VM backends)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_TEST_OPT_LEVEL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+      - name: luaur JIT and FASTPCALL v14 tests
+        run: |
+          cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-vm --features native-codegen --lib exception_diagnostics_tests -- --test-threads=1
+          cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-vm --features native-codegen --test parity luaur_native_jit_toggle_and_deferred_compile -- --test-threads=1
+          cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-vm --features native-codegen --test parity luau_0746_fastpcall_binary_executes_on_both_backends_without_rewriting -- --test-threads=1
+      - name: Prompt tests on luaur
+        run: RUSTUDIO_VM=luaur cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --lib gui_prompt_ -- --test-threads=1
+      - name: Prompt tests on mlua
+        run: RUSTUDIO_VM=mlua cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --lib gui_prompt_ -- --test-threads=1
+      - name: GUI image preparation regression
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --lib gui_image_prewarm_ -- --test-threads=1
+      - name: Late animation seek regression
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --lib time_position_written_while_loading -- --test-threads=1
+      - name: WeldConstraint received-pose regression
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --lib received_weld_cframe0 -- --test-threads=1
+      - name: Workspace attribute regression
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-live --lib workspace_server_loaded_attribute_ -- --test-threads=1
+      - name: CFrame wire decode regression
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-live --lib cframe -- --test-threads=1
+      - name: Remote physics presentation regressions
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-player --lib live_physics_presentation::tests -- --test-threads=1
+      - name: Public build preserves script-visible physics timing
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-core --features public-release --lib public_release_removes_diagnostics -- --test-threads=1
+      - name: Public build prompt behavior on luaur
+        run: RUSTUDIO_VM=luaur cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --features public-release --lib gui_prompt_selection_shows_hides_and_ends_holds -- --test-threads=1
+      - name: Public build prompt behavior on mlua
+        run: RUSTUDIO_VM=mlua cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --features public-release --lib gui_prompt_selection_shows_hides_and_ends_holds -- --test-threads=1

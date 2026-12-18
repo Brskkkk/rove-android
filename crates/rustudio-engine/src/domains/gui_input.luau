@@ -4,6 +4,8 @@
 -- (checks/parity/gui_input.md). Loaded once per runtime after the library.
 local G = ...
 local fire, log = G.fire, G.log
+-- Public builds bypass the Rust timing callback on every input phase.
+local profile_step = if G.diagnostics_enabled then G.profile_step else function(_, f, ...) return f(...) end
 -- The current DataModel. The native helper sends changed roots since the
 -- last refresh, including when the editor replaces the whole document.
 local game = game
@@ -42,8 +44,24 @@ end
 local function argerr(n, fn, want, got)
     error(string.format("invalid argument #%d to '%s' (%s expected, got %s)", n, fn, want, typeof(got)), 0)
 end
+-- A live Players service, held across frames: `svc("Players")` runs a
+-- `GetService` `find_child` over the DataModel, whose `child_lookups` index
+-- contends with the other threads reading the document — sixteen to
+-- twenty-one milliseconds a frame. The service itself is stable while it
+-- stays parented to this `game`; `LocalPlayer` is read live off the cached
+-- service, so a replaced player (rejoin) is picked up next frame.
+local cached_players
 local function local_player()
-    local ok, p = pcall(function() return svc("Players").LocalPlayer end)
+    if cached_players then
+        local ok, parent = pcall(function() return cached_players.Parent end)
+        if not (ok and parent == game) then cached_players = nil end
+    end
+    if not cached_players then
+        local ok, service = pcall(svc, "Players")
+        if ok and service then cached_players = service end
+    end
+    if not cached_players then return nil end
+    local ok, p = pcall(function() return cached_players.LocalPlayer end)
     return ok and p or nil
 end
 local KEY_NONE
@@ -78,6 +96,7 @@ end
 local tracked = { StyleLink = {}, InputContext = {}, ProximityPrompt = {}, HapticEffect = {}, Adorn = {} }
 local tracking = false
 local styles_dirty = true
+local style_changed, style_recheck = {}, {}
 local style_recheck_frames = 0
 __rs_styles_dirty = function()
     styles_dirty = true
@@ -95,7 +114,7 @@ local function track(i)
         end
     elseif set_ then
         set_[i] = true
-        if class == "StyleLink" then styles_dirty = true end
+        if class == "StyleLink" then style_changed[i] = true end
     end
     if i:IsA("HandleAdornment") or i:IsA("HandlesBase") then tracked.Adorn[i] = true end
 end
@@ -115,7 +134,7 @@ local function start_tracking()
         if set_ then
             if cn == "ProximityPrompt" and set_[i] then prompt_count -= 1 end
             set_[i] = nil
-            if cn == "StyleLink" then styles_dirty = true end
+            if cn == "StyleLink" then style_changed[i] = true end
         end
         tracked.Adorn[i] = nil
     end)
@@ -687,11 +706,11 @@ local function change_equipped_tool(tool)
 end
 local function step_tools()
     if not G.tool_watch_changed() then return end
-    local p = G.profile_step(21, local_player)
-    local char = G.profile_step(22, tool_character, p)
-    local tool = G.profile_step(23, find_equipped_tool, char)
+    local p = profile_step(21, local_player)
+    local char = profile_step(22, tool_character, p)
+    local tool = profile_step(23, find_equipped_tool, char)
     if tool ~= equipped_tool then
-        G.profile_step(24, change_equipped_tool, tool)
+        profile_step(24, change_equipped_tool, tool)
     end
     G.tool_watch_remember(p, char)
 end
@@ -713,7 +732,7 @@ check_gui_state = function(o)
     if last_gui_state[o] ~= now then
         last_gui_state[o] = now
         if next(tracked.StyleLink) ~= nil then
-            style_recheck_frames = 4
+            style_recheck[o] = 4
         end
         changed(o, "GuiState")
     end
@@ -1589,14 +1608,14 @@ methods["StyleRule.GetProperty"] = function(r, name) return props_of(r)[tostring
 methods["StyleRule.SetProperty"] = function(r, name, v)
     if type(name) ~= "string" then error("Unable to cast value to std::string", 0) end
     props_of(r)[name] = v
-    styles_dirty = true
+    style_changed[r] = true
 end
 methods["StyleRule.SetProperties"] = function(r, t)
     if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
     local p = {}
     for k, v in t do p[tostring(k)] = v end
     rule_props[r] = p
-    styles_dirty = true
+    style_changed[r] = true
 end
 local function trans_of(r)
     local t = rule_trans[r]
@@ -1643,7 +1662,7 @@ methods["StyleBase.InsertStyleRule"] = function(base, rule, priority)
     if not isa(rule, "StyleRule") then error("Unable to cast value to StyleRule", 0) end
     if priority ~= nil then rule.Priority = tonumber(priority) or 0 end
     rule.Parent = base
-    styles_dirty = true
+    style_changed[base] = true
     fire(base, "StyleRulesChanged")
 end
 methods["StyleBase.SetStyleRules"] = function(base, rules)
@@ -1655,7 +1674,7 @@ methods["StyleBase.SetStyleRules"] = function(base, rules)
     if #existing > 0 then log("warn", "Unparenting existing styles in SetStyles().") end
     for _, r in existing do r.Parent = nil end
     for _, r in rules do r.Parent = base end
-    styles_dirty = true
+    style_changed[base] = true
     fire(base, "StyleRulesChanged")
 end
 methods["StyleSheet.GetDerives"] = function(s) return copy(sheet_derives[s] or {}) end
@@ -1667,7 +1686,7 @@ methods["StyleSheet.SetDerives"] = function(s, list)
         end
     end
     sheet_derives[s] = copy(list)
-    styles_dirty = true
+    style_changed[s] = true
 end
 local function conds_of(q)
     local t = query_conds[q]
@@ -1678,14 +1697,14 @@ methods["StyleQuery.GetCondition"] = function(q, name) return conds_of(q)[tostri
 methods["StyleQuery.GetConditions"] = function(q) return copy(conds_of(q)) end
 methods["StyleQuery.SetCondition"] = function(q, name, v)
     conds_of(q)[tostring(name)] = v
-    styles_dirty = true
+    style_changed[q] = true
 end
 methods["StyleQuery.SetConditions"] = function(q, t)
     if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
     local o = {}
     for k, v in t do o[tostring(k)] = v end
     query_conds[q] = o
-    styles_dirty = true
+    style_changed[q] = true
 end
 -- Active when it is in a styled tree and its size conditions hold for the
 -- screen (MinSize / MaxSize / AspectRatioRange).
@@ -1853,15 +1872,22 @@ local function resolve_token(v, sheets)
     end
     return v
 end
-local function collect_rules(sheet, out, sheets_out, seen)
+local function collect_rules(sheet, out, sheets_out, seen, deps)
     if seen[sheet] then return end
     seen[sheet] = true
+    deps[sheet] = true
     table.insert(sheets_out, sheet)
-    for _, d in sheet_derives[sheet] or {} do collect_rules(d, out, sheets_out, seen) end
+    for _, d in sheet_derives[sheet] or {} do
+        if G.style_live(d) then collect_rules(d, out, sheets_out, seen, deps) end
+    end
     for _, d in sheet:GetChildren() do
-        if d:IsA("StyleDerive") and d.StyleSheet then collect_rules(d.StyleSheet, out, sheets_out, seen) end
+        if d:IsA("StyleDerive") then
+            deps[d] = true
+            if d.StyleSheet and G.style_live(d.StyleSheet) then collect_rules(d.StyleSheet, out, sheets_out, seen, deps) end
+        end
     end
     local function add(base, parent_rule, depth)
+        deps[base] = true
         for _, r in rules_of(base) do
             table.insert(out, { rule = r, parent = parent_rule, depth = depth })
             add(r, r, depth + 1)
@@ -1874,9 +1900,7 @@ local function collect_rules(sheet, out, sheets_out, seen)
     end
     add(sheet, nil, 0)
 end
-local last_style_rev, last_style_w, last_style_h, last_hover_sig = -1, -1, -1, -1
-local styles_need_hover = false
-local watched_sheets = {}
+local style_watch = { links = {}, focus = {}, pseudo_parents = {} }
 local function hidden_plugin_gui(inst)
     if not G.is_edit() then return false end
     local cur = inst
@@ -1886,92 +1910,129 @@ local function hidden_plugin_gui(inst)
     end
     return false
 end
-local function style_watch_roots(links)
-    local roots = {}
-    for link in links do
-        table.insert(roots, link)
-        if link.Parent and not hidden_plugin_gui(link) then
-            table.insert(roots, link.Parent)
-        end
-    end
-    for sheet in watched_sheets do table.insert(roots, sheet) end
-    return roots
-end
-local function step_styles(style_rev, w, h, hover_sig)
+local function step_styles()
+    local watch = style_watch
     local links = tracked.StyleLink
-    if next(links) == nil and next(styled) == nil then
-        if next(watched_sheets) then
-            table.clear(watched_sheets)
-            G.style_watch_reset({})
-        end
+    if next(links) == nil and next(watch.links) == nil then
+        table.clear(style_changed)
+        table.clear(style_recheck)
         styles_dirty = false
         return
     end
-    if style_recheck_frames > 0 then
-        style_recheck_frames -= 1
-        for inst, props in style_targets do
-            if not pcall(function() return inst.Parent end) then continue end
-            for k, last_val in props do
-                local ok_c, cur = pcall(function() return inst[k] end)
-                if ok_c then
-                    local ok_eq, same = pcall(function() return cur == last_val end)
-                    if not (ok_eq and same) then
-                        styles_dirty = true
-                        break
-                    end
-                end
-            end
-            if styles_dirty then break end
+    local link_roots = {}
+    local watched_dead = false
+    for link in links do
+        if G.style_live(link) then
+            local p = link.Parent
+            if p then table.insert(link_roots, p) end
         end
-        if not styles_dirty then
-            for inst, props in style_overridden do
-                if not pcall(function() return inst.Parent end) then continue end
-                for k, ov_val in props do
-                    local ok_c, cur = pcall(function() return inst[k] end)
-                    if ok_c then
-                        local ok_eq, same = pcall(function() return cur == ov_val end)
-                        if not (ok_eq and same) then
-                            styles_dirty = true
-                            break
-                        end
-                    end
-                end
-                if styles_dirty then break end
+    end
+    for link, old in watch.links do
+        if old.root then table.insert(link_roots, old.root) end
+        if not G.style_live(link) or not G.style_live(old.root) or not G.style_live(old.sheet) then
+            watched_dead = true
+        end
+    end
+    if not watched_dead and watch.sheets then
+        for sheet in watch.sheets do
+            if not G.style_live(sheet) then watched_dead = true break end
+        end
+    end
+    local full, marks = G.style_marks(link_roots)
+    full = full or styles_dirty or watched_dead
+    local query_changed = false
+    local w, h, hover_sig = G.style_state(watch.states == true)
+    if watch.queries then
+        local motion = get["GuiService.ReducedMotionEnabled"]()
+        query_changed = w ~= watch.w or h ~= watch.h or motion ~= watch.motion
+        watch.motion = motion
+    end
+    local focus = watch.states and { focused or false, selected or false, gs_state.selected_core or false } or watch.focus
+    if not (full or marks or next(style_changed) or next(style_recheck) or query_changed
+        or (watch.states and (hover_sig ~= watch.hover or focus[1] ~= watch.focus[1]
+        or focus[2] ~= watch.focus[2] or focus[3] ~= watch.focus[3]))) then return end
+    local seeds, moved = {}, {}
+    if watch.states then
+        if hover_sig ~= watch.hover then
+            for _, inst in G.style_hover_changes() do seeds[inst] = true end
+        end
+        for i, inst in focus do
+            local old = watch.focus[i]
+            if old ~= inst then
+                if old then seeds[old] = true end
+                if inst then seeds[inst] = true end
             end
         end
     end
-    local need = styles_dirty
-        or w ~= last_style_w
-        or h ~= last_style_h
-        or (styles_need_hover and hover_sig ~= last_hover_sig)
-    if not need then
-        if style_rev == last_style_rev then return end
-        if not G.style_watch_changed() then
-            last_style_rev = style_rev
-            return
+    watch.w, watch.h, watch.hover, watch.focus = w, h, hover_sig, focus
+    for inst, frames in style_recheck do
+        style_recheck[inst] = if frames > 1 then frames - 1 else nil
+        for _, props in { style_targets[inst] or false, style_overridden[inst] or false } do
+            if not props then continue end
+            for prop, value in props do
+                local ok, differs = pcall(function() return inst[prop] ~= value end)
+                if ok and differs then seeds[inst] = true break end
+            end
         end
     end
+    if not (full or marks or next(style_changed) or next(seeds) or (query_changed and watch.queries)) then return end
     styles_dirty = false
-    last_style_rev, last_style_w, last_style_h, last_hover_sig = style_rev, w, h, hover_sig
-    styles_need_hover = false
-    local want = {} -- inst → { prop → { value, transition } }
-    table.clear(watched_sheets)
-    local pseudo_wanted = {} -- parent → { [cls] = true }
-    local pseudo_mutated = false
+    local edits = style_changed
+    style_changed = {}
+    local config = {}
+    for inst, kind in edits do
+        if kind == "target" and G.style_live(inst) then seeds[inst] = true end
+        config[inst] = true
+    end
+    for inst, tree in marks or {} do
+        config[inst] = true
+        if G.style_live(inst) then
+            seeds[inst] = true
+            if tree then
+                table.insert(moved, inst)
+                if watch.pseudos and inst:IsA("UIBase") and inst.Parent then seeds[inst.Parent] = true end
+                if inst:IsA("StyleBase") or inst:IsA("StyleDerive") or inst:IsA("StyleQuery") then
+                    local p = inst.Parent
+                    while p and not config[p] do
+                        config[p] = true
+                        if p:IsA("StyleSheet") then break end
+                        p = p.Parent
+                    end
+                end
+            end
+        end
+        local parent = tree and watch.pseudo_parents[inst]
+        if parent then
+            watch.pseudo_parents[inst] = nil
+            if G.style_live(parent) then seeds[parent] = true end
+        end
+    end
+    local dirty = {}
+    local want = {}
+    local pseudo_wanted = {}
     local function get_or_make_pseudo(parent, cls)
         local map = pseudo_kids[parent]
         local pk = map and map[cls]
+        if not dirty[parent] then
+            if pk and G.style_live(pk) and pk.Parent == parent then return pk end
+            return parent:FindFirstChildOfClass(cls)
+        end
         if pk then
-            local ok_p, pp = pcall(function() return pk.Parent end)
-            if ok_p and pp == parent then
+            if G.style_live(pk) and pk.Parent == parent then
                 pseudo_wanted[parent] = pseudo_wanted[parent] or {}
                 pseudo_wanted[parent][cls] = true
+                watch.pseudo_parents[pk] = parent
+                dirty[pk] = true
                 return pk
             end
             map[cls] = nil
         end
         local existing = parent:FindFirstChildOfClass(cls)
-        if existing then return existing end
+        if existing then
+            watch.pseudo_parents[existing] = parent
+            dirty[existing] = true
+            return existing
+        end
         local ok_n, inst = pcall(Instance.new, cls)
         if not ok_n or not inst then return nil end
         pcall(function()
@@ -1983,33 +2044,56 @@ local function step_styles(style_rev, w, h, hover_sig)
         pseudo_kids[parent][cls] = inst
         pseudo_wanted[parent] = pseudo_wanted[parent] or {}
         pseudo_wanted[parent][cls] = true
-        pseudo_mutated = true
+        watch.pseudo_parents[inst] = parent
+        dirty[inst] = true
         return inst
     end
     local screen = Vector2.new(w, h - 58)
     sx = { cls = {}, name = {}, tags = {}, par = {}, inroot = nil }
     -- Rules per sheet, read once per restyle (CoreScripts link one sheet
     -- from ~20 places).
-    local sheet_memo = {}
+    local sheet_memo, changed_sheets = {}, {}
     local function sheet_rules(sheet)
         local mm = sheet_memo[sheet]
         if mm then return mm end
-        local rules, sheets = {}, {}
-        G.profile_step(3, collect_rules, sheet, rules, sheets, {})
-        local anchored = false
+        mm = watch.sheets and watch.sheets[sheet]
+        if mm and not full then
+            local invalid = false
+            for inst in config do
+                if mm.deps[inst] then invalid = true break end
+            end
+            if not invalid then
+                sheet_memo[sheet] = mm
+                return mm
+            end
+        end
+        changed_sheets[sheet] = true
+        local rules, sheets, deps = {}, {}, {}
+        profile_step(3, collect_rules, sheet, rules, sheets, {}, deps)
+        local anchored, nested, states, pseudos, queries = false, false, false, false, false
         for i, e in rules do
             local r = e.rule
             e.seq = i
             e.sel = r.Selector or ""
             e.query = r:FindFirstAncestorWhichIsA("StyleQuery")
             e.priority = r.Priority
-            if e.parent == nil and e.sel ~= "" then
-                for _, alt in parse_selector(e.sel) do
-                    if alt[1].rel ~= "desc" then anchored = true end
+            nested = nested or e.parent ~= nil
+            queries = queries or e.query ~= nil
+            for _, alt in parse_selector(e.sel) do
+                if e.parent == nil and alt[1].rel ~= "desc" then anchored = true end
+                if alt[#alt].rel == "pseudo" then pseudos = true end
+                for _, st in alt do
+                    if #st.states > 0 then states = true end
                 end
             end
         end
-        mm = { rules = rules, sheets = sheets, anchored = anchored }
+        local order = table.clone(rules)
+        table.sort(order, function(a, b)
+            if a.priority ~= b.priority then return a.priority < b.priority end
+            return a.seq < b.seq
+        end)
+        mm = { rules = rules, order = order, sheets = sheets, anchored = anchored, deps = deps,
+            nested = nested, states = states, pseudos = pseudos, queries = queries }
         sheet_memo[sheet] = mm
         return mm
     end
@@ -2019,8 +2103,9 @@ local function step_styles(style_rev, w, h, hover_sig)
     -- root with ">" or "&").
     local active_links = {}
     for link in links do
+        if not G.style_live(link) then continue end
         local sheet, root = link.StyleSheet, link.Parent
-        if sheet and root and not hidden_plugin_gui(link) and link:IsDescendantOf(game) then
+        if sheet and G.style_live(sheet) and root and not hidden_plugin_gui(link) and link:IsDescendantOf(game) then
             table.insert(active_links, { link = link, sheet = sheet, root = root })
         end
     end
@@ -2035,24 +2120,63 @@ local function step_styles(style_rev, w, h, hover_sig)
             end
         end
     end
+    local current, deps = {}, {}
+    local had_states = watch.states
+    watch.states, watch.pseudos, watch.queries = false, false, false
     for _, al in active_links do
+        local mm = sheet_rules(al.sheet)
+        local old = watch.links[al.link]
+        current[al.link] = al
+        for inst in mm.deps do deps[inst] = true end
+        if not old or old.sheet ~= al.sheet or old.root ~= al.root or old.skip ~= al.skip then
+            seeds[al.root] = true
+            if old and old.root ~= al.root then
+                seeds[old.root] = true
+                table.insert(moved, old.root)
+            end
+        elseif not al.skip and (changed_sheets[al.sheet] or (query_changed and mm.queries)) then
+            seeds[al.root] = true
+        end
+        watch.states = watch.states or mm.states
+        watch.pseudos = watch.pseudos or mm.pseudos
+        watch.queries = watch.queries or mm.queries
+    end
+    if watch.states and not had_states then G.style_hover_changes() end
+    for link, old in watch.links do
+        if not current[link] then
+            seeds[old.root] = true
+            table.insert(moved, old.root)
+        end
+    end
+    watch.links, watch.deps, watch.sheets = current, deps, sheet_memo
+    if full then
+        for inst in styled do dirty[inst] = true end
+        for parent in pseudo_kids do dirty[parent] = true end
+    elseif #moved > 0 then
+        for _, inst in G.style_moved_targets(moved) do dirty[inst] = true end
+    end
+    local seed_list
+    if not full then
+        seed_list = {}
+        for inst in seeds do table.insert(seed_list, inst) end
+    end
+    for _, al in active_links do
+        if seed_list and #seed_list == 0 then break end
         local sheet, root = al.sheet, al.root
         local mm = sheet_rules(sheet)
-        for _, item in mm.sheets do watched_sheets[item] = true end
         if not al.skip then
             local rules, sheets = mm.rules, mm.sheets
-            local nodes, n_cls, n_name, n_tags = G.style_index(root)
+            local nodes, n_cls, n_name, n_tags = G.style_index(root, seed_list)
+            if #nodes == 0 then continue end
             local by_tag, by_name, by_cls = {}, {}, {}
             local inroot = {}
             sx.inroot = inroot
-            G.profile_step(4, function()
+            profile_step(4, function()
             local s_cls, s_name, s_tags = sx.cls, sx.name, sx.tags
-            for i, n in nodes do
+            local function index(n, cn, nm)
                 inroot[n] = true
-                local cn, nm = n_cls[i], n_name[i]
                 s_cls[n] = cn
                 s_name[n] = nm
-                s_tags[n] = n_tags[i]
                 local ln = by_name[nm]
                 if ln then table.insert(ln, n) else by_name[nm] = { n } end
                 local lc = by_cls[cn]
@@ -2060,6 +2184,30 @@ local function step_styles(style_rev, w, h, hover_sig)
                 for tg in s_tags[n] do
                     local lt = by_tag[tg]
                     if lt then table.insert(lt, n) else by_tag[tg] = { n } end
+                end
+            end
+            for i, n in nodes do
+                dirty[n] = true
+                s_tags[n] = n_tags[i]
+                index(n, n_cls[i], n_name[i])
+            end
+            if seed_list and (mm.nested or mm.pseudos) then
+                local visited = {}
+                for i = 1, #nodes do
+                    if nodes[i] == root then continue end
+                    local p = parent_fast(nodes[i])
+                    while p and not visited[p] do
+                        visited[p] = true
+                        if not inroot[p] and (p:IsA("GuiBase2d") or p:IsA("UIBase")) then
+                            local tags = {}
+                            for _, tag in p:GetTags() do tags[tag] = true end
+                            s_tags[p] = tags
+                            index(p, p.ClassName, p.Name)
+                            table.insert(nodes, p)
+                        end
+                        if p == root then break end
+                        p = parent_fast(p)
+                    end
                 end
             end
             end)
@@ -2094,9 +2242,8 @@ local function step_styles(style_rev, w, h, hover_sig)
             end
             -- Matches per rule (nested rules match inside their parent's).
             local matched = {}
-            local order = table.clone(rules)
-            G.profile_step(5, function()
-            for _, e in order do
+            profile_step(5, function()
+            for _, e in rules do
                 local r = e.rule
                 local active = true
                 local q = e.query
@@ -2107,9 +2254,6 @@ local function step_styles(style_rev, w, h, hover_sig)
                     local scopes = e.parent and matched[e.parent] or nil
                     if e.parent == nil or (scopes and next(scopes) ~= nil) then
                         for _, alt in parse_selector(selector) do
-                            for _, st in alt do
-                                if #st.states > 0 then styles_need_hover = true end
-                            end
                             local last = alt[#alt]
                             if last.rel == "pseudo" and last.class then
                                 if #alt == 1 then
@@ -2152,19 +2296,16 @@ local function step_styles(style_rev, w, h, hover_sig)
                 matched[r] = m
             end
             end)
-            table.sort(order, function(a, b)
-                if a.priority ~= b.priority then return a.priority < b.priority end
-                return a.seq < b.seq
-            end)
             local tok = mm.tok
             if not tok then tok = {} mm.tok = tok end
-            G.profile_step(6, function()
-            for _, e in order do
+            profile_step(6, function()
+            for _, e in mm.order do
                 local r = e.rule
                 local props = rule_props[r]
                 if props and next(props) then
                     local tr = rule_trans[r] or {}
                     for n in matched[r] do
+                        if not dirty[n] then continue end
                         local t = want[n] or {}
                         want[n] = t
                         for k, v in props do
@@ -2259,41 +2400,44 @@ local function step_styles(style_rev, w, h, hover_sig)
             end
         end
     end
-    for inst, orig in styled do
-        local props = want[inst] or {}
-        for k, o in orig do
-            if props[k] == nil then
-                if inst.Parent then pcall(function() inst[k] = o[1] end) end
-                orig[k] = nil
-                if style_targets[inst] then style_targets[inst][k] = nil end
+    for inst in dirty do
+        local orig = styled[inst]
+        local props = want[inst]
+        if orig then
+            for k, o in orig do
+                if not props or props[k] == nil then
+                    pcall(function() inst[k] = o[1] end)
+                    orig[k] = nil
+                    if style_targets[inst] then style_targets[inst][k] = nil end
+                end
+            end
+            if next(orig) == nil then
+                styled[inst] = nil
+                style_targets[inst] = nil
             end
         end
-        if next(orig) == nil then
-            styled[inst] = nil
-            style_targets[inst] = nil
-        end
-    end
-    -- Clean up pseudo-children no longer matched by any ::ClassName rule.
-    for parent, map in pseudo_kids do
-        local keep = pseudo_wanted[parent]
-        for cls, pk in map do
-            if not (keep and keep[cls]) then
-                pcall(function() pk:Destroy() end)
-                map[cls] = nil
-                styled[pk] = nil
-                style_targets[pk] = nil
-                pseudo_mutated = true
+        local overrides = style_overridden[inst]
+        if overrides then
+            for k in overrides do
+                if not props or props[k] == nil then overrides[k] = nil end
             end
+            if next(overrides) == nil then style_overridden[inst] = nil end
         end
-        if next(map) == nil then pseudo_kids[parent] = nil end
+        local map = pseudo_kids[inst]
+        if map then
+            local keep = pseudo_wanted[inst]
+            for cls, pk in map do
+                if not (keep and keep[cls]) then
+                    if G.style_live(pk) and pk.Parent == inst then pcall(function() pk:Destroy() end) end
+                    map[cls] = nil
+                    watch.pseudo_parents[pk] = nil
+                    styled[pk] = nil
+                    style_targets[pk] = nil
+                end
+            end
+            if next(map) == nil then pseudo_kids[inst] = nil end
+        end
     end
-    local _, new_srev = G.style_state()
-    if pseudo_mutated then
-        last_style_rev = new_srev
-    elseif new_srev ~= last_style_rev then
-        styles_dirty = true
-    end
-    G.style_watch_reset(style_watch_roots(links))
 end
 
 ---------------------------------------------------------- ParticleEmitter2D
@@ -3195,6 +3339,8 @@ end
 local step_prompts
 do
 local prompt_ui_started = false
+local prompt_ui_retry_at = 0
+local prompt_ui_warned = false
 local function preferred_prompt(candidate, current)
     return not current or candidate.alignment > current.alignment
         or (candidate.alignment == current.alignment and candidate.order < current.order)
@@ -3220,12 +3366,31 @@ end
 local function start_prompt_uis()
     if not dialog_ui_started then start_dialog_ui() end
     if not prompt_ui_started and local_player() then
-        prompt_ui_started = true
-        local ok, f = pcall(G.prompt_ui)
+        local now = G.time()
+        if now < prompt_ui_retry_at then return end
+        -- CoreScripts or their source may not be ready on the first frame.
+        -- Avoid retrying filesystem reads every frame, but don't permanently
+        -- suppress the default UI after a transient missing source or error.
+        prompt_ui_retry_at = now + 5
+        local ok, f, guard_mode = pcall(G.prompt_ui)
         if ok and f then
-            task.spawn(f)
-        elseif not ok then
-            log("warn", "ProximityPrompt UI: " .. tostring(f))
+            prompt_ui_started = true
+            task.spawn(function()
+                f(guard_mode)
+                -- Replay PromptShown for any prompts already marked shown
+                -- before the prompt UI finished waiting on PlayerGui and
+                -- connecting its listener (fixes frame-1 PromptShown race).
+                local pps = svc("ProximityPromptService")
+                if pps and next(shown_prompts) ~= nil then
+                    local input_type = if G.prompt_uses_touch() then Enum.ProximityPromptInputType.Touch else Enum.ProximityPromptInputType.Keyboard
+                    for p in shown_prompts do
+                        fire(pps, "PromptShown", p, input_type)
+                    end
+                end
+            end)
+        elseif not prompt_ui_warned then
+            prompt_ui_warned = true
+            log("warn", if ok then "ProximityPrompt UI unavailable; will retry" else "ProximityPrompt UI: " .. tostring(f) .. "; will retry")
         end
     end
 end
@@ -3244,22 +3409,74 @@ local function advance_prompt_holds()
     end
 end
 
-local function prompt_context()
-    local player = local_player()
+local function prompt_char_root(player)
     local char = player and player.Character
     local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
-    local camera = workspace.CurrentCamera
+    return char, root
+end
+
+local function prompt_camera()
+    return workspace.CurrentCamera
+end
+
+local function prompt_context()
+    local player = profile_step(32, local_player)
+    local char, root = profile_step(33, prompt_char_root, player)
+    local camera = profile_step(34, prompt_camera)
     return char, root, camera
 end
 
-local function select_prompts(char, root, camera)
+-- Kept inside a `do` block: the enclosing domain is close to Luau's 200-local
+-- register limit. `last_want` is the set the previous selection returned, for
+-- the frames the cell grid answers "nothing changed" (no prompt-relevant mark
+-- and the character is still in the same cell): the candidates are then the
+-- ones still held here, so the selection is too. Publication never writes to
+-- it, so handing the same table back is safe.
+local select_prompts
+do
+local last_want, last_eligible, last_origin, last_cam_pos, last_cam_look
+-- Returned while there is no character or camera: nothing can be eligible, so
+-- a prompt's indicator has to be taken away rather than left standing.
+local no_candidates = {}
+select_prompts = function(char, root, camera, baseline)
     local want = {}
     if root and camera then
-        local origin = root.Position
-        local view = camera.CFrame
+        local origin, view = G.prompt_origin_and_view(root, camera)
         local best_key, best_all = {}, nil
-        for p, order in tracked.ProximityPrompt do
-            if p.Enabled and p:IsDescendantOf(workspace) then
+        -- Every prompt that passed range, on-screen and line-of-sight, in the
+        -- order the selection compares them: publication needs the ones that
+        -- were eligible but not selected (their indicator), so they are kept.
+        local eligible = {}
+        local candidates, grid_changed
+        if baseline then
+            candidates, grid_changed = tracked.ProximityPrompt, true
+        else
+            candidates, grid_changed = profile_step(35, G.prompt_candidates, workspace, origin)
+        end
+        if candidates == nil then
+            -- Truly zero prompts in the 3x3x3 cell neighborhood: clear any
+            -- stale cached selection and return empty immediately.
+            last_want = want
+            last_eligible = no_candidates
+            last_origin = origin
+            last_cam_pos = view.Position
+            last_cam_look = view.LookVector
+            return want, no_candidates
+        end
+        if not baseline and not grid_changed and last_want ~= nil and last_origin ~= nil
+            and (origin - last_origin).Magnitude < 0.05
+            and (view.Position - last_cam_pos).Magnitude < 0.05
+            and view.LookVector:Dot(last_cam_look) > 0.9999
+        then
+            return last_want, last_eligible or no_candidates
+        end
+        last_origin = origin
+        last_cam_pos = view.Position
+        last_cam_look = view.LookVector
+        for k, v in candidates do
+            local p = if baseline then k else v
+            local order = if baseline then v else tracked.ProximityPrompt[p]
+            if order and p.Enabled and (not baseline or p:IsDescendantOf(workspace)) then
                 local pos = prompt_pos(p)
                 if pos and (pos - origin).Magnitude <= p.MaxActivationDistance then
                     -- UIOffset only positions the drawn widget. Eligibility
@@ -3268,7 +3485,15 @@ local function select_prompts(char, root, camera)
                     local sightline = pos - view.Position
                     if on_screen and (not p.RequiresLineOfSight or prompt_clear(p, char, view.Position, sightline)) then
                         local ex = p.Exclusivity
-                        local c = { p = p, order = order, alignment = view.LookVector:Dot(sightline.Unit) }
+                        local c = {
+                            p = p,
+                            order = order,
+                            alignment = view.LookVector:Dot(sightline.Unit),
+                            -- A Custom prompt is drawn by the game, so the
+                            -- engine gives it no indicator either.
+                            custom = p.Style == Enum.ProximityPromptStyle.Custom,
+                        }
+                        eligible[#eligible + 1] = c
                         if ex == Enum.ProximityPromptExclusivity.AlwaysShow then
                             want[p] = true
                         elseif ex == Enum.ProximityPromptExclusivity.OneGlobally then
@@ -3283,8 +3508,18 @@ local function select_prompts(char, root, camera)
         end
         for _, c in best_key do want[c.p] = true end
         if best_all then want[best_all.p] = true end
+        last_want = want
+        last_eligible = eligible
+    else
+        last_want = nil
+        last_eligible = nil
+        last_origin = nil
+        last_cam_pos = nil
+        last_cam_look = nil
     end
-    return want
+    if not (root and camera) then return want, no_candidates end
+    return want, last_eligible or no_candidates
+end
 end
 
 -- Read-only empty set: publication never writes to `want`. Reuse it when
@@ -3317,60 +3552,181 @@ end)()
 local function prompt_service_enabled(pps)
     return pps.Enabled
 end
-local function publish_prompts(want)
-    local pps = G.profile_step(30, prompt_publication_service)
-    -- Keep GetService's lazy creation/replacement semantics, but when there is
-    -- nothing to show or hide, Enabled cannot affect any publication. Its
-    -- Luau property lookup can be expensive in a large streamed world.
-    if next(want) == nil and next(shown_prompts) == nil then return end
-    if pps and not G.profile_step(31, prompt_service_enabled, pps) then want = empty_prompt_want end
-    for p in shown_prompts do
-        if not want[p] then
-            shown_prompts[p] = nil
-            if holds[p] then hold_end(p) end
-            if pps then fire(pps, "PromptHidden", p) end
-            fire(p, "PromptHidden")
+-- Publication. `PromptShown`/`PromptHidden` report what the engine shows,
+-- capped by ProximityPromptService.MaxPromptsVisible; the eligible prompts
+-- left over get an indicator (`IndicatorShown`/`IndicatorHidden`), capped by
+-- MaxIndicatorsVisible — that is how a prompt in range that is not the
+-- selected one still shows a dot. Both sets are diffed, so each event fires
+-- once per transition, and the wanted sets handed in are never written to.
+local publish_prompts = (function()
+    local indicated = {}
+    local function best_first(a, b)
+        return a.alignment > b.alignment
+            or (a.alignment == b.alignment and a.order < b.order)
+    end
+    local function run(want, eligible)
+        local pps = profile_step(30, prompt_publication_service)
+        -- Keep GetService's lazy creation/replacement semantics, but when there
+        -- is nothing to show, hide or indicate, Enabled cannot affect any
+        -- publication. Its Luau property lookup can be expensive in a large
+        -- streamed world.
+        if next(want) == nil and next(shown_prompts) == nil and next(indicated) == nil
+            and (eligible == nil or next(eligible) == nil) then return end
+        if pps and not profile_step(31, prompt_service_enabled, pps) then
+            want = empty_prompt_want
+            if eligible then eligible = empty_prompt_want end
+        end
+        -- A cap of 0 (an unset stub) is not a cap: the engine's default is 16.
+        local shown = want
+        local max_shown = (pps and pps.MaxPromptsVisible) or 0
+        if eligible and max_shown > 0 then
+            local keep = {}
+            for _, c in eligible do
+                if want[c.p] then keep[#keep + 1] = c end
+            end
+            if #keep > max_shown then
+                table.sort(keep, best_first)
+                shown = {}
+                for i = 1, max_shown do shown[keep[i].p] = true end
+            end
+        end
+        local want_ind = nil
+        if eligible then
+            local max_ind = (pps and pps.MaxIndicatorsVisible) or 0
+            if max_ind > 0 then
+                local rest = {}
+                for _, c in eligible do
+                    if not shown[c.p] and not c.custom then rest[#rest + 1] = c end
+                end
+                table.sort(rest, best_first)
+                want_ind = {}
+                for i = 1, math.min(max_ind, #rest) do want_ind[rest[i].p] = true end
+            end
+        end
+        for p in shown_prompts do
+            if not shown[p] then
+                shown_prompts[p] = nil
+                if holds[p] then hold_end(p) end
+                if pps then fire(pps, "PromptHidden", p) end
+                fire(p, "PromptHidden")
+            end
+        end
+        for p in shown do
+            if not shown_prompts[p] then
+                shown_prompts[p] = true
+                local input_type = if G.prompt_uses_touch() then Enum.ProximityPromptInputType.Touch else Enum.ProximityPromptInputType.Keyboard
+                if pps then fire(pps, "PromptShown", p, input_type) end
+                fire(p, "PromptShown", input_type)
+            end
+        end
+        -- No eligibility list (the idle path) means nothing to indicate.
+        if eligible == nil then return end
+        for p in indicated do
+            if not (want_ind and want_ind[p]) then
+                indicated[p] = nil
+                if pps then fire(pps, "IndicatorHidden", p) end
+                fire(p, "IndicatorHidden")
+            end
+        end
+        for p in want_ind or empty_prompt_want do
+            if not indicated[p] then
+                indicated[p] = true
+                if pps then fire(pps, "IndicatorShown", p) end
+                fire(p, "IndicatorShown")
+            end
         end
     end
-    for p in want do
-        if not shown_prompts[p] then
-            shown_prompts[p] = true
-            if pps then fire(pps, "PromptShown", p, Enum.ProximityPromptInputType.Keyboard) end
-            fire(p, "PromptShown", Enum.ProximityPromptInputType.Keyboard)
+    -- No indicator is published, so the idle path can skip publication
+    -- entirely (its one remaining job there is the lazy service lookup).
+    local function idle()
+        return next(indicated) == nil
+    end
+    return { run = run, idle = idle }
+end)()
+
+-- Sample only occasionally, with aggregate counts and no instance names.
+local prompt_diag_steps = 0
+local function prompt_diagnostics(char, root, camera)
+    prompt_diag_steps += 1
+    if prompt_diag_steps ~= 1 and prompt_diag_steps % 180 ~= 0 then return end
+    local enabled, in_world, positioned, close, screen, visible = 0, 0, 0, 0, 0, 0
+    local origin = root and root.Position
+    -- Range-shape counters (counts and distances only, no names or values):
+    -- zero_range exposes a stored/default activation distance of 0, min_dist
+    -- the closest tracked prompt to the character root, root_mag whether the
+    -- root itself sits at the world origin.
+    local zero_range, max_act, min_dist = 0, -1, -1
+    for p in tracked.ProximityPrompt do
+        if p.Enabled then
+            enabled += 1
+            if p:IsDescendantOf(workspace) then
+                in_world += 1
+                local pos = prompt_pos(p)
+                if pos then
+                    positioned += 1
+                    local act = p.MaxActivationDistance
+                    if act > max_act then max_act = act end
+                    if act <= 0 then zero_range += 1 end
+                    local dist = origin and (pos - origin).Magnitude or -1
+                    if dist >= 0 and (min_dist < 0 or dist < min_dist) then min_dist = dist end
+                    if dist >= 0 and dist <= act then
+                        close += 1
+                        if camera then
+                            local _, on_screen = camera:WorldToViewportPoint(pos)
+                            if on_screen then screen += 1 end
+                        end
+                    end
+                end
+            end
         end
     end
+    for _ in shown_prompts do visible += 1 end
+    local root_mag = origin and origin.Magnitude or -1
+    G.prompt_diagnostics(char ~= nil, root ~= nil, camera ~= nil, enabled, in_world, positioned, close, screen, visible,
+        zero_range, max_act, min_dist, root_mag)
 end
 
 -- Keep the existing tracking, selection and event ordering. These nested
 -- scopes distinguish startup, hold progression, context lookup, selection and
 -- publication; prompt_count counts tracked instances, not nearby prompts.
 step_prompts = function()
-    G.profile_step(25, start_prompt_uis)
-    G.profile_step(26, advance_prompt_holds)
-    G.prompt_count(prompt_count)
+    profile_step(25, start_prompt_uis)
+    profile_step(26, advance_prompt_holds)
+    if G.diagnostics_enabled then G.prompt_count(prompt_count) end
     -- There is nothing to select when neither tracked nor previously shown
     -- prompts exist. Still initialize UIs, advance holds and visit the prompt
     -- service: detached holds and lazy service creation must not be skipped.
     -- A shown prompt must go through the normal path even after its removal,
     -- so that PromptHidden and hold-end notifications are delivered.
     if next(tracked.ProximityPrompt) == nil and next(shown_prompts) == nil then
-        if G.prompt_idle_needs_context() then G.profile_step(27, prompt_context) end
-        G.profile_step(29, publish_prompts, empty_prompt_want)
+        if G.prompt_idle_needs_context() then profile_step(27, prompt_context) end
+        -- A present service makes empty publication a no-op. Still run the
+        -- original lookup immediately if it is missing, so lazy creation and
+        -- replacement keep their existing timing.
+        if not G.prompt_idle_service_exists(game) or not publish_prompts.idle() then
+            -- Both arguments are empty: the idle path still has to clear any
+            -- indicator left over from the frame a prompt was removed.
+            profile_step(29, publish_prompts.run, empty_prompt_want, empty_prompt_want)
+        end
         return
     end
-    local char, root, camera = G.profile_step(27, prompt_context)
-    local want = G.profile_step(28, select_prompts, char, root, camera)
-    G.profile_step(29, publish_prompts, want)
+    local char, root, camera = profile_step(27, prompt_context)
+    local want, eligible = profile_step(28, select_prompts, char, root, camera)
+    profile_step(29, publish_prompts.run, want, eligible)
+    if G.diagnostics_enabled then
+        local ok, err = pcall(prompt_diagnostics, char, root, camera)
+        if not ok then log("warn", "Prompt diagnostic failed: " .. tostring(err)) end
+    end
 end
 if G.test_mode then
     -- The unoptimized path for a same-runtime synthetic comparison only.
     M.test_prompt_baseline = function()
-        G.profile_step(25, start_prompt_uis)
-        G.profile_step(26, advance_prompt_holds)
-        G.prompt_count(prompt_count)
-        local char, root, camera = G.profile_step(27, prompt_context)
-        local want = G.profile_step(28, select_prompts, char, root, camera)
-        G.profile_step(29, publish_prompts, want)
+        profile_step(25, start_prompt_uis)
+        profile_step(26, advance_prompt_holds)
+        if G.diagnostics_enabled then G.prompt_count(prompt_count) end
+        local char, root, camera = profile_step(27, prompt_context)
+        local want, eligible = profile_step(28, select_prompts, char, root, camera, true)
+        profile_step(29, publish_prompts.run, want, eligible)
     end
     M.test_prompt_candidate = step_prompts
 end
@@ -3392,76 +3748,73 @@ function M.remote_in(p, player, kind, ...)
 end
 
 ---------------------------------------------------------------------- step
--- Drops tracked instances that were destroyed (no Parent read possible).
-local function prune()
-    for _, set_ in tracked do
-        for i in set_ do
-            if not pcall(function() return i.Parent end) then
+local function prune(dead)
+    for _, i in dead do
+        for _, set_ in tracked do
+            if set_[i] then
                 if set_ == tracked.ProximityPrompt then prompt_count -= 1 end
                 set_[i] = nil
             end
         end
-    end
-    for i in shown_prompts do
-        if not pcall(function() return i.Parent end) then shown_prompts[i] = nil holds[i] = nil end
-    end
-    for d in dialog_set do
-        if not pcall(function() return d.Parent end) then dialog_set[d] = nil end
-    end
-    if hover_a and not pcall(function() return hover_a.Parent end) then hover_a = nil end
-    if press and not pcall(function() return press.a.Parent end) then press = nil end
-    if focused and not pcall(function() return focused.Parent end) then focused = nil G.set_focus(nil) end
-    if equipped_tool and not pcall(function() return equipped_tool.Parent end) then equipped_tool = nil end
-    for fx in playing_fx do
-        if not pcall(function() return fx.Parent end) then playing_fx[fx] = nil end
-    end
-    for pl in tweening do
-        if not pcall(function() return pl.Parent end) then tweening[pl] = nil end
-    end
-    for inst in styled do
-        if not pcall(function() return inst.Parent end) then styled[inst] = nil style_targets[inst] = nil end
-    end
-    for _, tbl in { rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids } do
-        for k in tbl do
-            if not pcall(function() return k.Parent end) then tbl[k] = nil end
-        end
+        shown_prompts[i] = nil
+        holds[i] = nil
+        dialog_set[i] = nil
+        if hover_a == i then hover_a = nil end
+        if press and press.a == i then press = nil end
+        if focused == i then focused = nil G.set_focus(nil) end
+        if equipped_tool == i then equipped_tool = nil end
+        playing_fx[i] = nil
+        tweening[i] = nil
+        styled[i] = nil
+        style_targets[i] = nil
+        style_overridden[i] = nil
+        style_recheck[i] = nil
+        if style_watch.links[i] or (style_watch.deps and style_watch.deps[i]) then style_changed[i] = true end
+        local parent = style_watch.pseudo_parents[i]
+        if parent then style_changed[parent] = "target" end
+        style_watch.pseudo_parents[i] = nil
+        for _, tbl in { rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids } do tbl[i] = nil end
     end
 end
 
-local last_prune_rev = -1
 local function step_all(dt)
-    G.profile_step(11, refresh_game)
-    local tree_rev, style_rev, vw, vh, hover_sig = G.style_state()
-    if tree_rev ~= last_prune_rev then
-        last_prune_rev = tree_rev
-        G.profile_step(1, prune)
-    end
-    G.profile_step(13, step_fx)
+    profile_step(11, refresh_game)
+    local dead = G.take_destroyed()
+    if dead then profile_step(1, prune, dead) end
+    profile_step(13, step_fx)
     if not G.is_client() then return end
     local edit = G.is_edit()
-    if not edit then G.profile_step(14, step_inspect) end
-    G.profile_step(15, start_tracking)
-    if not edit then G.profile_step(10, step_topbar) end
-    G.profile_step(9, step_focus)
-    if not edit then G.profile_step(16, step_tools) end
-    G.profile_step(17, step_pages, dt)
-    G.profile_step(18, step_drags)
-    G.profile_step(19, step_adorns)
-    G.profile_step(8, step_mouse)
-    if not edit then
-        G.profile_step(7, step_prompts)
-        G.profile_step(20, start_touch_buttons)
+    if not edit then profile_step(14, step_inspect) end
+    profile_step(15, start_tracking)
+    if not edit then profile_step(10, step_topbar) end
+    profile_step(9, step_focus)
+    if not edit then profile_step(16, step_tools) end
+    profile_step(17, step_pages, dt)
+    profile_step(18, step_drags)
+    local adorn_events = G.adorn_events_seen()
+    if adorn_events and (next(tracked.Adorn) ~= nil or hover_a or press) then
+        profile_step(19, step_adorns)
+    elseif hover_a or press then
+        -- If the module retained stale hover state across a session reset,
+        -- do not leave the edit viewport's input marked as owned.
+        G.set_adorn_hot(false)
+        hover_a, hover_part, press = nil, nil, nil
     end
-    G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
-    return styles_dirty
+    profile_step(8, step_mouse)
+    if not edit then
+        profile_step(7, step_prompts)
+        profile_step(20, start_touch_buttons)
+    end
+    profile_step(2, step_styles)
+    return styles_dirty or next(style_changed) ~= nil or next(style_recheck) ~= nil
         or next(playing_fx) ~= nil
         or next(tweening) ~= nil
-        or active_drag ~= nil
+        or drag ~= nil
         or hover_a ~= nil
         or press ~= nil
         or mouse_moved
         or focused ~= nil
-        or next(tracked.Adorn) ~= nil
+        or (adorn_events and next(tracked.Adorn) ~= nil)
 end
 
 -- The Play server's plugin widgets (plugin_host/widgets_ui.rs, GUI

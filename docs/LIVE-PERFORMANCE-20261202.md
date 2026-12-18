@@ -828,3 +828,179 @@ such scans, so this may or may not be significant in that run. The new
 `skin_rig_full_scans` count exposes it; replacing it requires change-stream
 tracking of additions, removals and reparenting rather than another per-frame
 world walk.
+
+### 2026-12-13 The joint graph's signature: an add-only body change is not a full re-read
+
+Both captures put `pj_studio_constraints` at 7.8-11.1 ms of a 61-67 ms frame —
+two thirds of `ph_joints` and the largest single item the engine itself owns
+(the rest of `play_tick` is the dispatch loop running the place's own handlers).
+It is the per-frame pass that reads every tracked connector's description out of
+the document; the cache re-reads one only when the journal marks it, *or* when
+its signature changed:
+
+```
+sig = (dyn_version, world.bodies.len(), world.colliders.len())
+```
+
+`dyn_version` bumps for every dynamic body the world adds **or** removes, so a
+socket-streamed place re-read every constraint's description on any frame that
+brought parts in — which is most frames of a session.
+
+The cache needs less than that. A description holds body handles
+(`solver_joints::End.body`), and a live handle stays the same body for as long
+as the body lives: rapier's handles carry a generation, so a dead one reads as
+absent. A part only changes which body it is on by being dropped and rebuilt,
+and `Physics::build` drops the whole closure it rebuilds — every part of the old
+assembly and every welded neighbour — so the old assembly empties and
+`Physics::drop_part` removes its body. Body removals now all go through
+`Physics::remove_body`, which counts them (`bodies_removed`).
+
+A frame whose signature moved while `bodies_removed` did not and neither the
+body nor the collider count shrank is therefore **add-only**, and it cannot have
+invalidated a description whose ends still hold live bodies. It re-reads only
+the ones with a handle the world no longer holds, and keeps the rest.
+
+An end *without* a body is not retried on its own: it is an anchored part's
+static side or a Ref that has not replicated yet, and both arrive as journal
+marks — a constraint is a dep of its own attachments and their parts, so an
+`Anchored` write, a re-parent, or the instance turning up marks it. A part that
+gains a body any other way rebuilds an assembly first, which removes the old
+body and takes the full path. The one value a description takes from a collider
+is an anchored end's mass (`studio_mass`), which is why a frame that *lost* a
+collider still takes the full read; a new one (a streamed anchored part) does
+not, and a description picks up a replaced collider's mass on the next mark that
+touches it, as it did before this signature existed.
+
+`sj_add_only` counts those frames, `sj_add_only_reads` the descriptions they
+re-read, and `sj_full_bodies` should now stay at zero in a streaming session
+unless a frame also removed a body (a character respawning, a part leaving the
+world, an assembly rebuilt around a change).
+
+Two scopes now divide what is left of the pass: `pj_refresh` (the descriptions a
+non-full frame re-reads — the journal's, the `volatile` ends', a stale handle's)
+and `pj_keep` (the per-connector hand-over to the solver: one `upsert` per
+changed description, one `keep` for every other tracked constraint).
+
+**Not measured on a device**: there is no after-capture. If a later log shows
+`pj_studio_constraints` still at 8-11 ms with `sj_full_bodies` at zero and
+`sj_add_only` rising, the cost is `pj_keep` or `pj_refresh` (the ends that must
+be read every frame whatever the journal says: a Humanoid's own joints and
+client-owned movers), not the full read — and `sj_dirty` against `sj_joints`
+says how many of them there are.
+
+## 2026-12-14 — the proximity-prompt step, from the first log with the fx roll-up in it
+
+Capture: `rustudio-logs-20261214-005646.txt` (rustudio 0.5.2, aarch64, Samsung
+SM-N986U / SM8250 / Adreno 650, Android 13). Two runs, thirteen windows each.
+Steady state is `frame` ≈ 41 ms both runs, and the order does not change between
+them:
+
+| scope | run 03:53 | run 00:54 |
+|---|---|---|
+| `frame` | 41.6 | 40.9 |
+| `play_tick` | 32.7 | 31.7 |
+| `p6_client_lua` | 30.6 | 26.6 |
+| `p6b_rt_step` | 21.8 | 21.0 |
+| `rt_domains_step` | 20.6 | 20.3 |
+| `dstep_gui_input` | 19.8 | 19.5 |
+| `input_prompts` | 18.2 | 19.1 |
+| `input_prompt_context` | **18.0** | 0.1 |
+| `input_prompt_select` | 0.2 | **19.0** |
+| `sig_flush` | 21.1 | 21.8 |
+| `viewport` | 7.8 | 7.9 |
+| `p3_physics_step` | 0.3 | 0.4 |
+
+(The medians of the windows in each run.) The prompt step is the largest single
+engine item in the frame, and the build that added the context caching moved the
+cost from phase 27 to phase 28 without changing it: **a constant ~18-19 ms per
+frame whatever the run, landing in whichever prompt phase runs the query first.**
+That shape is not a loop over candidates — see below.
+
+`sj_full_bodies` is 0.1, `sj_joints` 1.0, `sj_add_only` 0.0: the joint cache
+change holds, the full read is not happening, and nothing in the physics is
+large enough to matter (`p3_physics_step` 0.3-0.4 ms, `physics_solve` 0.3-0.4,
+`live_apply_ordered` 1.3). Replication is not the cost either.
+
+### What the prompt step's own diagnostics say
+
+`Live prompt selection sample` every 180 steps: `character=true root=true
+camera=true enabled=23..43 in_workspace=20..40 positioned=20..40 in_range=0
+on_screen=0 shown=0 max_act=10.0 min_dist=21.2..24.6`. Between twenty and forty
+prompts are tracked, **none is ever in range**, nothing is ever shown, and the
+closest sits 21-25 studs away. The per-prompt loop in `select_prompts` is
+therefore twenty to forty `IsDescendantOf` + property reads + a distance
+compare, which cannot be 19 ms; the loop was never the cost. What is left in
+that phase is `G.prompt_candidates` — the `PromptGrid` query — and, in the older
+build, the `GetService("Players")` walk `prompt_context` did every frame before
+`local_player` was cached.
+
+### The change
+
+The grid now reports whether its answer *could* have changed, and the selection
+reuses the set it already holds when the answer is no:
+
+- `PromptGrid::sync` returns `false` when no prompt-relevant mark touched a
+  prompt this frame and no rebuild happened (the marks are still drained: a
+  reader that skips without draining overflows and rebuilds the whole
+  Workspace instead).
+- `G.prompt_candidates` answers `nil` when `sync` said `false` *and* the
+  character is still in the same `PROMPT_CELL_STUDS` cell as the previous call
+  (the cell decides which nine cells `nearby` reads). `select_prompts` then
+  returns the table it returned last time — publication only ever reads it.
+- The document's prompt-relevant property list gained the properties the
+  selection loop compares a candidate on beyond the frames it already marked:
+  `Enabled`, `Exclusivity`, `KeyboardKeyCode`, `RequiresLineOfSight`,
+  `UIOffset`, `HoldDuration`, `Style`, `ObjectText`, `ActionText`,
+  `ClickablePrompt`. Without `Enabled` in it, a prompt enabled by a script would
+  stay hidden behind a skip until something else moved — the skip is only sound
+  if every input marks.
+- The mark walk also stopped calling `descendants_of` for a childless marked
+  instance (a streamed part, an Attachment, an emitter, a bullet hole): every
+  instance a subtree is made of carries its own tree mark, so the walk re-read
+  one instance through an iterator that walks a subtree. Containers (Models,
+  Folders, the Workspace) still walk.
+
+Instrumentation, because this is unmeasured on a device: `input_prompt_candidates`
+(phase 35, the only piece of `select_prompts` that walks the document),
+`prompt_grid_sync` / `prompt_grid_rebuild` / `prompt_grid_nearby` (ms), the
+counts `prompt_grid_marks` (marks walked), `prompt_grid_dirty` (prompts
+re-read), `prompt_grid_candidates` (candidates the loop then filtered),
+`prompt_grid_rebuilds` / `prompt_grid_scanned` / `prompt_grid_found` (a full
+Workspace walk and what it took) and `prompt_grid_skips` (frames the query was
+not run at all). A new coverage line splits `dstep_gui_input` → `input_prompts`
+→ its five phases, and `input_prompt_select` → `input_prompt_candidates`.
+
+**Expected on the next capture**: `prompt_grid_skips` ≈ 1.0 per frame in this
+world (the character stands still, `min_dist` is constant), `input_prompt_select`
+≈ 0 on those frames, `dstep_gui_input` ≈ 0.5-1 ms, `play_tick` ≈ 13-14 ms. If
+instead `prompt_grid_rebuilds` is 1.0 per frame, the grid is being told
+`Marks::All` every frame (a `mark_all` in the frame path, or a reader falling
+`JOURNAL_READER_LAG` behind) and that is the bug — `prompt_grid_scanned` would
+be the 34 000 instances each time.
+
+### Still open from this capture
+
+- **Welds and accessories.** `Live: character rig status` logs only changes, and
+  in one second `joints`/`welds` run 6/9 → 19/30 → 6/9 while `acc=3 attached=3`
+  and `open` is 1-2. The rig's descendants are being added *and removed*
+  repeatedly with one weld always naming a part that is not in the document, and
+  the counts collapse back to the base rig. That is the shape of a re-attach
+  loop, not of missing replication: the next step is to log which class and
+  which parent each churn is, not to change the joint code.
+- **Welds on the wire.** Every `weld_*` counter is 0.0 for the whole capture
+  (`weld_entered_writes` 0.1 on some frames), i.e. the wire delivered no
+  `WeldConstraint` `State` / `CFrame0` / endpoint sets at all. Whatever moves
+  welds in this place does it by creating and removing them.
+- **Emitters.** `fx_emit_seen` = `fx_emit_applied` = 1.5/frame with
+  `fx_emit_lost` 2.3 particles: requests reach the queue and are claimed; the
+  loss is small and is not the "emitters are broken" report. What is worth a
+  look is `join: effect create class=ParticleEmitter parent=DataModel
+  total=…512` beside `parent=Attachment total=…1024`: a third of the emitters
+  arrive before their parent and are held at the DataModel root
+  (`waiting_for_parent`), which is where a burst on a host with no transform
+  is lost. Count how many are still waiting at the end of a session before
+  changing the create path.
+- **`sig_flush` 21 ms** is guest `Changed` handlers and is in every frame of
+  both runs with `sig_fires` at 3-15: it is the place's own code, and the scopes
+  that would split it (`animate_step`, `tween_step`) are already in the report
+  and already small.

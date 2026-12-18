@@ -444,6 +444,7 @@ function M.RegisterKeyframeSequence(self, kfs)
     reg_seq += 1
     local id = "rbxtemp://kfs/" .. reg_seq
     registered[id] = kfs
+    if __rs_anim_note_registered then __rs_anim_note_registered() end
     return id
 end
 function M.RegisterAnimationClip(self, clip)
@@ -453,11 +454,17 @@ function M.RegisterAnimationClip(self, clip)
     reg_seq += 1
     local id = "rbxtemp://clip/" .. reg_seq
     registered[id] = clip
+    if __rs_anim_note_registered then __rs_anim_note_registered() end
     return id
 end
 M.RegisterActiveKeyframeSequence = M.RegisterKeyframeSequence
 -- The anim domain (src/domains/anim_lib.luau) registers and looks up ids too.
-function __rs_anim_register(id, clip) registered[id] = clip; sequences[id] = nil; __rs_anim_forget(id) end
+function __rs_anim_register(id, clip)
+    registered[id] = clip
+    sequences[id] = nil
+    if __rs_anim_note_registered then __rs_anim_note_registered() end
+    __rs_anim_forget(id)
+end
 function __rs_anim_registered(id) return registered[id] end
 
 -- FloatCurve's wire records: u16 mode, f32 value/left/right; a version-1
@@ -607,6 +614,7 @@ local function load_sequence(id)
     local kfs = registered[id]
     local temporary = string.find(id, "rbxtemp", 1, true)
     local n = tonumber(string.match(id, "(%d+)%s*$"))
+    local temp_model = nil
     if not kfs and not temporary then
         if n then
             local state = __rs_asset_ready(n)
@@ -617,6 +625,7 @@ local function load_sequence(id)
                 local ok, model, pending = pcall(__rs_anim_asset_async, n)
                 if ok and pending then return nil, true end
                 if ok and model then
+                    temp_model = model
                     kfs = model:FindFirstChildWhichIsA("KeyframeSequence", true)
                         or model:FindFirstChildWhichIsA("CurveAnimation", true)
                     if model:IsA("AnimationClip") then kfs = model end
@@ -627,6 +636,13 @@ local function load_sequence(id)
     local seq = kfs and parse_sequence(kfs) or false
     -- The clip's authoring rig, for retargeting (anim_retarget.rs).
     if seq then seq.rig = kfs:FindFirstChildOfClass("AnimationRigData") end
+    -- KeyframeSequence poses/frames are extracted into pure Luau tables above;
+    -- free the temporary decoded DOM subtree when no CurveAnimation or
+    -- AnimationRigData instance is retained, so loaded clips don't leak
+    -- thousands of orphaned Keyframe/Pose instances into the DataModel.
+    if temp_model and (not seq or (not seq.curve and not seq.rig)) then
+        temp_model:Destroy()
+    end
     sequences[id] = seq
     -- Roblox's Output line for a clip that didn't come (not public, not
     -- the signed-in account's, or no such asset): the track then never
@@ -1511,18 +1527,6 @@ function M.Move(self, dir, relative)
     end
     if dir.Magnitude > 1 then dir = dir.Unit end
     __rs_set_raw(h, "MoveDirection", dir)
-end
-
--- WorldRoot:BulkMoveTo: each part to its CFrame (the mode only changes which
--- events Roblox fires; Changed fires here either way).
-function M.BulkMoveTo(self, parts, cframes, _mode)
-    if type(parts) ~= "table" or type(cframes) ~= "table" then
-        error("BulkMoveTo: tables of parts and CFrames expected", 2)
-    end
-    for i, p in parts do
-        local cf = cframes[i]
-        if cf ~= nil then p.CFrame = cf end
-    end
 end
 
 -- The Content datatype (asset references): kept as its URI string here;

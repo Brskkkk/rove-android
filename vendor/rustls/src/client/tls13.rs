@@ -498,6 +498,18 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
         self.transcript.add_message(&m);
 
         validate_encrypted_extensions(cx.common, &self.hello, exts)?;
+        if let Some(raw_caps) = &exts.rbx_transport_capabilities {
+            let bytes = raw_caps.bytes();
+            if bytes.len() >= 8 {
+                let server_caps = u64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
+                cx.common.rbx_transport_server_capabilities = Some(server_caps);
+                if let Some(slot) = &self.config.rbx_transport_server_capabilities {
+                    slot.store(server_caps);
+                }
+            }
+        }
         hs::process_alpn_protocol(
             cx.common,
             &self.hello.alpn_protocols,

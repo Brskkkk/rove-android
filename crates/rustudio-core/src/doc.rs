@@ -1,8 +1,13 @@
 //! The open document: a Roblox DOM plus undo/redo, selection and the edit
 //! operations every panel and tool goes through.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::Cursor;
+
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
@@ -87,8 +92,6 @@ pub enum Reader {
     ClientJoints = 4,
     /// The SurfaceGuis / BillboardGuis under Workspace (crates/rustudio-engine/src/gui_input.rs).
     Gui = 5,
-    /// FindFirstChild's name index (crates/rustudio-engine/src/runtime.rs).
-    Children = 6,
     /// The lights under Workspace (crates/rustudio-render/src/lighting.rs).
     Lights = 7,
     /// The client DataModel's anchored parts its LocalScripts move
@@ -138,9 +141,16 @@ pub enum Reader {
     LiveRemotePresentation = 27,
     /// Replicated external rigid constraints presented with characters.
     LiveExternalAttachments = 28,
+    Prompts = 29,
+    /// WeldConstraints whose offset must be taken before the physics step
+    /// (crates/rustudio-player/src/play.rs `activate_weld_offsets`).
+    WeldActivation = 30,
+    /// Dialog instances under Workspace (crates/rustudio-engine/src/runtime_ext.rs
+    /// `GuiService:GetClosestDialogToPosition`).
+    Dialogs = 31,
 }
 
-const JOURNAL_READERS: usize = Reader::LiveExternalAttachments as usize + 1;
+const JOURNAL_READERS: usize = Reader::Dialogs as usize + 1;
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {
@@ -159,6 +169,11 @@ struct Journal {
     query: Option<Vec<Mark>>,
     /// Selector inputs can outlive the general journal between GUI steps.
     styles: Option<Vec<Mark>>,
+    prompts: Option<Vec<Mark>>,
+    tags: Option<Vec<Mark>>,
+    /// Tree marks for `GuiService:GetClosestDialogToPosition` so per-frame
+    /// CoreScript Heartbeat queries never walk the whole DataModel.
+    dialogs: Option<Vec<Mark>>,
     /// Next sequence number each reader wants; None = hasn't read yet.
     read: [Option<u64>; JOURNAL_READERS],
     /// The joint graph's position (crates/rustudio-engine/src/domains/world_part.rs), read through
@@ -182,8 +197,159 @@ pub struct Command {
     display: Option<String>,
 }
 
+#[derive(Default)]
+struct ChildBucket {
+    first: Option<(u64, Ref)>,
+    rest: BTreeMap<u64, Ref>,
+}
+
+impl ChildBucket {
+    fn find(&self, mut allowed: impl FnMut(Ref) -> bool) -> Option<Ref> {
+        let (_, first) = self.first?;
+        if allowed(first) { Some(first) } else { self.rest.values().copied().find(|&r| allowed(r)) }
+    }
+
+    fn insert(&mut self, rank: u64, r: Ref) {
+        if let Some((first, _)) = self.first {
+            if first < rank {
+                self.rest.insert(rank, r);
+                return;
+            }
+            let (old_rank, old_ref) = self.first.unwrap();
+            self.rest.insert(old_rank, old_ref);
+        }
+        self.first = Some((rank, r));
+    }
+
+    fn remove(&mut self, rank: u64) -> bool {
+        if self.first.is_some_and(|(first, _)| first == rank) {
+            self.first = self.rest.pop_first();
+        } else {
+            self.rest.remove(&rank);
+        }
+        self.first.is_none()
+    }
+}
+
+#[derive(Default)]
+struct ChildLookups {
+    parents: FxHashMap<Ref, ChildLookup>,
+    locations: FxHashMap<Ref, Ref>,
+}
+
+#[derive(Default)]
+struct ChildLookup {
+    next_rank: u64,
+    entries: FxHashMap<Ref, (u64, String, Ustr)>,
+    names: FxHashMap<String, ChildBucket>,
+    classes: FxHashMap<Ustr, ChildBucket>,
+    bases: FxHashMap<Ustr, ChildBucket>,
+}
+
+fn child_bases(class: Ustr, mut f: impl FnMut(Ustr)) {
+    thread_local! {
+        static BASES: RefCell<FxHashMap<Ustr, Vec<Ustr>>> = Default::default();
+    }
+    BASES.with(|bases| {
+        let mut bases = bases.borrow_mut();
+        for &base in bases.entry(class).or_insert_with(|| {
+            if let Some(c) = db().classes.get(class.as_str()) {
+                return std::iter::once(class)
+                    .chain(db().superclasses_iter(c).filter(|c| c.name != class.as_str()).map(|c| ustr(c.name)))
+                    .collect();
+            }
+            let mut out = vec![class];
+            if let Some(api) = crate::api::get() {
+                let mut cur = class.as_str();
+                while let Some(base) = api.classes.get(cur).and_then(|c| c.superclass.as_deref()) {
+                    out.push(ustr(base));
+                    cur = base;
+                }
+            }
+            out
+        }).iter() {
+            f(base);
+        }
+    });
+}
+
+impl ChildLookup {
+    fn remove(&mut self, r: Ref) -> Option<u64> {
+        fn remove<K: Eq + std::hash::Hash>(map: &mut FxHashMap<K, ChildBucket>, key: K, rank: u64) {
+            if let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(key) {
+                if e.get_mut().remove(rank) { e.remove(); }
+            }
+        }
+        let (rank, name, class) = self.entries.remove(&r)?;
+        remove(&mut self.names, name, rank);
+        remove(&mut self.classes, class, rank);
+        child_bases(class, |base| remove(&mut self.bases, base, rank));
+        Some(rank)
+    }
+
+    fn insert(&mut self, inst: &rbx_dom_weak::Instance, rank: Option<u64>) {
+        let rank = rank.unwrap_or_else(|| {
+            self.next_rank += 1;
+            self.next_rank
+        });
+        let r = inst.referent();
+        let class = inst.class;
+        self.names.entry(inst.name.clone()).or_default().insert(rank, r);
+        self.classes.entry(class).or_default().insert(rank, r);
+        child_bases(class, |base| self.bases.entry(base).or_default().insert(rank, r));
+        self.entries.insert(r, (rank, inst.name.clone(), class));
+    }
+}
+
+impl ChildLookups {
+    fn invalidate(&mut self, p: Ref) {
+        if let Some(old) = self.parents.remove(&p) {
+            for child in old.entries.keys() {
+                if self.locations.get(child) == Some(&p) { self.locations.remove(child); }
+            }
+        }
+    }
+
+    fn update(&mut self, dom: &WeakDom, r: Ref, tree: bool) {
+        let old = self.locations.get(&r).copied();
+        let inst = dom.get_by_ref(r);
+        if !tree {
+            if let Some((parent, inst)) = old.zip(inst).filter(|(p, i)| *p == i.parent()) {
+                if let Some(index) = self.parents.get_mut(&parent) {
+                    if let Some((rank, name, _)) = index.entries.get_mut(&r) {
+                        if *name != inst.name {
+                            if let std::collections::hash_map::Entry::Occupied(mut e) = index.names.entry(std::mem::replace(name, inst.name.clone())) {
+                                if e.get_mut().remove(*rank) { e.remove(); }
+                            }
+                            index.names.entry(inst.name.clone()).or_default().insert(*rank, r);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.locations.remove(&r);
+        let rank = old.and_then(|p| self.parents.get_mut(&p)?.remove(r));
+        let Some(inst) = inst else {
+            self.invalidate(r);
+            return;
+        };
+        let p = inst.parent();
+        let Some(index) = self.parents.get_mut(&p) else { return };
+        let last = dom.get_by_ref(p).and_then(|i| i.children().last()) == Some(&r);
+        let same = old == Some(p);
+        if !same && !last {
+            self.invalidate(p);
+            return;
+        }
+        index.insert(inst, if same && !(tree && last) { rank } else { None });
+        self.locations.insert(r, p);
+    }
+}
+
 pub struct Document {
     pub dom: WeakDom,
+    child_lookups: RwLock<ChildLookups>,
     /// Removed instances wait here so undo can bring them back with the same refs.
     limbo: WeakDom,
     pub kind: DocKind,
@@ -223,6 +389,21 @@ pub struct Document {
     /// Empty on an edit document and on Play Solo's server, where every part is
     /// this process's own (see [`Document::is_local_physics`]).
     pub replicated_peer: rustc_hash::FxHashMap<Ref, u64>,
+    /// Monotonic batch counter bumped once per `Live::apply` call so
+    /// multi-part spawn writes share the same batch while later server-driven
+    /// root movement stands out cleanly.
+    pub replicated_batch: u64,
+    /// Monotonic counter bumped on every server-replicated `BasePart.CFrame`
+    /// `"set"` update (never bumped by local physics or client joint solvers).
+    pub replicated_cframe_counter: u64,
+    /// Latest `replicated_batch` that wrote `CFrame` via server `"set"` on each
+    /// `BasePart` (covers both `0x83` script tweens and `0x85` physics).
+    pub replicated_cframe_seq: rustc_hash::FxHashMap<Ref, u64>,
+    /// Latest `replicated_cframe_counter` written specifically by a server
+    /// datagram physics (`_physics_fields`) `CFrame` update on each `BasePart`.
+    /// On live Roblox servers `0x85` physics only ever updates the assembly
+    /// root, so this authoritatively identifies a custom rig's moving root.
+    pub physics_cframe_seq: rustc_hash::FxHashMap<Ref, u64>,
     /// Client-local copies of streamed script templates, whose code may still
     /// arrive. This is script provenance only, not network ownership.
     pub live_template_scripts: rustc_hash::FxHashSet<Ref>,
@@ -418,6 +599,37 @@ pub fn studio_default(class: &str, name: &str) -> Option<Variant> {
 /// of a record.
 pub fn class_default(class: &str, name: &str) -> Option<Variant> {
     prop_plan(ustr(class), ustr(name)).and_then(|p| p.fixed.clone())
+}
+
+/// Reads a property directly off a standalone `WeakDom`, following the same
+/// serialized-alias and reflection-default rules as `Document::prop` (used on
+/// worker threads decoding animation clips without transferring instances into
+/// the live DataModel).
+pub fn dom_prop(dom: &WeakDom, r: Ref, name: &str) -> Option<Variant> {
+    let key = ustr(name);
+    let inst = dom.get_by_ref(r)?;
+    if let Some(v) = inst.properties.get(&key) {
+        return Some(v.clone());
+    }
+    let plan = prop_plan(inst.class, key)?;
+    if let Some(alt) = plan.stored_as {
+        if let Some(v) = inst.properties.get(&alt) {
+            return Some(v.clone());
+        }
+    }
+    if let Some(v) = &plan.fixed {
+        return Some(v.clone());
+    }
+    if let Some(v) = inst.properties.get(&plan.xml) {
+        return Some(v.clone());
+    }
+    if let Some(v) = &plan.xml_default {
+        return Some(v.clone());
+    }
+    match &plan.upper {
+        Some(u) => dom_prop(dom, r, u),
+        None => None,
+    }
 }
 
 /// What `Instance.new(class)` reads in Studio where the reflection
@@ -929,6 +1141,7 @@ impl Document {
         }
         Document {
             dom,
+            child_lookups: Default::default(),
             limbo: limbo_dom(),
             kind,
             path,
@@ -943,6 +1156,10 @@ impl Document {
             tree_revision: 0,
             style_revision: 0,
             replicated_peer: Default::default(),
+            replicated_batch: 0,
+            replicated_cframe_counter: 0,
+            replicated_cframe_seq: Default::default(),
+            physics_cframe_seq: Default::default(),
             live_template_scripts: Default::default(),
             live_received_code: Default::default(),
             pinned_session_code: false,
@@ -952,6 +1169,9 @@ impl Document {
                 marks: Vec::new(),
                 query: None,
                 styles: None,
+                prompts: None,
+                tags: None,
+                dialogs: None,
                 read: [None; JOURNAL_READERS],
                 graph_pos: std::sync::atomic::AtomicU64::new(0),
             },
@@ -982,18 +1202,93 @@ impl Document {
         let s = name.as_str();
         if s == "Name" {
             self.tree_revision += 1;
+            self.child_lookups.get_mut().unwrap().update(&self.dom, r, false);
         }
         let mark = Mark::Prop(r, name);
-        if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable") {
+        if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable")
+            || (s == "Enabled" && self.class_of(r).is_some_and(|c| is_a(&c, "PluginGui")))
+        {
             self.push_style_mark(mark);
         }
         self.push_mark(mark);
+    }
+
+    /// Applies a batch of `BasePart.CFrame` updates in one pass, skipping
+    /// transforms that are already equal within floating-point solver tolerance
+    /// and emitting all journal marks in a single bulk append. Returns the
+    /// number of parts whose `CFrame` actually changed.
+    pub fn batch_set_cframes(&mut self, writes: &[(Ref, Xform)]) -> usize {
+        self.batch_set_cframes_collecting(writes, None)
+    }
+
+    /// Like [`Self::batch_set_cframes`], optionally appending each `Ref` whose
+    /// `CFrame` actually changed into `changed_out`.
+    pub fn batch_set_cframes_collecting(
+        &mut self,
+        writes: &[(Ref, Xform)],
+        mut changed_out: Option<&mut Vec<Ref>>,
+    ) -> usize {
+        if writes.is_empty() {
+            return 0;
+        }
+        let cframe_key = crate::ukey!("CFrame");
+        let mut marks: Vec<Mark> = Vec::with_capacity(writes.len());
+        for &(r, xf) in writes {
+            let Some(inst) = self.dom.get_by_ref_mut(r) else {
+                continue;
+            };
+            if let Some(Variant::CFrame(old_cf)) = inst.properties.get(&cframe_key) {
+                let old = Xform::from_cframe(old_cf);
+                if (old.pos - xf.pos).length_squared() <= 1e-10
+                    && old.rot.abs_diff_eq(xf.rot, 1e-5)
+                {
+                    continue;
+                }
+            }
+            let new_val = Variant::CFrame(xf.to_cframe());
+            if let Some(slot) = inst.properties.get_mut(&cframe_key) {
+                *slot = new_val;
+            } else {
+                inst.properties.insert(cframe_key, new_val);
+            }
+            marks.push(Mark::Prop(r, cframe_key));
+            if let Some(out) = changed_out.as_deref_mut() {
+                out.push(r);
+            }
+        }
+        let count = marks.len();
+        if count == 0 {
+            return 0;
+        }
+        self.revision += 1;
+        let j = &mut self.journal;
+        if let Some(query) = &mut j.query {
+            if query.len() + count > mech::JOURNAL_READER_LAG {
+                j.query = None;
+            } else {
+                query.extend_from_slice(&marks);
+            }
+        }
+        if let Some(prompts) = &mut j.prompts {
+            if prompts.len() + count > mech::JOURNAL_READER_LAG {
+                j.prompts = None;
+            } else {
+                prompts.extend_from_slice(&marks);
+            }
+        }
+        if j.marks.len() + count > mech::JOURNAL_LIMIT {
+            self.reset_general_marks();
+        } else {
+            j.marks.extend_from_slice(&marks);
+        }
+        count
     }
 
     /// Notes that `r`'s subtree was created, moved or removed.
     pub fn mark_tree(&mut self, r: Ref) {
         self.revision += 1;
         self.tree_revision += 1;
+        self.child_lookups.get_mut().unwrap().update(&self.dom, r, true);
         let mark = Mark::Tree(r);
         self.push_style_mark(mark);
         self.push_mark(mark);
@@ -1001,8 +1296,12 @@ impl Document {
 
     /// Everything may have changed: readers rebuild.
     pub fn mark_all(&mut self) {
+        *self.child_lookups.get_mut().unwrap() = ChildLookups::default();
         self.journal.query = None;
         self.journal.styles = None;
+        self.journal.prompts = None;
+        self.journal.tags = None;
+        self.journal.dialogs = None;
         self.style_revision += 1;
         self.reset_general_marks();
     }
@@ -1048,6 +1347,39 @@ impl Document {
                 }
             }
         }
+        let (prompts, tags) = match m {
+            Mark::Tree(_) => (true, true),
+            Mark::Prop(_, name) => (
+                // What the proximity-prompt step reads: the holder's frame
+                // (Position / CFrame / Transform / WorldPivot / ...) and the
+                // prompt's own activation distance, plus **everything the
+                // selection loop compares a candidate on**. The prompt cell
+                // grid skips its query on a frame whose prompt marks are empty
+                // and the character has not left its cell (`prompt_grid_skips`),
+                // so a property the loop reads but this list omits would leave
+                // the prompt UI stale until something else moved: Enabled,
+                // Exclusivity, the key code, line of sight, the drawn offset
+                // and the texts are here for that reason, not for the grid.
+                matches!(name.as_str(), "Position" | "CFrame" | "Transform" | "MaxActivationDistance" | "PrimaryPart" | "WorldPivot" | "WorldPivotData" | "PivotOffset" | "Size"
+                    | "Enabled" | "Exclusivity" | "KeyboardKeyCode" | "RequiresLineOfSight" | "UIOffset"
+                    | "HoldDuration" | "Style" | "ObjectText" | "ActionText" | "ClickablePrompt"),
+                name == "Tags",
+            ),
+        };
+        let dialogs = matches!(m, Mark::Tree(_));
+        for queue in [
+            prompts.then_some(&mut j.prompts),
+            tags.then_some(&mut j.tags),
+            dialogs.then_some(&mut j.dialogs),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(marks) = queue {
+                if marks.len() >= mech::JOURNAL_READER_LAG { *queue = None; }
+                else { marks.push(m); }
+            }
+        }
         if j.marks.len() >= mech::JOURNAL_LIMIT {
             // General readers rebuild. Spatial queries still have their
             // relevant marks, including the one that overflowed this list.
@@ -1061,7 +1393,15 @@ impl Document {
     /// fell too far behind). Marks every reader has seen are dropped.
     pub fn marks_for(&mut self, reader: Reader) -> Marks {
         let j = &mut self.journal;
-        let out = if reader == Reader::Query {
+        let dedicated = match reader {
+            Reader::Prompts => Some(&mut j.prompts),
+            Reader::Tags => Some(&mut j.tags),
+            Reader::Dialogs => Some(&mut j.dialogs),
+            _ => None,
+        };
+        let out = if let Some(marks) = dedicated {
+            return marks.replace(Vec::new()).map_or(Marks::All, Marks::Some);
+        } else if reader == Reader::Query {
             j.query.replace(Vec::new()).map_or(Marks::All, Marks::Some)
         } else {
             match j.read[reader as usize] {
@@ -1516,12 +1856,45 @@ impl Document {
 
     // ---------------------------------------------------------------- queries
 
+    fn lookup_child(&self, parent: Ref, find: impl FnOnce(&ChildLookup) -> Option<Ref>) -> Option<Ref> {
+        let children = self.dom.get_by_ref(parent)?.children();
+        if children.is_empty() { return None; }
+        {
+            let lookups = self.child_lookups.read().unwrap();
+            if let Some(index) = lookups.parents.get(&parent).filter(|i| i.entries.len() == children.len()) {
+                return find(index);
+            }
+        }
+        let mut lookups = self.child_lookups.write().unwrap();
+        if lookups.parents.get(&parent).is_none_or(|i| i.entries.len() != children.len()) {
+            lookups.invalidate(parent);
+            let mut index = ChildLookup::default();
+            for &r in children {
+                if let Some(inst) = self.dom.get_by_ref(r) {
+                    index.insert(inst, None);
+                    lookups.locations.insert(r, parent);
+                }
+            }
+            lookups.parents.insert(parent, index);
+        }
+        find(lookups.parents.get(&parent)?)
+    }
+
     pub fn find_child(&self, parent: Ref, class: &str) -> Option<Ref> {
-        let p = self.dom.get_by_ref(parent)?;
-        p.children()
-            .iter()
-            .copied()
-            .find(|c| self.dom.get_by_ref(*c).is_some_and(|i| i.class == class))
+        let key = Ustr::from_existing(class)?;
+        self.lookup_child(parent, |i| i.classes.get(&key)?.first.map(|(_, r)| r))
+    }
+
+    pub fn find_child_which_is_a(&self, parent: Ref, class: &str, allowed: impl FnMut(Ref) -> bool) -> Option<Ref> {
+        self.lookup_child(parent, |i| i.bases.get(&Ustr::from_existing(class)?)?.find(allowed))
+    }
+
+    pub fn find_child_named(&self, parent: Ref, name: &str) -> Option<Ref> {
+        self.find_child_named_where(parent, name, |_| true)
+    }
+
+    pub fn find_child_named_where(&self, parent: Ref, name: &str, allowed: impl FnMut(Ref) -> bool) -> Option<Ref> {
+        self.lookup_child(parent, |i| i.names.get(name)?.find(allowed))
     }
 
     /// First descendant of `ancestor` with this name.
@@ -1650,19 +2023,489 @@ impl Document {
                 _ => None,
             })
             .and_then(|character| {
-                let humanoid = self.dom.descendants_of(character).find(|i| i.class == "Humanoid").map(|i| i.referent());
-                let root = humanoid.and_then(|h| match self.prop(h, "RootPart") {
-                    Some(Variant::Ref(r)) if self.exists(r) && self.is_ancestor(character, r) => Some(r),
-                    _ => None,
-                }).or_else(|| self.find_named(character, "HumanoidRootPart"))
-                  .or_else(|| self.find_named(character, "Torso"))?;
-                let assembly = match self.prop(root, "AssemblyRootPart") {
-                    Some(Variant::Ref(r)) if self.exists(r) && self.is_ancestor(character, r) => r,
-                    _ => root,
-                };
+                let root = self.character_root(character)?;
+                let assembly = self.character_assembly_root(character, root);
                 self.replicated_peer.contains_key(&assembly).then_some(assembly)
             });
         Some(Owner { self_peer: self.self_peer, local_character_root, server_owner })
+    }
+
+    /// Finds the `Humanoid` belonging to a character model (preferring a direct
+    /// child, falling back to any descendant).
+    pub fn character_humanoid(&self, model: Ref) -> Option<Ref> {
+        let inst = self.dom.get_by_ref(model)?;
+        inst.children()
+            .iter()
+            .copied()
+            .find(|&c| self.class_of(c).is_some_and(|k| k == "Humanoid"))
+            .or_else(|| {
+                self.dom
+                    .descendants_of(model)
+                    .find(|i| i.referent() != model && i.class == "Humanoid")
+                    .map(|i| i.referent())
+            })
+    }
+
+    /// Finds a `BasePart` named `name` inside `model` (direct child first, then
+    /// descendant).
+    fn find_named_part(&self, model: Ref, name: &str) -> Option<Ref> {
+        let inst = self.dom.get_by_ref(model)?;
+        inst.children()
+            .iter()
+            .copied()
+            .find(|&c| {
+                self.dom
+                    .get_by_ref(c)
+                    .is_some_and(|i| i.name == name && is_a(&i.class, "BasePart"))
+            })
+            .or_else(|| {
+                self.dom
+                    .descendants_of(model)
+                    .find(|i| i.referent() != model && i.name == name && is_a(&i.class, "BasePart"))
+                    .map(|i| i.referent())
+            })
+    }
+
+    /// Whether `model` is an R15 character rig.
+    ///
+    /// Honors an explicitly set `Humanoid.RigType` property first (so custom
+    /// R15 rigs without `UpperTorso` stay R15 and custom R6 rigs stay R6), and
+    /// falls back to the presence of `UpperTorso` / `LowerTorso` when `RigType`
+    /// was omitted.
+    pub fn character_is_r15(&self, model: Ref) -> bool {
+        if let Some(h) = self.character_humanoid(model) {
+            if let Some(Variant::Enum(e)) = self
+                .dom
+                .get_by_ref(h)
+                .and_then(|i| i.properties.get(&ustr("RigType")))
+            {
+                return e.to_u32() != 0;
+            }
+        }
+        self.find_named_part(model, "UpperTorso").is_some()
+            || self.find_named_part(model, "LowerTorso").is_some()
+    }
+
+    /// Resolves the root `BasePart` of a character model, supporting standard
+    /// R6/R15 rigs as well as custom rigs:
+    /// 1. Explicit `Humanoid.RootPart` inside `model`
+    /// 2. `HumanoidRootPart` inside `model`
+    /// 3. `UpperTorso` / `LowerTorso` (only when `Humanoid.RigType` is
+    ///    explicitly `R15`), otherwise `Torso`
+    /// 4. `Model.PrimaryPart` inside `model`
+    pub fn character_root(&self, model: Ref) -> Option<Ref> {
+        let valid_part = |r: Ref| -> Option<Ref> {
+            (self.exists(r)
+                && self.is_ancestor(model, r)
+                && self.class_of(r).is_some_and(|c| is_a(&c, "BasePart")))
+            .then_some(r)
+        };
+        let humanoid = self.character_humanoid(model);
+        if let Some(h) = humanoid {
+            if let Some(Variant::Ref(r)) = self.prop(h, "RootPart") {
+                if let Some(part) = valid_part(r) {
+                    return Some(part);
+                }
+            }
+        }
+        if let Some(hrp) = self.find_named_part(model, "HumanoidRootPart") {
+            return Some(hrp);
+        }
+        let explicit_r15 = humanoid
+            .and_then(|h| self.dom.get_by_ref(h)?.properties.get(&ustr("RigType")))
+            .and_then(|v| match v {
+                Variant::Enum(e) => Some(e.to_u32() != 0),
+                _ => None,
+            })
+            .unwrap_or(false);
+        if explicit_r15 {
+            if let Some(ut) = self
+                .find_named_part(model, "UpperTorso")
+                .or_else(|| self.find_named_part(model, "LowerTorso"))
+            {
+                return Some(ut);
+            }
+        } else if let Some(torso) = self.find_named_part(model, "Torso") {
+            return Some(torso);
+        }
+        if let Some(Variant::Ref(primary)) = self.prop(model, "PrimaryPart") {
+            if let Some(part) = valid_part(primary) {
+                return Some(part);
+            }
+        }
+        None
+    }
+
+    /// Returns the server-replicated `BasePart.PhysicsRepRootPart` for `part`
+    /// when set to a live `BasePart` (Roblox 0.735 `WorkspaceSynchHelper` /
+    /// `PhysicsReceiverS2` authoritative assembly replication root).
+    pub fn physics_rep_root(&self, part: Ref) -> Option<Ref> {
+        let rep_key = ustr("PhysicsRepRootPart");
+        match self.dom.get_by_ref(part)?.properties.get(&rep_key) {
+            Some(Variant::Ref(r))
+                if r.is_some()
+                    && self.exists(*r)
+                    && self.class_of(*r).is_some_and(|c| is_a(&c, "BasePart")) =>
+            {
+                Some(*r)
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves the physics assembly root for a character's `root` part (the
+    /// part carrying `NetworkOwnerV3` on live servers).
+    ///
+    /// On live Roblox servers `AssemblyRootPart` is `NotReplicated`, while
+    /// `PhysicsRepRootPart` explicitly identifies the replicated assembly root
+    /// when set. Custom rigs whose largest/highest-`RootPriority` welded part
+    /// is not `HumanoidRootPart` carry their ownership grant on that part.
+    pub fn character_assembly_root(&self, model: Ref, root: Ref) -> Ref {
+        if let Some(Variant::Ref(a)) = self.prop(root, "AssemblyRootPart") {
+            if self.exists(a) && self.class_of(a).is_some_and(|c| is_a(&c, "BasePart")) {
+                return a;
+            }
+        }
+        if let Some(rep_root) = self.physics_rep_root(root) {
+            if self.is_ancestor(model, rep_root)
+                || self.workspace().is_some_and(|ws| self.is_ancestor(ws, rep_root))
+            {
+                return rep_root;
+            }
+        }
+        if !self.exists(model) || !self.exists(root) {
+            return root;
+        }
+        // Collect enabled rigid/motor joints inside `model` to find the
+        // connected welded assembly containing `root`.
+        let mut edges: Vec<(Ref, Ref)> = Vec::new();
+        for inst in self.dom.descendants_of(model) {
+            let jr = inst.referent();
+            if crate::body::joint_enabled(self, jr) {
+                if let Some((a, b)) = crate::body::joint_parts(self, jr) {
+                    if self.exists(a) && self.exists(b) {
+                        edges.push((a, b));
+                    }
+                }
+            }
+        }
+        let mut component: Vec<Ref> = vec![root];
+        let mut cursor = 0usize;
+        while cursor < component.len() {
+            let cur = component[cursor];
+            cursor += 1;
+            for &(a, b) in &edges {
+                let next = if a == cur {
+                    Some(b)
+                } else if b == cur {
+                    Some(a)
+                } else {
+                    None
+                };
+                if let Some(n) = next {
+                    if !component.contains(&n)
+                        && self.class_of(n).is_some_and(|c| is_a(&c, "BasePart"))
+                    {
+                        component.push(n);
+                    }
+                }
+            }
+        }
+        if component.len() <= 1 {
+            return root;
+        }
+        // Any anchored part anchors the entire welded assembly.
+        if let Some(&anchored) = component
+            .iter()
+            .find(|&&p| matches!(self.prop(p, "Anchored"), Some(Variant::Bool(true))))
+        {
+            return anchored;
+        }
+        let has_explicit_owner = |p: Ref| -> bool {
+            self.dom
+                .get_by_ref(p)
+                .and_then(|i| i.properties.get(&ustr("NetworkOwnerV3")))
+                .and_then(|v| peer_of(Some(v.clone())))
+                .is_some()
+        };
+        // In a replicated session, the server stamps `NetworkOwnerV3` on its
+        // chosen assembly root. Prefer `root` if it carries an explicit owner,
+        // otherwise pick the highest-priority welded part carrying one.
+        let candidates: Vec<Ref> = if !self.replicated_peer.is_empty() {
+            if has_explicit_owner(root) {
+                return root;
+            }
+            let owned: Vec<Ref> = component
+                .iter()
+                .copied()
+                .filter(|&p| has_explicit_owner(p))
+                .collect();
+            if owned.is_empty() {
+                component
+            } else {
+                owned
+            }
+        } else {
+            component
+        };
+        let rank = |p: Ref| -> (bool, i32, bool, f32, f32) {
+            let massless = matches!(self.prop(p, "Massless"), Some(Variant::Bool(true)));
+            let priority = match self.prop(p, "RootPriority") {
+                Some(Variant::Int32(n)) => n,
+                Some(Variant::Int64(n)) => n as i32,
+                Some(Variant::Float32(f)) => f as i32,
+                Some(Variant::Float64(f)) => f as i32,
+                _ => 0,
+            };
+            let size = match self.prop(p, "Size") {
+                Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                _ => Vec3::ONE,
+            };
+            (
+                !massless,
+                priority,
+                p == root,
+                size.x * size.y * size.z,
+                size.max_element(),
+            )
+        };
+        let mut best = candidates[0];
+        let mut best_rank = rank(best);
+        for &p in &candidates[1..] {
+            let r = rank(p);
+            let better = (r.0, r.1, r.2) > (best_rank.0, best_rank.1, best_rank.2)
+                || ((r.0, r.1, r.2) == (best_rank.0, best_rank.1, best_rank.2)
+                    && (r.3 > best_rank.3 + 1e-6
+                        || ((r.3 - best_rank.3).abs() <= 1e-6 && r.4 > best_rank.4)));
+            if better {
+                best = p;
+                best_rank = r;
+            }
+        }
+        best
+    }
+
+    /// Advance the batch counter at the start of a `Live::apply` batch so
+    /// simultaneous spawn writes share a batch id while subsequent server
+    /// movement updates stand out cleanly.
+    pub fn begin_replicated_batch(&mut self) {
+        self.replicated_batch = self.replicated_batch.wrapping_add(1).max(1);
+    }
+
+    /// Record a server-replicated `BasePart.CFrame` write (`physics = true`
+    /// when it arrived via `_physics_fields` / `0x85` physics datagrams).
+    pub fn note_replicated_cframe(&mut self, part: Ref, physics: bool) {
+        self.replicated_cframe_counter = self.replicated_cframe_counter.wrapping_add(1).max(1);
+        let batch = self.replicated_batch.max(1);
+        self.replicated_cframe_seq.insert(part, batch);
+        if physics {
+            self.physics_cframe_seq
+                .insert(part, self.replicated_cframe_counter);
+        }
+    }
+
+    /// Drop replicated `CFrame` tracking for a destroyed or replaced instance.
+    pub fn forget_replicated_cframe(&mut self, part: Ref) {
+        self.replicated_cframe_seq.remove(&part);
+        self.physics_cframe_seq.remove(&part);
+    }
+
+    /// True when `model` is a `Model` directly holding a `Humanoid` or
+    /// `AnimationController` (avatars, NPCs, and animated custom rigs).
+    pub fn is_rig_model(&self, model: Ref) -> bool {
+        let Some(inst) = self.dom.get_by_ref(model) else {
+            return false;
+        };
+        inst.class == "Model"
+            && inst.children().iter().any(|&c| {
+                self.class_of(c)
+                    .is_some_and(|k| k == "Humanoid" || k == "AnimationController")
+            })
+    }
+
+    /// Nominal root `BasePart` of a `Humanoid` or `AnimationController` rig,
+    /// supporting standard R6/R15 rigs and custom rigs (e.g. non-standard part
+    /// names, nested `PrimaryPart`, or single-`MeshPart` skinned rigs).
+    pub fn rig_nominal_root(&self, model: Ref) -> Option<Ref> {
+        if let Some(root) = self.character_root(model) {
+            return Some(root);
+        }
+        if let Some(part) = self
+            .find_named_part(model, "RootPart")
+            .or_else(|| self.find_named_part(model, "Root"))
+        {
+            return Some(part);
+        }
+        let mut jointed: Vec<Ref> = Vec::new();
+        for inst in self.dom.descendants_of(model) {
+            let jr = inst.referent();
+            if crate::body::joint_enabled(self, jr) {
+                if let Some((a, b)) = crate::body::joint_parts(self, jr) {
+                    for p in [a, b] {
+                        if self.exists(p)
+                            && self.is_ancestor(model, p)
+                            && self.class_of(p).is_some_and(|c| is_a(&c, "BasePart"))
+                            && !jointed.contains(&p)
+                        {
+                            jointed.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        let candidates: Vec<Ref> = if !jointed.is_empty() {
+            jointed
+        } else {
+            self.dom
+                .descendants_of(model)
+                .filter(|i| is_a(&i.class, "BasePart") && i.class != "Terrain")
+                .map(|i| i.referent())
+                .collect()
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+        let rank = |p: Ref| -> (bool, bool, i32, f32, f32) {
+            let anchored = matches!(self.prop(p, "Anchored"), Some(Variant::Bool(true)));
+            let massless = matches!(self.prop(p, "Massless"), Some(Variant::Bool(true)));
+            let priority = match self.prop(p, "RootPriority") {
+                Some(Variant::Int32(n)) => n,
+                Some(Variant::Int64(n)) => n as i32,
+                Some(Variant::Float32(f)) => f as i32,
+                Some(Variant::Float64(f)) => f as i32,
+                _ => 0,
+            };
+            let size = match self.prop(p, "Size") {
+                Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                _ => Vec3::ONE,
+            };
+            (
+                anchored,
+                !massless,
+                priority,
+                size.x * size.y * size.z,
+                size.max_element(),
+            )
+        };
+        let mut best = candidates[0];
+        let mut best_rank = rank(best);
+        for &p in &candidates[1..] {
+            let r = rank(p);
+            let better = (r.0, r.1, r.2) > (best_rank.0, best_rank.1, best_rank.2)
+                || ((r.0, r.1, r.2) == (best_rank.0, best_rank.1, best_rank.2)
+                    && (r.3 > best_rank.3 + 1e-6
+                        || ((r.3 - best_rank.3).abs() <= 1e-6 && r.4 > best_rank.4)));
+            if better {
+                best = p;
+                best_rank = r;
+            }
+        }
+        Some(best)
+    }
+
+    /// Selects the live server-driven root among `candidates` (parts belonging
+    /// to one rig) using received `0x85` physics and `0x83` `CFrame` updates.
+    /// Returns `None` when none of `candidates` has received a server `CFrame`
+    /// update yet.
+    pub fn pick_replicated_root(&self, candidates: &[Ref], nominal: Option<Ref>) -> Option<Ref> {
+        let mut best_phys: Option<(u64, bool, Ref)> = None;
+        for &p in candidates {
+            if let Some(&seq) = self.physics_cframe_seq.get(&p) {
+                if seq > 0 && self.exists(p) {
+                    let key = (seq, Some(p) == nominal);
+                    if best_phys.is_none_or(|(bseq, bnom, _)| key > (bseq, bnom)) {
+                        best_phys = Some((seq, Some(p) == nominal, p));
+                    }
+                }
+            }
+        }
+        if let Some((_, _, p)) = best_phys {
+            return Some(p);
+        }
+        let mut best_set: Option<(u64, bool, bool, Ref)> = None;
+        for &p in candidates {
+            if let Some(&batch) = self.replicated_cframe_seq.get(&p) {
+                if batch > 0 && self.exists(p) {
+                    let anchored = matches!(self.prop(p, "Anchored"), Some(Variant::Bool(true)));
+                    let key = (batch, anchored, Some(p) == nominal);
+                    if best_set.is_none_or(|(bb, ba, bn, _)| key > (bb, ba, bn)) {
+                        best_set = Some((batch, anchored, Some(p) == nominal, p));
+                    }
+                }
+            }
+        }
+        best_set.map(|(_, _, _, p)| p)
+    }
+
+    /// Live server-driven root `BasePart` for a replicated `Humanoid` or
+    /// `AnimationController` rig.
+    ///
+    /// On custom rigs (e.g. dragons/creatures/bosses) the server's physics
+    /// `AssemblyRootPart` or script-moved `Anchored` body part is frequently
+    /// NOT `HumanoidRootPart`. Solving joints or interpolating from an
+    /// un-updated `HumanoidRootPart` pins the entire rig at its join/spawn
+    /// position every frame; this resolves the actual part the server moves.
+    pub fn rig_live_root(&self, model: Ref) -> Option<Ref> {
+        let nominal = self.rig_nominal_root(model);
+        if let Some(nom) = nominal {
+            if let Some(rep_root) = self.physics_rep_root(nom) {
+                if self.is_ancestor(model, rep_root) {
+                    return Some(rep_root);
+                }
+            }
+        }
+        if !self.physics_cframe_seq.is_empty() || !self.replicated_cframe_seq.is_empty() {
+            let mut jointed: Vec<Ref> = Vec::new();
+            let mut rep_root_hint: Option<Ref> = None;
+            for inst in self.dom.descendants_of(model) {
+                let jr = inst.referent();
+                if rep_root_hint.is_none() && is_a(&inst.class, "BasePart") {
+                    if let Some(rr) = self.physics_rep_root(jr) {
+                        if self.is_ancestor(model, rr) {
+                            rep_root_hint = Some(rr);
+                        }
+                    }
+                }
+                if crate::body::joint_enabled(self, jr) {
+                    if let Some((a, b)) = crate::body::joint_parts(self, jr) {
+                        for p in [a, b] {
+                            if self.exists(p)
+                                && self.is_ancestor(model, p)
+                                && self.class_of(p).is_some_and(|c| is_a(&c, "BasePart"))
+                                && !jointed.contains(&p)
+                            {
+                                jointed.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+            if !jointed.is_empty() {
+                if let Some(p) = self.pick_replicated_root(&jointed, rep_root_hint.or(nominal)) {
+                    return Some(p);
+                }
+            } else {
+                let parts: Vec<Ref> = self
+                    .dom
+                    .descendants_of(model)
+                    .filter(|i| is_a(&i.class, "BasePart") && i.class != "Terrain")
+                    .map(|i| i.referent())
+                    .collect();
+                if let Some(p) = self.pick_replicated_root(&parts, rep_root_hint.or(nominal)) {
+                    return Some(p);
+                }
+            }
+            if let Some(rr) = rep_root_hint {
+                return Some(rr);
+            }
+        }
+        if let Some(nom) = nominal {
+            if !self.replicated_peer.is_empty() && self.replicated_peer.contains_key(&nom) {
+                return Some(self.character_assembly_root(model, nom));
+            }
+            return Some(nom);
+        }
+        None
     }
 
     /// Whether physics should integrate `r` (with `root` its assembly root):
@@ -1851,6 +2694,18 @@ impl Document {
         }
         for c in &changes {
             self.mark_change(c);
+        }
+        if self.is_live_replica() {
+            // A live-join replica keeps no undo (doc_history.rs): the edit
+            // stays applied, and what it removed is freed, not kept in limbo.
+            for c in &changes {
+                if let Change::Remove { r, .. } = c {
+                    if self.limbo.get_by_ref(*r).is_some() {
+                        self.limbo.destroy(*r);
+                    }
+                }
+            }
+            return;
         }
         // What scripts changed since their last waypoint joins the
         // person's step (Studio: Ctrl+Z after a plugin's change and a
@@ -2457,7 +3312,50 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prompt_service_reflection_defaults_match_engine() {
+        let mut d = super::Document::new_place();
+        let root = d.dom.root_ref();
+        let service = d.dom.insert(root, rbx_dom_weak::InstanceBuilder::new("ProximityPromptService"));
+        use rbx_dom_weak::types::Variant;
+        assert_eq!(d.prop(service, "Enabled"), Some(Variant::Bool(true)));
+        assert_eq!(d.prop(service, "MaxPromptsVisible"), Some(Variant::Int32(16)));
+        assert_eq!(d.prop(service, "MaxIndicatorsVisible"), Some(Variant::Int32(16)));
+    }
     use super::*;
+
+    #[test]
+    fn child_lookups_preserve_order_across_mutations() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let a = doc.dom.insert(root, InstanceBuilder::new("Folder"));
+        let b = doc.dom.insert(root, InstanceBuilder::new("Folder"));
+        let first = doc.dom.insert(a, InstanceBuilder::new("WedgePart").with_name("Shared"));
+        let second = doc.dom.insert(a, InstanceBuilder::new("Part").with_name("Shared"));
+        assert_eq!(doc.find_child_named(a, "Shared"), Some(first));
+        assert_eq!(doc.find_child(a, "Part"), Some(second));
+        assert_eq!(doc.find_child_which_is_a(a, "BasePart", |_| true), Some(first));
+        assert_eq!(doc.find_child_which_is_a(a, "BasePart", |r| r != first), Some(second));
+        assert_eq!(doc.find_child_which_is_a(a, "WedgePart", |_| true), Some(first));
+
+        doc.dom.get_by_ref_mut(first).unwrap().name = "Renamed".into();
+        doc.mark_prop(first, ustr("Name"));
+        assert_eq!(doc.find_child_named(a, "Shared"), Some(second));
+        assert_eq!(doc.find_child_named(a, "Renamed"), Some(first));
+
+        let third = doc.dom.insert(a, InstanceBuilder::new("Part").with_name("Shared"));
+        doc.mark_tree(third);
+        doc.dom.transfer_within(first, b);
+        doc.mark_tree(first);
+        assert_eq!(doc.find_child_which_is_a(a, "BasePart", |_| true), Some(second));
+        assert_eq!(doc.find_child_named(b, "Renamed"), Some(first));
+        assert_eq!(doc.find_child_named(a, "Renamed"), None);
+
+        doc.dom.destroy(second);
+        doc.mark_tree(second);
+        assert_eq!(doc.find_child(a, "Part"), Some(third));
+        assert_eq!(doc.find_child_named(a, "Shared"), Some(third));
+    }
 
     #[test]
     fn replicated_player_uses_player_constructor_zoom_defaults_when_omitted() {
@@ -2951,6 +3849,30 @@ mod tests {
         assert!(!d.exists(roots[0]));
         d.redo();
         assert!(d.exists(roots[0]));
+    }
+
+    /// A live-join replica records nothing: earlier history is freed, script
+    /// and editor edits apply in place, removals don't wait in limbo.
+    #[test]
+    fn live_replica_records_no_history() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let p = d.insert(ws, new_part("P", 1, glam::Vec3::ZERO, glam::Vec3::ONE, [1, 2, 3]));
+        script_prop(&mut d, p, "Transparency", Variant::Float32(0.5));
+        d.set_live_replica(true);
+        assert!(d.is_live_replica());
+        assert_eq!(d.undo_len(), 0);
+        assert!(d.history_refs().is_empty());
+        assert!(!d.records_change(p));
+        script_prop(&mut d, p, "Transparency", Variant::Float32(0.25));
+        d.set_props("Transparency", vec![(p, ustr("Transparency"), Variant::Float32(0.75))], None);
+        assert_eq!(d.prop(p, "Transparency"), Some(Variant::Float32(0.75)));
+        assert_eq!(d.undo_len(), 0);
+        assert!(d.history_refs().is_empty());
+        assert_eq!(d.remove(&[p]), 1);
+        assert!(!d.exists(p));
+        assert!(d.limbo.get_by_ref(p).is_none(), "nothing waits for an undo");
+        assert!(d.undo().is_none());
     }
 
     #[test]
@@ -3575,6 +4497,71 @@ mod implied_default_tests {
         assert_eq!(implied_default("Weld", "Part0"), None);
         // A plain default is left out.
         assert_eq!(implied_default("Part", "Transparency"), Some(Variant::Float32(0.0)));
+    }
+
+    #[test]
+    fn batch_set_cframes_updates_changed_and_skips_unchanged() {
+        use glam::{Mat3, Vec3};
+        let mut doc = Document::empty();
+        let ws = doc.dom.insert(doc.dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("Workspace"));
+        let p1 = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part"));
+        let p2 = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part"));
+        let xf1 = Xform { pos: Vec3::new(1.0, 2.0, 3.0), rot: Mat3::IDENTITY };
+        let xf2 = Xform { pos: Vec3::new(4.0, 5.0, 6.0), rot: Mat3::IDENTITY };
+        let _ = doc.marks_for(Reader::Scene);
+        let _ = doc.marks_for(Reader::Query);
+        let _ = doc.marks_for(Reader::Prompts);
+
+        let rev0 = doc.revision;
+        let mut changed = Vec::new();
+        let n = doc.batch_set_cframes_collecting(&[(p1, xf1), (p2, xf2)], Some(&mut changed));
+        assert_eq!(n, 2);
+        assert_eq!(changed, vec![p1, p2]);
+        assert_eq!(doc.revision, rev0 + 1);
+        assert_eq!(xform_of(&doc, p1), Some(xf1));
+        assert_eq!(xform_of(&doc, p2), Some(xf2));
+        match doc.marks_for(Reader::Scene) {
+            Marks::Some(m) => assert_eq!(m.len(), 2),
+            Marks::All => panic!("expected incremental scene marks"),
+        }
+        match doc.marks_for(Reader::Query) {
+            Marks::Some(m) => assert_eq!(m.len(), 2),
+            Marks::All => panic!("expected incremental query marks"),
+        }
+        match doc.marks_for(Reader::Prompts) {
+            Marks::Some(m) => assert_eq!(m.len(), 2),
+            Marks::All => panic!("expected incremental prompt marks"),
+        }
+
+        // Re-writing identical/epsilon-equal transforms emits zero marks and does not bump revision.
+        let xf1_tiny = Xform { pos: Vec3::new(1.0 + 1e-6, 2.0, 3.0), rot: Mat3::IDENTITY };
+        let xf2_moved = Xform { pos: Vec3::new(9.0, 5.0, 6.0), rot: Mat3::IDENTITY };
+        changed.clear();
+        let n2 = doc.batch_set_cframes_collecting(&[(p1, xf1_tiny), (p2, xf2_moved)], Some(&mut changed));
+        assert_eq!(n2, 1);
+        assert_eq!(changed, vec![p2]);
+        match doc.marks_for(Reader::Scene) {
+            Marks::Some(m) => assert_eq!(m.len(), 1),
+            Marks::All => panic!("expected single scene mark"),
+        }
+    }
+
+    #[test]
+    fn physics_rep_root_part_is_honored_by_rig_and_assembly_root_resolution() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Dragon"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let hrp = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let body = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("DragonBody"));
+        doc.dom
+            .get_by_ref_mut(hrp)
+            .unwrap()
+            .properties
+            .insert(ustr("PhysicsRepRootPart"), Variant::Ref(body));
+        assert_eq!(doc.physics_rep_root(hrp), Some(body));
+        assert_eq!(doc.rig_live_root(model), Some(body));
+        assert_eq!(doc.character_assembly_root(model, hrp), body);
     }
 
     /// RUSTUDIO_TEST_PLACE=<a .rbxl>: the same check over a real place

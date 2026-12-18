@@ -2083,3 +2083,20 @@ also echoed to logcat at the next start.
 
 Each step closes rows in docs/ENGINE-GAPS.md; the Creator Hub reference
 pages are the source of truth for every member name, argument and enum.
+
+### Diagnostic and public APKs
+
+The Android workflow's **diagnostics** choice selects `diagnostic` (default for
+`dev` and manual runs) or `public`. Use the diagnostic APK when investigating
+join, prompt or loading problems. `v*` tag releases automatically use `public`.
+Artifact names identify the choice. The public choice requires `profile=release`;
+manual ARM phone builds can select `architecture=arm64`.
+
+`public` enables the opt-in `rustudio-android/public-release` Cargo feature. It
+compiles out info/debug/trace `log` calls, most always-on benchmark section
+collection and the sampled prompt diagnostics. Warnings, errors, crash reporting
+and game functionality remain; the script-visible `Stats.PhysicsStepTime` timing
+is retained. Known informational stdout lines are skipped by the Android session
+logger, while warnings, errors and unclassified output remain. The diagnostic
+profiler's detailed section reports are unavailable in a public APK. This flag is
+not a fix for game functionality, and its FPS benefit needs measurement on device.

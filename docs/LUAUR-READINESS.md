@@ -1,4 +1,17 @@
+> **Update:** The Android runtime now has an opt-in luaur live-bytecode path.
+> The pinned luaur interpreter executes structurally validated FASTPCALL hints
+> through the normal protected-call fallback (not the optimized fast path). The v13/v14 pcall fixture is executed
+> against the C++ oracle. Other unsupported opcodes remain rejected; this is
+> not complete VM/host parity, Android live verification, or an FPS result.
+> The historical investigation below predates this adapter and may describe
+> earlier limitations or tests that have since changed.
+
 # luaur integration assessment
+
+> Historical assessment: the current app has a dual-backend facade and pins
+> luaur revision `33afd7b2`. The live bytecode path now permits compatible
+> authenticated bytecode on luaur; it has not yet been validated in a live
+> Android session. Details below describe the older experimental revision.
 
 Checked against `TouseefX/luaur` branch `arena/09aba5f3-luaur`, commit
 `cd667b6cf1bce8a03e82dfbaadc555ba804ada04`. This supersedes the earlier
@@ -146,3 +159,28 @@ This is a small host demonstration, **not** an Android app option, live game,
 or working luaur backend. A diagnostic scratch swap of the actual game engine
 still produced 1,807 errors, including missing ffi APIs, userdata traits and
 object APIs; many are cascading and the scratch swap is not a game build.
+
+## Construct and optimized protected-call follow-up
+
+A Luau 0.746 (`12a6ba75883272c79b66b59815efef4c574196f6`)
+`luau-compile -O1 --fflags=DebugLuauUserDefinedClasses=true` probe of
+`local function f(t) return t.a end; return f { a = 42, b = "test" }`
+emits both `CONSTRUCT` and `FINCONSTRUCT`, despite defining no class; its
+bytecode version is 100. This does not establish whether Roblox currently
+sends such bytecode. Android rejects version 100 explicitly rather than
+running instructions it cannot validate.
+
+`CONSTRUCT` clones a table template from a typed feedback slot when the
+callee is not a class; class values additionally require class-specific
+matching and object creation. `FINCONSTRUCT` falls through to CALL for a
+non-object, but can skip it for constructed objects. Accepting either opcode
+requires validated feedback-slot references, correct loader and interpreter
+semantics, and tests; replacing them with NOPs is not correct.
+
+The pinned luaur `FASTPCALL` implementation currently selects only Luau's
+normal-call fallback. The optimized path additionally needs cached builtin
+closures kept alive by GC, synthetic protected call frames, error handlers,
+and continuation/unwind handling for returns, errors and yields. Merely
+turning on `LuauCompileFastpcall` does not implement that runtime path. Do not
+advertise it as optimized until those parts and native-code fallback are
+implemented and tested.

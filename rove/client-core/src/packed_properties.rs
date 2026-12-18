@@ -47,6 +47,8 @@ const KEY_SHARDS: usize = 16;
 const MAX_KEY_BUCKETS_PER_SHARD: usize = 512;
 const MAX_SHAPE_BUCKETS_PER_SHARD: usize = 512;
 const MAX_TYPED_BYTES_BUCKETS_PER_SHARD: usize = 256;
+/// New values a full typed-bytes intern shard turns away between two sweeps.
+const TYPED_BYTES_SWEEP_EVERY: usize = 32;
 const MAX_INTERN_COLLISIONS: usize = 8;
 const MAX_INTERNED_TYPED_BYTES: usize = 512;
 const INLINE_TYPED_CAP: usize = 22;
@@ -237,6 +239,10 @@ struct ShapeInternShard {
 #[derive(Default)]
 struct TypedBytesInternShard {
     buckets: HashMap<u64, Vec<Weak<[u8]>>>,
+    /// New values seen while the shard was full since its last sweep. A full
+    /// shard of live values is swept again only after a batch of these, not on
+    /// every new value (each sweep walks every bucket).
+    full_misses: usize,
 }
 
 pub(crate) fn intern_property_key(key: &str) -> Arc<str> {
@@ -479,7 +485,12 @@ fn intern_typed_heap_slice(bytes: &[u8]) -> Arc<[u8]> {
     }
     if !shard.buckets.contains_key(&hash)
         && shard.buckets.len() >= MAX_TYPED_BYTES_BUCKETS_PER_SHARD
+        && {
+            shard.full_misses += 1;
+            shard.full_misses >= TYPED_BYTES_SWEEP_EVERY
+        }
     {
+        shard.full_misses = 0;
         shard.buckets.retain(|_, bucket| {
             bucket.retain(|weak| weak.strong_count() > 0);
             !bucket.is_empty()
@@ -3389,6 +3400,13 @@ struct PackedValue {
 }
 
 impl PackedValue {
+    /// The overflow map rewritten by a property update. It stays uncompressed:
+    /// a node whose overflow properties change keeps changing them (Animator
+    /// track states, replicated physics), and compressing the whole map again on
+    /// every update cost more than the rest of applying it.
+    fn updated(raw: Vec<u8>) -> Self {
+        Self { expanded: raw.len(), storage: ValueStorage::Raw(StoredBytes::new(raw)) }
+    }
     fn new(raw: Vec<u8>) -> Self {
         let expanded = raw.len();
         let packed = if expanded >= 64 {
@@ -3509,6 +3527,37 @@ fn select_packed_path(value: &PackedValue, path: &[&str]) -> Option<Value> {
     } else {
         select_path(&value.raw(), path)
     }
+}
+
+/// Whether an overflow map may hold `key`. `false` is exact: the map is
+/// compact JSON from `serde_json`, which writes a key without quotes,
+/// backslashes or control characters as `"key":`.
+fn small_may_contain(map: &PackedValue, key: &str) -> bool {
+    if key.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        return true;
+    }
+    let find = |bytes: &[u8]| {
+        let key = key.as_bytes();
+        bytes.windows(key.len() + 3).any(|window| {
+            window[0] == b'"'
+                && window[key.len() + 1] == b'"'
+                && window[key.len() + 2] == b':'
+                && &window[1..=key.len()] == key
+        })
+    };
+    match &map.storage {
+        ValueStorage::Raw(bytes) => find(&bytes.read()),
+        ValueStorage::Compressed(bytes) => DECODED_PATH_CACHE.with(|cache| {
+            find(&cache.borrow_mut().get_or_decode(bytes.read(), map.expanded))
+        }),
+        ValueStorage::SharedText(_) | ValueStorage::SharedHex(_) => true,
+    }
+}
+
+/// Whether an uncompressed overflow map certainly lacks `key`, read without
+/// parsing it (a compressed map is left to its decoded-path cache).
+fn small_lacks(map: &PackedValue, key: &str) -> bool {
+    matches!(map.storage, ValueStorage::Raw(_)) && !small_may_contain(map, key)
 }
 
 fn packed_value(value: &PackedValue) -> Value {
@@ -3896,15 +3945,18 @@ impl PackedProperties {
         Ok(())
     }
 
+    /// Instance metadata (attribute and tag snapshots, property revisions): it
+    /// is built again on every update of a tracked property, so its overflow map
+    /// stays uncompressed like one rewritten by an update.
     pub(crate) fn new_validated(map: &Map<String, Value>) -> Result<Self, String> {
-        Self::new_validated_with_shared(map, None)
+        Self::new_validated_filtered(map, None, |_| true, PackedValue::updated)
     }
 
     fn new_validated_with_shared(
         map: &Map<String, Value>,
         resolver: Option<&SharedPayloadResolver<'_>>,
     ) -> Result<Self, String> {
-        Self::new_validated_filtered(map, resolver, |_| true)
+        Self::new_validated_filtered(map, resolver, |_| true, PackedValue::new)
     }
 
     pub(crate) fn new_filtered_with_shared(
@@ -3917,13 +3969,14 @@ impl PackedProperties {
                 check(value, 0)?;
             }
         }
-        Self::new_validated_filtered(map, resolver, keep)
+        Self::new_validated_filtered(map, resolver, keep, PackedValue::new)
     }
 
     fn new_validated_filtered(
         map: &Map<String, Value>,
         resolver: Option<&SharedPayloadResolver<'_>>,
         keep: impl Fn(&str) -> bool,
+        small_value: fn(Vec<u8>) -> PackedValue,
     ) -> Result<Self, String> {
         if map.is_empty() {
             return Ok(Self::empty());
@@ -3979,7 +4032,7 @@ impl PackedProperties {
             let count = small_entries.len();
             let raw = serde_json::to_vec(&BorrowedSmallEntries(&small_entries))
                 .map_err(|_| "property serialization failed")?;
-            Some((PackedValue::new(raw), count))
+            Some((small_value(raw), count))
         };
         Ok(Self {
             shape,
@@ -4104,7 +4157,16 @@ impl PackedProperties {
         }
         ov.small
             .as_ref()
-            .is_some_and(|(pv, _)| select_packed_path(pv, &[key]).is_some())
+            .is_some_and(|(pv, _)| !small_lacks(pv, key) && select_packed_path(pv, &[key]).is_some())
+    }
+
+    pub(crate) fn get_small(&self, key: &str) -> Option<Value> {
+        if let Some(ov) = &self.overflow {
+            if ov.large.iter().any(|(name, v)| name.as_ref() == key && v.expanded >= 256) {
+                return None;
+            }
+        }
+        self.get(key)
     }
 
     pub fn get(&self, key: &str) -> Option<Value> {
@@ -4437,6 +4499,10 @@ impl PackedProperties {
             };
         }
         let (small_pv, _) = ov.small.as_ref()?;
+        // A key the map's text cannot hold is answered without parsing the map.
+        if small_lacks(small_pv, key) {
+            return None;
+        }
         if rest.is_empty() {
             select_packed_path(small_pv, &[key])
         } else {
@@ -4572,7 +4638,7 @@ impl PackedProperties {
             } else {
                 let n = small.len();
                 Some((
-                    PackedValue::new(
+                    PackedValue::updated(
                         serde_json::to_vec(&small)
                             .map_err(|_| "property serialization failed")?,
                     ),
@@ -4589,11 +4655,14 @@ impl PackedProperties {
             // Fast path: when overflow is absent (99%+ of nodes), update typed directly.
             if let Some(ov) = self.overflow.clone() {
                 let in_large = ov.large.iter().any(|(k, _)| k.as_ref() == key);
-                let mut small = if ov.small.is_some() {
-                    self.small_map()
-                } else {
-                    Map::new()
-                };
+                // Reading the whole overflow map on every typed update of a
+                // node that has one (a part's ReplicationPV, an Animator's
+                // track states) cost more than the update.
+                let maybe_small = ov
+                    .small
+                    .as_ref()
+                    .is_some_and(|(pv, _)| small_may_contain(pv, key));
+                let mut small = if maybe_small { self.small_map() } else { Map::new() };
                 let in_small = small.remove(key).is_some();
                 if in_large || in_small {
                     let blobs: Vec<(Arc<str>, Arc<PackedValue>)> = ov
@@ -4602,12 +4671,17 @@ impl PackedProperties {
                         .filter(|(k, _)| k.as_ref() != key)
                         .cloned()
                         .collect();
-                    let encoded_small = if small.is_empty() {
+                    // A large -> typed replacement never owned an entry
+                    // in the small map. Its skipped decode is not an empty
+                    // map: preserve the backing and its property count.
+                    let encoded_small = if !in_small {
+                        ov.small.clone()
+                    } else if small.is_empty() {
                         None
                     } else {
                         let n = small.len();
                         Some((
-                            PackedValue::new(
+                            PackedValue::updated(
                                 serde_json::to_vec(&small)
                                     .map_err(|_| "property serialization failed")?,
                             ),
@@ -4624,7 +4698,7 @@ impl PackedProperties {
             small.insert(key.to_owned(), val.into_owned());
             let n = small.len();
             let encoded_small = Some((
-                PackedValue::new(
+                PackedValue::updated(
                     serde_json::to_vec(&small).map_err(|_| "property serialization failed")?,
                 ),
                 n,
@@ -4707,7 +4781,7 @@ impl PackedProperties {
         } else {
             let n = small.len();
             Some((
-                PackedValue::new(
+                PackedValue::updated(
                     serde_json::to_vec(&small).map_err(|_| "property serialization failed")?,
                 ),
                 n,
@@ -4814,6 +4888,24 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn large_to_typed_preserves_unrelated_overflow_fields() {
+        let frame = json!({"position":[0,-1,0],"rotation":[0,0,1,0,1,0,-1,0,0]});
+        let mut map = Map::new();
+        map.insert("CFrame".into(), frame.clone());
+        map.insert("PhysicalConfigData".into(), json!({"$bytes_hex":"ab".repeat(256)}));
+        let mut packed = PackedProperties::new(&map).unwrap();
+        assert!(packed.small_backing().is_some());
+        assert!(packed.large_entries().is_some());
+        let old = packed.clone();
+        packed.set("PhysicalConfigData", json!({"$bytes_hex":"00"})).unwrap();
+        assert_eq!(packed.get("CFrame"), Some(frame));
+        assert_eq!(packed.len(), 2);
+        assert_eq!(old.unpack(), map);
+        map.insert("PhysicalConfigData".into(), json!({"$bytes_hex":"00"}));
+        assert_eq!(packed.unpack(), map);
     }
 
     #[test]
@@ -6091,5 +6183,72 @@ mod tests {
         ov_key_refs.push("MissingOverflowKey");
         assert_typed_getters_bit_exact_parity(&packed_ov, &ov_key_refs);
         let _ = raw_shared_str;
+    }
+}
+
+#[cfg(test)]
+mod overflow_update_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Typed updates of a node with an overflow map, on keys in it and not in
+    /// it (including one that appears only inside another value), keep every
+    /// value as a full rebuild from the map would.
+    #[test]
+    fn typed_updates_beside_an_overflow_map_match_a_rebuild() {
+        let nan = json!({"$vector3":[{"$number":"nan"},0,0]});
+        let mut expected = Map::new();
+        expected.insert("Odd".into(), json!({"Size":[1, {"x": 2}], "Name": "inner"}));
+        expected.insert("Pv".into(), nan.clone());
+        expected.insert("Size".into(), json!({"$vector3":[1,2,3]}));
+        let mut props = PackedProperties::new(&expected).unwrap();
+        for (key, value) in [
+            ("Size", json!({"$vector3":[4,5,6]})),
+            ("Name", json!("outer")),
+            ("x", json!(7)),
+            ("Odd", json!(true)),
+            ("Pv", json!({"$vector3":[{"$number":"nan"},1,0]})),
+            ("Pv", json!(3)),
+            ("Late", nan.clone()),
+            ("Late", json!(1.5)),
+            ("Fresh", json!(2)),
+            ("Fresh", json!("two")),
+        ] {
+            props.set(key, value.clone()).unwrap();
+            expected.insert(key.into(), value);
+            assert_eq!(props.unpack(), PackedProperties::new(&expected).unwrap().unpack(), "after {key}");
+            for (k, v) in &expected {
+                assert_eq!(props.get(k).as_ref(), Some(v), "{k} after {key}");
+            }
+        }
+    }
+}
+
+/// A property map in the received store's compact typed encoding, for values
+/// a runtime keeps outside the store (a script's clone of a received
+/// instance). `get` decodes one value; an interned shape is shared by every
+/// map with the same typed keys.
+#[derive(Clone, Debug, Default)]
+pub struct PackedValues(PackedProperties);
+
+impl PackedValues {
+    pub fn pack(map: &Map<String, Value>) -> Result<Self, String> {
+        PackedProperties::new_with_shared(map, None).map(Self)
+    }
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.0.get(key)
+    }
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Heap bytes held (shared shapes not counted).
+    pub fn stored_bytes(&self) -> usize {
+        self.0.stored_bytes()
     }
 }

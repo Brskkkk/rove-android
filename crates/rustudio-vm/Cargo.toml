@@ -8,14 +8,14 @@ license.workspace = true
 [dependencies]
 mlua_c = { package = "mlua", version = "0.12", features = ["luau", "luau-jit"] }
 luaur-rt = { path = "../../vendor/luaur-rt" }
-luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c" }
-luaur-common = { git = "https://github.com/TouseefX/luaur.git", rev = "33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c" }
+luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f" }
+luaur-common = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f" }
 either = "1"
 
 [features]
 default = ["luau", "luau-jit"]
 luau = []
-luau-jit = ["mlua_c/luau-jit"]
+luau-jit = ["mlua_c/luau-jit", "luaur-rt/native-codegen"]
 # Selects which VM `Lua::new()` creates when RUSTUDIO_VM is unset.
 default-luaur = []
 native-codegen = ["luaur-rt/native-codegen"]

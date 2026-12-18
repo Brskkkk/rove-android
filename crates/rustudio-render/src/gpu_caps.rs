@@ -11,6 +11,20 @@ use egui_wgpu::wgpu;
 /// globals, texture and glass groups: 13 + 3 + 2, rounded to wgpu's tier).
 pub const FULL_SAMPLED_TEXTURES: u32 = 24;
 
+/// The highest Automatic quality level a weak GPU on Android climbs to
+/// (`GpuCaps::auto_quality_cap`).
+///
+/// A phone's GPU is a tiler with a tenth of a desktop card's bandwidth and a
+/// thermal budget: the top Automatic levels add HBAO, sun and local-light
+/// shadows and 2× MSAA, which on an Adreno 650-sized part cost more than the
+/// frame budget alone (a full resolution 3D view at 60 Hz leaves ~16 ms, and
+/// HBAO alone was several ms in the frame report). Level 4 is the ceiling
+/// that still fits the budget; RUSTUDIO_LOWEND=0 lifts it, and
+/// RUSTUDIO_LOWEND=1 forces weak mode (and so the cap) on.
+/// (Estimated from the level costs in docs/MECHANICS.md "Performance"; the
+/// device-measured figure is the one to replace it with on an SM8250.)
+pub const ANDROID_AUTO_QUALITY_CAP: u8 = 4;
+
 #[derive(Clone, Debug)]
 pub struct GpuCaps {
     pub name: String,
@@ -116,6 +130,31 @@ impl GpuCaps {
         }
         None
     }
+
+    /// The highest Automatic quality level this device should climb to, as the
+    /// quality controller's ceiling: `Some(ANDROID_AUTO_QUALITY_CAP)` on an
+    /// Android weak GPU, `None` on every other device and on an Android phone
+    /// whose RUSTUDIO_LOWEND=0 says it should run at full quality.
+    ///
+    /// The controller is the consumer: a level above the cap is clamped down to
+    /// it, whatever the frame times suggest (a tiler can look idle between
+    /// frames and still miss the next vsync, so a free climb overshoots).
+    pub fn auto_quality_cap(&self) -> Option<u8> {
+        if !cfg!(target_os = "android") {
+            return None;
+        }
+        android_auto_quality_cap(self.weak_reason().is_some())
+    }
+}
+
+/// Automatic quality ceiling for the given weak-GPU mode, also used by the
+/// GPU Driver window to describe the renderer's policy.
+pub fn android_auto_quality_cap(weak: bool) -> Option<u8> {
+    auto_quality_cap_for(cfg!(target_os = "android"), weak, lowend_override())
+}
+
+fn auto_quality_cap_for(android: bool, weak: bool, lowend: Option<bool>) -> Option<u8> {
+    (android && lowend.unwrap_or(weak)).then_some(ANDROID_AUTO_QUALITY_CAP)
 }
 
 /// Intel's Gen7/Gen7.5/Gen8 graphics (HD 2500/4000, HD 4200-5200 Haswell,
@@ -199,6 +238,15 @@ pub fn decide_lowend(caps: &GpuCaps) -> bool {
         );
     } else {
         log::info!(target: "rustudio::gpu", "weak-GPU mode off ({why})");
+    }
+    // The ceiling the Automatic quality controller applies (auto_quality_cap):
+    // said once here, so a phone's log names the level its frames were drawn
+    // at when a report says "Automatic quality level 4".
+    if let Some(cap) = caps.auto_quality_cap() {
+        log::info!(
+            target: "rustudio::gpu",
+            "Automatic quality is capped at level {cap} on this phone (RUSTUDIO_LOWEND=0 lets it climb to the top)"
+        );
     }
     if !caps.sampled_msaa() {
         log::info!(target: "rustudio::gpu", "no sampled multisample textures ({:?}): 3D view without MSAA", caps.backend);
@@ -387,6 +435,19 @@ mod tests {
         }
     }
 
+    fn caps(name: &str, backend: wgpu::Backend, device_type: wgpu::DeviceType) -> GpuCaps {
+        GpuCaps {
+            name: name.into(),
+            vendor: 0,
+            backend,
+            device_type,
+            limits: wgpu::Limits::default(),
+            features: wgpu::Features::empty(),
+            downlevel: wgpu::DownlevelFlags::compliant(),
+            r8_storage: false,
+        }
+    }
+
     #[test]
     fn depth_loads_become_float_loads() {
         let src = "@group(0) @binding(0) var depth_tex: texture_depth_2d;\n@group(0) @binding(1) var ms: texture_depth_multisampled_2d;\nfn f(p: vec2<i32>) -> f32 { return textureLoad(depth_tex, p, 0) + textureLoad( ms, max(p, vec2<i32>(0)), i32(1)) + textureLoad(other, p, 0).x; }";
@@ -434,5 +495,34 @@ mod tests {
         let asked = required_limits(&big);
         assert_eq!(asked.max_sampled_textures_per_shader_stage, 24);
         assert_eq!(asked.max_texture_dimension_2d, 8192);
+    }
+
+    #[test]
+    fn automatic_quality_cap_respects_weak_mode_and_override() {
+        assert_eq!(auto_quality_cap_for(true, true, None), Some(4));
+        assert_eq!(auto_quality_cap_for(true, true, Some(false)), None);
+        assert_eq!(auto_quality_cap_for(true, false, None), None);
+        assert_eq!(auto_quality_cap_for(true, false, Some(true)), Some(4));
+        assert_eq!(auto_quality_cap_for(false, true, Some(true)), None);
+    }
+
+    /// The Automatic quality ceiling only exists on an Android weak GPU; on a
+    /// desktop host this pins that the capability stays off, and on the Android
+    /// target that a phone's adapter reports the cap. (RUSTUDIO_LOWEND must be
+    /// unset or 1 for the Android assertion; a host that sets it to 0 skips.)
+    #[test]
+    fn automatic_quality_cap_is_android_only() {
+        let adreno = caps("Adreno (TM) 650", wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu);
+        if cfg!(target_os = "android") {
+            if lowend_override() != Some(false) {
+                assert_eq!(adreno.auto_quality_cap(), Some(ANDROID_AUTO_QUALITY_CAP));
+            } else {
+                assert_eq!(adreno.auto_quality_cap(), None, "RUSTUDIO_LOWEND=0 lifts the cap");
+            }
+        } else {
+            assert_eq!(adreno.auto_quality_cap(), None, "no cap outside Android");
+            let gl = caps("Intel(R) HD Graphics 4600", wgpu::Backend::Gl, wgpu::DeviceType::IntegratedGpu);
+            assert_eq!(gl.auto_quality_cap(), None);
+        }
     }
 }

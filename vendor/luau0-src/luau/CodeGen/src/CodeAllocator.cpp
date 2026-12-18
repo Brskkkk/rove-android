@@ -176,6 +176,12 @@ static void flushInstructionCache(uint8_t* mem, size_t size)
         __asm__ __volatile__("dsb ish");
     }
     __asm__ __volatile__("isb sy");
+#elif defined(__ANDROID__) && defined(__arm__)
+    // rustudio: Luau CodeGen is unsupported on 32-bit ARM (isSupported() returns false),
+    // but mlua_c compiles CodeAllocator.cpp anyway. Avoid emitting an undefined
+    // __clear_cache reference (which fails crates/rustudio-android/build.rs
+    // -Wl,--no-undefined) by invoking Bionic's cacheflush(2) directly.
+    cacheflush((long)(uintptr_t)mem, (long)(uintptr_t)(mem + size), 0);
 #else
     __builtin___clear_cache((char*)mem, (char*)mem + size);
 #endif

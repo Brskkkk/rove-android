@@ -208,3 +208,26 @@ GPU timing requires supported timestamp-query features and explicit enablement;
 see `docs/ANDROID.md`. Mesa being bundled is not evidence the selected device
 actually used it. These measures must precede targeted changes and be repeated
 afterward; do not infer an FPS gain from build flags or a synthetic benchmark.
+
+## Remote-character presentation, 2026-12-13
+
+A joined client used to run two render-only histories for one remote character:
+`PhysicsPresentation` (per-part, sampled at `now − 100 ms`, linear + slerp with a
+bounded prediction) for loose parts, and a separate per-model position tween in
+`live_remote_presentation.rs` for Humanoid rigs. The tween ignored rotation and
+had no delay, so a remote player turning in place slid sideways and every packet
+was a visible step; two histories for one rig can also alternate an old and a
+new pose.
+
+The rig is now driven by the physics history: `PhysicsPresentation` tracks a
+remote Humanoid's **root**, and `apply_remote_presentation` moves every movable
+part of that rig as one rigid transform (`rigid_presentation`, from the root's
+authoritative pose to the sampled one). The per-model tween and its constants
+are gone; the buffer sample is unchanged for loose parts.
+
+This does not claim an FPS change. It adds one `move_item` per rig part when the
+sample differs from the document pose (previously the tween also moved every
+part, by a translation), and removes the per-frame `ClassIndex` update and
+Humanoid walk from the old path. A same-device capture should be compared for
+`live_buffer_draw`, `live_buffer_record` and frame time before any number is
+written down.

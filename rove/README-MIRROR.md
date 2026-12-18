@@ -2,13 +2,37 @@
 
 The base upstream reference was **`alexkkork/rove` at `3c375c274696`**, with
 selected `d778554143ce27d4379bf4427401d9701abd6ff1` changes, and is now
-synchronized through **`0b908876475772dac5665ad7ad227d4c7899d052`** (including
+previously synchronized through **`0b908876475772dac5665ad7ad227d4c7899d052`** (including
 the Roblox **0.749** `BuildKeys` / packet-144 / packet-146 / ticket-checksum
 login fix for server close code 280, `Roblox-Place-Id` on asset delivery,
 `default_names` / `client_properties`, `created_sequence` receipt identity,
 `partition_point` shared-binding lookups, and 18 additional class constructor
 defaults). This remains a selective mirror, not a complete copy: the removals
 below and workspace-specific adaptations are deliberate.
+
+`client-core/src` and its vendored wtransport were three-way merged with
+upstream **`1137731f6736d4240c2301aa9a0f7516174c056c`** (branch
+`integration/rove-engine-1216`, Roblox **0.751.0.7511587** `BuildKeys`,
+`Roblox/Darwin` `MacPlayer` HTTP/login identity, `NetworkOwnerChanged` →
+`NetworkOwnerV3` updates, `Globals.timestamp`, `packed_properties`
+`large→typed` overflow preservation & `small_lacks`, `ColdBytes`/`read_uncached`,
+`legacy_pv_confirmed`, `contact_state_batch`, raised outgoing RPC limits,
+explicit TLS 1.3, and additional revision-tracked physical/material properties),
+and further reviewed & synchronized through upstream
+**`7deb44e2dfccb86d5fbd355da0adaf8e1ab506e8`** (`da90746..7deb44e`: compact
+shared part/joint records, assembly mass/point-velocity/socket refresh fixes,
+`json_bounds.rs`, and `rust-client` reference tests; `client-core/` had zero
+upstream changes across `1137731..7deb44e`, while `rust-client/src/rust_host/`
+remains excluded per the mirror rules below). In addition, `IsrSender` /
+`IsrClock` (`app=4, ch=5, wire=10`) with QUIC `DatagramDelivery` acks and
+Rove's live-server prediction rewind model have been ported into
+`rustudio-join` and `rustudio-player`. All Android adaptations and unknown-capsule
+byte redactions are retained. CI and device validation are required before
+claiming compatibility.
+
+Upstream's license at this revision is reproduced in
+`LICENSE-rove-upstream-9394ab9`; earlier material's MIT notice is retained in
+`LICENSE-rove`. This update's distribution terms need maintainer review.
 
 Local adaptations retained on top of `0b9088764`:
 
@@ -89,3 +113,15 @@ Assertions in `client-core`'s tests that referenced removed paths were left in
 place rather than edited. `docs/LIVE-JOIN.md` describes the files used by the
 port; the exceptions above mean the mirror should not be assumed byte-identical
 without checking.
+
+## Upstream tracking (2026-12-09)
+
+`UPSTREAM-REVIEWED` records the latest upstream main revision inspected for
+network-critical changes. It **does not** assert the entire vendored tree is at
+that revision. Run `tools/check-rove-upstream.sh` to detect a newer main tip;
+`.github/workflows/rove-upstream-watch.yml` runs it on changes, on manual
+request, and daily once the workflow exists on the repository's default branch.
+GitHub scheduled runs do not execute from a workflow present only on `dev`.
+Review changes, upstream license terms, local Android adaptations and CI/device
+results before changing the reviewed SHA. The watch reports changes; it does
+not automatically merge or guarantee compatibility with current Roblox servers.

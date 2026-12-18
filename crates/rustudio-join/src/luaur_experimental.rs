@@ -5,7 +5,7 @@
 //! its caller must authenticate its inputs: normalization is not a verifier.
 use luaur_rt::{Function, Lua, Table};
 use luaur_vm::functions::{
-    lua_error::lua_error, lua_setsafeenv::lua_setsafeenv, luau_load::luau_load,
+    lua_error::lua_error, lua_remove::lua_remove, lua_setsafeenv::lua_setsafeenv, luau_load::luau_load,
 };
 
 /// Build a fresh luaur VM and load an authenticated, normalized binary chunk.
@@ -45,6 +45,9 @@ pub(crate) unsafe fn load_authenticated(
             if status != 0 {
                 lua_error(state);
             }
+            // exec_raw returns the entire C-frame stack: discard the env
+            // argument so that the loaded function is the only result.
+            lua_remove(state, 1);
         })
     }
     .map_err(|e| e.to_string())
@@ -140,24 +143,42 @@ mod tests {
     }
 
     #[test]
-    fn accepts_v13_and_rejects_the_actual_unsupported_instruction() {
-        crate::bytecode_format::normalize_for_luaur(PCALL_V13).expect("v13 fixture");
-        // v13 and v14 share the framing used by this fixture; the header
-        // change tests that v14 alone is not treated as an unsupported opcode.
-        let mut v14_without_fastpcall = PCALL_V13.to_vec();
-        v14_without_fastpcall[0] = 14;
-        crate::bytecode_format::normalize_for_luaur(&v14_without_fastpcall)
-            .expect("v14 with supported instructions");
-        let function = unsafe {
-            load_authenticated(&v14_without_fastpcall, |lua| Ok(lua.globals()))
-        }.unwrap();
-        function.call::<()>(()).expect("v14 fixture executes");
-        let reason = match crate::bytecode_format::normalize_for_luaur(PCALL_V14) {
-            Ok(_) => panic!("v14 fixture contains FASTPCALL"),
-            Err(error) => error.reason(),
-        };
-        assert_eq!(reason, "unsupported-luaur-opcode");
+    fn upstream_fastpcall_fixture_runs_via_normal_call_fallback() {
+        // Compare the fixture's observable print calls with the C++ oracle.
+        // This is deliberately a compiler-produced v14 fixture, not arbitrary
+        // unverified network bytes.
+        let capture = r#"
+            captured = {}
+            print = function(...)
+                local v = {}
+                for i = 1, select('#', ...) do
+                    local value = select(i, ...)
+                    if type(value) == 'string' and string.find(value, 'boom', 1, true) then
+                        value = 'boom'
+                    end
+                    v[i] = tostring(value)
+                end
+                table.insert(captured, table.concat(v, '|'))
+            end
+        "#;
+        for bytes in [PCALL_V13, PCALL_V14] {
+            let cpp = mlua::Lua::new();
+            cpp.load(capture).exec().unwrap();
+            cpp.load(bytes).set_mode(mlua::chunk::ChunkMode::Binary).exec().unwrap();
+            let expected = cpp.globals().get::<mlua::Table>("captured").unwrap()
+                .sequence_values::<String>().collect::<mlua::Result<Vec<_>>>().unwrap();
+            let prepared = crate::bytecode_format::normalize_for_luaur(bytes).unwrap();
+            let lua = Lua::new();
+            lua.load(capture).exec().unwrap();
+            lua.load(&prepared.bytes).set_mode(luaur_rt::ChunkMode::Binary)
+                .set_environment(lua.globals()).exec().expect("pcall fixture executes");
+            let actual = lua.globals().get::<Table>("captured").unwrap()
+                .sequence_values::<String>().collect::<luaur_rt::Result<Vec<_>>>().unwrap();
+            assert!(!expected.is_empty());
+            assert_eq!(actual, expected);
+        }
     }
+
 }
 
 // Compile and exercise the exact experimental engine host adapters on a host

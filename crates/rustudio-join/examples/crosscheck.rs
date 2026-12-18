@@ -171,12 +171,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  agree  ticket_checksum and ticket_hash over four inputs");
 
     // The one packet whose reference shares this crate's nonce source: checked
-    // against rove's own recorded vectors instead (`login.rs`'s test module).
+    // against vectors derived from the current build constant documented in
+    // rove's `native_verification_nonce_vectors_match_existing_codec` test.
+    // These bytes must change when that build constant changes.
     for (nonce, expected) in [
-        (0u32, "92baa7979807"),
-        (1, "92b8a7979827"),
-        (0x8000_0000, "92c5d8e8e7e8ffffffff01"),
-        (u32::MAX, "92bba7979807"),
+        (0u32, "92849ff7ee0a"),
+        (1, "92869ff7ee2a"),
+        (0x8000_0000, "92fbe08891e5ffffffff01"),
+        (u32::MAX, "92859ff7ee0a"),
     ] {
         checks.set(checks.get() + 1);
         let mine = port::verification_with_nonce_for_check(nonce);

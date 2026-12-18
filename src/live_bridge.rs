@@ -49,33 +49,7 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
     if !live {
         return;
     }
-    // Every instance this batch created, for the sound pass below. Taken from
-    // `changes` rather than collected inside the closure: `with_live_client`
-    // borrows `game` for the closure's whole body, so anything that touches
-    // `game` has to happen before or after it.
-    let created: Vec<Ref> = changes
-        .iter()
-        .filter_map(|c| match *c {
-            LiveChange::Created { child, .. } => Some(child),
-            _ => None,
-        })
-        .collect();
-    // Which of those, and of the property writes, land on a `Sound`. Looked up
-    // here because the replay closure holds `game` immutably: asking the
-    // document a question from inside it is a second borrow of the same
-    // `&mut self`.
-    let sounds: std::collections::HashSet<Ref> = changes
-        .iter()
-        .filter_map(|c| match *c {
-            LiveChange::Created { child, .. } | LiveChange::Property { instance: child, .. } => {
-                Some(child)
-            }
-            _ => None,
-        })
-        .filter(|r| game.doc.class_of(*r).is_some_and(|c| c == "Sound"))
-        .collect();
-    // A create followed by removal in this batch is no longer in the tree.
-    // Do not copy it or synthesize an arrival against its final detached state.
+    // Collect departing subtrees first only if this batch contains any Removals.
     let mut departing = std::collections::HashSet::new();
     for change in changes {
         if let LiveChange::Removed { child, .. } = *change {
@@ -84,48 +58,75 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
             }
         }
     }
-    let departing_animators: std::collections::HashSet<Ref> = departing.iter().copied()
-        .filter(|r| game.doc.class_of(*r).is_some_and(|c| c == "Animator")).collect();
-    // StarterPlayerScripts may continue streaming after their initial copy.
-    // Only touch tracked, unchanged copies; leave same-named overrides alone.
-    let mut copied_children = Vec::with_capacity(changes.len());
-    let mut copied_code = Vec::new();
+    let departing_animators: std::collections::HashSet<Ref> = if departing.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        departing
+            .iter()
+            .copied()
+            .filter(|r| game.doc.class_of(*r).is_some_and(|c| c == "Animator"))
+            .collect()
+    };
+    let mut created: Vec<Ref> = Vec::new();
+    let mut sounds: std::collections::HashSet<Ref> = std::collections::HashSet::new();
     let mut animation_slots = Vec::new();
-    for change in changes {
+    let mut copied_children = Vec::new();
+    let mut copied_code = Vec::new();
+    for (idx, change) in changes.iter().enumerate() {
         match *change {
-            LiveChange::Created { child, .. } if !departing.contains(&child) => {
-                if let Some(i) = game.doc.dom.get_by_ref(child).filter(|i| i.class == "Animator") {
-                    animation_slots.extend(i.properties.keys().filter_map(|name| {
-                        rustudio_engine::anim_replicate::is_slot_prop(name.as_str()).map(|slot| (child, slot))
-                    }));
+            LiveChange::Created { child, .. } => {
+                created.push(child);
+                if !departing.contains(&child) {
+                    if let Some(i) = game.doc.dom.get_by_ref(child) {
+                        if i.class == "Animator" {
+                            animation_slots.extend(i.properties.keys().filter_map(|name| {
+                                rustudio_engine::anim_replicate::is_slot_prop(name.as_str())
+                                    .map(|slot| (child, slot))
+                            }));
+                        }
+                    }
+                    if let Some(copied) = game.sync_live_template_child(child) {
+                        copied_children.push((idx, copied));
+                    }
                 }
             }
-            LiveChange::Property { instance, name } if !departing.contains(&instance)
-                && game.doc.class_of(instance).is_some_and(|c| c == "Animator") => {
-                if let Some(slot) = rustudio_engine::anim_replicate::is_slot_prop(name.as_str()) {
-                    animation_slots.push((instance, slot));
+            LiveChange::Reparented { child, .. } if !departing.contains(&child) => {
+                if let Some(copied) = game.sync_live_template_child(child) {
+                    copied_children.push((idx, copied));
+                }
+            }
+            LiveChange::ScriptCode { script } if !departing.contains(&script) => {
+                if let Some(copy) = game.sync_live_template_code(script) {
+                    copied_code.push(copy);
+                }
+            }
+            LiveChange::Property { instance, name } => {
+                let s = name.as_str();
+                if (s == "Playing" || s == "SoundId")
+                    && game.doc.class_of(instance).is_some_and(|c| c == "Sound")
+                {
+                    sounds.insert(instance);
+                } else if let Some(slot) = rustudio_engine::anim_replicate::is_slot_prop(s) {
+                    if !departing.contains(&instance)
+                        && game.doc.class_of(instance).is_some_and(|c| c == "Animator")
+                    {
+                        animation_slots.push((instance, slot));
+                    }
                 }
             }
             _ => {}
         }
     }
-    for change in changes {
-        copied_children.push(match change {
-            LiveChange::Created { child, .. } | LiveChange::Reparented { child, .. } if !departing.contains(child) => {
-                game.sync_live_template_child(*child)
-            }
-            LiveChange::ScriptCode { script } if !departing.contains(script) => {
-                if let Some(copy) = game.sync_live_template_code(*script) {
-                    copied_code.push(copy);
-                }
-                None
-            }
-            _ => None,
-        });
-    }
     game.with_live_client(|rt| {
-        rustudio_engine::anim_replicate::forget_live(&rt.lua, &departing_animators);
-        for (change, copied) in changes.iter().zip(copied_children) {
+        if !departing_animators.is_empty() {
+            rustudio_engine::anim_replicate::forget_live(&rt.lua, &departing_animators);
+        }
+        let mut copied_iter = copied_children.into_iter().peekable();
+        for (idx, change) in changes.iter().enumerate() {
+            let copied = match copied_iter.peek() {
+                Some(&(ci, _)) if ci == idx => copied_iter.next().map(|(_, c)| c),
+                _ => None,
+            };
             match *change {
                 // **A create is a parent edge, not a new instance.** The
                 // instance is already in the document (with all of its
@@ -140,9 +141,15 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     // report, and `notify_parent` would name a ref the document
                     // no longer has.
                     if rt.has(child) && !departing.contains(&child) {
+                        // Before the signals: a ChildAdded handler reads the
+                        // posed parts, as after a script's Parent write.
+                        rt.pose_streamed_enter(child, Ref::none());
                         rt.notify_created_refs(child);
                         rt.notify_live_sound(child, false);
                         rt.notify_parent(child, Ref::none(), parent, vec![child]);
+                        rt.reconcile_received_tool_parent(child, Ref::none(), parent);
+                        rt.reconcile_received_tool_handle(child);
+                        rt.reconcile_received_right_grip(child);
                         // Every create has its own record, even if its parent
                         // arrived in this batch. Queue just this instance; a
                         // reparent of an existing subtree below still walks it.
@@ -151,7 +158,11 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                 }
                 LiveChange::Reparented { child, old, new } => {
                     if rt.has(child) && !departing.contains(&child) {
+                        rt.pose_streamed_enter(child, old);
                         rt.notify_parent(child, old, new, vec![child]);
+                        rt.reconcile_received_tool_parent(child, old, new);
+                        rt.reconcile_received_tool_handle(child);
+                        rt.reconcile_received_right_grip(child);
                         rt.start_scripts_in(child);
                     }
                 }
@@ -187,6 +198,11 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                         let hidden_anim_slot = rustudio_engine::anim_replicate::is_slot_prop(name.as_str())
                             .is_some_and(|slot| animation_slots.contains(&(instance, slot)));
                         if !hidden_anim_slot { rt.notify_prop(instance, name.as_str()); }
+                        match name.as_str() {
+                            "Grip" => rt.reconcile_received_tool_grip(instance),
+                            "Part1" => rt.reconcile_received_right_grip(instance),
+                            _ => {}
+                        }
                     }
                 }
                 LiveChange::Attribute { instance, name } => {
@@ -221,6 +237,10 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                 rt.start_scripts_in(script);
             }
         }
+        // Always invoke `sync_live` even when `animation_slots` is empty:
+        // it also retries deferred `OnCombinedUpdate` / slot mirrors once a
+        // rig finishes parenting into Workspace, releases destroyed animators,
+        // and stops remote mirrors once `LocalPlayer.Character` arrives.
         rustudio_engine::anim_replicate::sync_live(&rt.lua, animation_slots);
         rt.dispatch();
     });

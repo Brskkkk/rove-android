@@ -475,6 +475,19 @@ pub enum Fetch {
     Unavailable(String),
 }
 
+/// In-RAM cap for raw downloaded asset bytes (all entries are already backed
+/// by the on-disk asset cache or local store, so evicted entries reload from
+/// disk without another network round trip).
+fn asset_memory_cap() -> usize {
+    use crate::heap::MemoryTier;
+    match crate::heap::memory_tier() {
+        MemoryTier::UltraLow => 16 << 20,
+        MemoryTier::Low if cfg!(target_os = "android") => 32 << 20,
+        MemoryTier::Standard if cfg!(target_os = "android") => 64 << 20,
+        _ => 256 << 20,
+    }
+}
+
 /// Downloads cloud assets in the background into the disk cache.
 pub struct AssetStore {
     client: Option<SharedClient>,
@@ -482,7 +495,10 @@ pub struct AssetStore {
     pub scripts_running: bool,
     pending: HashSet<AssetRef>,
     failed: HashMap<AssetRef, String>,
-    memory: HashMap<AssetRef, Arc<Vec<u8>>>,
+    memory: HashMap<AssetRef, (Arc<Vec<u8>>, u64)>,
+    memory_order: std::collections::VecDeque<(AssetRef, u64)>,
+    memory_bytes: usize,
+    memory_seq: u64,
     /// Finished jobs: the bytes (downloaded or read from the disk cache on
     /// a worker), straight into `memory`, so the frame never reads files.
     tx: Sender<(AssetRef, Result<Arc<Vec<u8>>, String>)>,
@@ -523,6 +539,9 @@ impl Default for AssetStore {
             pending: HashSet::new(),
             failed: HashMap::new(),
             memory: HashMap::new(),
+            memory_order: std::collections::VecDeque::new(),
+            memory_bytes: 0,
+            memory_seq: 0,
             tx,
             rx,
             messages: Vec::new(),
@@ -531,6 +550,51 @@ impl Default for AssetStore {
             early: Vec::new(),
             burst: Burst::default(),
         }
+    }
+}
+
+impl AssetStore {
+    fn remember(&mut self, a: AssetRef, bytes: Arc<Vec<u8>>) {
+        let len = bytes.len();
+        self.memory_seq = self.memory_seq.wrapping_add(1);
+        let seq = self.memory_seq;
+        if let Some((old, _)) = self.memory.insert(a, (bytes, seq)) {
+            self.memory_bytes = self.memory_bytes.saturating_sub(old.len());
+        }
+        self.memory_bytes += len;
+        self.memory_order.push_back((a, seq));
+        let cap = asset_memory_cap();
+        while self.memory_bytes > cap {
+            let Some((old_ref, old_seq)) = self.memory_order.pop_front() else {
+                self.memory_bytes = self.memory.values().map(|(b, _)| b.len()).sum();
+                break;
+            };
+            // Keep the just-inserted entry even if it alone exceeds the cap.
+            if old_ref == a && old_seq == seq {
+                self.memory_order.push_back((old_ref, old_seq));
+                break;
+            }
+            if self.memory.get(&old_ref).is_some_and(|(_, cur)| *cur == old_seq) {
+                if let Some((evicted, _)) = self.memory.remove(&old_ref) {
+                    self.memory_bytes = self.memory_bytes.saturating_sub(evicted.len());
+                }
+            }
+        }
+        // Compact stale queue entries if repeated hits caused the deque to grow.
+        if self.memory_order.len() > self.memory.len().saturating_mul(4).max(256) {
+            self.memory_order
+                .retain(|(r, s)| self.memory.get(r).is_some_and(|(_, cur)| *cur == *s));
+        }
+    }
+
+    /// Drops RAM-cached raw asset bytes under OS memory pressure; entries stay
+    /// in the on-disk asset cache and reload locally without re-downloading.
+    pub fn trim_memory(&mut self) {
+        self.memory.clear();
+        self.memory.shrink_to_fit();
+        self.memory_order.clear();
+        self.memory_order.shrink_to_fit();
+        self.memory_bytes = 0;
     }
 }
 
@@ -592,9 +656,47 @@ fn refused(id: u64) -> Option<String> {
     REFUSED.lock().ok()?.as_ref()?.get(&id).cloned()
 }
 
+/// Ids remembered as refused; the set is cleared whole when it fills, so a
+/// streamed place's asset count cannot grow it without bound.
+const REFUSED_MAX: usize = 8192;
+
 fn note_refused(id: u64, why: &str) {
     if let Ok(mut g) = REFUSED.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id, why.to_string());
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= REFUSED_MAX && !m.contains_key(&id) {
+            m.clear();
+        }
+        m.insert(id, why.to_string());
+    }
+}
+
+/// **A refusal is asked about once, not once per attempt.** The 2026-12-08
+/// capture shows 211 "User is not authorized to access Asset. (403)" lines for
+/// 113 ids in 42 minutes — every failed delivery a fresh permission question,
+/// on a phone whose network was also carrying a replication backlog. Under
+/// "not authorized" no retry changes the answer, so the next ask for that id
+/// gets this one, in the frame, for as long as the session lasts
+/// (`forget_refusals` empties it when a session arrives or changes).
+static DENIED: std::sync::LazyLock<Mutex<HashMap<u64, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const DENIED_MAX: usize = 8192;
+
+/// A refusal already known for `id` this session, if any.
+pub fn denied(id: u64) -> Option<String> {
+    DENIED.lock().ok()?.get(&id).cloned()
+}
+
+/// Records a failed delivery: a refusal is remembered for the session, a
+/// transient failure is left to its own backoff.
+fn note_failure(id: u64, error: &AssetDownloadError) {
+    if let AssetDownloadError::Refused(_) = error {
+        note_refused(id, &error.to_string());
+        if let Ok(mut m) = DENIED.lock() {
+            if m.len() >= DENIED_MAX && !m.contains_key(&id) {
+                m.clear();
+            }
+            m.insert(id, error.to_string());
+        }
     }
 }
 
@@ -602,6 +704,9 @@ fn note_refused(id: u64, why: &str) {
 pub fn forget_refusals() {
     if let Ok(mut g) = REFUSED.lock() {
         *g = None;
+    }
+    if let Ok(mut m) = DENIED.lock() {
+        m.clear();
     }
 }
 
@@ -872,9 +977,30 @@ pub fn remote_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
     result
 }
 
+/// Cache effectiveness, reported value-free at powers of two: a session that
+/// re-downloads a warm cache shows `misses` climbing with `downloads`
+/// instead of `hits`.
+static CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CACHE_DOWNLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CACHE_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn cache_report(step: u64) {
+    if step > 0 && step.is_power_of_two() {
+        log::info!(
+            "asset cache: hits={} misses={} downloads={} failed={}",
+            CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+            CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+            CACHE_DOWNLOADS.load(std::sync::atomic::Ordering::Relaxed),
+            CACHE_FAILED.load(std::sync::atomic::Ordering::Relaxed),
+        );
+    }
+}
+
 fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     let a = AssetRef { id, version: None };
     if let Some(b) = crate::asset_cache::read(a) {
+        cache_report(CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
         return Ok(Arc::new(b));
     }
     // The upload ledger's source files first (the person's own uploads);
@@ -894,14 +1020,26 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     }
     let fetched = match refused(id) {
         Some(why) => Err(why),
-        None => download_shared(a, || {
-            if let Some(b) = crate::asset_cache::read(a) {
-                return Ok(b);
-            }
-            let b = download_asset_bytes(id)?;
-            write_cache(a, &b);
-            Ok(b)
-        }),
+        None => {
+            cache_report(CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+            download_shared(a, || {
+                if let Some(b) = crate::asset_cache::read(a) {
+                    return Ok(b);
+                }
+                let b = match download_asset_bytes(id) {
+                    Ok(b) => {
+                        cache_report(CACHE_DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+                        b
+                    }
+                    Err(e) => {
+                        CACHE_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Err(e);
+                    }
+                };
+                write_cache(a, &b);
+                Ok(b)
+            })
+        }
     };
     match fetched {
         Ok(b) => Ok(b),
@@ -1287,6 +1425,55 @@ pub fn script_fetch_pending(id: &str) -> bool {
     }
 }
 
+/// Shared background download state for [`public_prefetch`] and [`public_ready`].
+static PUBLIC_PREFETCH_STATES: Mutex<Option<HashMap<u64, Option<Result<(), String>>>>> = Mutex::new(None);
+
+/// Non-blocking readiness check for a public asset: returns `Some(Ok(()))` once
+/// the bytes are on disk (or in the local store) WITHOUT reading the file bytes
+/// from disk, `None` while a background download is in flight, or `Some(Err(e))`
+/// when unavailable. Used by `__rs_asset_ready` and sound-load polling so
+/// already-cached assets do not trigger repeated full-file reads.
+pub fn public_ready(id: u64) -> Option<Result<(), String>> {
+    let a = AssetRef { id, version: None };
+    if offline() {
+        return if cache_path(a).exists() || local_asset_path(id).is_some() {
+            Some(Ok(()))
+        } else {
+            Some(Err("offline: asset not cached".into()))
+        };
+    }
+    if cache_path(a).exists() || ledger_path(id).is_some() {
+        return Some(Ok(()));
+    }
+    let mut g = PUBLIC_PREFETCH_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    match map.get(&id) {
+        Some(Some(res)) => return Some(res.clone()),
+        Some(None) => return None,
+        None => {}
+    }
+    if crate::sim_clock::on() {
+        drop(g);
+        let r = public_cached(id).map(|_| ());
+        content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
+        if let Ok(mut g) = PUBLIC_PREFETCH_STATES.lock() {
+            g.get_or_insert_with(HashMap::new).insert(id, Some(r.clone()));
+        }
+        return Some(r);
+    }
+    map.insert(id, None);
+    drop(g);
+    resolve_ahead(id, None);
+    schedule(Priority::Needed, move || {
+        let r = public_cached(id).map(|_| ());
+        content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
+        if let Ok(mut g) = PUBLIC_PREFETCH_STATES.lock() {
+            g.get_or_insert_with(HashMap::new).insert(id, Some(r));
+        }
+    });
+    None
+}
+
 /// Non-blocking [`public_cached`]: Ready once the bytes are on disk (or in
 /// the local store), Pending while a background thread downloads them.
 /// Scripts use it so an asset load never stalls a frame (Roblox loads
@@ -1307,8 +1494,6 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             Err(e) => Fetch::Unavailable(e),
         };
     }
-    use std::sync::Mutex;
-    static STATES: Mutex<Option<HashMap<u64, Option<Result<(), String>>>>> = Mutex::new(None);
     let a = AssetRef { id, version: None };
     // (a local store file isn't "on disk" here: Roblox's copy comes first)
     if cache_path(a).exists() || ledger_path(id).is_some() {
@@ -1317,7 +1502,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             Err(e) => Fetch::Unavailable(e),
         };
     }
-    let mut g = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = PUBLIC_PREFETCH_STATES.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     match map.get(&id) {
         Some(Some(Err(e))) => return Fetch::Unavailable(e.clone()),
@@ -1336,7 +1521,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         drop(g);
         let r = public_cached(id);
         content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
-        if let Ok(mut g) = STATES.lock() {
+        if let Ok(mut g) = PUBLIC_PREFETCH_STATES.lock() {
             g.get_or_insert_with(HashMap::new).insert(id, Some(r.as_ref().map(|_| ()).map_err(|e| e.clone())));
         }
         return match r {
@@ -1353,7 +1538,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     schedule(Priority::Needed, move || {
         let r = public_cached(id).map(|_| ());
         content_track(&format!("rbxassetid://{id}"),if r.is_ok(){2}else{3});
-        if let Ok(mut g) = STATES.lock() {
+        if let Ok(mut g) = PUBLIC_PREFETCH_STATES.lock() {
             g.get_or_insert_with(HashMap::new).insert(id, Some(r));
         }
     });
@@ -1552,8 +1737,16 @@ impl AssetStore {
         result
     }
     fn fetch_inner(&mut self, a: AssetRef) -> Fetch {
-        if let Some(b) = self.memory.get(&a) {
-            return Fetch::Ready(b.clone());
+        if let Some((b, seq)) = self.memory.get_mut(&a) {
+            let b = b.clone();
+            self.memory_seq = self.memory_seq.wrapping_add(1);
+            *seq = self.memory_seq;
+            self.memory_order.push_back((a, *seq));
+            if self.memory_order.len() > self.memory.len().saturating_mul(4).max(256) {
+                self.memory_order
+                    .retain(|(r, s)| self.memory.get(r).is_some_and(|(_, cur)| *cur == *s));
+            }
+            return Fetch::Ready(b);
         }
         // Downloading: its bytes reach the disk cache only when it's done.
         // (Asked first: every part waiting on it asks again each time any
@@ -1568,7 +1761,7 @@ impl AssetStore {
         if sync_disk {
             if let Some(b) = crate::asset_cache::read(a) {
                 let b = Arc::new(b);
-                self.memory.insert(a, b.clone());
+                self.remember(a, b.clone());
                 return Fetch::Ready(b);
             }
         }
@@ -1576,7 +1769,7 @@ impl AssetStore {
         // Roblox's copy failed (`poll`, `local_store_path`).
         if let Some(b) = ledger_path(a.id).and_then(|p| std::fs::read(p).ok()) {
             let b = Arc::new(b);
-            self.memory.insert(a, b.clone());
+            self.remember(a, b.clone());
             return Fetch::Ready(b);
         }
         if let Some(why) = self.failed.get(&a) {
@@ -1588,7 +1781,7 @@ impl AssetStore {
             if a.version.is_none() {
                 if let Some(bytes) = local_store_path(a.id).and_then(|p| std::fs::read(p).ok()) {
                     let b = Arc::new(bytes);
-                    self.memory.insert(a, b.clone());
+                    self.remember(a, b.clone());
                     return Fetch::Ready(b);
                 }
             }
@@ -1598,6 +1791,15 @@ impl AssetStore {
         }
         if a.version.is_none() {
             if let Some(why) = refused(a.id) {
+                self.failed.insert(a, why.clone());
+                return Fetch::Unavailable(why);
+            }
+        }
+        // A refusal this session already got is the answer, without a download.
+        // Versioned asks are left alone: a version private to its place is worth
+        // the one attempt.
+        if a.version.is_none() {
+            if let Some(why) = denied(a.id) {
                 self.failed.insert(a, why.clone());
                 return Fetch::Unavailable(why);
             }
@@ -1635,7 +1837,10 @@ impl AssetStore {
                         downloader.map(|d| move || d.download_asset_typed(a.id, a.version)),
                         || public_asset_typed(a.id),
                     )
-                    .map_err(|error| download_error(a.id, error))?;
+                    .map_err(|error| {
+                        note_failure(a.id, &error);
+                        download_error(a.id, error)
+                    })?;
                 crate::asset_cache::write_asset(a, &bytes).map_err(|e| e.to_string())?;
                 Ok(bytes)
             });
@@ -1666,7 +1871,7 @@ impl AssetStore {
                 Ok(bytes) => {
                     self.burst.loaded += 1;
                     self.burst.last_activity = Some(Instant::now());
-                    self.memory.insert(a, bytes);
+                    self.remember(a, bytes);
                     done.push(a);
                 }
                 Err(e) => {
@@ -1676,7 +1881,7 @@ impl AssetStore {
                         .then(|| local_store_path(a.id).and_then(|p| std::fs::read(p).ok()))
                         .flatten()
                     {
-                        self.memory.insert(a, Arc::new(b));
+                        self.remember(a, Arc::new(b));
                         done.push(a);
                         continue;
                     }
@@ -2108,7 +2313,17 @@ pub struct LoadedTexture {
 }
 
 /// Released pixels kept around for the next composite that shares them.
-const LOOSE_PIXELS_BYTES: usize = 192 << 20;
+/// Sized by device memory tier so low-RAM / 32-bit Android devices do not hold
+/// desktop-sized uncompressed RGBA caches (192 MB) in CPU RAM.
+fn loose_pixels_budget() -> usize {
+    use crate::heap::MemoryTier;
+    match crate::heap::memory_tier() {
+        MemoryTier::UltraLow => 8 << 20,
+        MemoryTier::Low if cfg!(target_os = "android") => 16 << 20,
+        MemoryTier::Standard if cfg!(target_os = "android") => 32 << 20,
+        _ => 192 << 20,
+    }
+}
 
 #[derive(Default)]
 pub struct TextureCache {
@@ -2296,6 +2511,7 @@ impl TextureCache {
     }
 
     fn evict_loose(&mut self) {
+        let budget = loose_pixels_budget();
         let mut checked = 0;
         let max_checks = self.loose.len();
         while checked < max_checks {
@@ -2314,7 +2530,7 @@ impl TextureCache {
                 self.loose.push_back(id);
                 continue;
             }
-            if self.loose_bytes <= LOOSE_PIXELS_BYTES && age <= 12 {
+            if self.loose_bytes <= budget && age <= 12 {
                 self.loose.push_back(id);
                 continue;
             }
@@ -2329,6 +2545,27 @@ impl TextureCache {
         }
     }
 
+    /// Drops all unpinned decoded CPU pixel buffers under OS memory pressure.
+    pub fn trim_memory(&mut self) {
+        let mut kept = std::collections::VecDeque::new();
+        while let Some(id) = self.loose.pop_front() {
+            if self.pinned.contains(&id) {
+                kept.push_back(id);
+            } else {
+                self.loose_set.remove(&id);
+                self.pixels.remove(&id);
+                self.last_wanted.remove(&id);
+            }
+        }
+        self.loose = kept;
+        self.loose_bytes = self
+            .loose
+            .iter()
+            .filter_map(|id| self.pixels.get(id).map(|p| p.pixels.len()))
+            .sum();
+        self.pixels.shrink_to_fit();
+    }
+
     /// The composite is made: the pixels wait a while for another one that
     /// shares them, then go.
     pub fn release_pixels<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
@@ -2337,7 +2574,7 @@ impl TextureCache {
                 self.queue_loose(id);
             }
         }
-        if self.loose_bytes > LOOSE_PIXELS_BYTES {
+        if self.loose_bytes > loose_pixels_budget() {
             self.evict_loose();
         }
     }
@@ -2413,7 +2650,7 @@ impl TextureCache {
                 self.pixels.insert(id.to_string(), px.clone());
                 if !self.pinned.contains(id) {
                     self.queue_loose(id);
-                    if self.loose_bytes > LOOSE_PIXELS_BYTES {
+                    if self.loose_bytes > loose_pixels_budget() {
                         self.evict_loose();
                     }
                 }
@@ -2442,7 +2679,7 @@ impl TextureCache {
         self.pixels.insert(id.to_string(), px.clone());
         if !self.pinned.contains(id) {
             self.queue_loose(id);
-            if self.loose_bytes > LOOSE_PIXELS_BYTES {
+            if self.loose_bytes > loose_pixels_budget() {
                 self.evict_loose();
             }
         }

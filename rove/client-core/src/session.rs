@@ -174,6 +174,7 @@ impl DerefMut for SessionDelta {
 const PACKET_SCHEMA: u8 = 151;
 const PACKET_GLOBALS: u8 = 129;
 const PACKET_REPLICATION: u8 = 131;
+const PACKET_INSTANCE_STATE: u8 = 161;
 const DEFAULT_RECORD_LIMIT: usize = 4096;
 const DEFAULT_BYTE_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -473,6 +474,19 @@ impl SessionCore {
         self.instance_state.report()
     }
 
+    /// Whether legacy instance-state PV uploads are compatible with observed data.
+    pub fn instance_state_legacy_pv_sendable(&self) -> bool {
+        self.instance_state.legacy_pv_sendable()
+    }
+    /// See `instance_state::Receiver::legacy_pv_confirmed`.
+    pub fn instance_state_legacy_pv_confirmed(&self) -> bool {
+        self.instance_state.legacy_pv_confirmed()
+    }
+    /// Most recent server ISR step timestamp observed by `ingest_instance_state`.
+    pub fn last_remote_step(&self) -> Option<u32> {
+        self.instance_state.last_remote_step()
+    }
+
     /// Unreliable movement shares the ordinary world's transaction sequence.
     /// Malformed or stale datagrams are counted without ending the connection.
     /// Journal failures leave both the world and timestamp fences unchanged.
@@ -525,39 +539,13 @@ impl SessionCore {
         kind: u8,
         compact: crate::replication::CompactPacketTransaction,
     ) -> Result<IngestOutcome, SessionError> {
-        let mut staged_world = self
-            .world
-            .as_ref()
-            .ok_or(SessionError::GlobalsRequired)?
-            .clone();
-        let prev_world_len = staged_world.len();
-        {
-            let decoder = self.decoder.as_ref().ok_or(SessionError::SchemaRequired)?;
-            let needs_shared_resolver = decoder.shared_string_count() > 0
-                || !compact.packet.shared_additions.is_empty();
-            if needs_shared_resolver {
-                let shared = decoder.shared_payload_resolver(&compact.packet);
-                staged_world
-                    .apply_compact_delta_with_creates(
-                        &compact.packet.world_delta,
-                        Some(&shared),
-                        &compact.shared_properties,
-                        &compact.created_properties,
-                    )
-                    .map_err(SessionError::InvalidWorld)?;
-            } else {
-                staged_world
-                    .apply_compact_delta_with_creates(
-                        &compact.packet.world_delta,
-                        None,
-                        &compact.shared_properties,
-                        &compact.created_properties,
-                    )
-                    .map_err(SessionError::InvalidWorld)?;
-            }
+        if self.decoder.is_none() {
+            return Err(SessionError::SchemaRequired);
         }
-        // Keep the same immutable shared payloads in the accepted journal.
-        // The staged apply has validated every placeholder and action index.
+        let (prev_world_len, prev_world_sequence) = {
+            let world = self.world.as_ref().ok_or(SessionError::GlobalsRequired)?;
+            (world.len(), world.sequence())
+        };
         let mut transaction = compact.packet;
         let mut shared = compact.shared_properties;
         let mut creates = compact.created_properties;
@@ -583,7 +571,10 @@ impl SessionCore {
         let next_packet_sequence = packet_sequence
             .checked_add(1)
             .ok_or(SessionError::SequenceExhausted)?;
-        let world_sequence = staged_world.sequence();
+        let world_sequence = compact_delta
+            .get("sequence")
+            .and_then(Value::as_u64)
+            .unwrap_or(prev_world_sequence);
         let record = Arc::new(SessionRecord {
             packet_kind: kind,
             world_sequence,
@@ -601,23 +592,107 @@ impl SessionCore {
             property_changes,
         });
         let estimate = estimate_record(&record);
+        // Check and prune journal capacity BEFORE mutating `self.world` in place.
+        // If the journal is under backpressure, still validate the delta against
+        // a staged copy so malformed packets report `InvalidWorld` ahead of
+        // `Journal(Backpressure)` while leaving `self.world` untouched either way.
+        if let Err(journal_error) = self.journal.ensure_capacity(packet_sequence, estimate) {
+            let mut staged_world = self
+                .world
+                .as_ref()
+                .ok_or(SessionError::GlobalsRequired)?
+                .clone();
+            let decoder = self.decoder.as_ref().ok_or(SessionError::SchemaRequired)?;
+            let needs_shared_resolver =
+                decoder.shared_string_count() > 0 || !transaction.shared_additions.is_empty();
+            if needs_shared_resolver {
+                let shared_resolver = decoder.shared_payload_resolver(&transaction);
+                staged_world
+                    .apply_compact_delta_with_creates(
+                        &record.world_delta.compact,
+                        Some(&shared_resolver),
+                        &record.world_delta.shared,
+                        &record.world_delta.creates,
+                    )
+                    .map_err(SessionError::InvalidWorld)?;
+            } else {
+                staged_world
+                    .apply_compact_delta_with_creates(
+                        &record.world_delta.compact,
+                        None,
+                        &record.world_delta.shared,
+                        &record.world_delta.creates,
+                    )
+                    .map_err(SessionError::InvalidWorld)?;
+            }
+            return Err(SessionError::Journal(journal_error));
+        }
+        // Apply directly onto `self.world` (atomic on error). For pure-set ISR
+        // 161 packets when `WorldData` is uniquely owned, this mutates in place
+        // with zero WorldData/shard CoW clones.
+        {
+            let world = self.world.as_mut().ok_or(SessionError::GlobalsRequired)?;
+            if kind == PACKET_INSTANCE_STATE
+                && record.world_delta.shared.is_empty()
+                && record.world_delta.creates.is_empty()
+            {
+                world
+                    .apply_instance_state_delta(&record.world_delta.compact)
+                    .map_err(SessionError::InvalidWorld)?;
+            } else {
+                let decoder = self.decoder.as_ref().ok_or(SessionError::SchemaRequired)?;
+                let needs_shared_resolver = decoder.shared_string_count() > 0
+                    || !transaction.shared_additions.is_empty();
+                if needs_shared_resolver {
+                    let shared_resolver = decoder.shared_payload_resolver(&transaction);
+                    world
+                        .apply_compact_delta_with_creates(
+                            &record.world_delta.compact,
+                            Some(&shared_resolver),
+                            &record.world_delta.shared,
+                            &record.world_delta.creates,
+                        )
+                        .map_err(SessionError::InvalidWorld)?;
+                } else {
+                    world
+                        .apply_compact_delta_with_creates(
+                            &record.world_delta.compact,
+                            None,
+                            &record.world_delta.shared,
+                            &record.world_delta.creates,
+                        )
+                        .map_err(SessionError::InvalidWorld)?;
+                }
+            }
+            // The replay record owns the complete accepted delta. Keeping its
+            // event actions in WorldStore as well would retain them twice and
+            // eventually hit WorldStore's independent pending-event cap.
+            world.acknowledge_events(world.sequence());
+        }
+        let world_sequence = self
+            .world
+            .as_ref()
+            .expect("world checked above")
+            .sequence();
         let appended = self
             .journal
             .append_arc(packet_sequence, record, estimate)
             .map_err(|failure| SessionError::Journal(failure.error))?;
-        // The replay record owns the complete accepted delta. Keeping its
-        // event actions in WorldStore as well would retain them twice and
-        // eventually hit WorldStore's independent pending-event cap.
-        staged_world.acknowledge_events(world_sequence);
         self.decoder
             .as_mut()
             .expect("decoder checked above")
             .commit_validated(&transaction)
             .map_err(|error| SessionError::InvalidPacket(error.to_string()))?;
         if kind == PACKET_REPLICATION {
-            self.reconcile_despawned_instances(&appended.value, prev_world_len, &staged_world);
+            if let Some(world) = self.world.as_ref() {
+                Self::reconcile_despawned_instances(
+                    &mut self.instance_state,
+                    &appended.value,
+                    prev_world_len,
+                    world,
+                );
+            }
         }
-        self.world = Some(staged_world);
         self.next_packet_sequence = next_packet_sequence;
         self.committed_packets += 1;
         Ok(IngestOutcome::ReplicationCommitted {
@@ -627,16 +702,16 @@ impl SessionCore {
     }
 
     fn reconcile_despawned_instances(
-        &mut self,
+        instance_state: &mut crate::instance_state::Receiver,
         record: &SessionRecord,
         prev_world_len: usize,
         staged_world: &WorldStore,
     ) {
-        if self.instance_state.tracked_len() == 0 {
+        if instance_state.tracked_len() == 0 {
             return;
         }
         if staged_world.is_empty() {
-            self.instance_state.clear_stamps();
+            instance_state.clear_stamps();
             return;
         }
         let mut create_count = 0usize;
@@ -665,12 +740,12 @@ impl SessionCore {
         let exact_leaf_accounting =
             prev_world_len.saturating_add(create_count) == new_world_len.saturating_add(remove_count);
         if remove_count >= 8 || has_gc_or_region_unload || !exact_leaf_accounting {
-            self.instance_state.prune_for_world(&staged_world.view());
+            instance_state.prune_for_world(&staged_world.view());
         } else {
             for action in actions {
                 if action.get("kind").and_then(Value::as_str) == Some("remove") {
                     if let Some(id) = action.get("id").and_then(Value::as_str) {
-                        self.instance_state.remove_instance(id);
+                        instance_state.remove_instance(id);
                     }
                 }
             }
@@ -966,6 +1041,16 @@ mod tests {
             full,
             SessionError::Journal(JournalError::Backpressure { .. })
         ));
+        assert_eq!(session.snapshot().unwrap(), before);
+        // World validation remains deterministic even while the journal is
+        // full: malformed input should not be hidden by backpressure.
+        let invalid_while_full = session
+            .ingest(&different_class_create_packet())
+            .unwrap_err();
+        assert!(
+            matches!(invalid_while_full, SessionError::InvalidWorld(_)),
+            "expected invalid world transaction ahead of backpressure, got {invalid_while_full:?}"
+        );
         assert_eq!(session.snapshot().unwrap(), before);
         assert_eq!(session.world_sequence(), Some(1));
         session.acknowledge(reader, 2).unwrap();

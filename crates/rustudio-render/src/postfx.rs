@@ -251,10 +251,7 @@ struct DepthPipelines {
     dof_resolve_near: wgpu::RenderPipeline,
 }
 
-struct PostFxTargets {
-    size: [u32; 2],
-    samples: u32,
-    depth_bg: wgpu::BindGroup,
+struct DofTargets {
     // Full-res DoF scratch targets (HDR_FORMAT).
     dof_full_prep: wgpu::TextureView,
     dof_scene_a: wgpu::TextureView,
@@ -275,21 +272,8 @@ struct PostFxTargets {
     dof_q_b: wgpu::TextureView,        // qw x qh
     dof_q_coc_a: wgpu::TextureView,    // qw x qh (R16Float)
     dof_q_coc_b: wgpu::TextureView,    // qw x qh (R16Float)
-    // Bloom pyramid (levels 0..5 -> >>1..>>5).
-    bloom_sizes: [[u32; 2]; 5],
-    bloom_textures: Vec<wgpu::Texture>,
-    bloom_views: Vec<wgpu::TextureView>,
-    bloom_bright_capture: Option<wgpu::Texture>,
-    // Quarter-res (w>>2, h>>2) SunRays & Blur targets.
-    quarter_size: [u32; 2],
-    sr_depth: wgpu::TextureView,       // R16Float
-    sr_march: wgpu::TextureView,       // HDR_FORMAT
-    sr_radial: wgpu::TextureView,      // HDR_FORMAT
-    blur_a: wgpu::TextureView,         // HDR_FORMAT
-    blur_b: wgpu::TextureView,         // HDR_FORMAT
-    // Pre-built texture bind groups (zero per-frame allocation!).
-    // Scene sources: [0] = hdr_view, [1] = dof_scene_a, [2] = dof_scene_b
-    bg_scene: [wgpu::BindGroup; 3],
+    // Scene sources for scene_idx 1 (= dof_scene_a) and 2 (= dof_scene_b).
+    bg_scene: [wgpu::BindGroup; 2],
     bg_dof_cheap: wgpu::BindGroup,
     bg_dof_half_down_v: wgpu::BindGroup,
     bg_dof_half_coc_from_col: wgpu::BindGroup,
@@ -309,6 +293,32 @@ struct PostFxTargets {
     bg_dof_q_bokeh: wgpu::BindGroup,          // (dof_q_b, coc_a)
     bg_dof_q_tent: wgpu::BindGroup,           // (dof_q_a)
     bg_dof_resolve_q: [wgpu::BindGroup; 3],
+    // ImageProcess bind groups for scene_idx 1..=2 ([scene_idx - 1][bloom_slot][sr_on]).
+    bg_image_process: [[[wgpu::BindGroup; 2]; 3]; 2],
+}
+
+struct PostFxTargets {
+    size: [u32; 2],
+    samples: u32,
+    hdr_view: wgpu::TextureView,
+    depth_bg: wgpu::BindGroup,
+    /// Lazily allocated on the first frame with active DepthOfField (saves
+    /// ~35–60 MB of permanent Rgba16Float VRAM when DoF is unused).
+    dof: Option<DofTargets>,
+    // Bloom pyramid (levels 0..5 -> >>1..>>5).
+    bloom_sizes: [[u32; 2]; 5],
+    bloom_textures: Vec<wgpu::Texture>,
+    bloom_views: Vec<wgpu::TextureView>,
+    bloom_bright_capture: Option<wgpu::Texture>,
+    // Quarter-res (w>>2, h>>2) SunRays & Blur targets.
+    quarter_size: [u32; 2],
+    sr_depth: wgpu::TextureView,       // R16Float
+    sr_march: wgpu::TextureView,       // HDR_FORMAT
+    sr_radial: wgpu::TextureView,      // HDR_FORMAT
+    blur_a: wgpu::TextureView,         // HDR_FORMAT
+    blur_b: wgpu::TextureView,         // HDR_FORMAT
+    // Pre-built texture bind groups (zero per-frame allocation!).
+    bg_scene_hdr: wgpu::BindGroup,
     bg_bloom_down: [wgpu::BindGroup; 4],      // levels 0->1, 1->2, 2->3, 3->4
     bg_bloom_up: [wgpu::BindGroup; 4],        // levels 1->0, 2->1, 3->2, 4->3
     bg_sr_march: wgpu::BindGroup,             // (sr_depth, noise)
@@ -318,8 +328,26 @@ struct PostFxTargets {
     // FXComposite bind groups indexed by [bloom_slot 0..3][sr_on 0..2]
     // bloom_slot: 0 = black, 1 = bloom[0] (HQ), 2 = bloom[2] (LQ)
     bg_fx_comp: [[wgpu::BindGroup; 2]; 3],
-    // ImageProcess bind groups indexed by [scene_idx 0..3][bloom_slot 0..3][sr_on 0..2]
-    bg_image_process: [[[wgpu::BindGroup; 2]; 3]; 3],
+    // ImageProcess bind groups for scene_idx = 0 (hdr_view): [bloom_slot 0..3][sr_on 0..2]
+    bg_image_process_hdr: [[wgpu::BindGroup; 2]; 3],
+}
+
+impl PostFxTargets {
+    fn scene_bg(&self, scene_idx: usize) -> &wgpu::BindGroup {
+        if scene_idx == 0 {
+            &self.bg_scene_hdr
+        } else {
+            &self.dof.as_ref().expect("dof targets").bg_scene[scene_idx - 1]
+        }
+    }
+
+    fn image_process_bg(&self, scene_idx: usize, bloom_slot: usize, sr_slot: usize) -> &wgpu::BindGroup {
+        if scene_idx == 0 {
+            &self.bg_image_process_hdr[bloom_slot][sr_slot]
+        } else {
+            &self.dof.as_ref().expect("dof targets").bg_image_process[scene_idx - 1][bloom_slot][sr_slot]
+        }
+    }
 }
 
 pub struct PostFx {
@@ -819,8 +847,6 @@ impl PostFx {
         };
 
         let [w, h] = size;
-        let half_size = [((w + (w & 1)) / 2).max(1), ((h + (h & 1)) / 2).max(1)];
-        let quarter_dof_size = [((w + (w & 1)) / 4).max(1), ((h + (h & 1)) / 4).max(1)];
         let quarter_size = [(w >> 2).max(1), (h >> 2).max(1)];
         let r16 = wgpu::TextureFormat::R16Float;
 
@@ -836,39 +862,6 @@ impl PostFx {
                 resource: wgpu::BindingResource::TextureView(depth_view),
             }],
         });
-
-        let dof_full_prep = mk_view("postfx dof prep", w, h, self.hdr_format);
-        let dof_scene_a = mk_view("postfx dof scene a", w, h, self.hdr_format);
-        let dof_scene_b = mk_view("postfx dof scene b", w, h, self.hdr_format);
-
-        let dof_half_h = mk_view("postfx dof half h", half_size[0], h, self.hdr_format);
-        let dof_half_col = mk_view("postfx dof half col", half_size[0], half_size[1], self.hdr_format);
-        let dof_half_a = mk_view("postfx dof half a", half_size[0], half_size[1], self.hdr_format);
-        let dof_half_b = mk_view("postfx dof half b", half_size[0], half_size[1], self.hdr_format);
-        let dof_half_coc_a = mk_view("postfx dof half coc a", half_size[0], half_size[1], r16);
-        let dof_half_coc_b = mk_view("postfx dof half coc b", half_size[0], half_size[1], r16);
-
-        let dof_q_h = mk_view("postfx dof q h", quarter_dof_size[0], h, self.hdr_format);
-        let dof_q_col = mk_view(
-            "postfx dof q col",
-            quarter_dof_size[0],
-            quarter_dof_size[1],
-            self.hdr_format,
-        );
-        let dof_q_a = mk_view(
-            "postfx dof q a",
-            quarter_dof_size[0],
-            quarter_dof_size[1],
-            self.hdr_format,
-        );
-        let dof_q_b = mk_view(
-            "postfx dof q b",
-            quarter_dof_size[0],
-            quarter_dof_size[1],
-            self.hdr_format,
-        );
-        let dof_q_coc_a = mk_view("postfx dof q coc a", quarter_dof_size[0], quarter_dof_size[1], r16);
-        let dof_q_coc_b = mk_view("postfx dof q coc b", quarter_dof_size[0], quarter_dof_size[1], r16);
 
         let mut bloom_sizes = [[1u32; 2]; 5];
         let mut bloom_textures = Vec::with_capacity(5);
@@ -925,8 +918,171 @@ impl PostFx {
             self.hdr_format,
         );
 
-        let scenes = [hdr_view, &dof_scene_a, &dof_scene_b];
-        let bg_scene = std::array::from_fn(|i| bg1("postfx scene", scenes[i]));
+        let bg_scene_hdr = bg1("postfx scene", hdr_view);
+        let bg_bloom_down = std::array::from_fn(|i| bg1("postfx bloom down", &bloom_views[i]));
+        let bg_bloom_up = std::array::from_fn(|i| bg1("postfx bloom up", &bloom_views[i + 1]));
+        let bg_sr_march = bg2("postfx sr march", &sr_depth, &self.noise_view);
+        let bg_sr_radial = bg1("postfx sr radial", &sr_march);
+        let bg_blur_h = bg1("postfx blur h", &blur_a);
+        let bg_blur_v = bg1("postfx blur v", &blur_b);
+
+        let bloom_sources = [&self.black_view, &bloom_views[0], &bloom_views[2]];
+        let sr_sources = [&self.black_view, &sr_radial];
+
+        let bg_fx_comp = std::array::from_fn(|b| {
+            std::array::from_fn(|s| {
+                bg4(
+                    "postfx fx comp",
+                    &blur_b,
+                    bloom_sources[b],
+                    sr_sources[s],
+                    &self.black_view,
+                )
+            })
+        });
+
+        let bg_image_process_hdr = std::array::from_fn(|b| {
+            std::array::from_fn(|s| {
+                bg4(
+                    "postfx image process",
+                    hdr_view,
+                    bloom_sources[b],
+                    sr_sources[s],
+                    &blur_a,
+                )
+            })
+        });
+
+        self.targets = Some(PostFxTargets {
+            size,
+            samples,
+            hdr_view: hdr_view.clone(),
+            depth_bg,
+            dof: None,
+            bloom_sizes,
+            bloom_textures,
+            bloom_views,
+            bloom_bright_capture,
+            quarter_size,
+            sr_depth,
+            sr_march,
+            sr_radial,
+            blur_a,
+            blur_b,
+            bg_scene_hdr,
+            bg_bloom_down,
+            bg_bloom_up,
+            bg_sr_march,
+            bg_sr_radial,
+            bg_blur_h,
+            bg_blur_v,
+            bg_fx_comp,
+            bg_image_process_hdr,
+        });
+    }
+
+    fn ensure_dof_targets(&mut self, device: &wgpu::Device) {
+        let Some(ref mut t) = self.targets else { return };
+        if t.dof.is_some() {
+            return;
+        }
+        let mk_view = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w.max(1),
+                        height: h.max(1),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let bg4 = |label: &str,
+                   t0: &wgpu::TextureView,
+                   t1: &wgpu::TextureView,
+                   t2: &wgpu::TextureView,
+                   t3: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(t0),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(t1),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(t2),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(t3),
+                    },
+                ],
+            })
+        };
+        let bg1 = |label: &str, t0: &wgpu::TextureView| {
+            bg4(label, t0, &self.black_view, &self.black_view, &self.black_view)
+        };
+        let bg2 = |label: &str, t0: &wgpu::TextureView, t1: &wgpu::TextureView| {
+            bg4(label, t0, t1, &self.black_view, &self.black_view)
+        };
+
+        let [w, h] = t.size;
+        let half_size = [((w + (w & 1)) / 2).max(1), ((h + (h & 1)) / 2).max(1)];
+        let quarter_dof_size = [((w + (w & 1)) / 4).max(1), ((h + (h & 1)) / 4).max(1)];
+        let r16 = wgpu::TextureFormat::R16Float;
+
+        let dof_full_prep = mk_view("postfx dof prep", w, h, self.hdr_format);
+        let dof_scene_a = mk_view("postfx dof scene a", w, h, self.hdr_format);
+        let dof_scene_b = mk_view("postfx dof scene b", w, h, self.hdr_format);
+
+        let dof_half_h = mk_view("postfx dof half h", half_size[0], h, self.hdr_format);
+        let dof_half_col = mk_view("postfx dof half col", half_size[0], half_size[1], self.hdr_format);
+        let dof_half_a = mk_view("postfx dof half a", half_size[0], half_size[1], self.hdr_format);
+        let dof_half_b = mk_view("postfx dof half b", half_size[0], half_size[1], self.hdr_format);
+        let dof_half_coc_a = mk_view("postfx dof half coc a", half_size[0], half_size[1], r16);
+        let dof_half_coc_b = mk_view("postfx dof half coc b", half_size[0], half_size[1], r16);
+
+        let dof_q_h = mk_view("postfx dof q h", quarter_dof_size[0], h, self.hdr_format);
+        let dof_q_col = mk_view(
+            "postfx dof q col",
+            quarter_dof_size[0],
+            quarter_dof_size[1],
+            self.hdr_format,
+        );
+        let dof_q_a = mk_view(
+            "postfx dof q a",
+            quarter_dof_size[0],
+            quarter_dof_size[1],
+            self.hdr_format,
+        );
+        let dof_q_b = mk_view(
+            "postfx dof q b",
+            quarter_dof_size[0],
+            quarter_dof_size[1],
+            self.hdr_format,
+        );
+        let dof_q_coc_a = mk_view("postfx dof q coc a", quarter_dof_size[0], quarter_dof_size[1], r16);
+        let dof_q_coc_b = mk_view("postfx dof q coc b", quarter_dof_size[0], quarter_dof_size[1], r16);
+
+        let scenes = [&t.hdr_view, &dof_scene_a, &dof_scene_b];
+        let bg_scene = [
+            bg1("postfx scene", &dof_scene_a),
+            bg1("postfx scene", &dof_scene_b),
+        ];
         let bg_dof_cheap = bg1("postfx dof cheap", &dof_full_prep);
         let bg_dof_half_down_v = bg1("postfx dof half down v", &dof_half_h);
         let bg_dof_half_coc_from_col = bg1("postfx dof half coc col", &dof_half_col);
@@ -950,46 +1106,24 @@ impl PostFx {
         let bg_dof_resolve_q =
             std::array::from_fn(|i| bg2("postfx dof resolve q", scenes[i], &dof_q_b));
 
-        let bg_bloom_down = std::array::from_fn(|i| bg1("postfx bloom down", &bloom_views[i]));
-        let bg_bloom_up = std::array::from_fn(|i| bg1("postfx bloom up", &bloom_views[i + 1]));
-        let bg_sr_march = bg2("postfx sr march", &sr_depth, &self.noise_view);
-        let bg_sr_radial = bg1("postfx sr radial", &sr_march);
-        let bg_blur_h = bg1("postfx blur h", &blur_a);
-        let bg_blur_v = bg1("postfx blur v", &blur_b);
-
-        let bloom_sources = [&self.black_view, &bloom_views[0], &bloom_views[2]];
-        let sr_sources = [&self.black_view, &sr_radial];
-
-        let bg_fx_comp = std::array::from_fn(|b| {
-            std::array::from_fn(|s| {
-                bg4(
-                    "postfx fx comp",
-                    &blur_b,
-                    bloom_sources[b],
-                    sr_sources[s],
-                    &self.black_view,
-                )
-            })
-        });
-
+        let bloom_sources = [&self.black_view, &t.bloom_views[0], &t.bloom_views[2]];
+        let sr_sources = [&self.black_view, &t.sr_radial];
+        let dof_scenes = [&dof_scene_a, &dof_scene_b];
         let bg_image_process = std::array::from_fn(|sc| {
             std::array::from_fn(|b| {
                 std::array::from_fn(|s| {
                     bg4(
                         "postfx image process",
-                        scenes[sc],
+                        dof_scenes[sc],
                         bloom_sources[b],
                         sr_sources[s],
-                        &blur_a,
+                        &t.blur_a,
                     )
                 })
             })
         });
 
-        self.targets = Some(PostFxTargets {
-            size,
-            samples,
-            depth_bg,
+        t.dof = Some(DofTargets {
             dof_full_prep,
             dof_scene_a,
             dof_scene_b,
@@ -1007,16 +1141,6 @@ impl PostFx {
             dof_q_b,
             dof_q_coc_a,
             dof_q_coc_b,
-            bloom_sizes,
-            bloom_textures,
-            bloom_views,
-            bloom_bright_capture,
-            quarter_size,
-            sr_depth,
-            sr_march,
-            sr_radial,
-            blur_a,
-            blur_b,
             bg_scene,
             bg_dof_cheap,
             bg_dof_half_down_v,
@@ -1037,13 +1161,6 @@ impl PostFx {
             bg_dof_q_bokeh,
             bg_dof_q_tent,
             bg_dof_resolve_q,
-            bg_bloom_down,
-            bg_bloom_up,
-            bg_sr_march,
-            bg_sr_radial,
-            bg_blur_h,
-            bg_blur_v,
-            bg_fx_comp,
             bg_image_process,
         });
     }
@@ -1073,6 +1190,13 @@ impl PostFx {
         let dp_slot = usize::from(samples > 1);
         if self.depth_pipes[dp_slot].is_none() {
             self.ensure_depth_pipes(device, samples);
+        }
+        let bypass = params.raw_debug || params.terrain_capture_id;
+        let dof_allowed = !bypass && !params.is_ortho && params.post_fx_tier >= 3;
+        let far_i = if dof_allowed { params.dof[3] } else { 0.0 };
+        let near_i = if dof_allowed { params.dof[2] } else { 0.0 };
+        if (far_i > 0.0 || near_i > 0.0) && self.targets.as_ref().is_some_and(|t| t.dof.is_none()) {
+            self.ensure_dof_targets(device);
         }
         let Some(ref t) = self.targets else { return };
         let Some(ref dp) = self.depth_pipes[dp_slot] else { return };
@@ -1184,13 +1308,10 @@ impl PostFx {
         let load = wgpu::LoadOp::Load;
 
         // ----------------------------------------------------------- Stage 1: DepthOfField
-        let bypass = params.raw_debug || params.terrain_capture_id;
-        let dof_allowed = !bypass && !params.is_ortho && params.post_fx_tier >= 3;
-        let far_i = if dof_allowed { params.dof[3] } else { 0.0 };
-        let near_i = if dof_allowed { params.dof[2] } else { 0.0 };
         let mut scene_idx: usize = 0; // 0 = hdr_view, 1 = dof_scene_a, 2 = dof_scene_b
 
         if far_i > 0.0 {
+            let d = t.dof.as_ref().expect("dof targets");
             if far_i < DOF_CHEAP_BELOW {
                 let mut u0 = base_u;
                 u0.extra = [0.0, 0.0, 0.0, 0.0]; // far
@@ -1199,11 +1320,11 @@ impl PostFx {
                     encoder,
                     "dof far cheap prep",
                     &dp.dof_cheap_prep,
-                    &t.dof_full_prep,
+                    &d.dof_full_prep,
                     clear,
                     &self.uniform_bg,
                     o0,
-                    &t.bg_scene[scene_idx],
+                    t.scene_bg(scene_idx),
                     Some(&t.depth_bg),
                 );
                 let mut u1 = base_u;
@@ -1213,19 +1334,19 @@ impl PostFx {
                     encoder,
                     "dof far cheap",
                     &self.dof_cheap,
-                    &t.dof_scene_a,
+                    &d.dof_scene_a,
                     clear,
                     &self.uniform_bg,
                     o1,
-                    &t.bg_dof_cheap,
+                    &d.bg_dof_cheap,
                     None,
                 );
             } else {
                 // Studio Far HQ 1/2-res chain.
                 let full_w = size[0] as f32;
                 let full_h = size[1] as f32;
-                let hw = t.half_size[0] as f32;
-                let hh = t.half_size[1] as f32;
+                let hw = d.half_size[0] as f32;
+                let hh = d.half_size[1] as f32;
                 let red_x = 2.0 * (full_w - hw) / full_w;
                 let red_y = (full_w - hh) / full_w;
 
@@ -1236,11 +1357,11 @@ impl PostFx {
                     encoder,
                     "dof far down h",
                     &dp.dof_far_down_h,
-                    &t.dof_half_h,
+                    &d.dof_half_h,
                     clear,
                     &self.uniform_bg,
                     oh,
-                    &t.bg_scene[scene_idx],
+                    t.scene_bg(scene_idx),
                     Some(&t.depth_bg),
                 );
                 let mut uv = base_u;
@@ -1250,22 +1371,22 @@ impl PostFx {
                     encoder,
                     "dof far down v",
                     &self.dof_down_v,
-                    &t.dof_half_col,
+                    &d.dof_half_col,
                     clear,
                     &self.uniform_bg,
                     ov,
-                    &t.bg_dof_half_down_v,
+                    &d.bg_dof_half_down_v,
                     None,
                 );
 
                 // 6-pass Far CoC mask: Min H, Min V, Min H, Min V, Avg H, Avg V.
                 let coc_steps = [
-                    ([red_x / hw, 0.0], 1.0, 1.0, &t.bg_dof_half_coc_from_col, &t.dof_half_coc_b),
-                    ([0.0, red_y / hh], 1.0, 0.0, &t.bg_dof_half_coc_b, &t.dof_half_coc_a),
-                    ([far_i / hw, 0.0], 1.0, 0.0, &t.bg_dof_half_coc_a, &t.dof_half_coc_b),
-                    ([0.0, far_i / hh], 1.0, 0.0, &t.bg_dof_half_coc_b, &t.dof_half_coc_a),
-                    ([far_i / hw, 0.0], 2.0, 0.0, &t.bg_dof_half_coc_a, &t.dof_half_coc_b),
-                    ([0.0, far_i / hh], 2.0, 0.0, &t.bg_dof_half_coc_b, &t.dof_half_coc_a),
+                    ([red_x / hw, 0.0], 1.0, 1.0, &d.bg_dof_half_coc_from_col, &d.dof_half_coc_b),
+                    ([0.0, red_y / hh], 1.0, 0.0, &d.bg_dof_half_coc_b, &d.dof_half_coc_a),
+                    ([far_i / hw, 0.0], 1.0, 0.0, &d.bg_dof_half_coc_a, &d.dof_half_coc_b),
+                    ([0.0, far_i / hh], 1.0, 0.0, &d.bg_dof_half_coc_b, &d.dof_half_coc_a),
+                    ([far_i / hw, 0.0], 2.0, 0.0, &d.bg_dof_half_coc_a, &d.dof_half_coc_b),
+                    ([0.0, far_i / hh], 2.0, 0.0, &d.bg_dof_half_coc_b, &d.dof_half_coc_a),
                 ];
                 for (step, mode, read_alpha, bg, dst) in coc_steps {
                     let mut uc = base_u;
@@ -1290,11 +1411,11 @@ impl PostFx {
                     encoder,
                     "dof far edge fatten",
                     &self.dof_edge_fatten,
-                    &t.dof_half_a,
+                    &d.dof_half_a,
                     clear,
                     &self.uniform_bg,
                     oe,
-                    &t.bg_dof_half_edge,
+                    &d.bg_dof_half_edge,
                     None,
                 );
                 let of = push_u(base_u);
@@ -1302,11 +1423,11 @@ impl PostFx {
                     encoder,
                     "dof far fixup coc",
                     &self.dof_fixup_coc,
-                    &t.dof_half_b,
+                    &d.dof_half_b,
                     clear,
                     &self.uniform_bg,
                     of,
-                    &t.bg_dof_half_fixup_far,
+                    &d.bg_dof_half_fixup_far,
                     None,
                 );
                 let mut ub = base_u;
@@ -1316,11 +1437,11 @@ impl PostFx {
                     encoder,
                     "dof far bokeh",
                     &self.dof_bokeh_far,
-                    &t.dof_half_a,
+                    &d.dof_half_a,
                     clear,
                     &self.uniform_bg,
                     ob,
-                    &t.bg_dof_half_bokeh,
+                    &d.bg_dof_half_bokeh,
                     None,
                 );
                 let ot = push_u(base_u);
@@ -1328,11 +1449,11 @@ impl PostFx {
                     encoder,
                     "dof far tent",
                     &self.dof_tent,
-                    &t.dof_half_b,
+                    &d.dof_half_b,
                     clear,
                     &self.uniform_bg,
                     ot,
-                    &t.bg_dof_half_tent,
+                    &d.bg_dof_half_tent,
                     None,
                 );
                 let or = push_u(base_u);
@@ -1340,11 +1461,11 @@ impl PostFx {
                     encoder,
                     "dof far resolve",
                     &dp.dof_resolve_far,
-                    &t.dof_scene_a,
+                    &d.dof_scene_a,
                     clear,
                     &self.uniform_bg,
                     or,
-                    &t.bg_dof_resolve_half[scene_idx],
+                    &d.bg_dof_resolve_half[scene_idx],
                     Some(&t.depth_bg),
                 );
                 let _ = full_h;
@@ -1353,6 +1474,7 @@ impl PostFx {
         }
 
         if near_i > 0.0 {
+            let d = t.dof.as_ref().expect("dof targets");
             if near_i < DOF_CHEAP_BELOW {
                 let mut u0 = base_u;
                 u0.extra = [1.0, 0.0, 0.0, 0.0]; // near
@@ -1361,11 +1483,11 @@ impl PostFx {
                     encoder,
                     "dof near cheap prep",
                     &dp.dof_cheap_prep,
-                    &t.dof_full_prep,
+                    &d.dof_full_prep,
                     clear,
                     &self.uniform_bg,
                     o0,
-                    &t.bg_scene[scene_idx],
+                    t.scene_bg(scene_idx),
                     Some(&t.depth_bg),
                 );
                 let mut u1 = base_u;
@@ -1375,11 +1497,11 @@ impl PostFx {
                     encoder,
                     "dof near cheap",
                     &self.dof_cheap,
-                    &t.dof_scene_b,
+                    &d.dof_scene_b,
                     clear,
                     &self.uniform_bg,
                     o1,
-                    &t.bg_dof_cheap,
+                    &d.bg_dof_cheap,
                     None,
                 );
             } else {
@@ -1389,43 +1511,43 @@ impl PostFx {
                 let (rw, rh, taps, v_h, v_col, v_a, v_b, v_ca, v_cb, bg_dv, bg_ccol, bg_ca, bg_cb, bg_fx, bg_bk, bg_tn, bg_rs) =
                     if div == 2 {
                         (
-                            t.half_size[0] as f32,
-                            t.half_size[1] as f32,
+                            d.half_size[0] as f32,
+                            d.half_size[1] as f32,
                             2.0f32,
-                            &t.dof_half_h,
-                            &t.dof_half_col,
-                            &t.dof_half_a,
-                            &t.dof_half_b,
-                            &t.dof_half_coc_a,
-                            &t.dof_half_coc_b,
-                            &t.bg_dof_half_down_v,
-                            &t.bg_dof_half_coc_from_col,
-                            &t.bg_dof_half_coc_a,
-                            &t.bg_dof_half_coc_b,
-                            &t.bg_dof_half_fixup_near,
-                            &t.bg_dof_half_bokeh,
-                            &t.bg_dof_half_tent,
-                            &t.bg_dof_resolve_half[scene_idx],
+                            &d.dof_half_h,
+                            &d.dof_half_col,
+                            &d.dof_half_a,
+                            &d.dof_half_b,
+                            &d.dof_half_coc_a,
+                            &d.dof_half_coc_b,
+                            &d.bg_dof_half_down_v,
+                            &d.bg_dof_half_coc_from_col,
+                            &d.bg_dof_half_coc_a,
+                            &d.bg_dof_half_coc_b,
+                            &d.bg_dof_half_fixup_near,
+                            &d.bg_dof_half_bokeh,
+                            &d.bg_dof_half_tent,
+                            &d.bg_dof_resolve_half[scene_idx],
                         )
                     } else {
                         (
-                            t.quarter_dof_size[0] as f32,
-                            t.quarter_dof_size[1] as f32,
+                            d.quarter_dof_size[0] as f32,
+                            d.quarter_dof_size[1] as f32,
                             4.0f32,
-                            &t.dof_q_h,
-                            &t.dof_q_col,
-                            &t.dof_q_a,
-                            &t.dof_q_b,
-                            &t.dof_q_coc_a,
-                            &t.dof_q_coc_b,
-                            &t.bg_dof_q_down_v,
-                            &t.bg_dof_q_coc_from_col,
-                            &t.bg_dof_q_coc_a,
-                            &t.bg_dof_q_coc_b,
-                            &t.bg_dof_q_fixup_near,
-                            &t.bg_dof_q_bokeh,
-                            &t.bg_dof_q_tent,
-                            &t.bg_dof_resolve_q[scene_idx],
+                            &d.dof_q_h,
+                            &d.dof_q_col,
+                            &d.dof_q_a,
+                            &d.dof_q_b,
+                            &d.dof_q_coc_a,
+                            &d.dof_q_coc_b,
+                            &d.bg_dof_q_down_v,
+                            &d.bg_dof_q_coc_from_col,
+                            &d.bg_dof_q_coc_a,
+                            &d.bg_dof_q_coc_b,
+                            &d.bg_dof_q_fixup_near,
+                            &d.bg_dof_q_bokeh,
+                            &d.bg_dof_q_tent,
+                            &d.bg_dof_resolve_q[scene_idx],
                         )
                     };
                 let red_x = 2.0 * (full_w - rw) / full_w;
@@ -1442,7 +1564,7 @@ impl PostFx {
                     clear,
                     &self.uniform_bg,
                     oh,
-                    &t.bg_scene[scene_idx],
+                    t.scene_bg(scene_idx),
                     Some(&t.depth_bg),
                 );
                 let mut uv = base_u;
@@ -1529,7 +1651,7 @@ impl PostFx {
                     encoder,
                     "dof near resolve",
                     &dp.dof_resolve_near,
-                    &t.dof_scene_b,
+                    &d.dof_scene_b,
                     clear,
                     &self.uniform_bg,
                     or,
@@ -1555,7 +1677,7 @@ impl PostFx {
                 ub.extra = [1.0 / dst_sz[0] as f32, 1.0 / dst_sz[1] as f32, 0.0, 0.0];
                 let ob = push_u(ub);
                 let (pipe, bg) = if i == start_level {
-                    (&self.bloom_extract, &t.bg_scene[scene_idx])
+                    (&self.bloom_extract, t.scene_bg(scene_idx))
                 } else {
                     (&self.bloom_down, &t.bg_bloom_down[i - 1])
                 };
@@ -1626,7 +1748,7 @@ impl PostFx {
                 clear,
                 &self.uniform_bg,
                 od,
-                &t.bg_scene[0],
+                &t.bg_scene_hdr,
                 Some(&t.depth_bg),
             );
             let mut um = base_u;
@@ -1679,7 +1801,7 @@ impl PostFx {
                 clear,
                 &self.uniform_bg,
                 od,
-                &t.bg_scene[scene_idx],
+                t.scene_bg(scene_idx),
                 None,
             );
             if need_fx_comp {
@@ -1736,7 +1858,7 @@ impl PostFx {
             clear,
             &self.uniform_bg,
             op,
-            &t.bg_image_process[scene_idx][bloom_slot][sr_slot],
+            t.image_process_bg(scene_idx, bloom_slot, sr_slot),
             None,
         );
         if with_gpu_timing {

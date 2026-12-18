@@ -1199,3 +1199,95 @@ fn raw_ffi_outside_exec_raw_routes_to_owning_backend() {
         }
     }
 }
+
+#[test]
+fn luaur_runs_cpp_binary_in_script_environment() {
+    // A C++ Luau compiler fixture, loaded through the same facade used by
+    // the game, with a per-script safe environment and a Rust host callback.
+    let lua = Lua::new_with_backend(Backend::Luaur);
+    let bit32: Table = lua.globals().get("bit32").unwrap();
+    let env = lua.create_table().unwrap();
+    env.set("bit32", bit32).unwrap();
+    env.set_safeenv(true);
+    let bytes = include_bytes!("../../rustudio-join/tests/fixtures/luau-v9/calculation.luac");
+    let f = lua.load(&bytes[..]).set_mode(ChunkMode::Binary)
+        .set_environment(env).into_function().unwrap();
+    assert_eq!(f.call::<f64>((4.0, 5.0)).unwrap(), 4670.0);
+
+    let cpp = Compiler::for_backend(Backend::Mlua).set_optimization_level(1);
+    let binary = cpp.compile("return host(6, 7)").unwrap();
+    let env = lua.create_table().unwrap();
+    env.set("host", lua.create_function(|_, (a, b): (i64, i64)| Ok(a * b)).unwrap()).unwrap();
+    env.set_safeenv(true);
+    let f = lua.load(&binary).set_mode(ChunkMode::Binary)
+        .set_environment(env).into_function().unwrap();
+    assert_eq!(f.call::<i64>(()).unwrap(), 42);
+}
+
+#[test]
+fn raw_stack_value_reads_the_supplied_coroutine_stack() {
+    for backend in [Backend::Mlua, Backend::Luaur] {
+        let lua = Lua::new_with_backend(backend);
+        let f = lua.create_function(|lua, ()| {
+            lua.with_raw_state(|state| unsafe {
+                let main = ffi::lua_mainthread(state);
+                ffi::lua_pushinteger(state, 12345);
+                let value = lua.with_current_state(main, || lua.raw_stack_value(state, -1));
+                ffi::lua_pop(state, 1);
+                match value? {
+                    Value::Integer(n) => Ok(n),
+                    Value::Number(n) => Ok(n as i64),
+                    other => Err(Error::runtime(format!("wrong stack value: {other:?}"))),
+                }
+            })
+        }).unwrap();
+        lua.globals().set("check_stack", f).unwrap();
+        let result: i64 = lua.load("local c = coroutine.create(check_stack) local ok, v = coroutine.resume(c) assert(ok, v) return v").eval().unwrap();
+        assert_eq!(result, 12345, "{backend:?}");
+    }
+}
+
+#[test]
+fn luau_0746_fastpcall_binary_executes_on_both_backends_without_rewriting() {
+    // Original Luau 0.746 compiler output, with actual FASTPCALL instructions.
+    // The fixture exercises pcall, xpcall, errors, multiple returns and yields.
+    let bytes = include_bytes!("fixtures/fastpcall_semantics.v14.bc");
+    assert_eq!(bytes[0], 14);
+    for backend in [Backend::Mlua, Backend::Luaur] {
+        let lua = Lua::new_with_backend(backend);
+        let result: String = lua.load(&bytes[..]).set_mode(ChunkMode::Binary)
+            .set_name("=fastpcall_fixture").eval().unwrap();
+        assert_eq!(result, "fastpcall-ok", "{backend:?}");
+    }
+}
+
+#[test]
+fn luaur_native_jit_toggle_and_deferred_compile() {
+    // Exercises the NativeQueue workflow on both backends: load `--!native`
+    // while JIT is paused (`enable_jit(false)`), restore JIT, run
+    // `compile_native(&f)` on demand, and confirm results match including
+    // pcall/error paths.
+    let src = r#"--!native
+local function sum(n: number): number
+    local acc = 0
+    for i = 1, n do
+        acc += i
+    end
+    return acc
+end
+local ok, err = pcall(function() error("boom") end)
+assert(not ok and string.find(tostring(err), "boom") ~= nil)
+return sum(100)
+"#;
+    for backend in [Backend::Mlua, Backend::Luaur] {
+        let lua = Lua::new_with_backend(backend);
+        lua.enable_jit(false);
+        let f = lua.load(src).set_name("=deferred_native").into_function().unwrap();
+        lua.enable_jit(true);
+        let v_interp: i64 = f.call(()).unwrap();
+        assert_eq!(v_interp, 5050, "{backend:?} interp");
+        lua.compile_native(&f);
+        let v_native: i64 = f.call(()).unwrap();
+        assert_eq!(v_native, 5050, "{backend:?} native");
+    }
+}

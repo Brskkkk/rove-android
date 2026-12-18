@@ -50,6 +50,9 @@ pub(crate) struct LuaInner {
     /// trampoline builds a *borrowed* [`Lua`] around the calling thread's
     /// state and must not close it.
     owned: bool,
+    /// Whether newly loaded `--!native` / `@native` chunks are compiled to
+    /// native machine code on load (mirrors `mlua::Lua::enable_jit`).
+    enable_jit: Cell<bool>,
     /// Host type definitions accumulated via [`Lua::add_definitions`] (the
     /// `typecheck` feature), in Luau definition-file syntax. Each registration
     /// is appended separated by a newline; the whole buffer is fed to the
@@ -68,6 +71,7 @@ impl LuaInner {
             state,
             current: Cell::new(state),
             owned,
+            enable_jit: Cell::new(cfg!(feature = "native-codegen")),
             #[cfg(feature = "typecheck")]
             typecheck_defs: std::cell::RefCell::new(String::new()),
         }
@@ -298,6 +302,7 @@ impl Lua {
     }
 
     fn from_owned_state(state: *mut lua_State) -> Lua {
+        #[cfg(feature = "native-codegen")]
         if !state.is_null()
             && luaur_code_gen::functions::luau_codegen_supported::luau_codegen_supported() != 0
         {
@@ -305,8 +310,9 @@ impl Lua {
             // VM; chunks opt in per load via `CodeGen_OnlyNativeModules`.
             // `initialize_execution_callbacks` installs `on_close_state`, which
             // drops `BaseCodeGenContext` (deallocating its gate allocation).
-            // `is_supported()` is false on Android (`is_unwind_supported`), so
-            // Android stays on the interpreter unless luaur enables unwind there.
+            // As of TouseefX/luaur b4263520, `is_supported()` and
+            // `is_unwind_supported()` are true on Android (aarch64 & x86_64)
+            // as well as Linux, macOS, and Windows.
             luaur_code_gen::functions::luau_codegen_create::luau_codegen_create(state);
         }
         let inner = XRc::new(LuaInner::new(state, true));
@@ -318,6 +324,68 @@ impl Lua {
             LIVE_LUAUR_VMS.with(|c| c.set(c.get() + 1));
         }
         Lua { inner, _not_sync: NOT_SYNC }
+    }
+
+    /// Whether native codegen (`luaur-code-gen`) is compiled in and supported on
+    /// this platform/CPU (including Android `aarch64` & `x86_64` at `b4263520`).
+    pub fn codegen_supported() -> bool {
+        #[cfg(feature = "native-codegen")]
+        {
+            luaur_code_gen::functions::luau_codegen_supported::luau_codegen_supported() != 0
+        }
+        #[cfg(not(feature = "native-codegen"))]
+        {
+            false
+        }
+    }
+
+    /// Toggles JIT compilation of `--!native` / `@native` chunks on load
+    /// (matches `mlua::Lua::enable_jit`).
+    pub fn enable_jit(&self, enable: bool) {
+        self.inner.enable_jit.set(enable && cfg!(feature = "native-codegen"));
+    }
+
+    /// Whether native code generation on chunk load is currently enabled.
+    pub fn jit_enabled(&self) -> bool {
+        self.inner.enable_jit.get()
+    }
+
+    /// Compiles `--!native` / `@native` protos of an already-loaded function
+    /// immediately (matches `mlua::Lua::compile_native` for deferred
+    /// `NativeQueue` compilation).
+    pub fn compile_native(&self, f: &crate::Function) {
+        #[cfg(feature = "native-codegen")]
+        {
+            if luaur_code_gen::functions::luau_codegen_supported::luau_codegen_supported() == 0 {
+                return;
+            }
+            let state = self.state();
+            unsafe {
+                if lua_checkstack(state, 1) == 0 {
+                    return;
+                }
+                let top = lua_gettop(state);
+                f.push_to_stack();
+                use luaur_code_gen::enums::code_gen_flags::CodeGenFlags;
+                use luaur_code_gen::records::compilation_options::CompilationOptions;
+                let opts = CompilationOptions {
+                    flags: CodeGenFlags::CodeGen_OnlyNativeModules as u32,
+                    ..CompilationOptions::default()
+                };
+                let _ = luaur_code_gen::functions::compile_internal::compile_internal(
+                    &None,
+                    state,
+                    -1,
+                    &opts,
+                    core::ptr::null_mut(),
+                );
+                lua_settop(state, top);
+            }
+        }
+        #[cfg(not(feature = "native-codegen"))]
+        {
+            let _ = f;
+        }
     }
 
     /// Runs `f` with `state` installed as this VM's current thread (matches

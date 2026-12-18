@@ -68,6 +68,10 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.audit_player_content }}
     name: Live character rig regression
     runs-on: ubuntu-latest
+    env:
+      # A panicking reader names its caller only in the backtrace; the step
+      # pipes the test through `tee`, so it lands in the log.
+      RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -92,6 +96,9 @@ jobs:
           cargo test -p rustudio-player --lib --locked live_observed_contacts_require_received_listener_and_parts -- --nocapture 2>&1 | tee /tmp/live-contact-filter.log
           cargo test -p rustudio-join --lib --locked observed_contacts -- --nocapture 2>&1 | tee /tmp/live-contact-queue.log
           cargo test -p rustudio-join --lib --locked observed_character_contacts_validate_current_player_and_listener -- --nocapture 2>&1 | tee /tmp/live-contact-validation.log
+          cargo test -p rustudio-join --lib --locked prompt_action_requires_received_target_and_matching_schema -- --nocapture 2>&1 | tee /tmp/live-prompt-wire.log
+          cargo test -p rustudio-join --lib --locked native_interactions_validate_listeners_targets_and_signatures -- --nocapture 2>&1 | tee /tmp/live-native-interactions.log
+          cargo test -p rustudio-join --lib --locked workspace_tool_equip_uses_received_native_descriptor -- --nocapture 2>&1 | tee /tmp/live-workspace-tool-equip.log
           cargo test -p rustudio-join --lib --locked character_animation_uses_received_signature_and_rejects_stale_targets -- --nocapture 2>&1 | tee /tmp/live-animation-send.log
           cargo test -p rustudio-engine --lib --locked owner_updates_play_and_stop_on_another_animator -- --nocapture 2>&1 | tee /tmp/live-animation-owner.log
           cargo test -p rustudio-engine --lib --locked animation_clip_decode_jobs_are_per_vm_and_report_failure -- --nocapture 2>&1 | tee /tmp/live-animation-decode.log
@@ -350,12 +357,51 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p rustudio-player --lib --locked live_manual_character_replacement_delivers_lifecycle_before_humanoid -- --nocapture 2>&1 | tee out/character-replacement.log
+          cargo test -p rustudio-player --lib --locked live_forced_dead_enters_state_instead_of_discarding_request -- --nocapture 2>&1 | tee out/live-forced-dead.log
+          cargo test -p rustudio-physics --lib --locked ordered_workspace_candidates_matches_breadth_first_scan -- --nocapture 2>&1 | tee out/constraint-order.log
           cargo test -p rustudio-player --lib --locked solo_death_still_schedules_and_creates_a_replacement -- --nocapture 2>&1 | tee out/solo-respawn.log
           cargo test -p rustudio-player --lib --locked live_streamed_claim_watch_handles_structure_changes_and_late_owner -- --nocapture 2>&1 | tee out/live-stream-watch.log
           cargo test -p rustudio-player --lib --locked streamed_claim_scan_synthetic_benchmark -- --nocapture 2>&1 | tee out/live-stream-bench.log
+          cargo test -p rustudio-engine --lib --locked right_grip_lookup_finds_named_basepart_not_class_named_handle -- --nocapture 2>&1 | tee out/right-grip-lookup.log
+          cargo test -p rustudio-engine --lib --locked native_grip_frame_respects_rig_and_attachment -- --nocapture 2>&1 | tee out/right-grip-frame.log
+          cargo test -p rustudio-engine --lib --locked equip_creates_and_unequip_removes_right_grip -- --nocapture 2>&1 | tee out/right-grip-equip.log
+          cargo test -p rustudio-engine --lib --locked unequip_only_removes_weld_for_matching_handle -- --nocapture 2>&1 | tee out/right-grip-isolation.log
+          cargo test -p rustudio-engine --lib --locked grip_work_does_not_attach_tool_moved_by_immediate_listener -- --nocapture 2>&1 | tee out/right-grip-reentrant.log
+          cargo test -p rustudio-engine --lib --locked classic_tool_grip_updates_right_grip_c1 -- --nocapture 2>&1 | tee out/classic-tool-grip.log
+          cargo test -p rustudio-engine --lib --locked live_tool_parent_outbox_ignores_replicated_and_foreign_moves -- --nocapture 2>&1 | tee out/live-tool-parent.log
+          cargo test -p rustudio-engine --lib --locked live_tool_signal_queues_only_owned_received_equipped_tool -- --nocapture 2>&1 | tee out/live-tool-signal.log
+          cargo test -p rustudio-join --lib --locked tool_activation_uses_owned_tool_and_received_descriptor -- --nocapture 2>&1 | tee out/live-tool-action-wire.log
+          cargo test -p rove-client-core --lib --locked tool_parent_receipts_track_special_schema_id_and_reset -- --nocapture 2>&1 | tee out/live-tool-version.log
+          cargo test -p rove-client-core --lib --locked property_version_is_consumed_only_after_a_successful_write -- --nocapture 2>&1 | tee out/live-property-version-write.log
+          cargo test -p rove-client-core --lib --locked a_client_made_weld_encodes_as_a_new_instance_the_decoder_reads_back -- --nocapture 2>&1 | tee out/right-grip-wire.log
+          cargo test -p rove-client-core --lib --locked requested_tool_isr_round_trip_and_refusals -- --nocapture 2>&1 | tee out/requested-tool-isr.log
+          cargo test -p rove-client-core --lib --locked humanoid_network_state_property_packets_round_trip_and_track_versions -- --nocapture 2>&1 | tee out/live-humanoid-state-wire.log
+          cargo test -p rustudio-join --lib --locked humanoid_state_queue_is_session_local_and_ordered -- --nocapture 2>&1 | tee out/live-humanoid-state-queue.log
+          cargo test -p rustudio-join --lib --locked character_state_targets_only_current_character_and_does_not_echo_server_death -- --nocapture 2>&1 | tee out/live-humanoid-state-validation.log
+          cargo test -p rustudio-engine --lib --locked server_tool_parent_correction_removes_only_local_grips -- --nocapture 2>&1 | tee out/live-tool-correction.log
+          cargo test -p rustudio-player --lib --locked streamed_handle_can_be_captured_after_tool_arrives -- --nocapture 2>&1 | tee out/live-tool-streamed-handle.log
+          cargo test -p rustudio-player --lib --locked late_tool_parts_keep_existing_offsets_and_release_removed_parts -- --nocapture 2>&1 | tee out/live-tool-late-parts.log
+          cargo test -p rustudio-join --lib --locked tool_parent_accepts_only_current_local_inventory -- --nocapture 2>&1 | tee out/live-tool-validation.log
+          cargo test -p rustudio-join --lib --locked tool_authority_diagnostics_only_use_received_workspace_mode -- --nocapture 2>&1 | tee out/live-tool-authority.log
+          cargo test -p rustudio --features live --lib --locked live_tool_equip_unequip_hotbar_and_grip_follow_character -- --nocapture 2>&1 | tee out/live-tool-lifecycle.log
+          cargo test -p rustudio-live --lib --locked pending_reference_survives_unrelated_sets_and_binds_on_create -- --nocapture 2>&1 | tee out/live-pending-reference.log
+          cargo test -p rustudio-live --lib --locked repeated_create_applies_authoritative_attribute_snapshot_without_duplicate -- --nocapture 2>&1 | tee out/live-repeat-attributes.log
+          cargo test -p rustudio-join --lib --locked raw_attribute_blobs_are_converted_to_normalized_keys -- --nocapture 2>&1 | tee out/raw-attributes-session.log
+          cargo test -p rustudio-live --lib --locked raw_attribute_blob_property_is_skipped_and_never_stored -- --nocapture 2>&1 | tee out/live-raw-attributes.log
+          cargo test -p rustudio --features live --lib --locked incoming_tool_signals_reach_listeners_in_order_without_echo -- --nocapture 2>&1 | tee out/live-tool-incoming-signal.log
+          cargo test -p rustudio-live --lib --locked supported_snapshot_attributes_survive_an_unsupported_neighbor -- --nocapture 2>&1 | tee out/live-attribute-snapshot.log
+          cargo test -p rustudio-live --lib --locked received_gui_button_listener_counts_are_preserved -- --nocapture 2>&1 | tee out/live-gui-listeners.log
+          cargo test -p rustudio-live --lib --locked received_pending_requested_tool_clears_on_isr_null -- --nocapture 2>&1 | tee out/live-request-tool-ref.log
+          cargo test -p rustudio-live --lib --locked snapshot_world_keeps_received_attributes_and_reconciles_later_updates -- --nocapture 2>&1 | tee out/live-attribute-world.log
+          cargo test -p rustudio --features live --lib --locked replicated_boolean_attribute_updates_are_visible_to_live_scripts -- --nocapture 2>&1 | tee out/live-attribute-boolean.log
+          cargo test -p rustudio --features live --lib --locked received_round_event_updates_server_created_player_gui -- --nocapture 2>&1 | tee out/live-round-gui.log
+          cargo test -p rustudio --features live --lib --locked received_value_changes_reach_listeners_in_batch_order -- --nocapture 2>&1 | tee out/live-value-order.log
+          cargo test -p rustudio --features live --lib --locked startup_event_burst_stays_bounded_without_old_256_event_drop -- --nocapture 2>&1 | tee out/live-startup-event-burst.log
+          cargo test -p rustudio-engine --lib --locked client_bindables_dispatch_locally_without_network_outbox -- --nocapture 2>&1 | tee out/live-bindables-local.log
           cargo test -p rustudio-engine --lib --locked gui_tool_tracking_observes_reparent_and_character_replacement -- --nocapture 2>&1 | tee out/gui-tool-tracking.log
           cargo test -p rustudio-engine --lib --locked tool_watch_invalidates_only_for_relevant_inputs -- --nocapture 2>&1 | tee out/gui-tool-watch.log
           cargo test -p rustudio-engine --lib --locked gui_tool_tracking_cache_benchmark -- --nocapture 2>&1 | tee out/gui-tool-bench.log
+          cargo test -p rustudio-engine --lib --locked entering_workspace_processes_the_tool_once_and_still_finds_nested_tools -- --nocapture 2>&1 | tee out/live-grip-once.log
           cargo test -p rustudio-engine --lib --locked gui_prompt_ -- --nocapture 2>&1 | tee out/gui-prompts.log
 
       - name: Ordered live remote and drain diagnostics

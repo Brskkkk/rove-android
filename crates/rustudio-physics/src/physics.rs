@@ -1278,11 +1278,18 @@ pub struct Physics {
     external: HashSet<Ref>,
     /// Bumped whenever a dynamic body is added or removed.
     dyn_version: u64,
+    /// How many bodies have left the world (`remove_body`). The joint graph's
+    /// cache holds body handles; only a body leaving can make one stale, so
+    /// `studio_constraints` tells an add-only frame (a live map streaming
+    /// parts in) from a rebuild by this count instead of re-reading every
+    /// connector's description (`sj_add_only`).
+    bodies_removed: u64,
     /// RUSTUDIO_SOLVER=studio: the connector descriptions of the last frame and what
     /// each was read from (physics_joints.rs `studio_constraints`).
     pub(super) sj_cache: Option<joints::SjCache>,
     /// Reused per-step scratch for `studio_constraints` (avoids per-frame allocs).
     pub(super) sj_dirty: Vec<usize>,
+    pub(super) sj_seen: Vec<u8>,
     pub(super) sj_upsert: Vec<usize>,
     /// How far a fixed collider may lag its part's CFrame (studs, rotation):
     /// exact on the server, FOLLOWER_EPS_* in the client world.
@@ -1346,6 +1353,10 @@ pub struct Physics {
     /// the joints made for them (physics_joints.rs).
     joint_cons: HashSet<Ref>,
     live_joints: HashMap<Ref, joints::LiveJoint>,
+    /// Active `NoCollisionConstraint` part pairs `(min, max)` consulted by
+    /// humanoid ray/shape queries (`find_floor`, `jump_ceiling`, `ladder_normal`,
+    /// `hum_move`) in addition to the narrow-phase contact filter.
+    pub(super) no_collide_parts: rustc_hash::FxHashSet<(Ref, Ref)>,
     /// The fixed body anchored constraint ends hang on.
     ground: Option<rp::RigidBodyHandle>,
     /// Bodies that carry mover forces from the last step (reset each step).
@@ -1548,8 +1559,10 @@ impl Physics {
             dead_parts: HashSet::default(),
             external: HashSet::default(),
             dyn_version: 0,
+            bodies_removed: 0,
             sj_cache: None,
             sj_dirty: Vec::new(),
+            sj_seen: Vec::new(),
             sj_upsert: Vec::new(),
             follower_eps: (1e-5, 1e-9),
             fresh: None,
@@ -1569,6 +1582,7 @@ impl Physics {
             ropes: HashSet::default(),
             joint_cons: HashSet::default(),
             live_joints: HashMap::default(),
+            no_collide_parts: Default::default(),
             ground: None,
             pushed: HashSet::default(),
             pushed_last: HashMap::default(),
@@ -1755,6 +1769,7 @@ impl Physics {
         self.terrain_colliders.clear();
         self.terrain_tris = 0;
         self.terrain = None;
+        self.no_collide_parts.clear();
         // The world is new: characters' bodies are built again by their owner.
         self.hums.new_world();
         let Some(ws) = Self::workspace_of(doc) else {
@@ -1868,6 +1883,18 @@ impl Physics {
         })
     }
 
+    /// Takes a body out of the world, counting it (`bodies_removed`). Every
+    /// removal goes through here: a cached connector description points at a
+    /// body, and a part whose assembly is rebuilt gets a new one, so a removal
+    /// is what can make the joint graph's cache stale. An addition alone cannot
+    /// (rapier's handles carry a generation, so a live handle stays the same
+    /// body), and `studio_constraints` uses the count to tell a frame that only
+    /// streamed bodies in from one that rebuilt them (`sj_add_only`).
+    fn remove_body(&mut self, body: rp::RigidBodyHandle) {
+        self.world.remove_body(body);
+        self.bodies_removed += 1;
+    }
+
     /// Removes a part's collider (and its assembly's body once empty).
     fn drop_part(&mut self, r: Ref) {
         let Some(pb) = self.parts.remove(&r) else {
@@ -1885,7 +1912,7 @@ impl Physics {
                 if a.parts.is_empty() {
                     let body = a.body;
                     self.asms.remove(&id);
-                    self.world.remove_body(body);
+                    self.remove_body(body);
                 }
             }
         }
@@ -2412,6 +2439,7 @@ impl Physics {
         let marks = match marks {
             doc::Marks::All => {
                 let _p = rustudio_core::bench::scope("ps_reconcile");
+                self.sync_collision_groups(doc);
                 self.queued.clear();
                 self.held_marks.clear();
                 self.reconcile(doc);
@@ -2467,18 +2495,23 @@ impl Physics {
                     | "MeshData"
                     | "Part0"
                     | "Part1"
+                    | "Part0Internal"
+                    | "Part1Internal"
                     | "Attachment0"
                     | "Attachment1"
                     | "IsKinematic"
                     | "Enabled"
+                    | "State"
                     | "CollisionGroup"
                     | "CollisionGroupId"
+                    | "CollisionGroupReplicate"
             )
         };
         // Movers to re-read, attachments that moved between parts, terrain.
         let mut movers: HashSet<Ref> = HashSet::default();
         let mut attachments: HashSet<Ref> = HashSet::default();
         let mut terrain = false;
+        let mut groups_dirty = false;
         // Queued refs lost their property names: re-check them all ways.
         for r in &seeds {
             self.note_other(doc, *r, &mut movers, &mut attachments, &mut terrain);
@@ -2494,6 +2527,10 @@ impl Physics {
                         }
                         continue;
                     }
+                    if matches!(name.as_str(), "CollisionGroupData" | "CollisionGroups") {
+                        groups_dirty = true;
+                        continue;
+                    }
                     if self.movers.contains_key(&r)
                         || doc.class_of(r).is_some_and(|c| is_mover_class(&c))
                     {
@@ -2504,25 +2541,66 @@ impl Physics {
                     {
                         terrain = true;
                     }
-                    if matches!(name.as_str(), "CollisionGroup" | "CollisionGroupId")
-                        && self.parts.contains_key(&r)
-                    {
-                        // A part's new collision group goes onto its collider
-                        // in place (as `reapply_groups` does when the group table
-                        // changes): rebuilding it woke it, and a script that
-                        // regroups the whole map — LBG does, 6500 parts at a
-                        // time — rebuilt and woke every resting part at once.
+                    if matches!(
+                        name.as_str(),
+                        "CollisionGroup" | "CollisionGroupId" | "CollisionGroupReplicate"
+                    ) {
                         let g = self.part_groups(doc, r);
-                        let c = self.parts[&r].collider;
-                        if let Some(col) = self.world.colliders.get_mut(c) {
-                            if col.collision_groups() != g {
-                                col.set_collision_groups(g);
-                                if let Some(sv) = self.studio.as_mut() {
-                                    sv.support_changed(c);
+                        let mut handled = false;
+                        if let Some(pb) = self.parts.get(&r) {
+                            let c = pb.collider;
+                            if let Some(col) = self.world.colliders.get_mut(c) {
+                                if col.collision_groups() != g {
+                                    col.set_collision_groups(g);
+                                    if let Some(sv) = self.studio.as_mut() {
+                                        sv.support_changed(c);
+                                    }
                                 }
                             }
+                            handled = true;
                         }
-                        continue;
+                        if let Some(model) = self.hums.of_part.get(&r).copied() {
+                            if let Some(hb) = self.hums.by_model.get(&model) {
+                                let hum_cols: Vec<rp::ColliderHandle> = hb
+                                    .parts
+                                    .iter()
+                                    .filter(|hp| hp.part == r)
+                                    .map(|hp| hp.collider)
+                                    .collect();
+                                for c in hum_cols {
+                                    if let Some(col) = self.world.colliders.get_mut(c) {
+                                        if col.collision_groups() != g {
+                                            col.set_collision_groups(g);
+                                            if let Some(sv) = self.studio.as_mut() {
+                                                sv.support_changed(c);
+                                            }
+                                        }
+                                    }
+                                }
+                                let ghost_cols: Vec<(rp::ColliderHandle, rp::ColliderHandle)> = self
+                                    .hums
+                                    .ghosts
+                                    .values()
+                                    .flat_map(|gh| gh.colliders.iter().copied())
+                                    .collect();
+                                for (orig, copy) in ghost_cols {
+                                    if self.by_collider.get(&orig) == Some(&r) {
+                                        if let Some(col) = self.world.colliders.get_mut(copy) {
+                                            if col.collision_groups() != g {
+                                                col.set_collision_groups(g);
+                                                if let Some(sv) = self.studio.as_mut() {
+                                                    sv.support_changed(copy);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            handled = true;
+                        }
+                        if handled {
+                            continue;
+                        }
                     }
                     if structural(name.as_str()) {
                         if self.joints.contains_key(&r)
@@ -2538,6 +2616,11 @@ impl Physics {
                     }
                 }
                 doc::Mark::Tree(r) => {
+                    if r == ws
+                        || doc.class_of(r).is_some_and(|c| matches!(c.as_str(), "Workspace" | "PhysicsService" | "WorldModel"))
+                    {
+                        groups_dirty = true;
+                    }
                     if std::env::var_os("RUSTUDIO_SNAPSHOT_LOG").is_some() {
                         let n = doc.subtree(r).len();
                         if n > 200 {
@@ -2549,6 +2632,9 @@ impl Physics {
                         }
                     }
                     for d in doc.subtree(r) {
+                        if doc.class_of(d).is_some_and(|c| matches!(c.as_str(), "WorldModel" | "PhysicsService")) {
+                            groups_dirty = true;
+                        }
                         self.note_other(doc, d, &mut movers, &mut attachments, &mut terrain);
                         if self.joints.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| is_rigid_joint(&c))
@@ -2562,6 +2648,9 @@ impl Physics {
             }
         }
         drop(marks_scope);
+        if groups_dirty {
+            self.sync_collision_groups(doc);
+        }
         if !attachments.is_empty() {
             for (r, m) in &self.movers {
                 if m.att0.is_some_and(|a| attachments.contains(&a))
@@ -4253,12 +4342,22 @@ impl Physics {
         self.studio.as_ref().map(|s| s.stats)
     }
 
-    /// A part's interaction groups from its CollisionGroup.
+    /// Import any replicated collision group table from `doc` (`CollisionGroupData`
+    /// or `CollisionGroups`) and update every collider if the table version changed.
+    pub fn sync_collision_groups(&mut self, doc: &Document) {
+        if let Ok(mut g) = self.groups.lock() {
+            g.sync_from_document(doc);
+        }
+        self.reapply_groups(doc);
+    }
+
+    /// A part's interaction groups from its CollisionGroup / CollisionGroupReplicate / CollisionGroupId.
     fn part_groups(&self, doc: &Document, r: Ref) -> rp::InteractionGroups {
-        let name = match doc.prop(r, "CollisionGroup") {
-            Some(Variant::String(s)) if !s.is_empty() => s,
-            _ => rustudio_core::collision_groups::DEFAULT.to_string(),
-        };
+        let name = self
+            .groups
+            .lock()
+            .map(|g| g.resolve_part_group(doc, r))
+            .unwrap_or_else(|_| rustudio_core::collision_groups::DEFAULT.to_string());
         self.interaction(&name)
     }
 
@@ -4271,8 +4370,8 @@ impl Physics {
         )
     }
 
-    /// Scripts changed the collision groups: every collider takes its
-    /// group's new bits.
+    /// Scripts or replicated CollisionGroupData changed the collision groups:
+    /// every part, humanoid, and ghost collider takes its group's new bits.
     fn reapply_groups(&mut self, doc: &Document) {
         let v = self.groups.lock().map(|g| g.version).unwrap_or(0);
         if v == self.groups_seen {
@@ -4288,6 +4387,42 @@ impl Physics {
                     col.set_collision_groups(g);
                     if let Some(sv) = self.studio.as_mut() {
                         sv.support_changed(c);
+                    }
+                }
+            }
+        }
+        let hum_cols: Vec<(Ref, rp::ColliderHandle)> = self
+            .hums
+            .by_model
+            .values()
+            .flat_map(|hb| hb.parts.iter().map(|hp| (hp.part, hp.collider)))
+            .collect();
+        for (r, c) in hum_cols {
+            let g = self.part_groups(doc, r);
+            if let Some(col) = self.world.colliders.get_mut(c) {
+                if col.collision_groups() != g {
+                    col.set_collision_groups(g);
+                    if let Some(sv) = self.studio.as_mut() {
+                        sv.support_changed(c);
+                    }
+                }
+            }
+        }
+        let ghost_cols: Vec<(rp::ColliderHandle, rp::ColliderHandle)> = self
+            .hums
+            .ghosts
+            .values()
+            .flat_map(|gh| gh.colliders.iter().copied())
+            .collect();
+        for (orig, copy) in ghost_cols {
+            let Some(g) = self.world.colliders.get(orig).map(|c| c.collision_groups()) else {
+                continue;
+            };
+            if let Some(col) = self.world.colliders.get_mut(copy) {
+                if col.collision_groups() != g {
+                    col.set_collision_groups(g);
+                    if let Some(sv) = self.studio.as_mut() {
+                        sv.support_changed(copy);
                     }
                 }
             }
@@ -4364,9 +4499,14 @@ impl Physics {
         let centre = root + look * r;
         let lo = Vec3::new(centre.x - r, root.y - max_drop, centre.z - r);
         let hi = Vec3::new(centre.x + r, root.y + mech::CLIMB_QUERY_TOP, centre.z + r);
+        let groups = self.interaction(&self.char_group);
         let candidates: HashSet<rp::ColliderHandle> = {
-            let not_own = |h: rp::ColliderHandle, _: &rp::Collider| by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !self.link.hides_from(h, by_collider, own);
-            let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().predicate(&not_own));
+            let not_own = |h: rp::ColliderHandle, _: &rp::Collider| {
+                by_collider.get(&h).is_none_or(|r| !own.contains(r))
+                    && !self.link.hides_from(h, by_collider, own)
+                    && !self.no_collide_with_own(h, own)
+            };
+            let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&not_own));
             qp.intersect_aabb_conservative(rp::Aabb::new(rv(lo), rv(hi)))
                 .filter(|(_, co)| {
                     let b = co.compute_aabb();
@@ -4378,7 +4518,7 @@ impl Physics {
         };
         if candidates.is_empty() { return None; }
         let listed = |h: rp::ColliderHandle, _: &rp::Collider| candidates.contains(&h);
-        let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().predicate(&listed));
+        let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&listed));
         // Studio: clamp the downward offset to the floor hit distance.
         let drop = qp.cast_ray(&rp::Ray::new(rv(root), rv(-Vec3::Y)), max_drop, true)
             .map_or(max_drop, |(_, toi)| toi);
@@ -4818,13 +4958,33 @@ impl Physics {
     /// Studio = 0.4), each 1.5 × the root's height (.rdata Studio)
     /// plus the Head's height long, sizes not under 0.05; anything that is
     /// not the character ends the take-off.
+    /// True when an enabled `NoCollisionConstraint` disables collisions between
+    /// the part backing `h` and any part in `own`.
+    fn no_collide_with_own<S: std::hash::BuildHasher>(
+        &self,
+        h: rp::ColliderHandle,
+        own: &std::collections::HashSet<Ref, S>,
+    ) -> bool {
+        if self.no_collide_parts.is_empty() {
+            return false;
+        }
+        let Some(&other) = self.by_collider.get(&h) else {
+            return false;
+        };
+        own.iter().any(|&mine| self.no_collide_parts.contains(&(mine, other)))
+    }
+
     pub fn jump_ceiling(&self, root: Vec3, rot: Quat, root_size: Vec3, head_height: Option<f32>, own: &std::collections::HashSet<Ref>) -> bool {
         let size = root_size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
         let len = 1.5 * size.y + head_height.map_or(0.0, |h| h.max(mech::FLOOR_RAY_MIN_SIZE));
         let groups = self.interaction(&self.char_group);
         let by_collider = &self.by_collider;
         let link = &self.link;
-        let keep = |h: rp::ColliderHandle, _: &rp::Collider| by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !link.hides_from(h, by_collider, own);
+        let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
+            by_collider.get(&h).is_none_or(|r| !own.contains(r))
+                && !link.hides_from(h, by_collider, own)
+                && !self.no_collide_with_own(h, own)
+        };
         let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep));
         let hit = |local: Vec3| {
             let ray = rp::Ray::new(rv(root + rot * local), rp::Vector::new(0.0, 1.0, 0.0));
@@ -4846,7 +5006,10 @@ impl Physics {
             let mut inside: Vec<rp::ColliderHandle> = Vec::new();
             for _ in 0..4 {
                 let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
-                    by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !inside.contains(&h) && !self.link.hides_from(h, by_collider, own)
+                    by_collider.get(&h).is_none_or(|r| !own.contains(r))
+                        && !inside.contains(&h)
+                        && !self.link.hides_from(h, by_collider, own)
+                        && !self.no_collide_with_own(h, own)
                 };
                 let qp = self.world.query_pipeline_with_filter(
                     rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep),
@@ -4972,7 +5135,7 @@ impl Physics {
         dt: f32,
         own: &std::collections::HashSet<Ref>,
     ) -> HumMove {
-        let n = ((dt * mech::STUDIO_PHYSICS_HZ).ceil() as usize).clamp(1, 12);
+        let n = ((dt * mech::STUDIO_PHYSICS_HZ).ceil() as usize).clamp(1, mech::MAX_PHYSICS_STEPS);
         let h = dt / n as f32;
         let mid = (sh.box_hi + sh.box_lo) * 0.5;
         let shape = hum_body_shape(sh);
@@ -5168,7 +5331,11 @@ impl Physics {
             let center = root + rot * mid;
             let at = rp::Pose::from_parts(rv(center), yaw_rot(*yaw));
             let by_collider = &self.by_collider;
-            let not_own = |hd: rp::ColliderHandle, _: &rp::Collider| by_collider.get(&hd).is_none_or(|r| !own.contains(r)) && !self.link.hides_from(hd, by_collider, own);
+            let not_own = |hd: rp::ColliderHandle, _: &rp::Collider| {
+                by_collider.get(&hd).is_none_or(|r| !own.contains(r))
+                    && !self.link.hides_from(hd, by_collider, own)
+                    && !self.no_collide_with_own(hd, own)
+            };
             let qp = self.world.query_pipeline_with_filter(
                 rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&not_own),
             );

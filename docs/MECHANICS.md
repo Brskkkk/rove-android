@@ -356,6 +356,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | Unpublished DataStores | GetDataStore errors "You must publish this place to the web to access DataStore." while PlaceId is 0 | Roblox Studio (offline Studio) Output on og.rbxl |
 | Local asset store | asset ids load from ~/.local/share/rustudio/assets/<id>[.ext] (RUSTUDIO_LOCAL_ASSETS) before downloading, read only | person's request (offline Studio serves its assets from there) |
 | Script budget | each side resumes waiting scripts for at most 6 ms per frame; the rest resume next frame; a single resume over 3 s errors with the script and line | estimated |
+| Live join drain | the editor applies the join worker's replication actions one at a time and starts none after 2 ms of wall time in a frame; the rest wait in the queue, in order, for the next frame (a batch's initial-world marker stays behind its last action); an action already started finishes with its runtime notifications, so one long action can overrun | estimated (`LIVE_DRAIN_BUDGET_US`) |
 | Replication | physics movement is copied without Changed events (as in Roblox); property ops are de-duplicated per frame; removals walk only the removed subtree | Roblox docs (Changed doesn't fire for physics); rest estimated |
 | Self-test perf check | opens og.rbxl (or RUSTUDIO_PERF_PLACE), Play for 10 s after a 3 s warm-up, records average and 1% low; passes at ≥ 60 fps average | person's request |
 
@@ -428,6 +429,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | ViewportFrame | its parts (boxes; MeshParts thinned to ~3 000 triangles) drawn flat-shaded from its CurrentCamera with Ambient, LightColor and LightDirection, back to front | Roblox docs; shading estimated |
 | ScrollingFrame | CanvasSize, CanvasPosition (the wheel scrolls it 100 px per notch: ScrollWheelDeltaAmount, table at the top), scroll bar ScrollBarThickness / ScrollBarImageColor3 / Transparency, always clips | Roblox docs |
 | Input | MouseEnter / MouseLeave / MouseMoved, InputBegan / InputEnded (InputObject with UserInputType, UserInputState, Position) on every object under the mouse; the topmost button / TextBox / Active object takes the click: MouseButton1Down / Up / Click, MouseButton2…, Activated(input, 1); a click the GUI takes doesn't reach the world, and UserInputService.InputBegan gets gameProcessedEvent = true | Roblox docs |
+| ProximityPrompt broad phase | 32-stud cells; query the character's cell and its 26 neighbors. Ranges above 32 studs bypass the grid; models use their current pivot. Exact range, projection, line of sight, and exclusivity checks still apply. | rustudio Phase 1 tuning, not a Studio measurement |
 | Buttons | AutoButtonColor darkens the background 30% under the mouse and 50% while pressed | estimated |
 | TextBox | a click focuses it (Focused; caret blinks), typing edits Text, Backspace deletes, Enter → FocusLost(true), Escape or a click elsewhere → FocusLost(false); while one has the keyboard, keys don't reach the game or the camera | Roblox docs |
 | Selection | GuiService.SelectedObject gets a 2 px outline; arrow keys move it to NextSelectionUp/Down/Left/Right or the nearest Selectable button / TextBox that way; Enter activates it | Roblox docs; outline colour estimated |
@@ -473,6 +475,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | Test runs | --screenshot, --self-test and --bench run inside a headless gamescope (RUSTUDIO_VISIBLE_TESTS=1 shows them) | person's request |
 | --bench | 3 s warm-up, then N s (default 10) without vsync at 1265×900; edit mode frames the whole place and turns the camera 36°/s | estimated |
 | Lighting checks | RUSTUDIO_NO_GRID=1 hides the editor grid (Studio's test views have none); RUSTUDIO_SHADE_DEBUG=normals, albedo or uv draws that instead of light; RUSTUDIO_LIGHT_DEBUG=1 prints the nearest lights sent to the shader | test harness |
+| Join diagnostics | RUSTUDIO_JOIN_DEBUG_DOM=1 prints the full-DataModel live join reports (services, Workspace parts, scripts, teams, written and refused properties); off by default because each report walks every instance | test harness |
 
 ## Round 12: engine (Place A playable, sounds, API gaps)
 
@@ -1444,7 +1447,10 @@ name, not by sampler.
 - **Spawning.** Rate × TimeScale per second, plus `:Emit(n)` (default 16;
   it emits even while the emitter is disabled). `:Clear()` drops the live
   particles. Both go through `__rs_particles` to a queue keyed by
-  document id. Lifetime, Speed, Rotation, RotSpeed and FlipbookFramerate
+  document id; the server's copy of a burst arrives as the schema event
+  `OnEmitRequested` and joins the same queue, on the client's document
+  (`live_remote.rs`), and repeated emits for one emitter fold into one
+  burst there. Lifetime, Speed, Rotation, RotSpeed and FlipbookFramerate
   are each drawn uniformly from their NumberRange. Each particle also draws
   one envelope offset (−1..1) per sequence (Size, Transparency, Squash).
 - **Shape** (in the host part's frame; an Attachment host is a point):
@@ -1534,8 +1540,12 @@ interleaved, at load 12–19: `fx` costs 0.34–0.41 ms a frame and
   rustudio shows one.
 - Soft particles (the `_Soft` vertex shaders).
 - Local lights, the light grid and shadows on effects.
-- Server-side `:Emit` doesn't reach the client's view (the queue is per
-  DataModel).
+- Server-side `:Emit` reaches the viewport through the queue's server map
+  (Play: `RepMap::s2c`) and, in a live session, through
+  `OnEmitRequested` (`live_remote.rs`), which queues on the client's own
+  document. Which of the five ways a received burst can still be lost
+  happened is a counter each: see "Round 27" below and
+  LIVE-SERVER-REPLICATION-INVESTIGATION.md.
 - Trail colour: Studio's white → green trail turns green sooner than
   rustudio's.
 - Particles behind glass are drawn over it, not tinted by it: the pass
@@ -2974,6 +2984,37 @@ Open: 2022 materials are unverified (this Studio draws the pre-2022 table even
 with `Use2022MaterialsXml` true in the file); Studio lowers water vertices by
 half a voxel (not applied); the TerrainVirtualTexture path; Rock / Cobblestone
 bumps a little stronger than Studio's (sun vs ambient balance).
+
+### The server's copy of a burst (replication)
+
+A `ParticleEmitter:Emit(n)` on a server is two things at once in the engine
+(RCCService 2020, `Client/App/v8datamodel/CustomParticleEmitter.cpp`):
+`requestBurst` fires the local signal — the server's own emitter shows it —
+and then `RemoteEventDesc<…>::replicateEvent(…, OnlyTarget)` for the hidden
+event descriptor `"OnEmitRequested"`, whose one parameter is the count
+(`BoundFuncDesc<…, void ()(int), 1>` is the script's `Emit`, default
+`numParticles` 16 in api-dump.json). `requestClear` does the same for
+`"OnClearRequested"` (no parameters), and `Trail::requestClear` replicates
+that same name for a Trail. Nothing else replicates a burst: `Emit` is not
+a property and not a `RemoteEvent`.
+
+The client therefore plays the burst from the schema event, not from the
+instance's state (`live_remote.rs`, `server_fx_request`): the event's
+`id` resolves through the session's id map, the instance must be a
+`ParticleEmitter` (a `Trail` for Clear) in this client's document, and the
+count joins the same request queue the client's own scripts use, keyed by
+the document the viewport draws.
+
+Five points between the wire and a visible particle, each with a counter
+(overlay SECTIONS; the first four also have a bounded log line):
+
+| Stage | Counter | Cause when it moves |
+|---|---|---|
+| event arrived | `fx_emit_seen` | 0 with a burst on screen in Studio: the event is not in the action stream at all |
+| id resolved, class ours | `fx_emit_applied` | `fx_emit_unresolved`: the server emitted on an instance this client never received (or its create was later in the wire order). `fx_emit_not_emitter`: the id names another class (a `Part` cannot emit) |
+| queue | `fx_request_dropped` | this document already had 4,096 requests waiting. Repeated `Emit`s for one emitter now fold into one burst, so a 1,024-event emote costs one entry |
+| the frame after | `fx_emit_lost` | no emitter claimed it: the instance left the document before the frame (a burst's model destroyed in the same batch), or its host has no transform, or it is past `FX_MAX_DIST` |
+| the draw | `fx` / `fx_pdraw` | particles simulated but not drawn: the texture is set and has not loaded (`texture_id` → `None`), or the particle budget is spent |
 
 ## Round 27: the Humanoid as a dynamic assembly (the only character path)
 

@@ -128,6 +128,10 @@ struct Track {
     fade_start: f64,
     fade_elapsed: f64,
     time: f64,
+    /// A TimePosition written while the clip was still loading: applied,
+    /// clamped, the moment the sequence arrives, so a late asset starts at
+    /// the sender's position instead of 0 (server sync during load).
+    pending_time: Option<f64>,
     looped: bool,
     looped_set: bool,
     priority: Value,
@@ -146,6 +150,12 @@ pub struct Tracks {
     order: Vec<Ref>,
     all: HashMap<Ref, Track>,
     seqs: HashMap<String, Rc<Seq>>,
+    /// AnimationIds that permanently failed to load, cached natively so retries
+    /// never cross into Luau or spam warnings.
+    failed: FxHashSet<String>,
+    /// True once any clip has been registered via RegisterKeyframeSequence /
+    /// RegisterAnimationClip / `__rs_anim_register`.
+    has_registered: bool,
     /// Rig → cached animation bindings, refreshed when its topology changes.
     animated: rustc_hash::FxHashMap<Ref, RigBindings>,
     /// Dependency ref → the rigs whose bindings depend on it (inverse of
@@ -161,6 +171,9 @@ pub struct Tracks {
     retargeters: HashMap<(usize, Ref), Rc<super::anim_retarget::Retargeter>>,
     /// Last written Transform and previous Transform per joint, plus dt, for ApplyJointVelocities.
     prev_transforms: rustc_hash::FxHashMap<Ref, (Xform, Xform, f64)>,
+    /// Per-rig AnimationLodControllerV2 frame-skip counters for distant or
+    /// off-screen non-local rigs during automatic frame stepping.
+    lod_skip_counts: rustc_hash::FxHashMap<Ref, u8>,
     steps: u64,
 }
 
@@ -286,11 +299,280 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
     })
 }
 
+/// Worker-thread-decoded `KeyframeSequence`: pure Rust (`Send + 'static`), so
+/// decoding and sorting happen completely off the gameplay thread without
+/// transferring hundreds of `Keyframe`/`Pose` instances into the live DataModel
+/// or retaining duplicate Luau tables in `library.luau`.
+pub(super) struct NativeSeq {
+    keys: KeyframeJoints,
+    frames: Vec<Frame>,
+    length: f64,
+    looped: bool,
+    priority_value: u32,
+    rig: Option<super::anim_retarget::Rig>,
+}
+
+pub(super) enum DecodedClip {
+    Keyframe(NativeSeq),
+    CurveDom(rbx_dom_weak::WeakDom),
+    Failed,
+}
+
+fn dom_num(v: Option<Variant>, dflt: f64) -> f64 {
+    match v {
+        Some(Variant::Float32(f)) => f as f64,
+        Some(Variant::Float64(f)) => f,
+        Some(Variant::Int32(i)) => i as f64,
+        _ => dflt,
+    }
+}
+
+fn dom_enum_name(v: Option<Variant>, enum_type: &str, dflt: &str) -> String {
+    match v {
+        Some(Variant::Enum(x)) => rustudio_core::doc::enum_item_name(enum_type, x.to_u32())
+            .unwrap_or_else(|| dflt.to_string()),
+        _ => dflt.to_string(),
+    }
+}
+
+fn walk_poses_dom(
+    dom: &rbx_dom_weak::WeakDom,
+    parent: Ref,
+    parent_name: &str,
+    t: f64,
+    keys: &mut KeyframeJoints,
+) {
+    let Some(i) = dom.get_by_ref(parent) else { return };
+    let parent_u = ustr(parent_name);
+    for &c in i.children() {
+        let Some(ci) = dom.get_by_ref(c) else { continue };
+        if !rustudio_core::doc::is_a(ci.class.as_str(), "Pose") {
+            continue;
+        }
+        if dom_num(rustudio_core::doc::dom_prop(dom, c, "Weight"), 1.0) > 0.0 {
+            let cf = match rustudio_core::doc::dom_prop(dom, c, "CFrame") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => super::anim_ik::ident(),
+            };
+            let style = dom_enum_name(
+                rustudio_core::doc::dom_prop(dom, c, "EasingStyle"),
+                "PoseEasingStyle",
+                "Linear",
+            );
+            let dir = dom_enum_name(
+                rustudio_core::doc::dom_prop(dom, c, "EasingDirection"),
+                "PoseEasingDirection",
+                "In",
+            );
+            keys.entry((parent_u, ustr(&ci.name))).or_default().push(Key {
+                t,
+                cf,
+                rotation: Quat::from_mat3(&cf.rot),
+                style,
+                dir,
+            });
+        }
+        walk_poses_dom(dom, c, &ci.name, t, keys);
+    }
+}
+
+fn extract_kfs_dom(dom: &rbx_dom_weak::WeakDom, kfs: Ref) -> NativeSeq {
+    let mut keys = KeyframeJoints::default();
+    let mut frames = Vec::new();
+    let mut length = 0.0f64;
+    let mut rig = None;
+    if let Some(ki) = dom.get_by_ref(kfs) {
+        for &k in ki.children() {
+            let Some(kk) = dom.get_by_ref(k) else { continue };
+            if rig.is_none() && kk.class == "AnimationRigData" {
+                rig = super::anim_retarget::clip_rig_dom(dom, k);
+                continue;
+            }
+            if !rustudio_core::doc::is_a(kk.class.as_str(), "Keyframe") {
+                continue;
+            }
+            let t = dom_num(rustudio_core::doc::dom_prop(dom, k, "Time"), 0.0);
+            walk_poses_dom(dom, k, "", t, &mut keys);
+            let markers = kk
+                .children()
+                .iter()
+                .filter_map(|&m| dom.get_by_ref(m))
+                .filter(|m| rustudio_core::doc::is_a(m.class.as_str(), "KeyframeMarker"))
+                .map(|m| {
+                    let v = match rustudio_core::doc::dom_prop(dom, m.referent(), "Value") {
+                        Some(Variant::String(s)) => s,
+                        _ => String::new(),
+                    };
+                    (m.name.clone(), v)
+                })
+                .collect();
+            frames.push(Frame { t, name: kk.name.clone(), markers });
+            length = length.max(t);
+        }
+    }
+    for list in keys.values_mut() {
+        list.sort_by(|a, b| a.t.total_cmp(&b.t));
+    }
+    frames.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let looped = match rustudio_core::doc::dom_prop(dom, kfs, "Loop") {
+        Some(Variant::Bool(b)) => b,
+        _ => true,
+    };
+    let priority_value = match rustudio_core::doc::dom_prop(dom, kfs, "Priority") {
+        Some(Variant::Enum(e)) => e.to_u32(),
+        _ => 1000,
+    };
+    NativeSeq { keys, frames, length, looped, priority_value, rig }
+}
+
+/// Decodes a downloaded animation asset off the gameplay thread.
+/// `KeyframeSequence` clips are extracted directly into `NativeSeq` and the
+/// temporary `WeakDom` is dropped immediately on the worker thread.
+pub(super) fn decode_clip_from_bytes(bytes: &[u8]) -> DecodedClip {
+    let Ok(dom) = rustudio_core::doc::Document::decode(bytes) else {
+        return DecodedClip::Failed;
+    };
+    let mut curve_found = false;
+    for inst in dom.descendants_of(dom.root_ref()).skip(1) {
+        if rustudio_core::doc::is_a(inst.class.as_str(), "KeyframeSequence") {
+            return DecodedClip::Keyframe(extract_kfs_dom(&dom, inst.referent()));
+        }
+        if rustudio_core::doc::is_a(inst.class.as_str(), "CurveAnimation") {
+            curve_found = true;
+        }
+    }
+    if curve_found {
+        DecodedClip::CurveDom(dom)
+    } else {
+        DecodedClip::Failed
+    }
+}
+
+fn native_to_seq(lua: &Lua, native: NativeSeq) -> mlua::Result<Rc<Seq>> {
+    let item = LEnumItem::from_value("AnimationPriority", native.priority_value)
+        .or_else(|| LEnumItem::from_name("AnimationPriority", "Core"));
+    let priority = match item {
+        Some(e) => crate::ltypes::enum_value(lua, e)?,
+        None => Value::Nil,
+    };
+    Ok(Rc::new(Seq {
+        rig: native.rig.map(Rc::new),
+        keys: native.keys,
+        curves: rustc_hash::FxHashMap::default(),
+        facs: rustc_hash::FxHashMap::default(),
+        frames: native.frames,
+        length: native.length,
+        looped: native.looped,
+        priority,
+        curve: false,
+    }))
+}
+
+fn parse_asset_id(id: &str) -> Option<u64> {
+    let trimmed = id.trim_end();
+    let start = trimmed.bytes().rposition(|b| !b.is_ascii_digit()).map_or(0, |i| i + 1);
+    if start >= trimmed.len() {
+        return None;
+    }
+    trimmed[start..].parse::<u64>().ok()
+}
+
+fn uses_default_loader(lua: &Lua) -> bool {
+    let g = lua.globals();
+    let same = |global: &str, reg: &str| -> bool {
+        let Ok(cur) = g.get::<Value>(global) else { return false };
+        let Ok(def) = lua.named_registry_value::<Value>(reg) else { return false };
+        !matches!(def, Value::Nil) && cur == def
+    };
+    same("__rs_anim_load", "rs_default_anim_load")
+        && same("__rs_anim_asset_async", "rs_default_anim_asset_async")
+        && same("__rs_asset_ready", "rs_default_asset_ready")
+}
+
+fn warn_failed_animation(lua: &Lua, id: &str, aid: Option<u64>) {
+    let msg = if let Some(n) = aid {
+        let place_id = world(lua)
+            .ok()
+            .and_then(|w| match w.d().prop(w.d().dom.root_ref(), "PlaceId") {
+                Some(Variant::Int64(p)) => Some(p),
+                Some(Variant::Int32(p)) => Some(p as i64),
+                _ => None,
+            })
+            .unwrap_or(0);
+        format!(
+            "Failed to load animation with sanitized ID rbxassetid://{n}: Animation failed to load, assetId: https://assetdelivery.roblox.com/v1/asset?id={n}&serverplaceid={place_id}"
+        )
+    } else {
+        format!("Failed to load animation - sanitized ID: {id}")
+    };
+    if let Ok(warn_fn) = lua.globals().get::<Function>("warn") {
+        let _ = warn_fn.call::<()>(msg);
+    }
+}
+
 /// The sequence for an id: (Some, _) loaded, (None, true) still
 /// downloading, (None, false) unavailable.
 fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
-    if let Some(s) = tracks(lua).seqs.get(id) {
-        return Ok((Some(s.clone()), false));
+    let has_registered = {
+        let t = tracks(lua);
+        if let Some(s) = t.seqs.get(id) {
+            return Ok((Some(s.clone()), false));
+        }
+        if t.failed.contains(id) {
+            return Ok((None, false));
+        }
+        t.has_registered
+    };
+    // Native worker-thread path for ordinary asset AnimationIds: decodes
+    // KeyframeSequences completely off-thread without ever inserting Keyframe /
+    // Pose instances into the live DataModel or allocating Luau pose tables.
+    // Falls back seamlessly whenever a clip is registered in-memory, uses
+    // `rbxtemp://`, is a CurveAnimation, or a test overrode the Luau loaders.
+    if !id.contains("rbxtemp") && uses_default_loader(lua) {
+        let is_registered = if has_registered {
+            lua.globals()
+                .get::<Function>("__rs_anim_registered")
+                .ok()
+                .and_then(|f| f.call::<Value>(id).ok())
+                .is_some_and(|v| !matches!(v, Value::Nil | Value::Boolean(false)))
+        } else {
+            false
+        };
+        if !is_registered {
+            let Some(aid) = parse_asset_id(id) else {
+                tracks(lua).failed.insert(id.to_string());
+                warn_failed_animation(lua, id, None);
+                return Ok((None, false));
+            };
+            let mut poll = super::poll_native_clip(lua, aid);
+            if rbx_dom_weak::deterministic() {
+                let t0 = std::time::Instant::now();
+                while matches!(poll, super::NativeClipPoll::Pending)
+                    && t0.elapsed() < std::time::Duration::from_secs(20)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    poll = super::poll_native_clip(lua, aid);
+                }
+            }
+            match poll {
+                super::NativeClipPoll::Pending => return Ok((None, true)),
+                super::NativeClipPoll::Ready(DecodedClip::Keyframe(native)) => {
+                    let s = native_to_seq(lua, native)?;
+                    tracks(lua).seqs.insert(id.to_string(), s.clone());
+                    return Ok((Some(s), false));
+                }
+                super::NativeClipPoll::Ready(DecodedClip::CurveDom(dom)) => {
+                    // Hand the already-decoded WeakDom to `__rs_anim_asset_async`
+                    // so the CurveAnimation Luau parser runs without re-decoding.
+                    super::stash_curve_dom(lua, aid, dom);
+                }
+                super::NativeClipPoll::Ready(DecodedClip::Failed) | super::NativeClipPoll::Unavailable => {
+                    tracks(lua).failed.insert(id.to_string());
+                    warn_failed_animation(lua, id, Some(aid));
+                    return Ok((None, false));
+                }
+            }
+        }
     }
     let f: Function = lua.globals().get("__rs_anim_load")?;
     let (mut seq, mut still): (Value, bool) = f.call(id)?;
@@ -303,7 +585,12 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
             (seq, still) = f.call(id)?;
         }
     }
-    let Value::Table(t) = seq else { return Ok((None, still)) };
+    let Value::Table(t) = seq else {
+        if !still {
+            tracks(lua).failed.insert(id.to_string());
+        }
+        return Ok((None, still));
+    };
     let s = Rc::new(convert(lua, &t)?);
     tracks(lua).seqs.insert(id.to_string(), s.clone());
     Ok((Some(s), false))
@@ -526,34 +813,86 @@ const END_FADE: f64 = 0.3;
 
 // ----------------------------------------------------------------- step
 
+/// Per-step deduplication and budget for pending clip polls so preloading
+/// hundreds of inactive tracks never stalls a frame while playing tracks
+/// always resolve immediately.
+#[derive(Default)]
+struct LoadBudget {
+    /// Pending ids already polled as still-loading this step.
+    still_pending: FxHashSet<String>,
+    non_playing_polls: usize,
+    non_playing_limit: usize,
+}
+
 /// One track's time / weight / events; returns whether it poses its rig.
-fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
-    let pending = {
+fn step_track(lua: &Lua, r: Ref, dt: f64, budget: &mut LoadBudget) -> mlua::Result<Option<Ref>> {
+    let (active, pending) = {
         let t = tracks(lua);
         let Some(st) = t.all.get(&r) else { return Ok(None) };
         if !st.active && st.pending.is_none() {
             return Ok(None);
         }
-        st.pending.clone()
+        (st.active, st.pending.clone())
     };
     if let Some(id) = pending {
-        let (seq, still) = load(lua, &id)?;
-        if let Some(st) = tracks(lua).all.get_mut(&r) {
-            if let Some(seq) = &seq {
-                st.seq = Some(seq.clone());
-                if !st.looped_set {
-                    st.looped = seq.looped;
+        let skip_poll = if budget.still_pending.contains(&id) {
+            true
+        } else if !active && budget.non_playing_limit > 0 {
+            let cached_ready = {
+                let t = tracks(lua);
+                t.seqs.contains_key(&id) || t.failed.contains(&id)
+            };
+            if !cached_ready && budget.non_playing_polls >= budget.non_playing_limit {
+                true
+            } else {
+                if !cached_ready {
+                    budget.non_playing_polls += 1;
                 }
-                if !st.priority_set {
-                    st.priority = seq.priority.clone();
-                }
-                if st.start_at_end {
-                    st.time = seq.length;
-                    st.start_at_end = false;
-                }
+                false
             }
-            if seq.is_some() || !still {
-                st.pending = None;
+        } else {
+            false
+        };
+        if !skip_poll {
+            let (seq, still) = load(lua, &id)?;
+            if seq.is_none() && still {
+                budget.still_pending.insert(id);
+            }
+            if let Some(st) = tracks(lua).all.get_mut(&r) {
+                if let Some(seq) = &seq {
+                    st.seq = Some(seq.clone());
+                    if !st.looped_set {
+                        st.looped = seq.looped;
+                    }
+                    if !st.priority_set {
+                        st.priority = seq.priority.clone();
+                    }
+                    if st.start_at_end {
+                        st.time = seq.length;
+                        st.start_at_end = false;
+                    }
+                    if let Some(v) = st.pending_time.take() {
+                        // The seek written while the load was in flight: applied
+                        // against the real length, so a late asset joins the
+                        // playback where the sender was, not at 0.
+                        let length = seq.length;
+                        st.time = if length <= 0.0 {
+                            0.0
+                        } else if st.looped {
+                            v.rem_euclid(length)
+                        } else {
+                            v.clamp(0.0, length)
+                        };
+                        st.start_at_end = false;
+                    }
+                }
+                if seq.is_some() || !still {
+                    st.pending = None;
+                    if seq.is_none() {
+                        // The load failed; nothing will arrive to seek.
+                        st.pending_time = None;
+                    }
+                }
             }
         }
     }
@@ -1028,19 +1367,31 @@ fn write_transforms(lua: &Lua, dt: f64, pose: impl IntoIterator<Item = (Ref, Xfo
     {
         let mut w = world(lua)?;
         let d = w.dm();
-        let key = rbx_dom_weak::ustr("Transform");
+        let key = rustudio_core::ukey!("Transform");
         for (motor, xf) in pose {
             let Some(i) = d.dom.get_by_ref_mut(motor) else { continue };
+            let existing = match i.properties.get(&key) {
+                Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
+                _ => None,
+            };
             if track_dt {
-                let prev = match i.properties.get(&key) {
-                    Some(Variant::CFrame(c)) => Xform::from_cframe(c),
-                    _ => super::anim_ik::ident(),
-                };
+                let prev = existing.unwrap_or_else(super::anim_ik::ident);
                 history.push((motor, prev, xf));
             }
-            let value = Variant::CFrame(xf.to_cframe());
-            if i.parent().is_some() && i.properties.get(&key) != Some(&value) {
-                i.properties.insert(key, value);
+            if !i.parent().is_some() {
+                continue;
+            }
+            let same = existing.is_some_and(|prev| {
+                (prev.pos - xf.pos).length_squared() <= 1e-10
+                    && prev.rot.abs_diff_eq(xf.rot, 1e-5)
+            });
+            if !same {
+                let value = Variant::CFrame(xf.to_cframe());
+                if let Some(slot) = i.properties.get_mut(&key) {
+                    *slot = value;
+                } else {
+                    i.properties.insert(key, value);
+                }
                 d.mark_prop(motor, key);
             }
         }
@@ -1285,7 +1636,7 @@ pub fn step_animator(lua: &Lua, animator: Ref, dt: f64) -> mlua::Result<()> {
 fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()> {
     let _animator = rustudio_core::bench::scope("animator");
     let advance = rustudio_core::bench::scope("anim_tracks_advance");
-    let order = {
+    let order: Vec<Ref> = {
         let mut t = tracks(lua);
         if only_owner.is_none() {
             t.steps += 1;
@@ -1296,7 +1647,8 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                     let d = w.d();
                     t.order.iter().copied().filter(|r| t.all.get(r).is_some_and(|s| s.active) || d.dom.get_by_ref(*r).is_some()).collect()
                 };
-                t.all.retain(|r, _| alive.contains(r));
+                let alive_set: FxHashSet<Ref> = alive.iter().copied().collect();
+                t.all.retain(|r, _| alive_set.contains(r));
                 t.order = alive;
             }
         }
@@ -1304,16 +1656,31 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             return Ok(());
         }
         match only_owner {
-            Some(owner) => t.order.iter().copied().filter(|r| t.all.get(r).is_some_and(|s| s.owner == owner)).collect(),
-            None => t.order.clone(),
+            Some(owner) => t
+                .order
+                .iter()
+                .copied()
+                .filter(|r| t.all.get(r).is_some_and(|s| s.owner == owner && (s.active || s.pending.is_some())))
+                .collect(),
+            None => t
+                .order
+                .iter()
+                .copied()
+                .filter(|r| t.all.get(r).is_some_and(|s| s.active || s.pending.is_some()))
+                .collect(),
         }
     };
     // rig → tracks posing it, in step order.
     let mut by_rig: Vec<(Ref, Vec<Ref>)> = Vec::new();
     // (rig → its entry in by_rig)
     let mut rig_at: rustc_hash::FxHashMap<Ref, usize> = Default::default();
+    let mut load_budget = LoadBudget {
+        still_pending: FxHashSet::default(),
+        non_playing_polls: 0,
+        non_playing_limit: if only_owner.is_none() && !rbx_dom_weak::deterministic() { 32 } else { 0 },
+    };
     for r in order {
-        if let Some(rig) = step_track(lua, r, dt)? {
+        if let Some(rig) = step_track(lua, r, dt, &mut load_budget)? {
             match rig_at.get(&rig) {
                 Some(&i) => by_rig[i].1.push(r),
                 None => {
@@ -1336,12 +1703,93 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         t.retargeters.retain(|(_, r), _| !dirty.contains(r));
     }
     let mut retarget_on: Option<bool> = None;
+    // Roblox AnimationLodControllerV2-style distance/frustum pose throttling
+    // during automatic stepping: track clocks, markers and events still ran in
+    // `step_track` above, while distant or behind-camera non-local rigs skip
+    // redundant pose evaluations and Motor6D.Transform writes.
+    let lod_ctx: Option<(Ref, glam::Vec3, glam::Vec3, Option<Ref>)> = if only_owner.is_none() && by_rig.len() > 1 {
+        let w = world(lua)?;
+        let d = w.d();
+        let ws = d.workspace();
+        ws.and_then(|ws| {
+            let cam = match d.prop(ws, "CurrentCamera") {
+                Some(Variant::Ref(c)) if c.is_some() => c,
+                _ => return None,
+            };
+            let cam_xf = match d.prop(cam, "CFrame") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => return None,
+            };
+            let cam_look = -cam_xf.rot.z_axis;
+            let local_char = d
+                .find_child(d.dom.root_ref(), "Players")
+                .and_then(|pl| match d.prop(pl, "LocalPlayer") {
+                    Some(Variant::Ref(p)) if p.is_some() => Some(p),
+                    _ => None,
+                })
+                .and_then(|p| match d.prop(p, "Character") {
+                    Some(Variant::Ref(c)) if c.is_some() => Some(c),
+                    _ => None,
+                });
+            Some((ws, cam_xf.pos, cam_look, local_char))
+        })
+    } else {
+        None
+    };
     let mut rigs = Vec::with_capacity(by_rig.len());
     for (rig, list) in &by_rig {
         let cached = {
             let t = tracks(lua);
             t.animated.get(rig).map(|b| (b.joints.clone(), b.face_controls.clone()))
         };
+        if let Some((ws, cam_pos, cam_look, local_char)) = lod_ctx {
+            if cached.is_some() && !dirty.contains(rig) && Some(*rig) != local_char {
+                let skip_target: u8 = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    if !d.is_ancestor(ws, *rig) {
+                        0
+                    } else {
+                        let root = d
+                            .find_child_named(*rig, "HumanoidRootPart")
+                            .or_else(|| d.find_child_named(*rig, "Torso"))
+                            .or_else(|| match d.prop(*rig, "PrimaryPart") {
+                                Some(Variant::Ref(p)) if p.is_some() => Some(p),
+                                _ => None,
+                            });
+                        match root.and_then(|r| match d.prop(r, "CFrame") {
+                            Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf).pos),
+                            _ => None,
+                        }) {
+                            Some(pos) if pos.is_finite() => {
+                                let delta = pos - cam_pos;
+                                let dist_sq = delta.length_squared();
+                                let in_front = delta.dot(cam_look) >= -6.0;
+                                if in_front && dist_sq <= 80.0 * 80.0 {
+                                    0
+                                } else if (in_front && dist_sq <= 160.0 * 160.0)
+                                    || (!in_front && dist_sq <= 100.0 * 100.0)
+                                {
+                                    1
+                                } else {
+                                    2
+                                }
+                            }
+                            _ => 0,
+                        }
+                    }
+                };
+                if skip_target > 0 {
+                    let mut t = tracks(lua);
+                    let count = t.lod_skip_counts.entry(*rig).or_insert(0);
+                    if *count < skip_target {
+                        *count += 1;
+                        continue;
+                    }
+                    *count = 0;
+                }
+            }
+        }
         let (joints, face_controls) = match cached {
             Some(c) if !dirty.contains(rig) => c,
             previous => {
@@ -1485,6 +1933,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             t.animated.remove(r);
             t.rebuild_dep_rigs();
             t.char_rigs.remove(r);
+            t.lod_skip_counts.remove(r);
             t.retargeters.retain(|k, _| k.1 != *r);
             false
         });
@@ -1605,6 +2054,7 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         fade_start: 0.0,
         fade_elapsed: 0.0,
         time: 0.0,
+        pending_time: None,
         looped_set: false,
         priority_set: false,
         cut: false,
@@ -1641,6 +2091,9 @@ fn play(lua: &Lua, (me, fade, weight, speed): (Value, Option<f64>, Option<f64>, 
         st.time = 0.0;
         st.start_at_end = false;
     }
+    // Play() restarts at TimePosition 0: a seek requested before it (while
+    // the clip was still loading) no longer applies once it arrives.
+    st.pending_time = None;
     st.cut = false;
     st.playing = true;
     st.ended = false;
@@ -1758,13 +2211,23 @@ fn set(lua: &Lua, (me, key, value): (Value, String, Value)) -> mlua::Result<bool
                 Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
                 _ => 0.0,
             };
-            st.time = if length <= 0.0 {
-                0.0
-            } else if st.looped {
-                v.rem_euclid(length)
+            let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
+            if st.pending.is_some() {
+                // The clip has not arrived: a write used to collapse to 0
+                // (length 0) and the track then started at 0 however far the
+                // sender had come. Keep the request and clamp it against the
+                // real length the moment the sequence loads.
+                st.pending_time = Some(v);
+                st.time = v;
             } else {
-                v.clamp(0.0, length)
-            };
+                st.time = if length <= 0.0 {
+                    0.0
+                } else if st.looped {
+                    v.rem_euclid(length)
+                } else {
+                    v.clamp(0.0, length)
+                };
+            }
             st.start_at_end = false;
         }
         _ => return Ok(false),
@@ -1836,7 +2299,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "__rs_anim_forget",
         lua.create_function(|lua, id: String| {
-            tracks(lua).seqs.remove(&id);
+            let mut t = tracks(lua);
+            t.seqs.remove(&id);
+            t.failed.remove(&id);
+            Ok(())
+        })?,
+    )?;
+    g.set(
+        "__rs_anim_note_registered",
+        lua.create_function(|lua, ()| {
+            tracks(lua).has_registered = true;
             Ok(())
         })?,
     )?;
@@ -1910,6 +2382,7 @@ mod tests {
                     fade_start: 1.0,
                     fade_elapsed: 0.0,
                     time: 0.0,
+                    pending_time: None,
                     looped: false,
                     looped_set: false,
                     priority,

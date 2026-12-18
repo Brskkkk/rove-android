@@ -575,7 +575,7 @@ impl Physics {
         if let Some(sv) = self.studio.as_mut() {
             sv.note_mass(p.body, None);
         }
-        self.world.remove_body(p.body);
+        self.remove_body(p.body);
         self.dyn_version += 1;
     }
 

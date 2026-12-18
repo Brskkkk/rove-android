@@ -312,35 +312,51 @@ pub struct SunShadows {
     /// Group 1 of the depth pipelines: the cascade's SunPass.
     pub pass_layout: wgpu::BindGroupLayout,
     pass_bg: wgpu::BindGroup,
+    h_layout: wgpu::BindGroupLayout,
+    v_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     h_bg: wgpu::BindGroup,
     v_bg: wgpu::BindGroup,
     h_pipe: wgpu::RenderPipeline,
     v_pipe: wgpu::RenderPipeline,
     drawn: [Option<Drawn>; CASCADES],
     frame: u64,
+    allocated: bool,
 }
 
 impl SunShadows {
-    /// `depth`: the square depth map the cascades are drawn into one at a
-    /// time (at least the largest tile across).
+    fn make_tex(device: &wgpu::Device, label: &str, [w, h]: [u32; 2]) -> wgpu::TextureView {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: ATLAS_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    }
+
+    fn pass_binding(pass_buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: pass_buf,
+                offset: 0,
+                size: wgpu::BufferSize::new(std::mem::size_of::<PassRaw>() as u64),
+            }),
+        }
+    }
+
+    /// Starts with 1×1 dummy textures so boot and unshadowed quality levels
+    /// (levels 1–3) do not pay ~82 MB of idle shadow VRAM; call
+    /// [`Self::ensure_allocated`] before the first shadowed frame.
     pub fn new(device: &wgpu::Device, depth: &wgpu::TextureView) -> Self {
-        let tex = |label: &str, [w, h]: [u32; 2]| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: ATLAS_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let side = mech::SUN_CASCADE_TILES.iter().copied().max().unwrap_or(1);
-        let atlas_view = tex("sun shadow atlas", mech::SUN_SHADOW_ATLAS);
-        let temp_view = tex("sun shadow blur", [side, side]);
+        let atlas_view = Self::make_tex(device, "sun shadow atlas (dummy)", [1, 1]);
+        let temp_view = Self::make_tex(device, "sun shadow blur (dummy)", [1, 1]);
         let pass_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sun shadow passes"),
             size: CASCADES as u64 * PASS_STRIDE,
@@ -357,14 +373,6 @@ impl SunShadows {
             },
             count: None,
         };
-        let pass_binding = wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &pass_buf,
-                offset: 0,
-                size: wgpu::BufferSize::new(std::mem::size_of::<PassRaw>() as u64),
-            }),
-        };
         let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow pass"),
             entries: &[pass_entry],
@@ -372,7 +380,7 @@ impl SunShadows {
         let pass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sun shadow pass"),
             layout: &pass_layout,
-            entries: &[pass_binding.clone()],
+            entries: &[Self::pass_binding(&pass_buf)],
         });
         let h_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow blur across"),
@@ -393,7 +401,10 @@ impl SunShadows {
         let h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sun shadow blur across"),
             layout: &h_layout,
-            entries: &[pass_binding, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) }],
+            entries: &[
+                Self::pass_binding(&pass_buf),
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+            ],
         });
         let v_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow blur down"),
@@ -471,7 +482,57 @@ impl SunShadows {
         };
         let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
-        SunShadows { atlas_view, temp_view, pass_buf, pass_layout, pass_bg, h_bg, v_bg, h_pipe, v_pipe, drawn: [None; CASCADES], frame: 0 }
+        SunShadows {
+            atlas_view,
+            temp_view,
+            pass_buf,
+            pass_layout,
+            pass_bg,
+            h_layout,
+            v_layout,
+            sampler,
+            h_bg,
+            v_bg,
+            h_pipe,
+            v_pipe,
+            drawn: [None; CASCADES],
+            frame: 0,
+            allocated: false,
+        }
+    }
+
+    pub fn is_allocated(&self) -> bool {
+        self.allocated
+    }
+
+    /// Allocates the full-resolution shadow atlas and blur scratch texture on
+    /// the first frame that actually draws sun shadows.
+    pub fn ensure_allocated(&mut self, device: &wgpu::Device, depth: &wgpu::TextureView) -> bool {
+        if self.allocated {
+            return false;
+        }
+        let side = mech::SUN_CASCADE_TILES.iter().copied().max().unwrap_or(1);
+        self.atlas_view = Self::make_tex(device, "sun shadow atlas", mech::SUN_SHADOW_ATLAS);
+        self.temp_view = Self::make_tex(device, "sun shadow blur", [side, side]);
+        self.h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sun shadow blur across"),
+            layout: &self.h_layout,
+            entries: &[
+                Self::pass_binding(&self.pass_buf),
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+            ],
+        });
+        self.v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sun shadow blur down"),
+            layout: &self.v_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.temp_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        self.drawn = [None; CASCADES];
+        self.allocated = true;
+        true
     }
 
     /// The cascades to redraw this frame. Cascade 0 follows the camera, so

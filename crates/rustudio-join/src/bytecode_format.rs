@@ -130,6 +130,10 @@ fn parse_bounded(data: &[u8], maximum: usize) -> Result<Module> {
         end: data.len(),
     };
     let version = r.byte()?;
+    // Official Luau 0.746 uses experimental version 100 when its class
+    // compiler flag is enabled. It can emit CONSTRUCT/FINCONSTRUCT even for
+    // ordinary table-call syntax, so distinguish it from unknown versions.
+    require(version != 100, "unsupported-experimental-bytecode-version-100")?;
     let types = r.byte()?;
     require(
         matches!(version, 6 | 9 | 13 | 14) && (1..=3).contains(&types),
@@ -395,18 +399,18 @@ fn decode(module: &Module, multiplier: u8) -> Result<Vec<(usize, u8)>> {
             let word = proto.code[pc];
             let op = (word as u8).wrapping_mul(multiplier) as usize;
             let meta = ops.get(op).ok_or(FormatError("unknown-bytecode-opcode"))?;
-            require(
-                module.version >= minimum_version(meta.name)
-                    && !matches!(
-                        meta.name,
-                        "NEWCLASS"
-                            | "CONSTRUCT"
-                            | "FINCONSTRUCT"
-                            | "GETPRIVATEFIELD"
-                            | "SETPRIVATEFIELD"
-                    ),
-                "opcode-outside-supported-version",
-            )?;
+            require(module.version >= minimum_version(meta.name), "opcode-outside-supported-version")?;
+            // These newer class instructions are not implemented by either
+            // pinned backend. Report which one was seen without dumping any
+            // script bytes or identifiers to the log.
+            match meta.name {
+                "NEWCLASS" => return Err(FormatError("unsupported-opcode-NEWCLASS")),
+                "CONSTRUCT" => return Err(FormatError("unsupported-opcode-CONSTRUCT")),
+                "FINCONSTRUCT" => return Err(FormatError("unsupported-opcode-FINCONSTRUCT")),
+                "GETPRIVATEFIELD" => return Err(FormatError("unsupported-opcode-GETPRIVATEFIELD")),
+                "SETPRIVATEFIELD" => return Err(FormatError("unsupported-opcode-SETPRIVATEFIELD")),
+                _ => {}
+            }
             require(
                 meta.words <= proto.code.len() - pc,
                 "missing-auxiliary-word",
@@ -569,28 +573,33 @@ pub fn normalize(data: &[u8], requested: Option<u8>) -> Result<Normalized> {
 
 /// Additional compatibility checks for the pinned experimental luaur VM.
 /// Like `normalize`, this is neither authentication nor a full VM verifier.
-/// `FASTPCALL` is rejected only when present, not merely because of the
-/// bytecode version. The pinned luaur loader also lacks the double-vector
+/// The pinned luaur loader also lacks the double-vector
 /// constant reader even though its tag enum declares that constant.
 #[cfg(feature = "experimental-luaur")]
 pub(crate) fn normalize_for_luaur(data: &[u8]) -> Result<Normalized> {
-    let normalized = normalize(data, None)?;
-    let module = parse(&normalized.bytes)?;
+    let mut normalized = normalize(data, None)?;
+    normalized.bytes = prepare_luaur_bytecode(&normalized.bytes)?.into_owned();
+    Ok(normalized)
+}
+
+/// Check authenticated, already-normalized bytecode for the pinned luaur VM.
+/// This is not authentication or a complete verifier. As of `b4263520`,
+/// luaur implements the Luau 0.750 FASTPCALL v14 interpreter and native
+/// codegen paths.
+pub fn prepare_luaur_bytecode(data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    let module = parse_bounded(data, 32 * 1024 * 1024)?;
     require(
         module.prototypes.iter().all(|p| p.constants.iter().all(|c| c.tag != 11)),
         "unsupported-luaur-vector-constant",
     )?;
-    let first_unsupported = catalogue().iter().position(|op| op.name == "FASTPCALL")
+    let ops = catalogue();
+    let fastpcall = ops.iter().position(|op| op.name == "FASTPCALL")
         .expect("pinned Luau 745 opcode catalogue");
-    // luaur cd667b6c defines executable opcodes 0..=88. Refuse to use
-    // this policy if the vendored C++ catalogue ever changes its ordering.
-    require(first_unsupported == 89, "luaur-opcode-catalogue-mismatch")?;
+    require(fastpcall == 89, "luaur-opcode-catalogue-mismatch")?;
     let instructions = decode(&module, 1)?;
-    require(
-        instructions.iter().all(|&(_, op)| usize::from(op) < first_unsupported),
-        "unsupported-luaur-opcode",
-    )?;
-    Ok(normalized)
+    require(instructions.iter().all(|&(_, op)| usize::from(op) <= fastpcall),
+        "unsupported-luaur-opcode")?;
+    Ok(std::borrow::Cow::Borrowed(data))
 }
 
 /// For authenticated replicated scripts, still subject to a finite size bound.
@@ -691,6 +700,20 @@ mod tests {
     }
 
     #[test]
+    fn luaur_compatibility_checks_actual_instructions_not_just_version() {
+        let v13 = include_bytes!("../tests/fixtures/luaur-v13-v14/c1_pcall.v13.bc");
+        let v14 = include_bytes!("../tests/fixtures/luaur-v13-v14/c1_pcall.v14.bc");
+        let player_module = include_bytes!("../../../rove/vendor/roblox-player-scripts-745/bytecode-v6/StarterPlayerScripts/PlayerModule.module/CommonUtils/FlagUtil.lua.luac");
+        assert!(prepare_luaur_bytecode(player_module).is_ok());
+        assert!(prepare_luaur_bytecode(CALC).is_ok());
+        assert!(prepare_luaur_bytecode(v13).is_ok());
+        let prepared = prepare_luaur_bytecode(v14).unwrap();
+        assert!(matches!(prepared, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&prepared[..], &v14[..]);
+        assert!(prepare_luaur_bytecode(&CALC[..2]).is_err());
+    }
+
+    #[test]
     fn jump_into_auxiliary_word_and_orphan_capture_are_rejected() {
         let op = |name| catalogue().iter().position(|v| v.name == name).unwrap() as u32;
         let module = |code| Module {
@@ -719,7 +742,19 @@ mod tests {
         .is_err());
         assert!(decode(&module(vec![op("CAPTURE"), op("RETURN")]), 1).is_err());
         assert!(decode(&module(vec![op("GETGLOBAL")]), 1).is_err());
+        assert_eq!(decode(&module(vec![op("NEWCLASS")]), 1).unwrap_err().reason(), "unsupported-opcode-NEWCLASS");
     }
+    #[test]
+    fn experimental_class_bytecode_version_is_identified_before_loading() {
+        assert_eq!(
+            match normalize_live_script(&[100, 3], Some(203)) {
+                Ok(_) => panic!("experimental bytecode must not reach the VM"),
+                Err(error) => error.reason(),
+            },
+            "unsupported-experimental-bytecode-version-100"
+        );
+    }
+
     #[test]
     fn varint_overflow_is_rejected() {
         for (bits, data) in [(32, vec![255; 5]), (64, vec![255; 10])] {

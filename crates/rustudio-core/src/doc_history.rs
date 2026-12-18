@@ -19,6 +19,10 @@
 //! - Not recorded: `Source` (the script editor keeps its own undo), anything
 //!   outside the DataModel, CoreGui / PluginGuiService / StudioService
 //!   (UNSAVED_SERVICES), the current camera, the selection.
+//! - A live-join replica (a game client's world, written by rove's stream)
+//!   records nothing at all: a Roblox game client has no undo history, and
+//!   a session's worth of pending changes, steps and limbo grew without
+//!   bound there (`Document::set_live_replica`).
 //! - `Destroy` makes a step but its undo can't bring the instance back
 //!   (Parent stays nil and locked).
 //! - Recordings: one at a time for every plugin (a second TryBeginRecording
@@ -70,6 +74,8 @@ pub struct History {
     /// plugin runtime fires their signals when it made the undo itself).
     applied: Vec<Change>,
     seq: u64,
+    /// A live-join replica: nothing is recorded (`set_live_replica`).
+    live: bool,
 }
 
 /// How many queued events wait for a reader before the oldest go (nothing
@@ -123,11 +129,33 @@ fn coalesce(changes: &mut Vec<Change>) {
 }
 
 impl Document {
+    /// Marks this document as a live-join replica (a game client's world):
+    /// from then on no change is recorded and edits mutate the DOM in place
+    /// (a Roblox game client has no undo history). Turning it on frees the
+    /// history it had (steps, pending changes, an open recording, queued
+    /// events) and the removed instances limbo kept for undo.
+    pub fn set_live_replica(&mut self, on: bool) {
+        if on && !self.history.live {
+            self.undo = Vec::new();
+            self.redo = Vec::new();
+            self.history.pending = Vec::new();
+            self.history.applied = Vec::new();
+            self.history.events = Vec::new();
+            self.history.recording = None;
+            self.limbo = super::limbo_dom();
+        }
+        self.history.live = on;
+    }
+
+    pub fn is_live_replica(&self) -> bool {
+        self.history.live
+    }
+
     /// Whether a script's change of `r` goes into the change history: `r`
     /// is in the DataModel (or is it), not in a session-only service, not
     /// the current camera; recording is on.
     pub fn records_change(&self, r: Ref) -> bool {
-        if self.history.disabled {
+        if self.history.disabled || self.history.live {
             return false;
         }
         let root = self.dom.root_ref();
@@ -161,7 +189,7 @@ impl Document {
     /// A script changed the document (already applied): kept for the next
     /// waypoint (or the open recording).
     pub fn note_script_change(&mut self, c: Change) {
-        if self.history.disabled {
+        if self.history.disabled || self.history.live {
             return;
         }
         match &mut self.history.recording {
@@ -173,6 +201,9 @@ impl Document {
     /// The instance a script just moved out (its last Parent change) was
     /// destroyed: its step can't bring it back.
     pub fn note_script_destroyed(&mut self, r: Ref) {
+        if self.history.live {
+            return;
+        }
         let list = match &mut self.history.recording {
             Some(rec) => &mut rec.changes,
             None => &mut self.history.pending,
@@ -407,6 +438,9 @@ impl Document {
     /// Pushes an already-applied step (no journal marks: the changes were
     /// marked when made). Returns whether a non-empty step was pushed.
     fn push_step(&mut self, label: String, display: Option<String>, mut changes: Vec<Change>) -> bool {
+        if self.history.live {
+            return false;
+        }
         coalesce(&mut changes);
         if changes.is_empty() {
             return false;

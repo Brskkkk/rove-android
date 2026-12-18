@@ -127,6 +127,24 @@ fn raw_mouse_delta(ctx: &egui::Context) -> Option<Vec2> {
 }
 
 impl Game {
+    /// Reclaims cached asset bytes, decoded texture pixel buffers, unused GPU
+    /// part/GUI/FX textures, renderer scratch buffers, and Luau GC heaps under
+    /// OS memory pressure (`onLowMemory` / low `MemAvailable`).
+    pub fn trim_memory(&mut self) {
+        rustudio_core::heap::signal_memory_pressure();
+        self.assets.trim_memory();
+        self.textures.trim_memory();
+        self.gui.trim_memory();
+        if let Some(renderer) = self.renderer.as_mut() {
+            let freed = renderer.trim_memory();
+            self.textures.forget_gpu_slots(&freed);
+        }
+        if let Some(play) = self.play.as_ref() {
+            play.trim_memory();
+        }
+        rustudio_core::heap::trim();
+    }
+
     fn cursor_cmd(&mut self, ctx: &egui::Context, cmd: egui::ViewportCommand, label: &str) {
         self.cursor_log.push(label.to_string());
         if self.cursor_log.len() > 64 {
@@ -1838,7 +1856,12 @@ impl Game {
             // Phone GPU memory is system RAM: keep at most ~96 unused-tolerant
             // part textures there (512 on desktop), and on a full rebuild
             // (place switch / live leave) drop every texture of the old world.
-            let cap = if cfg!(target_os = "android") { 96 } else { 512 };
+            let cap = match rustudio_core::heap::memory_tier() {
+                rustudio_core::heap::MemoryTier::UltraLow => 32,
+                rustudio_core::heap::MemoryTier::Low => 64,
+                rustudio_core::heap::MemoryTier::Standard if cfg!(target_os = "android") => 96,
+                _ => 512,
+            };
             let min_live = if changes.full { 0 } else { cap };
             if changes.full || changes.removed.len() >= 8 || renderer.live_textures() > cap * 2 {
                 let freed = renderer.prune_unused_textures(min_live);
@@ -2617,7 +2640,7 @@ impl Game {
         } else {
             self.gui.events.clear();
         }
-
+        self.restore_remote_camera();
     }
 }
 
@@ -2751,7 +2774,10 @@ impl Game {
             };
             imgs.push(img);
         }
-        let size = imgs.iter().map(|i| i.width.min(i.height)).min().unwrap_or(1).clamp(1, 2048);
+        // Cap skybox/indoor cube faces to 512px on Android (cuts sky VRAM from
+        // ~40 MB per cube to ~5 MB while keeping full 2048px on desktop).
+        let max_face: u32 = if cfg!(target_os = "android") { 512 } else { 2048 };
+        let size = imgs.iter().map(|i| i.width.min(i.height)).min().unwrap_or(1).clamp(1, max_face);
         let fit = |img: &rustudio_core::texture::Rgba| -> Vec<u8> {
             if img.width == size && img.height == size {
                 return img.pixels.clone();
@@ -2917,7 +2943,7 @@ impl Game {
                     if st.lightgrid_shown == Some(locals.origin) {
                         if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                             for p in &patches {
-                                renderer.set_localgrid_region(&rs.queue, p);
+                                renderer.set_localgrid_region(&rs.device, &rs.queue, p);
                             }
                         }
                         st.lightgrid_local_dirty = !locals.matches_lights(&st.lightgrid_lights);
@@ -2962,20 +2988,20 @@ impl Game {
                     }
                     if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                         if !incremental {
-                            renderer.set_lightgrid(&rs.queue, &grid.data);
+                            renderer.set_lightgrid(&rs.device, &rs.queue, &grid.data);
                         } else if let Some((lo, hi)) = changed {
                             // (only the voxels this build changed: the rest
                             // of the texture is the last build's already)
-                            renderer.set_lightgrid_region(&rs.queue, &grid.data, lo, hi);
+                            renderer.set_lightgrid_region(&rs.device, &rs.queue, &grid.data, lo, hi);
                         }
                         if incremental {
                             // (over the channel the last build left there:
                             // the same grid, kept up by the local path since)
                             for p in &patches {
-                                renderer.set_localgrid_region(&rs.queue, p);
+                                renderer.set_localgrid_region(&rs.device, &rs.queue, p);
                             }
                         } else {
-                            renderer.set_localgrid(&rs.queue, &grid.local);
+                            renderer.set_localgrid(&rs.device, &rs.queue, &grid.local);
                         }
                         st.lightgrid_shown = Some(grid.origin);
                         // (the GPU has the channel; it's kept as `locals`)
@@ -3184,7 +3210,7 @@ impl Game {
                         Ok(patches) => {
                             if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                                 for p in &patches {
-                                    renderer.set_localgrid_region(&rs.queue, p);
+                                    renderer.set_localgrid_region(&rs.device, &rs.queue, p);
                                 }
                             }
                             st.lightgrid_local_dirty = false;
@@ -3229,7 +3255,7 @@ impl Game {
                 Ok(grid) => {
                     let _apply = rustudio_core::bench::scope("lt_occ_apply");
                     if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-                        renderer.set_lightocc(&rs.queue, &grid.data);
+                        renderer.set_lightocc(&rs.device, &rs.queue, &grid.data);
                         st.lightocc_shown = Some((grid.origin, grid.voxel));
                     }
                     st.lightocc_job = None;
@@ -3558,13 +3584,15 @@ fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<SkyFaces> {
     for b in bytes {
         imgs.push(rustudio_core::texture::decode(b).ok()?);
     }
-        // All faces square at the smallest face's size.
+        // All faces square at the smallest face's size (capped to 512px on
+        // Android: cuts sky cubemap VRAM ~8x from ~40 MB to ~5 MB).
+        let max_face: u32 = if cfg!(target_os = "android") { 512 } else { 2048 };
         let size = imgs
             .iter()
             .map(|i| i.width.min(i.height))
             .min()
             .unwrap_or(1)
-            .clamp(1, 2048);
+            .clamp(1, max_face);
         let fit = |img: &rustudio_core::texture::Rgba| -> Vec<u8> {
             if img.width == size && img.height == size {
                 return img.pixels.clone();
@@ -3746,7 +3774,9 @@ impl Game {
         // the scene and DataModel always keep the authoritative transforms.
         self.restore_remote_presentation();
         self.sync_view_draws(&ctx);
-        let presentation_dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt));
+        // The buffer samples by publication time, not by frame dt, so a fixed
+        // timestep (--fixed-dt) does not change what a remote rig shows.
+        let presentation_dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt).min(0.1));
         self.apply_remote_presentation(presentation_dt);
         self.draw_world(&ctx, &painter, rect, Vec::new(), &[], started);
         let gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true, &[]);

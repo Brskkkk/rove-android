@@ -1016,6 +1016,8 @@ struct WorldData {
 }
 
 type ChildShard = HashMap<Arc<str>, Arc<Vec<Arc<str>>>>;
+/// Child lists up to this length grow exactly (see `link_child`).
+const SMALL_CHILD_LIST: usize = 8;
 
 impl WorldData {
     fn new() -> Self {
@@ -1039,7 +1041,13 @@ impl WorldData {
 
     fn link_child(&mut self, parent: &Arc<str>, id: &Arc<str>) {
         let shard = Arc::make_mut(&mut self.children[Self::shard_index(parent)]);
-        Arc::make_mut(shard.entry(Arc::clone(parent)).or_default()).push(Arc::clone(id));
+        let list = Arc::make_mut(shard.entry(Arc::clone(parent)).or_default());
+        // Most parents have a few children: grow those lists one slot at a
+        // time instead of to a four-slot minimum (a copied list starts full).
+        if list.len() == list.capacity() && list.len() < SMALL_CHILD_LIST {
+            list.reserve_exact(1);
+        }
+        list.push(Arc::clone(id));
     }
 
     fn unlink_child(&mut self, parent: &str, id: &str) {
@@ -1956,6 +1964,104 @@ impl WorldStore {
         Ok(())
     }
 
+    /// Fast in-place path for validated pure-`set` instance-state (161) deltas
+    /// when `self.data` is uniquely owned (`Arc::strong_count == 1`).
+    ///
+    /// Stages only the modified `NodeRecord`s before mutating `self.data` in
+    /// place, eliminating the per-datagram 2048-`Arc` `WorldData` clone and
+    /// `NodeMap` shard CoW clones while remaining 100% atomic on any error.
+    /// Falls back to `apply_delta_internal` whenever `self.data` is shared or
+    /// an action requires general delta handling.
+    pub(crate) fn apply_instance_state_delta(&mut self, delta: &Value) -> Result<(), String> {
+        if Arc::strong_count(&self.data) != 1 {
+            return self.apply_delta_internal(delta, None, &[], &[]);
+        }
+        let Some(envelope) = delta.as_object() else {
+            return self.apply_delta_internal(delta, None, &[], &[]);
+        };
+        if envelope.get("version").and_then(Value::as_u64) != Some(REQUIRED_VERSION)
+            || envelope.get("delta").and_then(Value::as_bool) != Some(true)
+        {
+            return self.apply_delta_internal(delta, None, &[], &[]);
+        }
+        let Some(target_sequence) = envelope.get("sequence").and_then(Value::as_u64) else {
+            return self.apply_delta_internal(delta, None, &[], &[]);
+        };
+        let Some(actions) = envelope.get("actions").and_then(Value::as_array) else {
+            return self.apply_delta_internal(delta, None, &[], &[]);
+        };
+        if target_sequence < self.data.sequence {
+            return Err("world delta sequence moved backwards".into());
+        }
+
+        // Validate and stage every touched NodeRecord without touching `self.data`
+        // so any error leaves `self.data` completely unchanged.
+        let mut staged: Vec<NodeRecord> = Vec::with_capacity(actions.len());
+        let mut staged_index: HashMap<&str, usize> = HashMap::with_capacity(actions.len());
+        let mut last_action_sequence = self.data.sequence;
+        for action in actions {
+            let object = action
+                .as_object()
+                .ok_or("world delta action must be an object")?;
+            let sequence = object
+                .get("sequence")
+                .and_then(Value::as_u64)
+                .ok_or("world delta action sequence must be an unsigned integer")?;
+            if sequence <= self.data.sequence {
+                continue;
+            }
+            if sequence <= last_action_sequence || sequence > target_sequence {
+                return Err(
+                    "world delta action sequence is unordered or beyond its envelope".into(),
+                );
+            }
+            last_action_sequence = sequence;
+            if object.get("kind").and_then(Value::as_str) != Some("set") {
+                return self.apply_delta_internal(delta, None, &[], &[]);
+            }
+            let id = required_str(object.get("id"), "set id")?;
+            let fields = object
+                .get("fields")
+                .and_then(Value::as_object)
+                .ok_or("set action fields must be an object")?;
+            if fields.contains_key("Parent") || fields.contains_key("Name") {
+                return self.apply_delta_internal(delta, None, &[], &[]);
+            }
+            let slot = if let Some(&idx) = staged_index.get(id) {
+                idx
+            } else {
+                let Some(record) = self.data.get(id) else {
+                    return self.apply_delta_internal(delta, None, &[], &[]);
+                };
+                let idx = staged.len();
+                staged.push(record.as_ref().clone());
+                staged_index.insert(id, idx);
+                idx
+            };
+            apply_set_to_record(
+                &mut staged[slot],
+                &self.data,
+                &mut self.pool,
+                sequence,
+                fields,
+                None,
+                &mut |_| None,
+                object.get("attribute_snapshot"),
+                object.get("tag_snapshot"),
+            )?;
+        }
+
+        let Some(data) = Arc::get_mut(&mut self.data) else {
+            return self.apply_delta_internal(delta, None, &[], &[]);
+        };
+        for record in staged {
+            data.replace_record(record);
+        }
+        data.sequence = target_sequence;
+        self.prune_interns();
+        Ok(())
+    }
+
     /// Serialize a normalized snapshot. This is an allocation-heavy boundary
     /// operation; Actor simulation should use `view()` instead.
     pub fn to_snapshot(&self) -> Value {
@@ -2175,11 +2281,16 @@ fn is_revision_tracked_property(key: &str) -> bool {
             | "AssemblyAngularVelocity"
             | "RotVelocity"
             | "Mass"
+            | "InitialSize"
+            | "UnscaledVolume"
             | "Size"
             | "size"
             | "Shape"
+            | "shape"
             | "Material"
             | "MaterialVariant"
+            | "MaterialVariantSerialized"
+            | "BaseMaterial"
             | "CustomPhysicalProperties"
             | "CurrentPhysicalProperties"
             | "CenterOfMass"
@@ -2245,7 +2356,8 @@ fn apply_set_to_record<'a>(
     // new per-field metadata.
     let mut revision_keys = Vec::new();
     for key in fields.keys() {
-        if !crate::lightweight::omitted(key) && is_revision_tracked_property(key) {
+        let material_override = changed.class_name.as_ref() == "MaterialService" && key.ends_with("Name");
+        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override) {
             revision_keys.push(key);
         }
     }
@@ -2656,6 +2768,19 @@ pub enum ReadOnlyField<T> {
     Value(T),
 }
 
+/// Which record a cached per-node result came from (see
+/// `ReadOnlyNode::record_mark`). It holds only the record's allocation, not
+/// its contents, and that allocation cannot be reused for another record
+/// while the mark exists, so a match is never a stale one.
+#[derive(Clone, Debug, Default)]
+pub struct RecordMark(std::sync::Weak<NodeRecord>);
+
+impl RecordMark {
+    pub fn is(&self, node: &ReadOnlyNode) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&node.0))
+    }
+}
+
 /// a read-only handle to one packed node. cloning it keeps that record,
 /// its strings and its property buffers alive, without pinning the whole world.
 #[derive(Clone, Debug)]
@@ -2670,6 +2795,12 @@ impl ReadOnlyNode {
     /// results keyed on it.
     pub fn same_record(&self, other: &ReadOnlyNode) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// This record's identity for a cache, without keeping its properties,
+    /// strings or buffers alive once the world replaces or drops it.
+    pub fn record_mark(&self) -> RecordMark {
+        RecordMark(Arc::downgrade(&self.0))
     }
 
     pub fn id(&self) -> &str {
@@ -2725,6 +2856,12 @@ impl ReadOnlyNode {
     /// an absent property returns `None`.
     pub fn property(&self, key: &str) -> Option<Value> {
         self.0.property(key)
+    }
+
+    /// Probe a short marker without expanding separately stored large payloads.
+    /// Returns None for a missing property or a skipped large value.
+    pub fn small_property(&self, key: &str) -> Option<Value> {
+        self.0.properties.get_small(key)
     }
 
     /// Check whether `key` is present in the node's property map (including

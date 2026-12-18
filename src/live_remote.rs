@@ -20,7 +20,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 /// Convert supported VM values without inventing wire IDs for local objects.
 /// Reject a whole tuple when any part cannot be represented faithfully.
-fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, budget: &mut usize) -> Result<Value> {
+fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document, depth: usize, budget: &mut usize) -> Result<Value> {
     if depth > MAX_DEPTH || *budget == 0 { return Err("remote value limit"); }
     *budget -= 1;
     use serde_json::json as j;
@@ -35,7 +35,9 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, 
         Xfer::Buffer(bytes) if bytes.len() <= MAX_BYTES => j!({"$buffer_hex": bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()}),
         // Roblox marshals instances the server does not know (client-only
         // parts, camera, PlayerGui-local objects) as nil, not a dropped call.
-        Xfer::Inst(r) => j!({"$ref": if r.is_none() { None } else { live.id_of(*r) }}),
+        Xfer::Inst(r) => j!({"$ref": if r.is_none() { None } else {
+            replicated_ancestor(*r, live, doc)
+        }}),
         Xfer::EnumItem(e) => j!({"$enum":{"type":e.enum_type,"name":e.name,"value":e.value}}),
         Xfer::Ray(r) if r.origin.is_finite() && r.direction.is_finite() => j!({"$ray":[
             {"$vector3":[r.origin.x,r.origin.y,r.origin.z]},
@@ -65,7 +67,7 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, 
                     let i = *n as usize - 1;
                     if seen[i] { return Err("duplicate remote array key"); }
                     seen[i] = true;
-                    values[i] = outbound_value(item, live, depth + 1, budget)?;
+                    values[i] = outbound_value(item, live, doc, depth + 1, budget)?;
                 }
                 j!({"$remote_array":values})
             } else {
@@ -75,7 +77,7 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, 
                     let Xfer::Str(bytes) = key else { return Err("unsupported remote table key") };
                     let key = std::str::from_utf8(bytes).map_err(|_| "unsupported remote table key")?;
                     if !keys.insert(key) { return Err("duplicate remote table key"); }
-                    values.push(j!([key, outbound_value(item, live, depth + 1, budget)?]));
+                    values.push(j!([key, outbound_value(item, live, doc, depth + 1, budget)?]));
                 }
                 j!({"$remote_map":values})
             }
@@ -84,26 +86,149 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, 
     })
 }
 
+/// A wire reference must identify this exact instance. A client-only child of
+/// a replicated object is not the parent, and must marshal as nil (or fail
+/// when it is the RemoteEvent/RemoteFunction receiver).
+fn replicated_ancestor(
+    r: Ref,
+    live: &rustudio_live::live::Live,
+    _doc: &rustudio_core::doc::Document,
+) -> Option<String> {
+    live.id_of(r).map(str::to_owned)
+}
+
+/// Serialize a DOM `CFrame` to rove's row-major wire JSON (`{"$cframe": ...}`),
+/// re-orthonormalizing the rotation matrix so `validate_and_select_cframe`
+/// never rejects minor floating-point drift from Luau `CFrame.Angles` chains.
+fn cframe_to_wire_json(cf: rbx_dom_weak::types::CFrame) -> Result<Value> {
+    let x = Xform::from_cframe(&cf);
+    if !x.pos.is_finite()
+        || !x.rot.x_axis.is_finite()
+        || !x.rot.y_axis.is_finite()
+        || !x.rot.z_axis.is_finite()
+    {
+        return Err("non-finite RightGrip CFrame");
+    }
+    let q = glam::Quat::from_mat3(&x.rot);
+    if !q.is_finite() || q.length_squared() <= 1e-12 {
+        return Err("degenerate RightGrip rotation");
+    }
+    let r = glam::Mat3::from_quat(q.normalize());
+    let (rx, ry, rz) = (r.x_axis, r.y_axis, r.z_axis);
+    Ok(serde_json::json!({
+        "$cframe": {
+            "position": [x.pos.x, x.pos.y, x.pos.z],
+            "rotation": [rx.x, ry.x, rz.x, rx.y, ry.y, rz.y, rx.z, ry.z, rz.z],
+        }
+    }))
+}
+
 /// Transfer client events and invocations to the session worker in VM order.
 /// A call stays yielded until a correlated server reply or an explicit failure.
-pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudio_live::live::Live, handover: &rustudio_join::live_world::LiveWorld) {
-    use rustudio_engine::runtime::RemoteKind;
+pub(crate) fn flush_outgoing_events(
+    game: &mut crate::game::Game,
+    live: &mut rustudio_live::live::Live,
+    handover: &rustudio_join::live_world::LiveWorld,
+) {
+    use rustudio_engine::runtime::{RemoteKind, RightGripProp};
     let (messages, active) = game.with_live_client(|rt| {
         let messages = rt.world_mut().map(|mut w| std::mem::take(&mut w.outbox)).unwrap_or_default();
         (messages, rt.active_invoke_ids())
     }).unwrap_or_default();
     handover.set_active_invokes(active);
+    let doc = &game.doc;
     let mut failed_invokes = Vec::new();
     let mut rejected = 0usize;
     for message in messages {
-        let send = || -> Result<()> {
-            let node = live.id_of(message.inst).ok_or("remote receiver is not received")?.to_owned();
+        let mut send = || -> Result<()> {
+            // Translate the local Play Solo message into a restricted native
+            // prompt action. The private marker itself never goes on the wire.
+            if matches!(&message.kind, RemoteKind::Event)
+                && rustudio_engine::runtime::domains::gui_input::is_engine_msg(&message.args) {
+                use rustudio_join::live_world::PromptAction;
+                if doc.class_of(message.inst).as_deref() != Some("ProximityPrompt") || message.args.len() != 2 {
+                    return Err("invalid prompt engine message");
+                }
+                let action = match &message.args[1] {
+                    Xfer::Str(s) if s == b"PromptButtonHoldBegan" => PromptAction::HoldBegan,
+                    Xfer::Str(s) if s == b"PromptButtonHoldEnded" => PromptAction::HoldEnded,
+                    Xfer::Str(s) if s == b"Triggered" => PromptAction::Triggered,
+                    Xfer::Str(s) if s == b"TriggerEnded" => PromptAction::TriggerEnded,
+                    _ => return Err("unknown prompt action"),
+                };
+                let prompt = live.id_of(message.inst).ok_or("prompt is not replicated")?;
+                return handover.queue_prompt_action(prompt.to_owned(), action);
+            }
+            if let RemoteKind::ServerEquipTool(tool) = &message.kind {
+                let humanoid = live.id_of(message.inst).ok_or("humanoid is not replicated")?;
+                let tool = live.id_of(*tool).ok_or("tool is not replicated")?;
+                return handover.queue_workspace_tool_equip(humanoid.to_owned(), tool.to_owned());
+            }
+            if let RemoteKind::ToolSignal(active) = &message.kind {
+                let tool = live.id_of(message.inst).ok_or("tool is not replicated")?;
+                let action = if *active { "ToolActivated" } else { "ToolDeactivated" };
+                return handover.queue_native_interaction(tool.to_owned(), action.to_owned(), Vec::new());
+            }
+            if let RemoteKind::ToolParent(parent) = &message.kind {
+                let tool = live.id_of(message.inst).ok_or("tool is not replicated")?;
+                let parent = live.id_of(*parent).ok_or("tool parent is not replicated")?;
+                return handover.queue_tool_parent(tool.to_owned(), parent.to_owned());
+            }
+            if let RemoteKind::RightGripCreate { tool, hand, handle, c0, c1 } = &message.kind {
+                let scope = handover.self_peer().ok_or("session scope not available")?;
+                let tool = live.id_of(*tool).ok_or("tool is not replicated")?.to_owned();
+                let hand = live.id_of(*hand).ok_or("hand is not replicated")?.to_owned();
+                let handle = live.id_of(*handle).ok_or("handle is not replicated")?.to_owned();
+                let c0 = cframe_to_wire_json(*c0)?;
+                let c1 = cframe_to_wire_json(*c1)?;
+                let guid = live.register_local_replicated(scope, message.inst)
+                    .ok_or("failed to allocate RightGrip GUID")?;
+                if let Err(reason) = handover.queue_right_grip_create(guid, tool, hand, handle, c0, c1) {
+                    live.unregister_local_replicated(message.inst);
+                    return Err(reason);
+                }
+                return Ok(());
+            }
+            if let RemoteKind::RightGripProp(prop) = &message.kind {
+                let guid = live.id_of(message.inst).ok_or("RightGrip is not registered")?.to_owned();
+                let (property, value) = match prop {
+                    RightGripProp::C0(cf) => ("C0", cframe_to_wire_json(*cf)?),
+                    RightGripProp::C1(cf) => ("C1", cframe_to_wire_json(*cf)?),
+                    RightGripProp::Part0(r) => {
+                        let v = if r.is_none() {
+                            Value::Null
+                        } else {
+                            let id = live.id_of(*r).ok_or("RightGrip Part0 is not replicated")?;
+                            serde_json::json!({"$ref": id})
+                        };
+                        ("Part0", v)
+                    }
+                    RightGripProp::Part1(r) => {
+                        let v = if r.is_none() {
+                            Value::Null
+                        } else {
+                            let id = live.id_of(*r).ok_or("RightGrip Part1 is not replicated")?;
+                            serde_json::json!({"$ref": id})
+                        };
+                        ("Part1", v)
+                    }
+                    RightGripProp::Enabled(b) => ("Enabled", serde_json::json!(*b)),
+                };
+                return handover.queue_right_grip_change(guid, property.to_owned(), value);
+            }
+            if matches!(&message.kind, RemoteKind::RightGripRemove) {
+                if let Some(guid) = live.unregister_local_replicated(message.inst) {
+                    return handover.queue_right_grip_remove(guid);
+                }
+                return Ok(());
+            }
+            let node = replicated_ancestor(message.inst, live, doc).ok_or("remote receiver is not received")?;
             if message.args.len() > MAX_ARGS { return Err("remote tuple limit"); }
             let mut budget = MAX_ITEMS;
-            let arguments = message.args.iter().map(|v| outbound_value(v, live, 0, &mut budget)).collect::<Result<Vec<_>>>()?;
+            let arguments = message.args.iter().map(|v| outbound_value(v, live, doc, 0, &mut budget)).collect::<Result<Vec<_>>>()?;
             match &message.kind {
                 RemoteKind::Event => {
-                    let unreliable = match game.doc.class_of(message.inst).as_deref() {
+                    let unreliable = match doc.class_of(message.inst).as_deref() {
                         Some("RemoteEvent") => false,
                         Some("UnreliableRemoteEvent") => true,
                         _ => return Err("remote receiver has wrong class"),
@@ -111,13 +236,13 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
                     handover.queue_remote_event(rustudio_join::live_world::ServerEvent { node, arguments, unreliable })
                 }
                 RemoteKind::Invoke(id) => {
-                    if game.doc.class_of(message.inst).as_deref() != Some("RemoteFunction") {
+                    if doc.class_of(message.inst).as_deref() != Some("RemoteFunction") {
                         return Err("remote receiver has wrong class");
                     }
                     handover.queue_server_call(rustudio_join::live_world::ServerCall { node, request_id: *id, arguments })
                 }
                 RemoteKind::ClientReply(request_id, ok) => {
-                    if game.doc.class_of(message.inst).as_deref() != Some("RemoteFunction") {
+                    if doc.class_of(message.inst).as_deref() != Some("RemoteFunction") {
                         return Err("remote receiver has wrong class");
                     }
                     let (values, error) = if *ok {
@@ -136,7 +261,13 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
                         node, request_id: *request_id, ok: *ok, values, error,
                     })
                 }
-                RemoteKind::Reply(..) => Err("unexpected local invoke reply in live client"),
+                RemoteKind::Reply(..)
+                | RemoteKind::ToolParent(..)
+                | RemoteKind::ServerEquipTool(..)
+                | RemoteKind::ToolSignal(..)
+                | RemoteKind::RightGripCreate { .. }
+                | RemoteKind::RightGripProp(..)
+                | RemoteKind::RightGripRemove => Err("unexpected local message in remote encoder"),
             }
         };
         if let Err(reason) = send() {
@@ -207,6 +338,124 @@ pub(crate) fn fail_active_invokes(game: &mut crate::game::Game, reason: &'static
     });
 }
 
+/// Finish one replication action, including runtime notifications, before the
+/// editor can yield. Reuse the change buffer, but never carry changes across
+/// actions or frames on this path.
+#[allow(dead_code)]
+pub(crate) fn apply_replication_action(
+    game: &mut crate::game::Game,
+    live: &mut rustudio_live::live::Live,
+    converter: &mut rustudio_live::snapshot::ValueConverter,
+    pending: &mut Pending,
+    changes: &mut Vec<rustudio_live::live::LiveChange>,
+    action: &Value,
+) -> usize {
+    let written = apply_ordered(game, live, converter, pending, changes, std::slice::from_ref(action));
+    if !changes.is_empty() && game.play.is_some() {
+        crate::live_bridge::replay(game, changes);
+    }
+    changes.clear();
+    written
+}
+
+/// A server-side effect request replicated as its schema event:
+/// `ParticleEmitter:Emit(n)` arrives as `OnEmitRequested` with the count as
+/// the event's numeric argument, `:Clear()` as its sibling name. Only a real
+/// emitter matches: another class's same-named event is not ours.
+///
+/// The wire names are the engine's own (RCCService 2020,
+/// `Client/App/v8datamodel`): `CustomParticleEmitter::requestBurst` fires
+/// its local signal and then `RemoteEventDesc::replicateEvent(...,
+/// OnlyTarget)` for the `"OnEmitRequested"` descriptor, `requestClear` the
+/// same for `"OnClearRequested"`; `Trail::requestClear` replicates
+/// `"OnClearRequested"` too (a Trail has no burst). `Emit`'s bound function
+/// and `Clear`'s are the script-callable halves of those two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FxReq {
+    Emit(u32),
+    Clear,
+}
+
+/// Why a received effect event did not become a request. Named, because the
+/// three have different causes and one bounded log line should say which:
+/// a silently refused burst is indistinguishable from one that never
+/// arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FxRefusal {
+    /// The event's `id` names no instance this client has: the server
+    /// emitted on something that never replicated here, or whose create is
+    /// still ahead of the event.
+    Unresolved,
+    /// The instance exists but is not a class that fires this event.
+    NotAnEmitter,
+    /// An event name rustudio does not model.
+    UnknownEvent,
+}
+
+impl FxRefusal {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            FxRefusal::Unresolved => "id unresolved",
+            FxRefusal::NotAnEmitter => "not an emitter",
+            FxRefusal::UnknownEvent => "event name not modelled",
+        }
+    }
+}
+
+/// `Emit(n)`'s count. The engine's default is 16 (`ParticleEmitter:Emit`'s
+/// `numParticles` in api-dump.json, and `Emit()` in Studio bursts 16), so a
+/// missing or unreadable argument is 16: it used to read as one particle,
+/// which is invisible — a received burst then looked exactly like a burst
+/// that never crossed the wire.
+fn fx_count(action: &Value) -> u32 {
+    let n = action
+        .get("arguments")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().find_map(fx_number))
+        .unwrap_or(16.0);
+    n.clamp(0.0, 100_000.0) as u32
+}
+
+/// A number as rove's decoder writes one, or boxed by a schema that carries
+/// its scalar type (`$number` / `$int` / `value`). Both shapes appear in the
+/// action stream; reading one and defaulting on the other turned a real
+/// count into `Emit()`'s.
+fn fx_number(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.get("$number").and_then(Value::as_f64))
+        .or_else(|| v.get("$int").and_then(Value::as_f64))
+        .or_else(|| v.get("value").and_then(Value::as_f64))
+}
+
+// (The file's `Result<T>` alias above fixes the error type to `&'static str`,
+// so a function with an error type of its own spells out the std one.)
+pub(crate) fn server_fx_request(
+    action: &Value,
+    live: &rustudio_live::live::Live,
+    doc: &rustudio_core::doc::Document,
+) -> std::result::Result<(Ref, FxReq), FxRefusal> {
+    let name = action.get("name").and_then(Value::as_str).ok_or(FxRefusal::UnknownEvent)?;
+    let emit = match name {
+        "OnEmitRequested" | "Emit" => true,
+        "OnClearRequested" | "Clear" => false,
+        _ => return Err(FxRefusal::UnknownEvent),
+    };
+    let id = action.get("id").and_then(Value::as_str).ok_or(FxRefusal::Unresolved)?;
+    let r = live.referent(id).filter(|r| doc.exists(*r)).ok_or(FxRefusal::Unresolved)?;
+    let class = doc.class_of(r).unwrap_or_default();
+    // `Trail:Clear()` is the other replicated effect event; `Trail` has no
+    // Emit (api-dump.json: Trail declares `Clear` only).
+    let ours = if emit {
+        class == "ParticleEmitter"
+    } else {
+        class == "ParticleEmitter" || class == "Trail"
+    };
+    if !ours {
+        return Err(FxRefusal::NotAnEmitter);
+    }
+    Ok((r, if emit { FxReq::Emit(fx_count(action)) } else { FxReq::Clear }))
+}
+
 /// Apply each interval through a remote event before dispatching it. `changes`
 /// also carries unsignalled changes from earlier batches in the same frame;
 /// the caller replays any remaining changes after the final batch.
@@ -232,7 +481,15 @@ pub(crate) fn apply_ordered(
         let event = kind == Some("event") && name == Some("OnClientEvent");
         let client_invoke = kind == Some("event") && name == Some("RemoteOnInvokeClient");
         let animation = kind == Some("event") && matches!(name, Some("OnCombinedUpdate" | "OnCombinedUpdate2"));
-        let sound_event = kind == Some("event") && name == Some("PlayingUpdatedFromServer");
+        let sound_event = kind == Some("event")
+            && matches!(name, Some("PlayingUpdatedFromServer" | "TimePositionUpdatedFromServer"));
+        let tool_event = kind == Some("event") && matches!(name, Some("Activated" | "Deactivated"));
+        // A server's ParticleEmitter:Emit / :Clear replicate as their own
+        // schema events (the wire name seen for Emit is OnEmitRequested;
+        // 1,024+ arrived at one emote and were dropped as uninterpreted).
+        // The viewport's effects queue plays them on the client copy.
+        let emit_event = kind == Some("event")
+            && matches!(name, Some("OnEmitRequested" | "OnClearRequested" | "Emit" | "Clear"));
         let invoke_result = kind == Some("live_invoke_result");
         // During play, dispatch each received attribute at its position, before
         // later writes can overwrite the value observed by its signal handler.
@@ -242,8 +499,41 @@ pub(crate) fn apply_ordered(
         // if a later write in this batch changes Playing or the asset again.
         let sound_state = game.play.is_some() && kind == Some("set")
             && action.get("fields").is_some_and(|fields| fields.get("Playing").is_some() || fields.get("SoundId").is_some());
-        if !event && !client_invoke && !animation && !sound_event && !invoke_result && !attribute && !sound_state { continue; }
-        if attribute || sound_state {
+        // ValueBase.Changed carries the value, and handlers may also read it.
+        // Flush each received Value before the next action overwrites it. Do
+        // not require a resolved class here: the ValueBase may be created in
+        // the unprocessed prefix of this same batch.
+        let value_state = game.play.is_some() && kind == Some("set")
+            && action.get("fields").is_some_and(|fields| fields.get("Value").is_some());
+        // Player.Character / Humanoid.RigType / Humanoid.HipHeight changes
+        // trigger CharacterAdded and character rig rebuilds; keep them ordered
+        // at their exact point in the batch during play.
+        let character_state = game.play.is_some() && kind == Some("set")
+            && action.get("fields").is_some_and(|fields| {
+                fields.get("Character").is_some()
+                    || fields.get("RigType").is_some()
+                    || fields.get("HipHeight").is_some()
+            });
+        // Instance events this client does not interpret: a server-side
+        // particle emit or an animation signal would land here as some other
+        // schema event name. Bounded (first 16, then powers of two) so a
+        // busy schema cannot flood the log; the name is a protocol event
+        // name, not game data.
+        if kind == Some("event") && !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event {
+            static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                let class = action.get("id").and_then(Value::as_str)
+                    .and_then(|id| live.referent(id))
+                    .and_then(|r| game.doc.class_of(r))
+                    .map(|c| c.as_str().to_owned())
+                    .unwrap_or_else(|| "unresolved".to_owned());
+                log::warn!("join: event action not interpreted class={class} name={} ({n} so far)",
+                    name.unwrap_or("?"));
+            }
+        }
+        if !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event && !invoke_result && !attribute && !sound_state && !value_state && !character_state { continue; }
+        if attribute || sound_state || value_state || character_state {
             if start < index {
                 let stats = live.apply(&mut game.doc, &actions[start..index], converter);
                 written += stats.created + stats.properties + stats.removed;
@@ -282,9 +572,52 @@ pub(crate) fn apply_ordered(
                 Err(reason) => pending.refuse(reason),
             }
         } else if sound_event {
-            match SoundPlayingEvent::read(action, live, &game.doc) {
+            match SoundEvent::read(action, live, &game.doc) {
                 Ok(event) => pending.send_sound(game, event),
                 Err(reason) => pending.refuse(reason),
+            }
+        } else if tool_event {
+            // Other classes also use Activated. Only forward a received Tool
+            // with the exact zero-argument Tool event signature.
+            if let Some(event) = ToolEvent::read(action, live, &game.doc) {
+                pending.send_tool(game, event);
+            }
+        } else if emit_event {
+            rustudio_core::bench::add("fx_emit_seen", 1.0, 1);
+            match server_fx_request(action, live, &game.doc) {
+                Ok((r, req)) => {
+                    rustudio_core::bench::add("fx_emit_applied", 1.0, 1);
+                    match req {
+                        FxReq::Emit(n) => rustudio_render::effects::emit(game.doc.id, r, n),
+                        FxReq::Clear => rustudio_render::effects::clear(game.doc.id, r),
+                    }
+                }
+                Err(why) => {
+                    rustudio_core::bench::add("fx_emit_dropped", 1.0, 1);
+                    rustudio_core::bench::add(
+                        match why {
+                            FxRefusal::Unresolved => "fx_emit_unresolved",
+                            FxRefusal::NotAnEmitter => "fx_emit_not_emitter",
+                            FxRefusal::UnknownEvent => "fx_emit_unknown_name",
+                        },
+                        1.0,
+                        1,
+                    );
+                    static FX_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    let n = FX_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_power_of_two() {
+                        // (`class_of` is a `Ustr`; the log line takes a string.)
+                        let class = action.get("id").and_then(Value::as_str)
+                            .and_then(|id| live.referent(id))
+                            .and_then(|r| game.doc.class_of(r))
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "unresolved".to_owned());
+                        log::warn!(
+                            "join: fx emit not applied name={} class={class} reason={} ({n} so far)",
+                            name.unwrap_or("?"), why.as_str()
+                        );
+                    }
+                }
             }
         } else if invoke_result {
             finish_live_invoke(game, live, action);
@@ -344,7 +677,14 @@ impl Event {
     }
 
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
-        if !rt.has(self.remote) { return; }
+        if !rt.has(self.remote) {
+            static MISSING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MISSING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 3 || n.is_power_of_two() {
+                log::warn!("Live remote runtime: {n} event(s) not delivered because the receiver was absent from the runtime");
+            }
+            return;
+        }
         rt.deliver_event(self.remote, "OnClientEvent", None, &self.args,
             &|r| rt.has(r).then_some(r));
         rt.dispatch();
@@ -427,39 +767,96 @@ impl AnimationEvent {
     fn size(&self) -> usize { self.update.id.len() + 64 }
 }
 
-/// The hidden network event is a boolean property update, not Sound:Play().
-/// A true update resumes a paused sound; a false update preserves its position.
-struct SoundPlayingEvent { sound: Ref, playing: bool }
-impl SoundPlayingEvent {
+/// The hidden Sound sync events. `PlayingUpdatedFromServer` is a boolean
+/// property update, not Sound:Play(): a true update resumes a paused sound;
+/// a false update preserves its position. `TimePositionUpdatedFromServer`
+/// carries the sender's playback position in seconds — an event, not a
+/// property write, but stored like one so reads and the next Play agree,
+/// and a playing or paused sound seeks there at once (the position a late
+/// asset has to start from, instead of 0).
+enum SoundEvent {
+    Playing { sound: Ref, playing: bool },
+    Time { sound: Ref, time: f64 },
+}
+impl SoundEvent {
     fn read(action: &Value, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document) -> Result<Self> {
         let id = action.get("id").and_then(Value::as_str).ok_or("missing sound id")?;
         let sound = live.referent(id).filter(|r| doc.exists(*r) && doc.replicated_peer.contains_key(r))
             .ok_or("sound not received")?;
         if !doc.class_of(sound).is_some_and(|c| c == "Sound") { return Err("sound target has wrong class"); }
+        let name = action.get("name").and_then(Value::as_str).ok_or("missing sound event name")?;
         let args = action.get("arguments").and_then(Value::as_array).ok_or("invalid sound arguments")?;
-        if args.len() != 1 { return Err("invalid sound argument count"); }
-        let playing = args[0].as_bool().ok_or("invalid sound playing state")?;
-        Ok(Self { sound, playing })
+        match name {
+            "PlayingUpdatedFromServer" => {
+                if args.len() != 1 { return Err("invalid sound argument count"); }
+                let playing = args[0].as_bool().ok_or("invalid sound playing state")?;
+                Ok(Self::Playing { sound, playing })
+            }
+            "TimePositionUpdatedFromServer" => {
+                // The first number is the position in seconds; any second
+                // value (a server clock or a length) is not a seek.
+                let time = args.first().and_then(Value::as_f64).ok_or("invalid sound time position")?;
+                if !time.is_finite() || time < 0.0 { return Err("invalid sound time position"); }
+                Ok(Self::Time { sound, time })
+            }
+            _ => Err("unknown sound sync event"),
+        }
     }
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
-        if !rt.has(self.sound) { return; }
-        rt.notify_live_sound_playing(self.sound, self.playing);
-        rt.dispatch();
+        match *self {
+            Self::Playing { sound, playing } => {
+                if rt.has(sound) {
+                    rt.notify_live_sound_playing(sound, playing);
+                    rt.dispatch();
+                }
+            }
+            Self::Time { sound, time } => {
+                if rt.has(sound) {
+                    rt.notify_live_sound_time(sound, time);
+                    rt.dispatch();
+                }
+            }
+        }
     }
 }
 
-enum BufferedEvent { Remote(Event), ClientInvoke(ClientInvoke), Animation(AnimationEvent), Sound(SoundPlayingEvent) }
+/// Native server-to-client Tool signal. Never re-queues an outbound event.
+struct ToolEvent { tool: Ref, active: bool }
+impl ToolEvent {
+    fn read(action: &Value, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document) -> Option<Self> {
+        let id = action.get("id")?.as_str()?;
+        let tool = live.referent(id).filter(|r| doc.exists(*r) && doc.replicated_peer.contains_key(r))?;
+        if doc.class_of(tool).as_deref() != Some("Tool") || !action.get("arguments")?.as_array()?.is_empty() { return None; }
+        let active = match action.get("name")?.as_str()? { "Activated" => true, "Deactivated" => false, _ => return None };
+        Some(Self { tool, active })
+    }
+    fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
+        if rt.has(self.tool) {
+            rt.fire(self.tool, if self.active { "Activated" } else { "Deactivated" }, vec![]);
+            rt.dispatch();
+        }
+    }
+}
+
+enum BufferedEvent { Remote(Event), ClientInvoke(ClientInvoke), Animation(AnimationEvent), Sound(SoundEvent), Tool(ToolEvent) }
 impl BufferedEvent {
-    fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::ClientInvoke(e) => e.size, Self::Animation(e) => e.size(), Self::Sound(_) => 32 } }
+    fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::ClientInvoke(e) => e.size, Self::Animation(e) => e.size(), Self::Sound(_) | Self::Tool(_) => 32 } }
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
         match self {
             Self::Remote(e) => e.deliver(rt),
             Self::ClientInvoke(e) => e.deliver(rt),
             Self::Animation(e) => e.deliver(rt),
             Self::Sound(e) => e.deliver(rt),
+            Self::Tool(e) => e.deliver(rt),
         }
     }
 }
+
+// Large games can emit hundreds of reliable events before the runtime exists.
+// Keep a hard byte budget and a count bound, but do not discard small startup
+// events merely because a busy join exceeds the old global 256-row limit.
+const STARTUP_EVENT_LIMIT: usize = 2048;
+const STARTUP_EVENT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Startup buffer until the client's runtime exists. Reliable events are
 /// bounded globally; unreliable events are deliberately dropped before Play.
@@ -484,7 +881,7 @@ impl Pending {
 
     fn push_buffered(&mut self, event: BufferedEvent) {
         let size = event.size();
-        if self.queue.len() >= 256 || self.bytes.saturating_add(size) > 4 * 1024 * 1024 {
+        if self.queue.len() >= STARTUP_EVENT_LIMIT || self.bytes.saturating_add(size) > STARTUP_EVENT_BYTES {
             self.dropped += 1;
             if self.dropped <= 3 { log::warn!("join: reliable event startup queue full ({} dropped)", self.dropped); }
             return;
@@ -505,7 +902,19 @@ impl Pending {
         }
     }
 
-    fn send_sound(&mut self, game: &mut crate::game::Game, event: SoundPlayingEvent) {
+    fn send_tool(&mut self, game: &mut crate::game::Game, event: ToolEvent) {
+        if game.with_live_client(|rt| {
+            while let Some(queued) = self.queue.pop_front() {
+                self.bytes -= queued.size();
+                queued.deliver(rt);
+            }
+            event.deliver(rt);
+        }).is_none() {
+            self.push_buffered(BufferedEvent::Tool(event));
+        }
+    }
+
+    fn send_sound(&mut self, game: &mut crate::game::Game, event: SoundEvent) {
         if game.with_live_client(|rt| {
             while let Some(queued) = self.queue.pop_front() {
                 self.bytes -= queued.size();
@@ -707,7 +1116,16 @@ fn convert(value: &Value, resolve: &dyn Fn(&str) -> Option<Ref>, depth: usize) -
             let frame = rustudio_live::cframe::frame(data).ok_or("invalid remote CFrame")?;
             Ok(Xfer::CF(Xform::from_cframe(&frame)))
         }
-        _ => Err("unsupported remote datatype"),
+        _ => {
+            // The tag names a protocol datatype (safe to log); one refused
+            // value drops the whole remote argument, so say which kind.
+            static UNSUPPORTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = UNSUPPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                log::warn!("join: remote value has unsupported datatype tag={tag} ({n} so far)");
+            }
+            Err("unsupported remote datatype")
+        }
     }
 }
 
@@ -749,7 +1167,7 @@ mod tests {
             assert(workspace.ServerRenamed.ClassName == "Part")
         "#).exec().unwrap()).unwrap();
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_remote_events(), 0, "local construction is not a RemoteEvent");
     }
 
@@ -890,6 +1308,37 @@ mod tests {
         }).unwrap();
     }
 
+    /// The server's TimePosition event is validated, stored like the script
+    /// setter, and — while the sound plays — queued as an immediate seek.
+    #[test]
+    fn live_sound_time_position_event_is_validated_stored_and_seeks() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create", "id":"3:1", "node":{"id":"3:1", "class_name":"Workspace", "properties":{}}}),
+            json!({"kind":"create", "id":"3:2", "node":{"id":"3:2", "class_name":"Sound", "parent":"3:1", "properties":{"Playing":false}}}),
+            json!({"kind":"event", "id":"3:2", "name":"PlayingUpdatedFromServer", "arguments":[true]}),
+            json!({"kind":"event", "id":"3:2", "name":"TimePositionUpdatedFromServer", "arguments":[2.5, 0]}),
+            json!({"kind":"event", "id":"3:2", "name":"TimePositionUpdatedFromServer", "arguments":["bad"]}),
+            json!({"kind":"event", "id":"3:1", "name":"TimePositionUpdatedFromServer", "arguments":[1.0]}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        let sound = live.referent("3:2").unwrap();
+        assert_eq!(pending.refused, 2);
+        game.with_live_client(|rt| {
+            let w = rustudio_engine::runtime::world(&rt.lua).unwrap();
+            assert_eq!(w.requests.sounds, vec![(sound, rustudio_engine::runtime::ext::SoundCmd::Play)]);
+            assert_eq!(w.requests.sound_seeks, vec![(sound, 2.5)]);
+            assert_eq!(w.input.sound_pos.get(&sound).copied(), Some(2.5));
+            assert!(matches!(w.d().prop(sound, "TimePosition"), Some(rbx_dom_weak::types::Variant::Float64(t)) if (t - 2.5).abs() < 1e-9));
+        }).unwrap();
+    }
+
     #[test]
     fn live_combined_update_waits_for_rig_then_plays_and_stops() {
         use rustudio_engine::runtime::RunMode;
@@ -956,9 +1405,9 @@ mod tests {
         // The Play Solo delivery loop used to drain and lose this in a live tick.
         game.play_tick_hidden(1.0 / 60.0, &mut (), false);
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_remote_events(), 1);
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_remote_events(), 1, "the VM outbox was drained only once");
     }
 
@@ -991,7 +1440,7 @@ mod tests {
         game.play.as_mut().unwrap().game.gui_events.push(GuiEvent::Fire(button, "MouseButton1Click", vec![]));
         game.play_tick_hidden(1.0 / 60.0, &mut (), false);
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_remote_events(), 1);
 
         let mut pending = Pending::default();
@@ -1002,6 +1451,153 @@ mod tests {
         crate::live_bridge::replay(&mut game, &changes);
         assert_eq!(game.doc.prop(button, "Text"), Some(Variant::String("from server".into())));
         assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("from server".into())));
+    }
+
+    /// A synthetic round update: server-created PlayerGui instances plus a
+    /// server event carrying a table. This checks runtime delivery and document
+    /// state, not GPU rendering or any particular game's remote protocol.
+    #[test]
+    fn received_round_event_updates_server_created_player_gui() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant, ustr};
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(&mut game.doc, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"Players","properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"Player","name":"Fixture","parent":"1:1","properties":{}}}),
+            json!({"kind":"create","id":"1:3","node":{"id":"1:3","class_name":"PlayerGui","parent":"1:2","properties":{}}}),
+            json!({"kind":"create","id":"1:4","node":{"id":"1:4","class_name":"ScreenGui","name":"Round","parent":"1:3","properties":{"Enabled":false}}}),
+            json!({"kind":"create","id":"1:5","node":{"id":"1:5","class_name":"TextLabel","name":"Choice","parent":"1:4","properties":{"Text":"waiting"}}}),
+            json!({"kind":"create","id":"1:6","node":{"id":"1:6","class_name":"ReplicatedStorage","properties":{}}}),
+            json!({"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"RemoteEvent","name":"RoundEvent","parent":"1:6","properties":{}}}),
+        ], &mut converter);
+        let players = live.referent("1:1").unwrap();
+        let player = live.referent("1:2").unwrap();
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        let storage = live.referent("1:6").unwrap();
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            local gui = game:GetService("Players").LocalPlayer.PlayerGui.Round
+            game:GetService("ReplicatedStorage").RoundEvent.OnClientEvent:Connect(function(data)
+                gui.Enabled = data.active
+                gui.Choice.Text = data.maps[1] .. ":" .. tostring(data.seconds)
+            end)
+        "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"event","id":"1:7","name":"OnClientEvent","arguments":[
+                {"$remote_map":[["active",true],["seconds",30],["maps",{"$remote_array":["Station","Factory"]}]]}
+            ]})
+        ]);
+        assert_eq!(game.doc.prop(live.referent("1:4").unwrap(), "Enabled"), Some(Variant::Bool(true)));
+        assert_eq!(game.doc.prop(live.referent("1:5").unwrap(), "Text"), Some(Variant::String("Station:30".into())));
+        assert_eq!(pending.refused, 0);
+    }
+
+    /// A server's `ParticleEmitter:Emit(n)` / `:Clear()` replicate as the
+    /// schema events `OnEmitRequested` / `OnClearRequested` and must reach
+    /// the viewport's effects queue — 1,024+ of them arrived at one emote
+    /// and were dropped as uninterpreted. Another class's same-named event
+    /// stays uninterpreted.
+    #[test]
+    fn server_particle_emit_reaches_the_effects_queue() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(
+            &mut game.doc,
+            &[
+                json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"Part","properties":{}}}),
+                json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"ParticleEmitter","parent":"1:1","properties":{}}}),
+            ],
+            &mut converter,
+        );
+        let before = rustudio_render::effects::queued_len(game.doc.id);
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(
+            &mut game,
+            &mut live,
+            &mut converter,
+            &mut pending,
+            &mut changes,
+            &[
+                json!({"kind":"event","id":"1:2","name":"OnEmitRequested","arguments":[7.0]}),
+                json!({"kind":"event","id":"1:2","name":"OnClearRequested","arguments":[]}),
+                // Not ours: a Part's same-named event must not queue.
+                json!({"kind":"event","id":"1:1","name":"OnEmitRequested","arguments":[7.0]}),
+            ],
+        );
+        assert_eq!(
+            rustudio_render::effects::queued_len(game.doc.id),
+            before + 2,
+            "Emit and Clear queue for the emitter; the Part's event does not"
+        );
+        assert_eq!(pending.refused, 0);
+    }
+
+    /// The engine's own names and classes for replicated effect events
+    /// (RCCService 2020 `v8datamodel`: `CustomParticleEmitter::requestBurst`
+    /// → `OnEmitRequested`, `requestClear` → `OnClearRequested`,
+    /// `Trail::requestClear` → `OnClearRequested`), the count it carries,
+    /// and a refusal that says which of the three ways it failed.
+    #[test]
+    fn received_effect_events_read_the_engine_shape_and_name_their_refusal() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(
+            &mut game.doc,
+            &[
+                json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"Part","properties":{}}}),
+                json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"ParticleEmitter","parent":"1:1","properties":{}}}),
+                json!({"kind":"create","id":"1:3","node":{"id":"1:3","class_name":"Trail","parent":"1:1","properties":{}}}),
+            ],
+            &mut converter,
+        );
+        // `Emit()` with no argument is the engine's 16, not one particle.
+        let (r, req) = server_fx_request(
+            &json!({"kind":"event","id":"1:2","name":"OnEmitRequested","arguments":[]}),
+            &live, &game.doc,
+        ).unwrap();
+        assert_eq!(r, live.referent("1:2").unwrap());
+        assert!(matches!(req, FxReq::Emit(16)), "no argument reads as Emit(), 16");
+        // A boxed number is still the count.
+        let (_, req) = server_fx_request(
+            &json!({"kind":"event","id":"1:2","name":"OnEmitRequested","arguments":[{"$number":7.0}]}),
+            &live, &game.doc,
+        ).unwrap();
+        assert!(matches!(req, FxReq::Emit(7)));
+        // `Trail:Clear()` replicates the same `OnClearRequested` as an emitter's.
+        let before = rustudio_render::effects::queued_len(game.doc.id);
+        apply_ordered(
+            &mut game, &mut live, &mut converter, &mut Pending::default(), &mut Vec::new(),
+            &[json!({"kind":"event","id":"1:3","name":"OnClearRequested","arguments":[]})],
+        );
+        assert_eq!(rustudio_render::effects::queued_len(game.doc.id), before + 1, "Trail:Clear queues");
+        // A Part is not an emitter; an id this client never received is not an
+        // instance. Each says which, instead of vanishing.
+        assert_eq!(
+            server_fx_request(
+                &json!({"kind":"event","id":"1:1","name":"OnEmitRequested","arguments":[3]}),
+                &live, &game.doc,
+            ).unwrap_err(),
+            FxRefusal::NotAnEmitter
+        );
+        assert_eq!(
+            server_fx_request(
+                &json!({"kind":"event","id":"9:9","name":"OnEmitRequested","arguments":[3]}),
+                &live, &game.doc,
+            ).unwrap_err(),
+            FxRefusal::Unresolved
+        );
     }
 
     #[test]
@@ -1027,7 +1623,7 @@ mod tests {
         game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
         let id = game.with_live_client(|rt| *rt.active_invoke_ids().iter().next().unwrap()).unwrap();
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_server_calls(), 1);
         assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("waiting".into())));
         // A result for a different token must not resume this coroutine.
@@ -1062,7 +1658,7 @@ mod tests {
         "#));
         game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &rustudio_live::live::Live::new(), &handover);
+        flush_outgoing_events(&mut game, &mut rustudio_live::live::Live::new(), &handover);
         assert_eq!(handover.pending_server_calls(), 0);
         assert!(matches!(game.doc.prop(observed, "Value"), Some(Variant::String(s)) if s.contains("not received")));
         assert!(game.with_live_client(|rt| rt.active_invoke_ids().is_empty()).unwrap());
@@ -1077,22 +1673,26 @@ mod tests {
             &mut rustudio_live::snapshot::ValueConverter::default());
         let r = live.referent("1:9").unwrap();
         let mut budget = MAX_ITEMS;
-        assert_eq!(outbound_value(&Xfer::Inst(r), &live, 0, &mut budget).unwrap(), json!({"$ref":"1:9"}));
+        assert_eq!(outbound_value(&Xfer::Inst(r), &live, &doc, 0, &mut budget).unwrap(), json!({"$ref":"1:9"}));
+        // A local child must not be substituted with its replicated parent.
+        let child = doc.dom.insert(r, rbx_dom_weak::InstanceBuilder::new("Part"));
+        assert_eq!(outbound_value(&Xfer::Inst(child), &live, &doc, 0, &mut budget).unwrap(), json!({"$ref":null}));
+        assert_eq!(replicated_ancestor(child, &live, &doc), None);
         // Roblox marshals an instance the peer does not have as nil.
-        assert_eq!(outbound_value(&Xfer::Inst(Ref::new()), &live, 0, &mut budget).unwrap(), json!({"$ref":null}));
-        assert_eq!(outbound_value(&Xfer::Inst(Ref::none()), &live, 0, &mut budget).unwrap(), json!({"$ref":null}));
+        assert_eq!(outbound_value(&Xfer::Inst(Ref::new()), &live, &doc, 0, &mut budget).unwrap(), json!({"$ref":null}));
+        assert_eq!(outbound_value(&Xfer::Inst(Ref::none()), &live, &doc, 0, &mut budget).unwrap(), json!({"$ref":null}));
         let table = Xfer::Table(vec![(Xfer::Num(2.0), Xfer::Bool(false)), (Xfer::Num(1.0), Xfer::Bool(true))]);
-        assert_eq!(outbound_value(&table, &live, 0, &mut budget).unwrap(), json!({"$remote_array":[true,false]}));
-        assert!(outbound_value(&Xfer::Num(f64::NAN), &live, 0, &mut budget).is_err());
+        assert_eq!(outbound_value(&table, &live, &doc, 0, &mut budget).unwrap(), json!({"$remote_array":[true,false]}));
+        assert!(outbound_value(&Xfer::Num(f64::NAN), &live, &doc, 0, &mut budget).is_err());
         let frame = Xform { pos: Vec3::new(3.0, 4.0, 5.0), rot: glam::Mat3::from_cols(
             Vec3::new(0.0, 0.0, -1.0), Vec3::Y, Vec3::new(1.0, 0.0, 0.0)) };
-        let wire = outbound_value(&Xfer::CF(frame), &live, 0, &mut budget).unwrap();
+        let wire = outbound_value(&Xfer::CF(frame), &live, &doc, 0, &mut budget).unwrap();
         assert_eq!(wire, json!({"$cframe":{"position":[3.0,4.0,5.0],"rotation":[0.0,0.0,1.0,0.0,1.0,0.0,-1.0,0.0,0.0]}}));
         assert!(matches!(convert(&wire, &|_| None, 0), Ok(Xfer::CF(roundtrip)) if roundtrip == frame));
         let color = rbx_dom_weak::types::BrickColor::from_number(21).unwrap();
-        assert_eq!(outbound_value(&Xfer::Brick(color), &live, 0, &mut budget).unwrap(), json!({"$brickcolor":21}));
+        assert_eq!(outbound_value(&Xfer::Brick(color), &live, &doc, 0, &mut budget).unwrap(), json!({"$brickcolor":21}));
         let bad = Xform { pos: Vec3::splat(f32::NAN), ..frame };
-        assert!(outbound_value(&Xfer::CF(bad), &live, 0, &mut budget).is_err());
+        assert!(outbound_value(&Xfer::CF(bad), &live, &doc, 0, &mut budget).is_err());
     }
 
     #[test]
@@ -1185,6 +1785,40 @@ mod tests {
     }
 
     #[test]
+    fn incoming_tool_signals_reach_listeners_in_order_without_echo() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(&mut game.doc, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"ReplicatedStorage","properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"Tool","name":"Gear","parent":"1:1","properties":{}}}),
+        ], &mut converter);
+        let storage = live.referent("1:1").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue")
+            .with_name("Observed").with_property("Value", "".to_owned()));
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            local s = game:GetService("ReplicatedStorage")
+            s.Gear.Activated:Connect(function() s.Observed.Value ..= "A" end)
+            s.Gear.Deactivated:Connect(function() s.Observed.Value ..= "D" end)
+        "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"event","id":"1:2","name":"Activated","arguments":[]}),
+            json!({"kind":"event","id":"1:2","name":"Deactivated","arguments":[]}),
+            json!({"kind":"event","id":"1:2","name":"Activated","arguments":[123]}),
+        ]);
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("AD".into())));
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        flush_outgoing_events(&mut game, &mut live, &handover);
+        assert_eq!(handover.pending_remote_events(), 0);
+    }
+
+    #[test]
     fn replicated_attribute_signals_observe_each_ordered_value() {
         use rbx_dom_weak::{InstanceBuilder, types::Variant};
         use rustudio_engine::runtime::RunMode;
@@ -1216,6 +1850,74 @@ mod tests {
             json!({"kind":"attribute","id":"1:2","attribute_update":{"name":"Phase","known":true,"value":2}}),
         ]);
         assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("12".into())));
+    }
+
+    #[test]
+    fn replicated_boolean_attribute_updates_are_visible_to_live_scripts() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue")
+            .with_name("Observed").with_property("Value", "".to_owned()));
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript")
+            .with_property("Source", r#"
+                local storage = game:GetService("ReplicatedStorage")
+                storage.ChildAdded:Connect(function(child)
+                    if child.Name == "RoundState" then
+                        child:GetAttributeChangedSignal("Active"):Connect(function()
+                            storage.Observed.Value ..= tostring(child:GetAttribute("Active")) .. ","
+                        end)
+                    end
+                end)
+            "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"ReplicatedStorage","parent":null,"properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"Folder","name":"RoundState","parent":"1:1","properties":{},"attributes_known":true,"attributes":{"Active":false}}}),
+            json!({"kind":"attribute","id":"1:2","attribute_update":{"name":"Active","known":true,"value":true}}),
+            json!({"kind":"attribute","id":"1:2","attribute_update":{"name":"Active","known":true,"value":false}}),
+            json!({"kind":"attribute","id":"1:2","attribute_update":{"name":"Active","known":true,"value":true}}),
+        ]);
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("true,false,true,".into())));
+    }
+
+    #[test]
+    fn received_value_changes_reach_listeners_in_batch_order() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue")
+            .with_name("Observed").with_property("Value", "".to_owned()));
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            local storage = game:GetService("ReplicatedStorage")
+            storage.ChildAdded:Connect(function(child)
+                if child.Name == "RoundStatus" then
+                    child.Changed:Connect(function(value)
+                        storage.Observed.Value ..= value .. ":" .. child.Value .. ","
+                    end)
+                end
+            end)
+        "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"ReplicatedStorage","parent":null,"properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"StringValue","name":"RoundStatus","parent":"1:1","properties":{"Value":"lobby"}}}),
+            json!({"kind":"set","id":"1:2","fields":{"Value":"round"}}),
+            json!({"kind":"set","id":"1:2","fields":{"Value":"result"}}),
+        ]);
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("round:round,result:result,".into())));
     }
 
     #[test]
@@ -1281,8 +1983,8 @@ mod tests {
         let large_tuple = json!([["\n".repeat(MAX_BYTES)]]);
         assert!(arguments(&large_tuple, &|_| None).is_ok());
         let encoded_size = large_tuple.to_string().len();
-        let fit = 4 * 1024 * 1024 / encoded_size;
-        assert!(fit < 256);
+        let fit = STARTUP_EVENT_BYTES / encoded_size;
+        assert!(fit < STARTUP_EVENT_LIMIT);
         for _ in 0..=fit {
             let event = Event { remote: Ref::new(), args: Vec::new(), size: 0, reliable: true };
             large_pending.send(&mut game, event, &large_tuple);
@@ -1290,6 +1992,20 @@ mod tests {
         assert_eq!(large_pending.queue.len(), fit);
         assert_eq!(large_pending.dropped, 1);
         assert_eq!(large_pending.bytes, fit * encoded_size);
+    }
+
+    #[test]
+    fn startup_event_burst_stays_bounded_without_old_256_event_drop() {
+        let mut pending = Pending::default();
+        for n in 0..=STARTUP_EVENT_LIMIT {
+            pending.push(Event { remote: Ref::new(), args: vec![Xfer::Num(n as f64)], size: 8, reliable: true });
+        }
+        assert_eq!(pending.queue.len(), STARTUP_EVENT_LIMIT);
+        assert_eq!(pending.dropped, 1);
+        assert_eq!(pending.bytes, STARTUP_EVENT_LIMIT * 8);
+        for (n, event) in pending.queue.iter().enumerate() {
+            assert!(matches!(event, BufferedEvent::Remote(Event { args, .. }) if matches!(args.as_slice(), [Xfer::Num(value)] if *value == n as f64)));
+        }
     }
 
     #[test]
@@ -1353,10 +2069,10 @@ mod tests {
         let event = |reliable| Event { remote, args: vec![Xfer::Num(1.0)], size: 10, reliable };
         pending.push(event(false));
         assert_eq!(pending.queue.len(), 0);
-        for _ in 0..257 { pending.push(event(true)); }
-        assert_eq!(pending.queue.len(), 256);
+        for _ in 0..=STARTUP_EVENT_LIMIT { pending.push(event(true)); }
+        assert_eq!(pending.queue.len(), STARTUP_EVENT_LIMIT);
         assert_eq!(pending.dropped, 1);
-        assert_eq!(pending.bytes, 2560);
+        assert_eq!(pending.bytes, STARTUP_EVENT_LIMIT * 10);
     }
 
     #[test]
@@ -1407,10 +2123,11 @@ mod tests {
     #[test]
     fn enum_items_and_rays_round_trip_in_both_directions() {
         let live = rustudio_live::live::Live::new();
+        let doc = rustudio_core::doc::Document::new_place();
         let mut budget = MAX_ITEMS;
         // Roblox PartType: Ball = 0, Block = 1, Cylinder = 2.
         let item = LEnumItem::from_value("PartType", 2).expect("PartType.Cylinder in API dump");
-        let wire = outbound_value(&Xfer::EnumItem(item.clone()), &live, 0, &mut budget).unwrap();
+        let wire = outbound_value(&Xfer::EnumItem(item.clone()), &live, &doc, 0, &mut budget).unwrap();
         assert_eq!(wire, json!({"$enum":{"type":"PartType","name":"Cylinder","value":2}}));
         match convert(&wire, &|_| None, 0).unwrap() {
             Xfer::EnumItem(back) => assert_eq!(back, item),
@@ -1427,7 +2144,7 @@ mod tests {
             other => panic!("expected EnumItem, got {other:?}"),
         }
         let ray = LRay { origin: Vec3::new(1.0, 2.0, 3.0), direction: Vec3::new(0.0, -5.0, 0.5) };
-        let wire = outbound_value(&Xfer::Ray(ray), &live, 0, &mut budget).unwrap();
+        let wire = outbound_value(&Xfer::Ray(ray), &live, &doc, 0, &mut budget).unwrap();
         match convert(&wire, &|_| None, 0).unwrap() {
             Xfer::Ray(back) => assert_eq!(back, ray),
             other => panic!("expected Ray, got {other:?}"),
@@ -1472,15 +2189,15 @@ mod tests {
         game.play_tick_hidden(1.0 / 60.0, &mut (), false);
 
         let handover = rustudio_join::live_world::LiveWorld::new();
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_client_replies(), 1, "OnClientInvoke queued one reply");
-        flush_outgoing_events(&mut game, &live, &handover);
+        flush_outgoing_events(&mut game, &mut live, &handover);
         assert_eq!(handover.pending_client_replies(), 1, "reply was not emitted twice");
         // Also verify the exact values `queue_client_reply` received.
         let neon = LEnumItem::from_value("Material", 288).unwrap();
         let mut budget = MAX_ITEMS;
         assert_eq!(
-            outbound_value(&Xfer::EnumItem(neon), &live, 0, &mut budget).unwrap(),
+            outbound_value(&Xfer::EnumItem(neon), &live, &game.doc, 0, &mut budget).unwrap(),
             json!({"$enum":{"type":"Material","name":"Neon","value":288}}),
         );
         let _ = remote;
@@ -1492,6 +2209,7 @@ mod tests {
         let mut game = crate::game::Game::new(None);
         game.start_play(RunMode::Client, &mut (), false, None);
         let mut live = rustudio_live::live::Live::new();
+        let doc = rustudio_core::doc::Document::new_place();
         let mut converter = rustudio_live::snapshot::ValueConverter::default();
         let mut pending = Pending::default();
         let mut changes = Vec::new();
@@ -1504,8 +2222,9 @@ mod tests {
                 "Size":{"$vector3":[1,1,2]},
                 "CFrame":{"$cframe":{"position":[0,0,0],"rotation_id":2}}
             }}}),
+            json!({"kind":"create","id":"1:10","node":{"id":"1:10","class_name":"RemoteEvent","name":"UseGear","parent":"1:4","properties":{}}}),
             json!({"kind":"create","id":"1:6","node":{"id":"1:6","class_name":"Model","name":"Me","parent":null,"properties":{}}}),
-            json!({"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"Humanoid","parent":"1:6","properties":{"RigType":1}}}),
+            json!({"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"Humanoid","parent":"1:6","properties":{"RigType":0}}}),
             json!({"kind":"create","id":"1:8","node":{"id":"1:8","class_name":"Part","name":"HumanoidRootPart","parent":"1:6","properties":{
                 "Anchored":true,"CFrame":{"$cframe":{"position":[0,3,0],"rotation_id":2}}
             }}}),
@@ -1537,6 +2256,7 @@ mod tests {
                 tool.Equipped:Connect(function()
                     table.insert(_G.events, "equipped:" .. tostring(tool.Parent == lp.Character))
                 end)
+                tool.Activated:Connect(function() tool.UseGear:FireServer("use") end)
                 tool.Unequipped:Connect(function()
                     table.insert(_G.events, "unequipped:" .. tostring(tool.Parent == lp.Backpack))
                 end)
@@ -1549,6 +2269,7 @@ mod tests {
         let handle = live.referent("1:5").unwrap();
         let arm = live.referent("1:9").unwrap();
         assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), model, "tool parented into character on equip");
+        let first_grip = rustudio_engine::tool_grip::right_grip_of(&game.doc, tool).expect("classic R6 tool creates RightGrip");
         let hotbar = game.play_hotbar();
         assert_eq!(hotbar.len(), 1);
         assert_eq!(hotbar[0].0, "Lantern");
@@ -1566,6 +2287,7 @@ mod tests {
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         let bp = live.referent("1:3").unwrap();
         assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), bp, "unequipped tool returned to Backpack");
+        assert_ne!(game.doc.dom.get_by_ref(first_grip).map(|w| w.parent()), Some(arm), "old RightGrip removed from hand");
         assert!(!game.play_hotbar()[0].2, "hotbar no longer highlights it");
         game.with_live_client(|rt| {
             let ev: Vec<String> = rt.lua.globals().get::<mlua::Table>("_G").unwrap()
@@ -1573,6 +2295,45 @@ mod tests {
                 .sequence_values::<String>().collect::<mlua::Result<Vec<_>>>().unwrap();
             assert!(ev.iter().any(|s| s == "equipped:true"), "{ev:?}");
             assert!(ev.iter().any(|s| s == "unequipped:true"), "{ev:?}");
+        }).unwrap();
+
+        // Exercise the same local Tool a second time: classic gears can fail
+        // specifically after an unequip/re-equip cycle.
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"local lp = game:GetService("Players").LocalPlayer; lp.Character.Humanoid:EquipTool(lp.Backpack.Lantern)"#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), model, "re-equipped tool returns to character");
+        let second_grip = rustudio_engine::tool_grip::right_grip_of(&game.doc, tool).expect("classic R6 tool recreates RightGrip");
+        assert_ne!(first_grip, second_grip, "re-equip must not reuse the detached weld");
+        assert!(game.play_hotbar()[0].2, "re-equipped tool highlighted");
+        let arm_pos = rustudio_render::scene::xform_of(&game.doc, arm).unwrap().pos;
+        let handle_pos = rustudio_render::scene::xform_of(&game.doc, handle).unwrap().pos;
+        assert!((handle_pos - arm_pos).length() < 4.0, "re-equipped handle follows hand: {handle_pos:?}");
+        // A gear's local activation handler may also send an ordinary
+        // RemoteEvent. Verify that independent route.
+        game.with_live_client(|rt| {
+            rt.fire(tool, "Activated", vec![]);
+            rt.dispatch();
+        }).unwrap();
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        flush_outgoing_events(&mut game, &mut live, &handover);
+        assert_eq!(handover.pending_remote_events(), 1, "gear activation handler queues its RemoteEvent");
+        // The server can correct a locally equipped Tool back to Backpack.
+        // This must release the local weld and must not echo another parent
+        // write back to the server.
+        changes.clear();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"set","id":"1:4","fields":{"Parent":"1:3"}}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), bp, "server correction returns tool to Backpack");
+        assert_ne!(game.doc.dom.get_by_ref(second_grip).map(|w| w.parent()), Some(arm), "server correction removes local RightGrip");
+        game.with_live_client(|rt| {
+            let w = rt.world_mut().unwrap();
+            assert!(!w.outbox.iter().any(|m| matches!(&m.kind, rustudio_engine::runtime::RemoteKind::ToolParent(_))), "server correction must not echo");
         }).unwrap();
 
         // Server-initiated equip (replicated Parent change into character).
@@ -1597,8 +2358,8 @@ mod tests {
             let ev: Vec<String> = rt.lua.globals().get::<mlua::Table>("_G").unwrap()
                 .get::<mlua::Table>("events").unwrap()
                 .sequence_values::<String>().collect::<mlua::Result<Vec<_>>>().unwrap();
-            assert_eq!(ev.iter().filter(|s| s.as_str() == "equipped:true").count(), 2, "{ev:?}");
-            assert_eq!(ev.iter().filter(|s| s.as_str() == "unequipped:true").count(), 2, "{ev:?}");
+            assert_eq!(ev.iter().filter(|s| s.as_str() == "equipped:true").count(), 3, "{ev:?}");
+            assert_eq!(ev.iter().filter(|s| s.as_str() == "unequipped:true").count(), 3, "{ev:?}");
         }).unwrap();
     }
 
@@ -1617,5 +2378,76 @@ mod tests {
                 assert(game:GetService("RunService"):IsClient() == true)
             "#).exec().unwrap();
         }).unwrap();
+    }
+
+    #[test]
+    fn live_right_grip_flushes_create_prop_and_remove_with_session_scope() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"Players","parent":null,"properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"Player","name":"Me","parent":"1:1","properties":{"UserId":42}}}),
+            json!({"kind":"create","id":"1:3","node":{"id":"1:3","class_name":"Backpack","parent":"1:2","properties":{}}}),
+            json!({"kind":"create","id":"1:4","node":{"id":"1:4","class_name":"Workspace","parent":null,"properties":{}}}),
+            json!({"kind":"create","id":"1:5","node":{"id":"1:5","class_name":"Model","name":"Me","parent":"1:4","properties":{}}}),
+            json!({"kind":"create","id":"1:6","node":{"id":"1:6","class_name":"Humanoid","parent":"1:5","properties":{}}}),
+            json!({"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"Part","name":"Right Arm","parent":"1:5","properties":{}}}),
+            json!({"kind":"create","id":"1:8","node":{"id":"1:8","class_name":"Tool","name":"Sword","parent":"1:3","properties":{}}}),
+            json!({"kind":"create","id":"1:9","node":{"id":"1:9","class_name":"Part","name":"Handle","parent":"1:8","properties":{}}}),
+            json!({"kind":"set","id":"1:1","fields":{"LocalPlayer":{"$ref":"1:2"}}}),
+            json!({"kind":"set","id":"1:2","fields":{"Character":{"$ref":"1:5"}}}),
+        ]);
+        let ws = game.doc.workspace().unwrap();
+        let model = live.referent("1:5").unwrap();
+        if game.doc.dom.get_by_ref(model).unwrap().parent() != ws {
+            game.doc.dom.transfer_within(model, ws);
+        }
+        crate::live_bridge::replay(&mut game, &changes);
+
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        handover.set_counters(rustudio_join::live_world::Counters { self_peer: 7, ..Default::default() });
+
+        // Equip tool -> queues RightGripCreate and registers "7:1" in Live.
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"
+                local lp = game:GetService("Players").LocalPlayer
+                lp.Backpack.Sword.Parent = lp.Character
+            "#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+        flush_outgoing_events(&mut game, &mut live, &handover);
+        assert_eq!(handover.pending_right_grip_ops(), (1, 0, 0));
+        let tool = live.referent("1:8").unwrap();
+        let weld = rustudio_engine::tool_grip::right_grip_of(&game.doc, tool).expect("RightGrip created");
+        assert_eq!(live.id_of(weld), Some("7:1"));
+        assert!(!game.doc.replicated_peer.contains_key(&weld));
+
+        // Animate Tool.Grip -> queues RightGripChange.
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"
+                local lp = game:GetService("Players").LocalPlayer
+                lp.Character.Sword.Grip = CFrame.new(0, 0.5, -1) * CFrame.Angles(0, math.rad(45), 0)
+            "#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+        flush_outgoing_events(&mut game, &mut live, &handover);
+        assert_eq!(handover.pending_right_grip_ops(), (1, 1, 0));
+
+        // Unequip tool -> queues RightGripRemove and unregisters "7:1".
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"
+                local lp = game:GetService("Players").LocalPlayer
+                lp.Character.Sword.Parent = lp.Backpack
+            "#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+        flush_outgoing_events(&mut game, &mut live, &handover);
+        assert_eq!(handover.pending_right_grip_ops(), (1, 1, 1));
+        assert_eq!(live.id_of(weld), None);
     }
 }

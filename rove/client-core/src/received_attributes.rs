@@ -49,7 +49,7 @@ fn decode(value: &Value) -> Result<Map<String, Value>, WireError> {
     Ok(result)
 }
 
-pub(crate) fn snapshot(blob: &Value) -> Map<String, Value> {
+pub fn snapshot(blob: &Value) -> Map<String, Value> {
     let mut map = Map::with_capacity(2);
     match decode(blob) {
         Ok(values) => {

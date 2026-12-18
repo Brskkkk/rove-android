@@ -430,26 +430,63 @@ impl Endpoint<endpoint_side::Client> {
             ));
         };
 
+        // Check the HTTP/3 CONNECT status *before* capability parsing so a
+        // non-2xx rejection (403, 429, 502, 503, ...) reports the real HTTP
+        // status instead of being mislabelled as a missing capability header.
+        if !session_response.code().is_successful() {
+            let status_code = session_response.code().into_inner();
+            return Err(ConnectingError::SessionRejectedStatus(status_code));
+        }
+
         let capability_negotiation = if let Some(client_offer) = capability_offer {
+            let raw_caps = header_case_insensitive(
+                session_response.headers().as_ref(),
+                "x-rbx-capabilities",
+            );
             let server_mask = if session_response.code() == wtransport_proto::ids::StatusCode::OK {
-                parse_capability_mask(session_response.headers().get("x-rbx-capabilities"))
+                parse_capability_mask(raw_caps)
             } else {
                 None
             };
             let Some(server_mask) = server_mask else {
+                let status_code = session_response.code().into_inner();
+                let reason = match raw_caps {
+                    None => {
+                        let mut names: Vec<&str> = session_response
+                            .headers()
+                            .as_ref()
+                            .keys()
+                            .map(String::as_str)
+                            .collect();
+                        names.sort_unstable();
+                        format!("x-rbx-capabilities absent (headers: [{}])", names.join(", "))
+                    }
+                    Some(v) => {
+                        let trimmed = v.trim();
+                        let hex = trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+                        format!(
+                            "x-rbx-capabilities malformed (len={}, ascii_hex={hex})",
+                            trimmed.len()
+                        )
+                    }
+                };
                 quic_connection.close(
                     varint_w2q(ErrorCode::RequestRejected.to_code()),
                     b"server capabilities missing or malformed",
                 );
-                return Err(ConnectingError::ServerCapabilitiesMismatch);
+                return Err(ConnectingError::ServerCapabilitiesInvalid {
+                    status: status_code,
+                    reason,
+                });
             };
             Some(CapabilityNegotiation::new(client_offer, server_mask))
         } else if let Some(expected) = expected_capabilities.as_deref() {
+            let raw_caps = header_case_insensitive(
+                session_response.headers().as_ref(),
+                "x-rbx-capabilities",
+            );
             if session_response.code() != wtransport_proto::ids::StatusCode::OK
-                || !capabilities_match(
-                    session_response.headers().get("x-rbx-capabilities"),
-                    expected,
-                )
+                || !capabilities_match(raw_caps, expected)
             {
                 quic_connection.close(
                     varint_w2q(ErrorCode::RequestRejected.to_code()),
@@ -462,17 +499,13 @@ impl Endpoint<endpoint_side::Client> {
             None
         };
 
-        if session_response.code().is_successful() {
-            match driver.register_session(stream_session).await {
-                Ok(()) => {}
-                Err(driver_error) => {
-                    return Err(ConnectingError::ConnectionError(
-                        ConnectionError::with_driver_error(driver_error, &quic_connection),
-                    ))
-                }
+        match driver.register_session(stream_session).await {
+            Ok(()) => {}
+            Err(driver_error) => {
+                return Err(ConnectingError::ConnectionError(
+                    ConnectionError::with_driver_error(driver_error, &quic_connection),
+                ))
             }
-        } else {
-            return Err(ConnectingError::SessionRejected);
         }
 
         Ok(Connection::new(
@@ -523,14 +556,28 @@ impl std::fmt::Debug for ConnectOptions {
     }
 }
 
+fn header_case_insensitive<'a>(
+    headers: &'a HashMap<String, String>,
+    name: &str,
+) -> Option<&'a str> {
+    if let Some(v) = headers.get(name) {
+        return Some(v.as_str());
+    }
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
 fn capabilities_match(response: Option<&str>, expected: &str) -> bool {
     response.is_some_and(|value| {
+        let value = value.trim();
         value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) && value == expected
     })
 }
 
 fn parse_capability_mask(response: Option<&str>) -> Option<u64> {
-    let value = response?;
+    let value = response?.trim();
     if value.len() != 16 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
@@ -736,6 +783,16 @@ mod codex_transport_patch_tests {
         assert_eq!(
             parse_capability_mask(Some("000000000000aBcD")),
             Some(0xabcd)
+        );
+        assert_eq!(
+            parse_capability_mask(Some("  0000000000100000\r\n")),
+            Some(0x10_0000)
+        );
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("X-Rbx-Capabilities".to_string(), "0000000000100000".to_string());
+        assert_eq!(
+            super::header_case_insensitive(&headers, "x-rbx-capabilities"),
+            Some("0000000000100000")
         );
     }
 

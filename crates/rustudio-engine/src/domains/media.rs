@@ -314,6 +314,11 @@ enum Load {
     Decode(std::sync::mpsc::Receiver<Result<Arc<Pcm>, String>>),
 }
 
+enum LoadLen {
+    Fetch(u64, bool),
+    Measure(std::sync::mpsc::Receiver<Result<f64, String>>),
+}
+
 #[derive(Default)]
 struct PlayerState {
     asset: String,
@@ -344,8 +349,15 @@ struct Action {
 pub struct Media {
     wires: HashMap<Ref, WireRec>,
     wire_order: Vec<Ref>,
-    /// Wirable instances in the DataModel at the last scan, by class.
+    /// Wirable instances in the DataModel at the last scan, by class (excluding
+    /// `Sound` so per-frame audio/video stepping never clones hundreds of Sounds).
     nodes: Vec<(Ref, String)>,
+    /// Pre-bucketed Refs from the last scan for O(1) idle checks and zero-clone stepping.
+    audio_players: Vec<Ref>,
+    video_frames: Vec<Ref>,
+    video_displays: Vec<Ref>,
+    has_audio_device_output: bool,
+    has_audio_analyzer: bool,
     scanned_at: f64,
     /// Wires and wirable instances, kept from the document's change journal.
     index: Option<rustudio_core::doc::ClassIndex>,
@@ -363,7 +375,7 @@ pub struct Media {
     /// Last SoundId seen for each Sound, including failed and empty ids.
     sound_assets: HashMap<Ref, String>,
     /// Sounds whose SoundId is loading for Sound.Loaded / TimeLength.
-    sound_loads: HashMap<Ref, (String, Option<Load>)>,
+    sound_loads: HashMap<Ref, (String, Option<LoadLen>)>,
     pub misc: misc::MiscState,
 }
 
@@ -373,6 +385,11 @@ impl Default for Media {
             wires: HashMap::new(),
             wire_order: Vec::new(),
             nodes: Vec::new(),
+            audio_players: Vec::new(),
+            video_frames: Vec::new(),
+            video_displays: Vec::new(),
+            has_audio_device_output: false,
+            has_audio_analyzer: false,
             scanned_at: f64::NEG_INFINITY,
             index: None,
             players: HashMap::new(),
@@ -398,7 +415,23 @@ fn media(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, Media>> {
 
 // ------------------------------------------------------------ decoded audio
 
+/// Cap the global planar f32 PCM cache (used by `AudioPlayer` / waveform APIs)
+/// so places with many long tracks do not grow `RssAnon` unboundedly.
+const PCM_BUDGET_BYTES: usize = if cfg!(target_os = "android") {
+    32 * 1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
+
 static PCM: Mutex<Option<HashMap<String, Arc<Pcm>>>> = Mutex::new(None);
+static PCM_LRU: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
+/// Lightweight duration cache (8 bytes per sound) for legacy `Sound.TimeLength`
+/// so `Sound` instances never need to decode and pin tens of MB of raw PCM.
+static SOUND_LEN: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
+
+fn pcm_bytes(p: &Pcm) -> usize {
+    p.chans.iter().map(|c| c.len() * std::mem::size_of::<f32>()).sum()
+}
 
 fn pcm_cached(id: &str) -> Option<Arc<Pcm>> {
     if !audio_allowed(id) {
@@ -407,9 +440,42 @@ fn pcm_cached(id: &str) -> Option<Arc<Pcm>> {
     PCM.lock().ok()?.as_ref()?.get(id).cloned()
 }
 
+fn sound_len_cached(id: &str) -> Option<f64> {
+    if !audio_allowed(id) {
+        return None;
+    }
+    if let Some(p) = PCM.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(id).cloned())) {
+        return Some(p.len_secs());
+    }
+    SOUND_LEN.lock().ok()?.as_ref()?.get(id).copied()
+}
+
+fn sound_len_store(id: &str, secs: f64) {
+    if let Ok(mut g) = SOUND_LEN.lock() {
+        g.get_or_insert_with(HashMap::new).insert(id.to_string(), secs);
+    }
+}
+
 fn pcm_store(id: &str, p: Arc<Pcm>) {
+    sound_len_store(id, p.len_secs());
     if let Ok(mut g) = PCM.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id.to_string(), p);
+        let map = g.get_or_insert_with(HashMap::new);
+        map.insert(id.to_string(), p);
+        let mut total: usize = map.values().map(|v| pcm_bytes(v)).sum();
+        if let Ok(mut lru) = PCM_LRU.lock() {
+            lru.retain(|k| k != id);
+            lru.push_back(id.to_string());
+            while total > PCM_BUDGET_BYTES && map.len() > 1 {
+                let Some(old) = lru.pop_front() else { break };
+                if old == id {
+                    lru.push_back(old);
+                    break;
+                }
+                if let Some(evicted) = map.remove(&old) {
+                    total = total.saturating_sub(pcm_bytes(&evicted));
+                }
+            }
+        }
     }
 }
 
@@ -419,10 +485,107 @@ enum Got {
     Failed(String),
 }
 
+enum GotLen {
+    Ready(f64),
+    Pending(LoadLen),
+    Failed,
+}
+
 struct DecodeJob {
     id: String,
     bytes: Arc<Vec<u8>>,
     result: std::sync::mpsc::Sender<Result<Arc<Pcm>, String>>,
+}
+
+struct DurationJob {
+    id: String,
+    bytes: Arc<Vec<u8>>,
+    result: std::sync::mpsc::Sender<Result<f64, String>>,
+}
+
+fn duration_jobs() -> &'static std::sync::mpsc::Sender<DurationJob> {
+    static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<DurationJob>> = std::sync::OnceLock::new();
+    JOBS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DurationJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..2 {
+            let rx = rx.clone();
+            std::thread::spawn(move || loop {
+                let job = { rx.lock().unwrap().recv() };
+                let Ok(job) = job else { break };
+                let measured = match sound_len_cached(&job.id) {
+                    Some(secs) => Ok(secs),
+                    None => crate::audio::decode_length(&job.bytes).map(|secs| {
+                        sound_len_store(&job.id, secs);
+                        secs
+                    }),
+                };
+                let _ = job.result.send(measured);
+            });
+        }
+        tx
+    })
+}
+
+fn measure_len(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> GotLen {
+    if (eager || rustudio_core::sim_clock::on()) && bytes.len() < 1 << 21 {
+        return match crate::audio::decode_length(&bytes) {
+            Ok(secs) => {
+                sound_len_store(id, secs);
+                GotLen::Ready(secs)
+            }
+            Err(_) => GotLen::Failed,
+        };
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = DurationJob { id: id.to_owned(), bytes, result: tx };
+    match duration_jobs().send(job) {
+        Ok(()) => GotLen::Pending(LoadLen::Measure(rx)),
+        Err(_) => GotLen::Failed,
+    }
+}
+
+fn start_load_len(id: &str, eager: bool) -> GotLen {
+    if !audio_allowed(id) {
+        return GotLen::Failed;
+    }
+    if let Some(secs) = sound_len_cached(id) {
+        return GotLen::Ready(secs);
+    }
+    if let Some(path) = rustudio_core::assets::resolve(id, None) {
+        return match std::fs::read(&path) {
+            Ok(b) => measure_len(id, Arc::new(b), eager),
+            Err(_) => GotLen::Failed,
+        };
+    }
+    match rustudio_core::assets::asset_ref(id) {
+        Some(a) => poll_fetch_len(id, a.id, eager),
+        None => GotLen::Failed,
+    }
+}
+
+fn poll_fetch_len(id: &str, asset: u64, eager: bool) -> GotLen {
+    match rustudio_core::assets::public_ready(asset) {
+        None => GotLen::Pending(LoadLen::Fetch(asset, eager)),
+        Some(Err(_)) => GotLen::Failed,
+        Some(Ok(())) => match rustudio_core::assets::public_prefetch(asset) {
+            rustudio_core::assets::Fetch::Ready(b) => measure_len(id, b, eager),
+            rustudio_core::assets::Fetch::Pending => GotLen::Pending(LoadLen::Fetch(asset, eager)),
+            rustudio_core::assets::Fetch::Unavailable(_) => GotLen::Failed,
+        },
+    }
+}
+
+fn poll_load_len(id: &str, l: LoadLen) -> GotLen {
+    match l {
+        LoadLen::Fetch(a, eager) => poll_fetch_len(id, a, eager),
+        LoadLen::Measure(rx) => match rx.try_recv() {
+            Ok(Ok(secs)) => GotLen::Ready(secs),
+            Ok(Err(_)) => GotLen::Failed,
+            Err(std::sync::mpsc::TryRecvError::Empty) => GotLen::Pending(LoadLen::Measure(rx)),
+            Err(_) => GotLen::Failed,
+        },
+    }
 }
 
 fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
@@ -792,9 +955,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     clear_sound_asset(lua, r)?;
                 } else {
                     let got = if id.starts_with("rbxasset://") {
-                        Some(start_load(&id, true))
+                        Some(start_load_len(&id, true))
                     } else {
-                        pcm_cached(&id).map(Got::Ready)
+                        sound_len_cached(&id).map(GotLen::Ready)
                     };
                     update_sound_asset(lua, r, id, got)?;
                 }
@@ -1088,39 +1251,89 @@ fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
         .index
         .take()
         .unwrap_or_else(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::Media));
-    let (wires, nodes): (Vec<Ref>, Vec<(Ref, String)>) = {
+    let (wires, nodes, sounds, audio_players, video_frames, video_displays, has_audio_device_output, has_audio_analyzer) = {
         let mut w = world(lua)?;
         let d = w.dm();
         index.update(d, |c| c == "Wire" || WIRABLE.contains(&c) || matches!(c, "Sound" | "VideoFrame"));
         let mut wires = Vec::new();
         let mut nodes = Vec::new();
+        let mut sounds = Vec::new();
+        let mut audio_players = Vec::new();
+        let mut video_frames = Vec::new();
+        let mut video_displays = Vec::new();
+        let mut has_audio_device_output = false;
+        let mut has_audio_analyzer = false;
         for r in index.list() {
             let Some(i) = d.dom.get_by_ref(*r) else { continue };
             let c = i.class.as_str();
             if c == "Wire" {
                 wires.push(*r);
+            } else if c == "Sound" {
+                sounds.push(*r);
             } else {
+                match c {
+                    "AudioPlayer" => audio_players.push(*r),
+                    "VideoFrame" => video_frames.push(*r),
+                    "VideoDisplay" => video_displays.push(*r),
+                    "AudioDeviceOutput" => has_audio_device_output = true,
+                    "AudioAnalyzer" => has_audio_analyzer = true,
+                    _ => {}
+                }
                 nodes.push((*r, c.to_string()));
             }
         }
-        (wires, nodes)
+        (
+            wires,
+            nodes,
+            sounds,
+            audio_players,
+            video_frames,
+            video_displays,
+            has_audio_device_output,
+            has_audio_analyzer,
+        )
     };
-    {
+    let dirty_sounds: Vec<(Ref, String)> = {
         let w = world(lua)?;
         let d = w.d();
-        media(lua)?.sound_assets.retain(|r, _| d.exists(*r));
-    }
-    for (r, class) in &nodes {
-        if class == "Sound" && in_dm(world(lua)?.d(), *r) {
-            let id = pstr(world(lua)?.d(), *r, "SoundId");
-            update_sound_asset(lua, *r, id, None)?;
+        let mut m = media(lua)?;
+        m.sound_assets.retain(|r, _| d.exists(*r));
+        let sound_id_key = rustudio_core::ukey!("SoundId");
+        let mut dirty = Vec::new();
+        for r in sounds {
+            if !in_dm(d, r) {
+                continue;
+            }
+            let id_ref = d
+                .dom
+                .get_by_ref(r)
+                .and_then(|i| i.properties.get(&sound_id_key))
+                .map(|v| match v {
+                    Variant::String(s) => s.as_str(),
+                    Variant::ContentId(c) => c.as_str(),
+                    Variant::Content(c) => c.as_uri().unwrap_or(""),
+                    _ => "",
+                })
+                .unwrap_or("");
+            if m.sound_assets.get(&r).map(String::as_str) != Some(id_ref) {
+                dirty.push((r, id_ref.to_string()));
+            }
         }
+        dirty
+    };
+    for (r, id) in dirty_sounds {
+        update_sound_asset(lua, r, id, None)?;
     }
     let fresh: Vec<Ref> = {
         let mut m = media(lua)?;
         m.index = Some(index);
         m.scanned_at = now;
         m.nodes = nodes;
+        m.audio_players = audio_players;
+        m.video_frames = video_frames;
+        m.video_displays = video_displays;
+        m.has_audio_device_output = has_audio_device_output;
+        m.has_audio_analyzer = has_audio_analyzer;
         wires.iter().filter(|w| !m.wires.contains_key(w)).copied().collect()
     };
     for w in fresh {
@@ -1759,31 +1972,37 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     let due: Vec<Action> = {
         let mut m = media(lua)?;
         m.mixer_time += dt;
-        let t = m.mixer_time;
-        let (due, keep): (Vec<Action>, Vec<Action>) = std::mem::take(&mut m.actions).into_iter().partition(|a| a.at <= t);
-        m.actions = keep;
-        due
+        if m.actions.is_empty() {
+            Vec::new()
+        } else {
+            let t = m.mixer_time;
+            let (due, keep): (Vec<Action>, Vec<Action>) =
+                std::mem::take(&mut m.actions).into_iter().partition(|a| a.at <= t);
+            m.actions = keep;
+            due
+        }
     };
     for a in due {
         set_playing(lua, a.target, a.play)?;
     }
     // Wires: Connected may change with ancestry.
-    let wires = media(lua)?.wire_order.clone();
-    let exists: Vec<Ref> = {
-        let w = world(lua)?;
-        wires.into_iter().filter(|r| w.d().exists(*r)).collect()
-    };
-    for wr in &exists {
-        let stale = {
-            let now = wire_ends(world(lua)?.d(), *wr);
-            media(lua)?.wires.get(wr).is_some_and(|r| r.seen.as_ref() != Some(&now))
+    let has_wires = !media(lua)?.wire_order.is_empty();
+    if has_wires {
+        let wires = media(lua)?.wire_order.clone();
+        let exists: Vec<Ref> = {
+            let w = world(lua)?;
+            wires.into_iter().filter(|r| w.d().exists(*r)).collect()
         };
-        if stale {
-            validate(lua, *wr, false)?;
+        for wr in &exists {
+            let stale = {
+                let now = wire_ends(world(lua)?.d(), *wr);
+                media(lua)?.wires.get(wr).is_some_and(|r| r.seen.as_ref() != Some(&now))
+            };
+            if stale {
+                validate(lua, *wr, false)?;
+            }
+            sync_wire(lua, *wr)?;
         }
-        sync_wire(lua, *wr)?;
-    }
-    {
         // Forget destroyed wires (after their last WiringChanged).
         let mut m = media(lua)?;
         let keep: HashSet<Ref> = exists.iter().copied().collect();
@@ -1795,25 +2014,34 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             }
         }
     }
-    let nodes = media(lua)?.nodes.clone();
     // Players found in the DataModel load their assets; pending loads poll.
-    for (r, c) in &nodes {
-        if c == "AudioPlayer" {
-            ensure_player(lua, *r)?;
+    let audio_players = {
+        let m = media(lua)?;
+        if m.audio_players.is_empty() {
+            Vec::new()
+        } else {
+            m.audio_players.clone()
         }
+    };
+    for r in audio_players {
+        ensure_player(lua, r)?;
     }
     let pending: Vec<(Ref, String, Load)> = {
         let mut m = media(lua)?;
-        m.players
-            .iter_mut()
-            .filter_map(|(r, p)| p.loading.take().map(|l| (*r, p.asset.clone(), l)))
-            .collect()
+        if m.players.is_empty() {
+            Vec::new()
+        } else {
+            m.players
+                .iter_mut()
+                .filter_map(|(r, p)| p.loading.take().map(|l| (*r, p.asset.clone(), l)))
+                .collect()
+        }
     };
     for (r, id, l) in pending {
         let got = poll_load(&id, l);
         finish_load(lua, r, got)?;
     }
-    {
+    if !media(lua)?.sound_loads.is_empty() {
         let _scope = rustudio_core::bench::scope("media_sound_loads");
         sound_loads(lua)?;
     }
@@ -1822,27 +2050,38 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // Render the graph for this frame. The side that plays it (a client, or
     // a session with no peer) runs on the device's clock like Studio's mixer
     // thread (audio::graph_demand); otherwise by game time.
-    let device = {
+    let (has_sinks, device, has_players) = {
         let w = world(lua)?;
-        (w.side == Side::Client || !w.has_peer) && nodes.iter().any(|(_, c)| c == "AudioDeviceOutput")
+        let m = media(lua)?;
+        let client = w.side == Side::Client;
+        let has_sinks = m.has_audio_device_output || (client && m.has_audio_analyzer);
+        let device = (client || !w.has_peer) && m.has_audio_device_output;
+        (has_sinks, device, !m.players.is_empty())
     };
     let demand = if device { crate::audio::graph_demand() } else { None };
-    let (drop, n) = match demand {
-        Some((drop, keep)) => (drop, drop + keep),
-        None => {
-            let mut m = media(lua)?;
-            let exact = dt * dsp::RATE as f64 + m.carry;
-            let n = exact.floor().max(0.0);
-            m.carry = exact - n;
-            (0, (n as usize).min(dsp::RATE as usize / 4))
+    let (drop, n) = if !has_sinks && !has_players {
+        (0, 0)
+    } else {
+        match demand {
+            Some((drop, keep)) => (drop, drop + keep),
+            None => {
+                let mut m = media(lua)?;
+                let exact = dt * dsp::RATE as f64 + m.carry;
+                let n = exact.floor().max(0.0);
+                m.carry = exact - n;
+                (0, (n as usize).min(dsp::RATE as usize / 4))
+            }
         }
     };
-    if n > 0 {
+    if n > 0 && has_sinks {
+        let nodes = media(lua)?.nodes.clone();
         render(lua, &nodes, n, drop, demand.is_some())?;
     }
     // Players advance by exactly what was rendered, so TimePosition, Ended
     // and the audio agree.
-    advance_players(lua, n as f64 / dsp::RATE as f64)?;
+    if has_players {
+        advance_players(lua, n as f64 / dsp::RATE as f64)?;
+    }
     Ok(())
 }
 
@@ -1886,9 +2125,9 @@ pub fn touch_sound(lua: &Lua, r: Ref) -> mlua::Result<()> {
     let got = if id.trim().is_empty() {
         None
     } else if id.starts_with("rbxasset://") {
-        Some(start_load(&id, true))
+        Some(start_load_len(&id, true))
     } else {
-        pcm_cached(&id).map(Got::Ready)
+        sound_len_cached(&id).map(GotLen::Ready)
     };
     update_sound_asset(lua, r, id, got)
 }
@@ -1903,7 +2142,7 @@ pub fn clear_sound_asset(lua: &Lua, r: Ref) -> mlua::Result<()> {
     Ok(())
 }
 
-fn update_sound_asset(lua: &Lua, r: Ref, id: String, got: Option<Got>) -> mlua::Result<()> {
+fn update_sound_asset(lua: &Lua, r: Ref, id: String, got: Option<GotLen>) -> mlua::Result<()> {
     {
         let mut m = media(lua)?;
         if m.sound_assets.get(&r) == Some(&id) {
@@ -1924,7 +2163,7 @@ fn update_sound_asset(lua: &Lua, r: Ref, id: String, got: Option<Got>) -> mlua::
 }
 
 fn sound_loads(lua: &Lua) -> mlua::Result<()> {
-    let items: Vec<(Ref, String, Option<Load>)> = {
+    let items: Vec<(Ref, String, Option<LoadLen>)> = {
         let mut m = media(lua)?;
         m.sound_loads.drain().map(|(r, (id, l))| (r, id, l)).collect()
     };
@@ -1933,26 +2172,26 @@ fn sound_loads(lua: &Lua) -> mlua::Result<()> {
             continue;
         }
         let got = match l {
-            Some(l) => poll_load(&id, l),
-            None => start_load(&id, false),
+            Some(l) => poll_load_len(&id, l),
+            None => start_load_len(&id, false),
         };
         finish_sound_load(lua, r, id, got)?;
     }
     Ok(())
 }
 
-fn finish_sound_load(lua: &Lua, r: Ref, id: String, got: Got) -> mlua::Result<()> {
+fn finish_sound_load(lua: &Lua, r: Ref, id: String, got: GotLen) -> mlua::Result<()> {
     match got {
-        Got::Ready(pcm) => {
+        GotLen::Ready(secs) => {
             let v = Value::String(lua.create_string(&id)?);
             let mut w = world(lua)?;
-            w.input.sound_len.insert(r, pcm.len_secs());
+            w.input.sound_len.insert(r, secs);
             w.fire(r, "Loaded", vec![v]);
         }
-        Got::Pending(load) => {
+        GotLen::Pending(load) => {
             media(lua)?.sound_loads.insert(r, (id, Some(load)));
         }
-        Got::Failed(_) => {
+        GotLen::Failed => {
             world(lua)?.input.sound_len.remove(&r);
         }
     }
@@ -2137,8 +2376,8 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], n: usize, drop: usize, device: boo
 
 fn local_player(w: &World) -> Option<Ref> {
     let d = w.d();
-    let players = d.dom.descendants().find(|i| i.class.as_str() == "Players")?;
-    match d.prop(players.referent(), "LocalPlayer") {
+    let players = d.find_child(d.dom.root_ref(), "Players")?;
+    match d.prop(players, "LocalPlayer") {
         Some(Variant::Ref(r)) if !r.is_none() => Some(r),
         _ => None,
     }
@@ -2220,7 +2459,7 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
                 let speed = {
                     let w = world(lua)?;
                     let d = w.d();
-                    let ws = d.dom.descendants().find(|i| i.class.as_str() == "Workspace").map(|i| i.referent());
+                    let ws = d.workspace();
                     match ws.and_then(|ws| d.prop(ws, "GlobalWind")) {
                         Some(Variant::Vector3(v)) => (v.x * v.x + v.y * v.y + v.z * v.z).sqrt(),
                         _ => 0.0,

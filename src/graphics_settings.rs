@@ -46,8 +46,13 @@ impl Editor {
                 ui.label(RichText::new("No GPU renderer").strong());
             }
         }
-        if rustudio_core::rustudio_settings::weak_gpu() {
+        let weak = rustudio_core::rustudio_settings::weak_gpu();
+        if weak {
             ui.small("Weak-GPU mode: Automatic quality starts at its lowest level and climbs as frame times allow (RUSTUDIO_LOWEND=0 turns it off).");
+        }
+        #[cfg(target_os = "android")]
+        if let Some(cap) = rustudio_render::gpu_caps::android_auto_quality_cap(weak) {
+            ui.small(format!("Automatic quality stops at level {cap} to avoid costly effects. Manual quality is not capped."));
         }
         ui.small(RichText::new("Graphics quality, 3D resolution, shading detail, shadows and the frame limit: File > Studio Settings > rustudio > Performance.").weak());
         #[cfg(target_os = "android")]

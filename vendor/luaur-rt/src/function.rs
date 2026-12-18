@@ -324,12 +324,10 @@ impl Function {
     unsafe fn is_lua_closure(&self) -> bool {
         let state = self.reference.lua().state();
         unsafe {
-            // The function is on top of the stack (index -1). Ask lua_getinfo
-            // about it via the ">" level convention: push the function and use
-            // option ">" so it pops the function and reads its info.
-            lua_pushvalue(state, -1);
+            // Luau accepts a negative stack index directly. Unlike Lua's
+            // debug API, lua_getinfo does not consume the input function.
             let mut ar: LuaDebug = core::mem::zeroed();
-            let opt = c">s";
+            let opt = c"s";
             let ok = lua_getinfo(state, -1, opt.as_ptr() as *const c_char, &mut ar);
             if ok == 0 {
                 return false;
@@ -350,11 +348,11 @@ impl Function {
         unsafe {
             self.reference.push();
             let mut ar: LuaDebug = core::mem::zeroed();
-            // Options: n=name, s=source/what/linedefined, a=params/vararg,
-            // u=upvalues. The ">" prefix pops the function from the stack and
-            // reads info about it.
-            let opt = c">nsau";
+            // Luau's negative level inspects the function without popping it.
+            // Options: n=name, s=source, a=params/vararg, u=upvalues.
+            let opt = c"nsau";
             let ok = lua_getinfo(state, -1, opt.as_ptr() as *const c_char, &mut ar);
+            lua_pop(state, 1);
             if ok == 0 {
                 return FunctionInfo::default();
             }

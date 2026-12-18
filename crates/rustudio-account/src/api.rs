@@ -257,25 +257,39 @@ mod asset_tests {
     }
 }
 
+fn build_anonymous_agent() -> ureq::Agent {
+    let config = crate::web::install(ureq::Agent::config_builder())
+        .http_status_as_error(false)
+        .timeout_resolve(Some(std::time::Duration::from_secs(15)))
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
+        .timeout_per_read(Some(std::time::Duration::from_secs(60)))
+        .max_idle_connections_per_host(8)
+        .max_idle_connections(24)
+        .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
+        .build();
+    crate::http::agent(config)
+}
+
+static ANONYMOUS_AGENT: std::sync::LazyLock<std::sync::RwLock<ureq::Agent>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(build_anonymous_agent()));
+
 /// The anonymous agent, one for the process: an agent is its connection
 /// pool, and a fresh one per asset paid DNS, TCP and TLS twice per asset
 /// (descriptor, then CDN) — most of an asset's time on a long-latency
 /// mobile link. Clones share the pool.
 pub fn agent() -> ureq::Agent {
-    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
-        let config = crate::web::install(ureq::Agent::config_builder())
-            .http_status_as_error(false)
-            .timeout_resolve(Some(std::time::Duration::from_secs(15)))
-            .timeout_connect(Some(std::time::Duration::from_secs(10)))
-            .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
-            .timeout_per_read(Some(std::time::Duration::from_secs(60)))
-            .max_idle_connections_per_host(8)
-            .max_idle_connections(24)
-            .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
-            .build();
-        crate::http::agent(config)
-    });
-    AGENT.clone()
+    ANONYMOUS_AGENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Drops idle pooled TCP/TLS sockets in the shared anonymous HTTP agent.
+/// Call when the device switches or recovers Wi-Fi/mobile connectivity so
+/// new requests do not hit dead sockets bound to an old interface.
+pub fn reset_agent_pool() {
+    *ANONYMOUS_AGENT.write().unwrap_or_else(|e| e.into_inner()) = build_anonymous_agent();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,6 +347,13 @@ impl SignedOut {
             ),
             SignedOut::Rejected(why) => why.clone(),
         }
+    }
+
+    /// True when the saved session could not be checked because Roblox was
+    /// unreachable (e.g. Wi-Fi offline / OS network error) rather than because
+    /// the cookie is missing or refused by Roblox.
+    pub fn is_network_error(&self) -> bool {
+        matches!(self, SignedOut::Rejected(why) if why.contains("could not reach Roblox:"))
     }
 }
 
@@ -640,4 +661,26 @@ pub fn headshots(user_ids: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod network_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn signed_out_distinguishes_network_errors_from_auth_refusals() {
+        let net = SignedOut::Rejected(
+            "signed out (could not reach Roblox: io: Network is unreachable (os error 101))".into(),
+        );
+        assert!(net.is_network_error());
+        assert!(!SignedOut::NoCookie.is_network_error());
+        assert!(
+            !SignedOut::Rejected(
+                "signed out (Roblox did not accept the saved session: HTTP 401)".into()
+            )
+            .is_network_error()
+        );
+        reset_agent_pool();
+        let _ = agent();
+    }
 }

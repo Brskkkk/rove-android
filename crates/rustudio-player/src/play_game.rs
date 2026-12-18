@@ -50,6 +50,8 @@ struct Equipped {
     tool: Ref,
     /// Each tool part relative to the handle.
     offsets: Vec<(Ref, Xform)>,
+    /// Last structural revision observed for a live, replicated tool.
+    tree_revision: u64,
     client_told: bool,
 }
 
@@ -60,6 +62,113 @@ fn tool_handle(d: &Document, tool: Ref) -> Option<Ref> {
     d.dom.get_by_ref(tool)?.children().iter().copied().find(|c| {
         d.dom.get_by_ref(*c).is_some_and(|i| i.name == "Handle" && doc::is_a(&i.class, "BasePart"))
     })
+}
+
+/// Capture the currently received parts relative to the received Handle.
+/// Prefers explicit enabled rigid joints inside the Tool (WeldConstraint
+/// `CFrame0`, Weld/Motor6D `C0 * C1⁻¹`, RigidConstraint/AnimationConstraint
+/// attachment frames) via BFS from `Handle`, falling back to raw CFrame deltas
+/// only for parts without an explicit joint path.
+fn tool_part_offsets_tagged(doc: &Document, tool: Ref) -> Vec<(Ref, Xform, bool)> {
+    let Some(handle) = tool_handle(doc, tool) else { return Vec::new() };
+    let Some(base) = rustudio_render::scene::xform_of(doc, handle) else { return Vec::new() };
+    let ident = Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+    let mut adj: HashMap<Ref, Vec<(Ref, Xform)>> = HashMap::new();
+    for inst in doc.dom.descendants_of(tool) {
+        let j = inst.referent();
+        if !rustudio_core::body::is_rigid_joint(inst.class.as_str())
+            || !rustudio_core::body::joint_enabled(doc, j)
+        {
+            continue;
+        }
+        let Some((p0, p1, mut c0, c1)) = rustudio_core::body::joint_frames_for(doc, inst) else {
+            continue;
+        };
+        if p0 == p1 || !doc.is_ancestor(tool, p0) || !doc.is_ancestor(tool, p1) {
+            continue;
+        }
+        if let Some(Variant::CFrame(t)) = doc.prop(j, "Transform") {
+            c0 = rustudio_engine::ltypes::cf_mul(&c0, &Xform::from_cframe(&t));
+        }
+        let rel = rustudio_engine::ltypes::cf_mul(&c0, &rustudio_engine::ltypes::cf_inv(&c1));
+        if !rel.pos.is_finite() || !rel.rot.is_finite() {
+            continue;
+        }
+        adj.entry(p0).or_default().push((p1, rel));
+        adj.entry(p1).or_default().push((p0, rustudio_engine::ltypes::cf_inv(&rel)));
+    }
+    let mut from_joint: HashMap<Ref, Xform> = HashMap::from([(handle, ident)]);
+    let mut queue = std::collections::VecDeque::from([handle]);
+    while let Some(cur) = queue.pop_front() {
+        let cur_xf = from_joint[&cur];
+        if let Some(nexts) = adj.get(&cur) {
+            for &(next, rel) in nexts {
+                if from_joint.contains_key(&next) {
+                    continue;
+                }
+                from_joint.insert(next, rustudio_engine::ltypes::cf_mul(&cur_xf, &rel));
+                queue.push_back(next);
+            }
+        }
+    }
+    let inv = rustudio_engine::ltypes::cf_inv(&base);
+    doc.dom
+        .descendants_of(tool)
+        .filter(|i| doc::is_a(&i.class, "BasePart"))
+        .filter_map(|i| {
+            let r = i.referent();
+            if let Some(&xf) = from_joint.get(&r) {
+                Some((r, xf, true))
+            } else {
+                rustudio_render::scene::xform_of(doc, r)
+                    .map(|x| (r, rustudio_engine::ltypes::cf_mul(&inv, &x), false))
+            }
+        })
+        .collect()
+}
+
+/// Capture the currently received parts relative to the received Handle.
+/// Empty means the Handle or its pose is not ready; callers can retry when a
+/// streamed descendant arrives without firing another Equipped signal.
+fn tool_part_offsets(doc: &Document, tool: Ref) -> Vec<(Ref, Xform)> {
+    tool_part_offsets_tagged(doc, tool)
+        .into_iter()
+        .map(|(r, xf, _)| (r, xf))
+        .collect()
+}
+
+/// Whether the Tool contains an enabled rigid joint whose endpoints/offset
+/// have not finished streaming yet (e.g. a WeldConstraint before its State or
+/// CFrame0 property packet arrives).
+fn tool_has_pending_joints(doc: &Document, tool: Ref) -> bool {
+    doc.dom.descendants_of(tool).any(|inst| {
+        let j = inst.referent();
+        rustudio_core::body::is_rigid_joint(inst.class.as_str())
+            && rustudio_core::body::joint_enabled(doc, j)
+            && rustudio_core::body::joint_frames_for(doc, inst).is_none()
+    })
+}
+
+/// Reconcile late-streamed descendants without re-basing already held fallback
+/// parts on a moving handle. Explicit joint-derived offsets always supersede
+/// earlier CFrame-delta fallbacks so late WeldConstraint/Weld properties repair
+/// displaced tool parts immediately.
+fn reconcile_tool_offsets(doc: &Document, tool: Ref, old: &[(Ref, Xform)]) -> Vec<(Ref, Xform)> {
+    let Some(handle) = tool_handle(doc, tool) else { return Vec::new() };
+    let captured = tool_part_offsets_tagged(doc, tool);
+    let same_handle = old.iter().any(|(r, _)| *r == handle);
+    captured
+        .into_iter()
+        .map(|(r, fresh, via_joint)| {
+            if via_joint {
+                return (r, fresh);
+            }
+            let previous = same_handle
+                .then(|| old.iter().find(|(id, _)| *id == r))
+                .flatten();
+            (r, previous.map(|(_, offset)| *offset).unwrap_or(fresh))
+        })
+        .collect()
 }
 
 struct Walk {
@@ -195,6 +304,11 @@ pub struct GameState {
     /// TouchTransmitter: (character part, other part, listener, began).
     /// The join worker revalidates the received world before writing anything.
     pub live_contacts: Vec<(Ref, Ref, Ref, bool)>,
+    /// Observed local input for received GUI buttons and ClickDetectors.
+    pub live_interactions: Vec<(Ref, &'static str, Vec<i32>)>,
+    /// Solver transitions produced while the live client owned its character.
+    /// The worker checks that both refs still belong to the current character.
+    pub live_humanoid_states: Vec<(Ref, Ref, u32)>,
     pub leave_request: bool,
     /// Keys pressed since the last tick (a same-frame tap included), and
     /// whether a focused TextBox had the keys then (gameProcessedEvent).
@@ -865,6 +979,15 @@ impl Game {
 
     /// Fires `event(player)` on the server instance and its client copy.
     fn fire_with_player(&mut self, server_target: Ref, event: &str) {
+        if self.play.as_ref().is_some_and(|p| p.mode == RunMode::Client)
+            && self.doc.replicated_peer.contains_key(&server_target) {
+            let name = match event { "MouseClick" => Some("DetectorClick"), _ => None };
+            if let (Some(name), Some(play)) = (name, self.play.as_mut()) {
+                if play.game.live_interactions.len() < 256 {
+                    play.game.live_interactions.push((server_target, name, vec![]));
+                }
+            }
+        }
         let Some(player) = self.play.as_ref().map(|p| p.player) else {
             return;
         };
@@ -1119,6 +1242,9 @@ impl Game {
         for (button, down) in input.buttons {
             if button == 1 {
                 if let Some(t) = equipped {
+                    // Queue in the same runtime outbox as Tool parent changes,
+                    // before local listeners can emit subsequent RemoteEvents.
+                    self.with_side(Side::Client, |rt, _, _| rt.queue_live_tool_signal(t, down));
                     self.fire_both(t, if down { "Activated" } else { "Deactivated" });
                 }
                 if let Some(t) = client_tool {
@@ -1450,33 +1576,20 @@ impl Game {
         } else {
             self.with_side(Side::Server, |rt, _, _| rt.apply_parent(tool, model));
         }
-        let handle = tool_handle(&self.doc, tool);
-        let parts: Vec<Ref> = self
-            .doc
-            .dom
-            .descendants_of(tool)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .map(|i| i.referent())
-            .collect();
-        let base = handle.and_then(|h| rustudio_render::scene::xform_of(&self.doc, h));
-        let offsets: Vec<(Ref, Xform)> = match base {
-            Some(b) => parts
-                .iter()
-                .filter_map(|p| {
-                    rustudio_render::scene::xform_of(&self.doc, *p)
-                        .map(|x| (*p, rustudio_engine::ltypes::cf_mul(&rustudio_engine::ltypes::cf_inv(&b), &x)))
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let offsets = tool_part_offsets(&self.doc, tool);
         if let Some(s) = self.play.as_mut() {
-            s.physics.skip.extend(parts.iter().copied());
-            s.physics.refresh(parts);
+            let captured: Vec<Ref> = offsets.iter().map(|(r, _)| *r).collect();
+            s.physics.skip.extend(captured.iter().copied());
+            s.physics.refresh(captured);
             s.game.equipped = Some(Equipped {
                 tool,
                 offsets,
+                tree_revision: self.doc.tree_revision,
                 client_told: false,
             });
+        }
+        if live {
+            self.place_live_held_tools_now();
         }
         self.with_side(Side::Server, |rt, _, _| {
             rt.fire(tool, "Equipped", vec![Value::Nil])
@@ -1505,18 +1618,11 @@ impl Game {
             return;
         }
         let parts: Vec<Ref> = cd.dom.descendants_of(tool).filter(|i| doc::is_a(&i.class, "BasePart")).map(|i| i.referent()).collect();
-        let handle = tool_handle(cd, tool);
-        let base = handle.and_then(|h| rustudio_render::scene::xform_of(cd, h));
-        let offsets: Vec<(Ref, Xform)> = match base {
-            Some(b) => parts
-                .iter()
-                .filter_map(|p| rustudio_render::scene::xform_of(cd, *p).map(|x| (*p, rustudio_engine::ltypes::cf_mul(&rustudio_engine::ltypes::cf_inv(&b), &x))))
-                .collect(),
-            None => Vec::new(),
-        };
+        let offsets = tool_part_offsets(cd, tool);
         let in_hand = cd.dom.get_by_ref(tool).map(|i| i.parent()) == Some(model);
+        let tree_revision = cd.tree_revision;
         s.client_sim.hold(&parts, true);
-        s.game.client_tool = Some(Equipped { tool, offsets, client_told: true });
+        s.game.client_tool = Some(Equipped { tool, offsets, tree_revision, client_told: true });
         let mouse = s.client.as_ref().and_then(|c| c.world.as_ref()).and_then(|w| w.input.mouse);
         // In the hand before Equipped fires: Roblox has the grip made by then, so a script
         // that reads Handle.CFrame there (a hanging lantern's, building on it) gets the hand.
@@ -1679,7 +1785,36 @@ impl Game {
             (None, None) => return,
             (Some(t), h) if Some(t) == h
                 && self.doc.exists(t)
-                && self.doc.dom.get_by_ref(t).is_some_and(|i| Some(i.parent()) == model) => return,
+                && self.doc.dom.get_by_ref(t).is_some_and(|i| Some(i.parent()) == model) => {
+                    // Streaming can deliver the Handle, child parts, or a
+                    // WeldConstraint's CFrame0/State after the Tool. Refresh
+                    // on tree changes or while any tool joint is still pending.
+                    let revision = self.doc.tree_revision;
+                    let pending_joints = tool_has_pending_joints(&self.doc, t);
+                    if let Some(e) = s.game.equipped.as_ref().filter(|e|
+                        e.offsets.is_empty() || e.tree_revision != revision || pending_joints) {
+                        let offsets = reconcile_tool_offsets(&self.doc, t, &e.offsets);
+                        let old: HashSet<_> = e.offsets.iter().map(|(r, _)| *r).collect();
+                        let new: HashSet<_> = offsets.iter().map(|(r, _)| *r).collect();
+                        let added: Vec<_> = new.difference(&old).copied().collect();
+                        let removed: Vec<_> = old.difference(&new).copied().collect();
+                        let membership_changed = !added.is_empty() || !removed.is_empty();
+                        let offsets_changed = membership_changed || e.offsets != offsets;
+                        if let Some(s) = self.play.as_mut() {
+                            for r in &removed { s.physics.skip.remove(r); }
+                            s.physics.skip.extend(added.iter().copied());
+                            if membership_changed {
+                                s.physics.refresh(added.into_iter().chain(removed));
+                            }
+                            if let Some(e) = s.game.equipped.as_mut() {
+                                e.offsets = offsets;
+                                e.tree_revision = revision;
+                            }
+                        }
+                        if offsets_changed { self.place_live_held_tools_now(); }
+                    }
+                    return;
+                },
             _ => {}
         }
         if let Some(old) = self.play.as_mut().and_then(|s| s.game.equipped.take()) {
@@ -1693,74 +1828,133 @@ impl Game {
             }
         }
         if let Some(tool) = held {
-            let parts: Vec<Ref> = self.doc.dom.descendants_of(tool)
-                .filter(|i| doc::is_a(&i.class, "BasePart"))
-                .map(|i| i.referent()).collect();
-            let base = tool_handle(&self.doc, tool)
-                .and_then(|h| rustudio_render::scene::xform_of(&self.doc, h));
-            let offsets: Vec<(Ref, Xform)> = match base {
-                Some(b) => parts.iter().filter_map(|p| {
-                    rustudio_render::scene::xform_of(&self.doc, *p)
-                        .map(|x| (*p, rustudio_engine::ltypes::cf_mul(&rustudio_engine::ltypes::cf_inv(&b), &x)))
-                }).collect(),
-                None => Vec::new(),
-            };
+            let offsets = tool_part_offsets(&self.doc, tool);
+            let parts: Vec<Ref> = offsets.iter().map(|(r, _)| *r).collect();
             if let Some(s) = self.play.as_mut() {
                 s.physics.skip.extend(parts.iter().copied());
                 s.physics.refresh(parts);
-                s.game.equipped = Some(Equipped { tool, offsets, client_told: false });
+                s.game.equipped = Some(Equipped { tool, offsets, tree_revision: self.doc.tree_revision, client_told: false });
             }
             self.place_live_held_tools_now();
             self.tell_client_equipped();
         }
     }
 
-    /// Pose held tools from the current document hand frame (for live clients
-    /// whose limb poses come from the server rather than the local solve).
-    pub(super) fn place_live_held_tools_now(&mut self) {
+    /// Pose held tools from the current document limb frames (for live clients
+    /// whose limb poses come from the server or after a live delta drain).
+    pub fn place_live_held_tools_now(&mut self) {
         if !self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) { return; }
         let Some(model) = self.character_model() else { return };
-        let Some(hand) = self.doc.find_named(model, "RightHand").or_else(|| self.doc.find_named(model, "Right Arm")) else { return };
-        let Some(hx) = rustudio_render::scene::xform_of(&self.doc, hand) else { return; };
-        let body = [(hand, hx)];
+        let body: Vec<(Ref, Xform)> = self.doc.dom.get_by_ref(model)
+            .map(|m| {
+                m.children()
+                    .iter()
+                    .copied()
+                    .filter(|c| self.doc.class_of(*c).is_some_and(|k| doc::is_a(&k, "BasePart")))
+                    .filter_map(|c| rustudio_render::scene::xform_of(&self.doc, c).map(|xf| (c, xf)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if body.is_empty() { return; }
         let server_tool = self.tool_pose(&body);
         let client_tool = self.client_tool_pose(&body);
         rustudio_engine::rig::write_pose(&mut self.doc, &server_tool, None);
         rustudio_engine::rig::write_pose(&mut self.doc, &client_tool, None);
     }
 
+    /// Resolve an equipped Tool's `Handle` world frame for this frame's body
+    /// pose: honor an active `RightGrip` weld (`Part0 * C0 * C1⁻¹`), else a
+    /// custom `Motor6D`-posed `Handle` already in `pose`, else the rig's
+    /// canonical `tool_grip::{grip_c0_for, grip_c1_for}`.
+    fn resolve_tool_handle_frame(
+        d: &Document,
+        model: Ref,
+        tool: Ref,
+        lookup_pose: impl Fn(Ref) -> Option<Xform>,
+    ) -> Option<Xform> {
+        use rustudio_engine::ltypes::{cf_inv, cf_mul};
+        let handle = d.find_child_named_where(tool, "Handle", |r| {
+            d.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart"))
+        });
+        if let Some(weld) = rustudio_engine::tool_grip::right_grip_of(d, tool) {
+            if !rustudio_core::body::joint_enabled(d, weld) {
+                return handle.and_then(&lookup_pose);
+            }
+            let part0 = match d.prop(weld, "Part0") {
+                Some(Variant::Ref(p)) if p.is_some() => Some(p),
+                _ => None,
+            }
+            .or_else(|| d.dom.get_by_ref(weld).map(|i| i.parent()).filter(|p| p.is_some()));
+            if let Some(p0_xf) = part0.and_then(|p0| {
+                lookup_pose(p0).or_else(|| rustudio_render::scene::xform_of(d, p0))
+            }) {
+                let c0 = match d.prop(weld, "C0") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => {
+                        let cf = rustudio_engine::tool_grip::grip_c0_for(d, model);
+                        Xform::from_cframe(&cf)
+                    }
+                };
+                let c1 = match d.prop(weld, "C1") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => {
+                        let cf = rustudio_engine::tool_grip::grip_c1_for(d, tool);
+                        Xform::from_cframe(&cf)
+                    }
+                };
+                return Some(cf_mul(&cf_mul(&p0_xf, &c0), &cf_inv(&c1)));
+            }
+        }
+        // A game that destroys `RightGrip` and drives `Handle` with a custom
+        // `Motor6D` already posed `Handle` through `Rig::solve`.
+        if let Some(h_xf) = handle.and_then(&lookup_pose) {
+            return Some(h_xf);
+        }
+        if let Some(h) = handle {
+            let has_custom_motor = d.dom.descendants_of(model).any(|i| {
+                matches!(i.class.as_str(), "Motor6D" | "Motor" | "AnimationConstraint")
+                    && rustudio_core::body::joint_enabled(d, i.referent())
+                    && matches!(d.prop(i.referent(), "Part1"), Some(Variant::Ref(p1)) if p1 == h)
+            });
+            if has_custom_motor {
+                return rustudio_render::scene::xform_of(d, h);
+            }
+        }
+        let hand = d
+            .find_named(model, "RightHand")
+            .or_else(|| d.find_named(model, "Right Arm"))?;
+        let hand_xf = lookup_pose(hand).or_else(|| rustudio_render::scene::xform_of(d, hand))?;
+        let c0_cf = rustudio_engine::tool_grip::grip_c0_for(d, model);
+        let c1_cf = rustudio_engine::tool_grip::grip_c1_for(d, tool);
+        let c0 = Xform::from_cframe(&c0_cf);
+        let c1 = Xform::from_cframe(&c1_cf);
+        Some(cf_mul(&cf_mul(&hand_xf, &c0), &cf_inv(&c1)))
+    }
+
     /// The client-only Tool's parts (client refs) for this frame's body pose.
     pub(super) fn client_tool_pose(&self, pose: &[(Ref, Xform)]) -> Vec<(Ref, Xform)> {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
-        let cd = if s.mode == RunMode::Client { Some(&self.doc) } else { s.other_doc.as_ref() };
-        let (Some(e), Some(cd)) = (s.game.client_tool.as_ref(), cd) else { return Vec::new() };
-        let grip = match cd.prop(e.tool, "Grip") {
-            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-            _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+        let Some(ch) = s.character.as_ref() else { return Vec::new() };
+        let (cd, c_model) = if s.mode == RunMode::Client {
+            (&self.doc, ch.model)
+        } else {
+            let (Some(cd), Some(cm)) = (s.other_doc.as_ref(), self.client_of(ch.model)) else {
+                return Vec::new();
+            };
+            (cd, cm)
         };
-        let Some(hand) = self.grip_frame(pose) else { return Vec::new() };
-        use rustudio_engine::ltypes::{cf_inv, cf_mul};
-        let handle_xf = cf_mul(&hand, &cf_inv(&grip));
-        e.offsets.iter().map(|(r, off)| (*r, cf_mul(&handle_xf, off))).collect()
-    }
-
-    /// The right hand's grip frame this frame (hand · RightGripAttachment, turned to point
-    /// forward when it is the identity), from the body pose.
-    fn grip_frame(&self, pose: &[(Ref, Xform)]) -> Option<Xform> {
-        let s = self.play.as_ref()?;
-        let ch = s.character.as_ref()?;
-        let d = &self.doc;
-        let hand = d.find_named(ch.model, "RightHand").or_else(|| d.find_named(ch.model, "Right Arm"))?;
-        let hand_xf = pose.iter().find(|(r, _)| *r == hand).map(|(_, x)| *x)?;
-        let att = d.find_named(hand, "RightGripAttachment").and_then(|a| match d.prop(a, "CFrame") {
-            Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
-            _ => None,
+        let Some(e) = s.game.client_tool.as_ref() else { return Vec::new() };
+        let handle_xf = Self::resolve_tool_handle_frame(cd, c_model, e.tool, |r| {
+            let pose_ref = if s.mode == RunMode::Client {
+                Some(r)
+            } else {
+                s.map.c2s.get(&r).copied()
+            }?;
+            pose.iter().find(|(pr, _)| *pr == pose_ref).map(|(_, x)| *x)
         });
-        let mut c0 = att.unwrap_or(Xform { pos: Vec3::new(0.0, -1.0, 0.0), rot: Mat3::IDENTITY });
-        if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
-            c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-        }
-        Some(rustudio_engine::ltypes::cf_mul(&hand_xf, &c0))
+        let Some(handle_xf) = handle_xf else { return Vec::new() };
+        use rustudio_engine::ltypes::cf_mul;
+        e.offsets.iter().map(|(r, off)| (*r, cf_mul(&handle_xf, off))).collect()
     }
 
     /// Forgets the equipped tool without putting it back in the Backpack
@@ -1804,37 +1998,12 @@ impl Game {
         let (Some(e), Some(ch)) = (s.game.equipped.as_ref(), s.character.as_ref()) else {
             return Vec::new();
         };
-        let d = &self.doc;
-        let hand = d
-            .find_named(ch.model, "RightHand")
-            .or_else(|| d.find_named(ch.model, "Right Arm"));
-        let Some(hand) = hand else { return Vec::new() };
-        let Some(hand_xf) = pose.iter().find(|(r, _)| *r == hand).map(|(_, x)| *x) else {
+        let Some(handle_xf) = Self::resolve_tool_handle_frame(&self.doc, ch.model, e.tool, |r| {
+            pose.iter().find(|(pr, _)| *pr == r).map(|(_, x)| *x)
+        }) else {
             return Vec::new();
         };
-        // RightGrip: hand * grip attachment (turned to point forward) * Tool.Grip⁻¹.
-        let att =
-            d.find_named(hand, "RightGripAttachment")
-                .and_then(|a| match d.prop(a, "CFrame") {
-                    Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
-                    _ => None,
-                });
-        let mut c0 = att.unwrap_or(Xform {
-            pos: Vec3::new(0.0, -1.0, 0.0),
-            rot: Mat3::IDENTITY,
-        });
-        if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
-            c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-        }
-        let grip = match d.prop(e.tool, "Grip") {
-            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-            _ => Xform {
-                pos: Vec3::ZERO,
-                rot: Mat3::IDENTITY,
-            },
-        };
-        use rustudio_engine::ltypes::{cf_inv, cf_mul};
-        let handle_xf = cf_mul(&cf_mul(&hand_xf, &c0), &cf_inv(&grip));
+        use rustudio_engine::ltypes::cf_mul;
         e.offsets
             .iter()
             .map(|(r, off)| (*r, cf_mul(&handle_xf, off)))
@@ -3465,6 +3634,75 @@ mod tool_tests {
             let handle = d.dom.insert(tool, InstanceBuilder::new(class).with_name("Handle"));
             assert_eq!(tool_handle(&d, tool), Some(handle), "{class}");
         }
+    }
+
+    #[test]
+    fn streamed_handle_can_be_captured_after_tool_arrives() {
+        let mut d = doc::Document::new_place();
+        let tool = d.dom.insert(d.dom.root_ref(), InstanceBuilder::new("Tool"));
+        assert!(tool_part_offsets(&d, tool).is_empty());
+        let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle")
+            .with_property("CFrame", rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
+        let offsets = tool_part_offsets(&d, tool);
+        assert_eq!(offsets.len(), 1);
+        assert_eq!(offsets[0].0, handle);
+    }
+
+    #[test]
+    fn late_tool_parts_keep_existing_offsets_and_release_removed_parts() {
+        use rbx_dom_weak::types::{CFrame, Vector3, Matrix3};
+        let at = |x| CFrame::new(Vector3::new(x, 0.0, 0.0), Matrix3::identity());
+        let mut d = doc::Document::new_place();
+        let tool = d.dom.insert(d.dom.root_ref(), InstanceBuilder::new("Tool"));
+        let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle").with_property("CFrame", at(0.0)));
+        let a = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("A").with_property("CFrame", at(2.0)));
+        let old = tool_part_offsets(&d, tool);
+        d.dom.get_by_ref_mut(handle).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(at(10.0)));
+        d.dom.get_by_ref_mut(a).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(at(30.0)));
+        let b = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("B").with_property("CFrame", at(13.0)));
+        let updated = reconcile_tool_offsets(&d, tool, &old);
+        assert_eq!(updated.len(), 3);
+        assert!((updated.iter().find(|(r, _)| *r == a).unwrap().1.pos.x - 2.0).abs() < 0.001);
+        assert!((updated.iter().find(|(r, _)| *r == b).unwrap().1.pos.x - 3.0).abs() < 0.001);
+        d.dom.transfer_within(a, d.dom.root_ref());
+        let updated = reconcile_tool_offsets(&d, tool, &updated);
+        assert!(!updated.iter().any(|(r, _)| *r == a));
+    }
+
+    #[test]
+    fn welded_tool_parts_use_joint_offsets_even_after_handle_moves() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let at = |x| CFrame::new(Vector3::new(x, 0.0, 0.0), Matrix3::identity());
+        let mut d = doc::Document::new_place();
+        let tool = d.dom.insert(d.dom.root_ref(), InstanceBuilder::new("Tool"));
+        let handle = d.dom.insert(
+            tool,
+            InstanceBuilder::new("Part").with_name("Handle").with_property("CFrame", at(50.0)),
+        );
+        // Muzzle streamed in with stale spawn CFrame (0.0), far from moved Handle (50.0),
+        // but joined by an activated WeldConstraint with CFrame0 = (0, 0, -2) -> (+2, 0, 0).
+        let muzzle = d.dom.insert(
+            tool,
+            InstanceBuilder::new("Part").with_name("Muzzle").with_property("CFrame", at(0.0)),
+        );
+        let wc = d.dom.insert(
+            handle,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0Internal", handle)
+                .with_property("Part1Internal", muzzle)
+                .with_property("State", 1i32),
+        );
+        // Before State activates to 3 with CFrame0, pending_joints is true and fallback captures -50.
+        assert!(tool_has_pending_joints(&d, tool));
+        let fallback = tool_part_offsets(&d, tool);
+        assert!((fallback.iter().find(|(r, _)| *r == muzzle).unwrap().1.pos.x + 50.0).abs() < 1e-3);
+        // When State=3 + CFrame0 arrives, reconcile supersedes the bogus fallback with +2.0.
+        d.set_prop_live(wc, ustr("State"), Variant::Int32(3));
+        d.set_prop_live(wc, ustr("CFrame0"), Variant::CFrame(at(2.0)));
+        assert!(!tool_has_pending_joints(&d, tool));
+        let fixed = reconcile_tool_offsets(&d, tool, &fallback);
+        assert!((fixed.iter().find(|(r, _)| *r == muzzle).unwrap().1.pos.x - 2.0).abs() < 1e-3);
     }
 
     #[test]

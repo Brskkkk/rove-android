@@ -1,7 +1,7 @@
 //! Session-local CFrame receipt acknowledgements with instance-generation and
 //! transport accounting. These receipts do not confirm server physics acceptance.
 use crate::{
-    replication_out::{guid, Guid},
+    replication_out::{encode_zigzag32, guid, Guid},
     schema::Schema,
     wire::WireError,
     world::WorldView,
@@ -14,6 +14,9 @@ use std::{
 
 const MAX_PACKET_BYTES: usize = 16_384;
 const DEFAULT_MAX_ENTRIES: usize = 100_000;
+// Expired version entries are swept periodically; pending receipts are still
+// checked against the current instance identity before every send.
+const PRUNE_EVERY: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VersionEntry {
@@ -44,6 +47,7 @@ struct State {
     changes_received: u64,
     changes_skipped: u64,
     observe_errors: u64,
+    observes_since_prune: u32,
     max_entries: usize,
     error: Option<&'static str>,
 }
@@ -98,7 +102,10 @@ impl PropertyAcknowledgments {
         if state.error.is_some() {
             return Ok(());
         }
-        prune(&mut state, view);
+        state.observes_since_prune += 1;
+        if state.observes_since_prune >= PRUNE_EVERY {
+            prune(&mut state, view);
+        }
         state.changes_received = state.changes_received.saturating_add(changes.len() as u64);
         for change in changes {
             let (token, identity, key, reset) = match eligible(schema, view, change) {
@@ -160,7 +167,7 @@ impl PropertyAcknowledgments {
         if state.error.is_some() || state.in_flight.is_some() || state.pending.is_empty() {
             return Ok(None);
         }
-        prune(&mut state, view);
+        prune_pending(&mut state, view);
         if state.pending.is_empty() {
             return Ok(None);
         }
@@ -303,10 +310,15 @@ fn parse_guid(id: &str) -> Result<Guid, WireError> {
 }
 
 fn prune(state: &mut State, view: &WorldView) {
+    state.observes_since_prune = 0;
     state.versions.retain(|(id, _), entry| {
         view.read_only_node(id)
             .is_some_and(|node| node.created_sequence() == entry.identity)
     });
+    prune_pending(state, view);
+}
+
+fn prune_pending(state: &mut State, view: &WorldView) {
     state.pending.retain(|(id, _), entry| {
         view.read_only_node(id)
             .is_some_and(|node| node.created_sequence() == entry.identity)
@@ -343,19 +355,9 @@ fn encode_property_ack_item(
     item.extend_from_slice(&guid(Some(key))?);
     item.extend_from_slice(&property_id.to_le_bytes());
     item.push(1);
-    item.extend_from_slice(&encode_unsigned(version));
+    encode_zigzag32(version as i32, &mut item);
     item.extend_from_slice(&local_step.to_le_bytes());
     Ok(item)
-}
-
-fn encode_unsigned(mut value: u32) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(5);
-    while value >= 0x80 {
-        bytes.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    bytes.push(value as u8);
-    bytes
 }
 
 #[cfg(test)]
@@ -420,13 +422,19 @@ mod tests {
 
     #[test]
     fn native_layout_matches_reference_and_coalesces_versions() {
+        // Item 10 version is zigzag32-encoded (matching ReplicationDecoder::packet
+        // and replication_out::cframe_ack): 128 -> zigzag32 256 -> varuint [0x80, 0x02].
+        let encoded = encode_property_ack((1, 2), 3, 128, 240).unwrap();
         assert_eq!(
-            encode_property_ack((1, 2), 3, 128, 240)
-                .unwrap()
+            encoded
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>(),
-            "830a01020000000300018001f000000000"
+            "830a01020000000300018002f000000000"
+        );
+        assert_eq!(
+            encoded,
+            crate::replication_out::cframe_ack((1, 2), 3, Some(128), 240).unwrap()
         );
         let world = world();
         let queue = PropertyAcknowledgments::new();
@@ -451,6 +459,30 @@ mod tests {
         assert_eq!(queue.report()["received_resets"], 1);
         assert_eq!(queue.report()["replies_sent"], 1);
         assert!(queue.prepare(&world.view()).unwrap().is_none());
+    }
+
+    #[test]
+    fn cframe_ack_versions_round_trip_across_teleports() {
+        let world = world();
+        let queue = PropertyAcknowledgments::new();
+        let decoder = crate::replication::ReplicationDecoder::new(schema());
+        for (index, (reset, expected_version)) in [(true, 0i64), (false, 1), (false, 2), (false, 3), (false, 4)].into_iter().enumerate() {
+            let step = 100 + index as u32 * 24;
+            queue.observe(&schema(), &world.view(), &[change("1:2", reset)], step).unwrap();
+            let prepared = queue.prepare(&world.view()).unwrap().unwrap();
+            let expected = crate::replication_out::cframe_ack((1, 2), 0, Some(expected_version as i32), step as i32).unwrap();
+            assert_eq!(prepared.payload(), expected);
+            let decoded = decoder.packet(prepared.payload()).unwrap();
+            assert_eq!(decoded.metadata, vec![json!({
+                "kind": "cframe_ack", "key": {"$ref": "1:2"}, "property_index": 0,
+                "version": expected_version, "ack_step": step as i32,
+            })]);
+            queue.commit(prepared.id(), true).unwrap();
+        }
+        for version in [0, 1, 127, 128, i32::MAX as u32, u32::MAX] {
+            assert_eq!(encode_property_ack((1, 2), 3, version, 240).unwrap(),
+                crate::replication_out::cframe_ack((1, 2), 3, Some(version as i32), 240).unwrap());
+        }
     }
 
     #[test]
@@ -481,6 +513,23 @@ mod tests {
                 .to_string(),
             "Invalid property acknowledgment property"
         );
+    }
+
+    #[test]
+    fn recycled_ids_reset_versions_before_periodic_sweep() {
+        let mut world = world();
+        let queue = PropertyAcknowledgments::new();
+        queue.observe(&schema(), &world.view(), &[change("1:2", false)], 1).unwrap();
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"sequence":1,"kind":"remove","id":"1:2"}
+        ]})).unwrap();
+        assert!(queue.prepare(&world.view()).unwrap().is_none());
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+            {"sequence":2,"kind":"create","node":{"id":"1:2","class_name":"Part","parent":null,"properties":{}}}
+        ]})).unwrap();
+        queue.observe(&schema(), &world.view(), &[change("1:2", false)], 2).unwrap();
+        let prepared = queue.prepare(&world.view()).unwrap().unwrap();
+        assert_eq!(prepared.payload(), encode_property_ack((1, 2), 0, 1, 2).unwrap());
     }
 
     #[test]

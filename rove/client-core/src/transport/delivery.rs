@@ -100,9 +100,10 @@ impl DatagramObserver for DatagramDelivery {
     }
 }
 
-/// Register the exact HTTP/3 datagram before handing it to the transport driver.
+/// Register the exact wire datagram (raw QUIC for `RbxTransport`, HTTP/3
+/// framed for WebTransport) before handing it to the transport driver.
 pub fn send_tracked(
-    connection: &wtransport::Connection,
+    connection: &impl super::AsSessionConnection,
     tracker: &DatagramDelivery,
     wire: u32,
     sequence: u64,
@@ -111,17 +112,32 @@ pub fn send_tracked(
 ) -> Result<(), &'static str> {
     let packet = crate::channels::encode_datagram(wire, sequence, payload)
         .map_err(|_| "delivery-framing-invalid")?;
-    let h3 = wtransport::proto::datagram::Datagram::new(
-        wtransport::proto::ids::QStreamId::from_session_id(connection.session_id()),
-        &packet,
+    match connection.to_session_connection() {
+        super::SessionConnection::RbxTransport { connection, .. } => {
+            tracker.register(packet.clone(), step)?;
+            connection
+                .send_datagram(bytes::Bytes::from(packet))
+                .map_err(|_| "delivery-submission-failed")?;
+        }
+        super::SessionConnection::WebTransport(connection) => {
+            let h3 = wtransport::proto::datagram::Datagram::new(
+                wtransport::proto::ids::QStreamId::from_session_id(connection.session_id()),
+                &packet,
+            );
+            let mut bytes = vec![0; h3.write_size()];
+            h3.write(&mut bytes)
+                .map_err(|_| "delivery-framing-invalid")?;
+            tracker.register(bytes, step)?;
+            connection
+                .send_datagram(packet)
+                .map_err(|_| "delivery-submission-failed")?;
+        }
+    }
+    super::capture::record(
+        super::capture::Direction::Sent,
+        super::capture::Message::Datagram { wire_id: wire, sequence, total: payload.len() as u64, offset: 0, payload },
     );
-    let mut bytes = vec![0; h3.write_size()];
-    h3.write(&mut bytes)
-        .map_err(|_| "delivery-framing-invalid")?;
-    tracker.register(bytes, step)?;
-    connection
-        .send_datagram(packet)
-        .map_err(|_| "delivery-submission-failed")
+    Ok(())
 }
 #[cfg(test)]
 mod tests {

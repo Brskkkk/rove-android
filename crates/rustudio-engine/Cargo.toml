@@ -21,8 +21,8 @@ log = "0.4"
 # those, as Roblox; RUSTUDIO_NO_NATIVE=1 turns it off).
 mlua = { package = "rustudio-vm", path = "../rustudio-vm", features = ["luau", "luau-jit"] }
 # A partial host-binding port, not a selectable game VM yet.
-luaur-rt = { git = "https://github.com/TouseefX/luaur.git", rev = "33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c", optional = true }
-luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c", optional = true }
+luaur-rt = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f", optional = true }
+luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f", optional = true }
 # theme.rs's dock_style and gui.rs's paint callback take egui's (and the dock's)
 # types; gui.rs hands the renderer egui_wgpu's RenderState.
 egui = "0.36"
@@ -61,6 +61,8 @@ rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 # Compiles partial luaur bindings alongside mlua; it does not switch the VM.
 experimental-luaur = ["dep:luaur-rt", "dep:luaur-vm"]
 default-luaur = ["mlua/default-luaur"]
+luaur-jit = ["mlua/native-codegen"]
+public-release = ["rustudio-core/public-release"]
 
 [dev-dependencies]
 rove-client-core = { path = "../../rove/client-core" }

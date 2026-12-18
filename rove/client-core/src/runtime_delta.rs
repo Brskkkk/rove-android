@@ -260,7 +260,33 @@ impl RuntimeDeltaNormalizer {
         record: &SessionRecord,
         initial_replication_complete: bool,
     ) -> Result<NormalizedWorkerDelta, String> {
-        self.normalize_worker_record(pre_receipt_view, None, record, initial_replication_complete)
+        self.normalize_worker_record(
+            pre_receipt_view,
+            None,
+            record,
+            initial_replication_complete,
+            false,
+        )
+    }
+
+    /// Normalize a pure-`set` record (such as an ISR 161 movement packet)
+    /// against the post-receipt view. Because `set` actions never change an
+    /// instance's class name or destroy/create nodes, the caller does not have
+    /// to retain a pre-receipt `WorldView` across `ingest_instance_state`,
+    /// allowing `WorldStore` to mutate uniquely-owned state in place.
+    pub fn normalize_worker_post_set(
+        &mut self,
+        post_receipt_view: &WorldView,
+        record: &SessionRecord,
+        initial_replication_complete: bool,
+    ) -> Result<NormalizedWorkerDelta, String> {
+        self.normalize_worker_record(
+            post_receipt_view,
+            None,
+            record,
+            initial_replication_complete,
+            true,
+        )
     }
 
     /// Normalize against the matching post-receipt view. Unambiguous create
@@ -296,6 +322,7 @@ impl RuntimeDeltaNormalizer {
             Some(post_receipt_view),
             record,
             initial_replication_complete,
+            false,
         )
     }
 
@@ -311,6 +338,7 @@ impl RuntimeDeltaNormalizer {
             post_receipt_view,
             record,
             initial_replication_complete,
+            false,
         )?;
         Ok(NormalizedRuntimeDelta {
             worker_delta: worker.worker_delta,
@@ -329,6 +357,7 @@ impl RuntimeDeltaNormalizer {
         post_receipt_view: Option<&WorldView>,
         record: &SessionRecord,
         initial_replication_complete: bool,
+        allow_post_set: bool,
     ) -> Result<NormalizedWorkerDelta, String> {
         let envelope = record
             .world_delta
@@ -358,7 +387,14 @@ impl RuntimeDeltaNormalizer {
             .get("actions")
             .and_then(Value::as_array)
             .ok_or("session world delta actions must be an array")?;
-        if actions
+        if allow_post_set {
+            if !actions
+                .iter()
+                .all(|action| action.get("kind").and_then(Value::as_str) == Some("set"))
+            {
+                return Err("post-set normalization only supports pure set deltas".into());
+            }
+        } else if actions
             .first()
             .and_then(|action| action.get("sequence"))
             .and_then(Value::as_u64)
@@ -1421,6 +1457,7 @@ fn normalize_set_fields_with_flags(
     let mut has_cframe_key = false;
     let mut has_size_lower = false;
     let mut has_size_upper = false;
+    let mut motor_isr_mask = 0u8;
     for (name, value) in fields.iter_mut() {
         validate_tagged_property_value(name, value)?;
         match name.as_str() {
@@ -1428,6 +1465,9 @@ fn normalize_set_fields_with_flags(
             "CFrame" => has_cframe_key = true,
             "size" => has_size_lower = true,
             "Size" => has_size_upper = true,
+            "ReplicateCurrentOffset6D" => motor_isr_mask |= 1 << 0,
+            "ReplicateCurrentAngle6D" => motor_isr_mask |= 1 << 1,
+            "ReplicateCurrentAngle" => motor_isr_mask |= 1 << 2,
             _ => {}
         }
         if check_cframe && may_need_cframe_wrap(value) {
@@ -1437,11 +1477,22 @@ fn normalize_set_fields_with_flags(
         }
     }
 
-    if class_flags == 0 {
+    if class_flags == 0 && motor_isr_mask == 0 {
         return Ok(());
     }
 
     let mut physics_fields: Vec<Value> = Vec::new();
+    if motor_isr_mask != 0 {
+        for (bit, key) in [
+            (1u8 << 0, "ReplicateCurrentOffset6D"),
+            (1u8 << 1, "ReplicateCurrentAngle6D"),
+            (1u8 << 2, "ReplicateCurrentAngle"),
+        ] {
+            if (motor_isr_mask & bit) != 0 {
+                physics_fields.push(Value::String(key.into()));
+            }
+        }
+    }
     if has_pv_key && (class_flags & CLASS_HAS_PV != 0) {
         if let Some(pv) = fields.get("ReplicationPV") {
             let derived_cframe = (!has_cframe_key).then(|| pv.clone());

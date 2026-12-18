@@ -121,6 +121,9 @@ fn state_free(lua: &Lua) -> bool {
 /// Runs the handlers of every immediate fire queued so far, in fire order.
 /// Fires their handlers make run inside them (depth first), as in Studio.
 pub fn flush_immediate(lua: &Lua) {
+    if !matches!(lua.try_app_data_ref::<World>(), Ok(Some(w)) if !w.now.is_empty()) {
+        return;
+    }
     // A handler that writes a property flushes again from inside this one, so
     // a frame's nested flushes would each open their own `sig_flush` scope and
     // count the same wall time several times: it read 22.0 ms inside a
@@ -262,10 +265,10 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: u64
 /// are one level deeper.
 pub fn deliver_deferred(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: u64, depth: u32) {
     let key = (r, name);
+    if !has_handlers(lua, &key, seq) {
+        return;
+    }
     if depth >= MAX_REENTRANCY {
-        if !has_handlers(lua, &key, seq) {
-            return;
-        }
         let msg = format!(
             "Maximum event re-entrancy depth ({MAX_REENTRANCY}) exceeded for {}.{}",
             class_of(lua, r),
@@ -304,10 +307,10 @@ fn has_handlers(lua: &Lua, key: &(Ref, String), seq: u64) -> bool {
 }
 
 fn is_listened(s: &Signals, key: &(Ref, String), seq: u64) -> bool {
-    s.conns.get(key).is_some_and(|v| !v.is_empty())
-        || s.waiters.get(key).is_some_and(|v| !v.is_empty())
+    s.conns.get(key).and_then(|v| v.first()).is_some_and(|c| c.id <= seq)
+        || s.waiters.get(key).and_then(|v| v.first()).is_some_and(|(id, _)| *id <= seq)
         || key.1 == "AncestryChanged" && s.destroyed_ancestry.get(&key.0)
-            .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty())
+            .is_some_and(|(cutoff, v)| seq <= *cutoff && v.first().is_some_and(|c| c.id <= seq))
 }
 
 /// Delivers an event immediately to either non-CORE (`core_only = false`) or

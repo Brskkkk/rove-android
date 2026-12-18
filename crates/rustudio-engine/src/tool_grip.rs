@@ -11,6 +11,7 @@ use rustudio_core::math::Xform;
 
 /// One Tool entering a character's hand in the Workspace.
 pub struct GrippedTool {
+    pub tool: Ref,
     pub hand: Ref,
     pub handle: Ref,
     pub c0: CFrame,
@@ -18,19 +19,88 @@ pub struct GrippedTool {
     pub turn_off_collide: bool,
 }
 
-fn grip_c0(d: &Document, hand: Ref) -> CFrame {
-    let att = d.find_named(hand, "RightGripAttachment").and_then(|a| match d.prop(a, "CFrame") {
-        Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
-        _ => None,
-    });
-    let mut c0 = att.unwrap_or(Xform {
-        pos: Vec3::new(0.0, -1.0, 0.0),
-        rot: Mat3::IDENTITY,
-    });
-    if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
-        c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+fn is_r15_character(d: &Document, model: Ref, hum: Ref) -> bool {
+    // `Document::prop` supplies Humanoid.RigType's class default (R6) even
+    // when the wire omitted the property. For live rigs, absence means infer
+    // the rig from its limbs instead; only honor the enum when it was explicit.
+    let rig_type = d
+        .dom
+        .get_by_ref(hum)
+        .and_then(|i| i.properties.get(&ustr("RigType")).cloned());
+    match rustudio_render::scene::enum_u32(rig_type) {
+        Some(v) => v != 0,
+        None => {
+            d.find_named(model, "RightHand").is_some()
+                && d.find_named(model, "Right Arm").is_none()
+        }
     }
-    c0.to_cframe()
+}
+
+fn character_right_hand(d: &Document, model: Ref, r15: bool) -> Option<Ref> {
+    let find = |name: &str| {
+        d.dom.get_by_ref(model)?.children().iter().copied().find(|c| {
+            d.dom
+                .get_by_ref(*c)
+                .is_some_and(|i| i.name == name && doc::is_a(&i.class, "BasePart"))
+        })
+    };
+    let (primary, fallback) = if r15 {
+        ("RightHand", "Right Arm")
+    } else {
+        ("Right Arm", "RightHand")
+    };
+    find(primary).or_else(|| find(fallback))
+}
+
+/// The RightGrip `C0` frame for `model` matching Roblox's
+/// `Humanoid::getRightArmGrip` (R15 searches for `RightGripAttachment` and
+/// uses its frame unchanged with a `Y = -0.2` fallback; R6 always uses the
+/// legacy `Y = -1` frame rotated `-90°` around X).
+pub fn grip_c0_for(d: &Document, model: Ref) -> CFrame {
+    let r15 = d
+        .dom
+        .get_by_ref(model)
+        .and_then(|m| {
+            m.children()
+                .iter()
+                .copied()
+                .find(|c| d.class_of(*c).is_some_and(|k| doc::is_a(&k, "Humanoid")))
+        })
+        .map(|hum| is_r15_character(d, model, hum))
+        .unwrap_or_else(|| {
+            d.find_named(model, "RightHand").is_some()
+                && d.find_named(model, "Right Arm").is_none()
+        });
+    grip_c0(d, model, r15)
+}
+
+/// The RightGrip `C1` frame for `tool` (`Tool.Grip`, defaulting to identity).
+pub fn grip_c1_for(d: &Document, tool: Ref) -> CFrame {
+    grip_c1(d, tool)
+}
+
+fn grip_c0(d: &Document, model: Ref, r15: bool) -> CFrame {
+    // The native R15 path looks for an Attachment by name throughout the
+    // character, checking direct children before recursing into each subtree.
+    // R6 always uses the legacy frame, even if an attachment happens to exist.
+    if r15 {
+        let mut stack = vec![model];
+        while let Some(parent) = stack.pop() {
+            let Some(inst) = d.dom.get_by_ref(parent) else { continue };
+            for &child in inst.children() {
+                if d.dom.get_by_ref(child).is_some_and(|i| {
+                    i.name == "RightGripAttachment" && doc::is_a(&i.class, "Attachment")
+                }) {
+                    if let Some(Variant::CFrame(cf)) = d.prop(child, "CFrame") { return cf; }
+                }
+            }
+            stack.extend(inst.children().iter().rev().copied());
+        }
+    }
+    Xform {
+        pos: Vec3::new(0.0, if r15 { -0.2 } else { -1.0 }, 0.0),
+        rot: Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+    }.to_cframe()
 }
 
 fn grip_c1(d: &Document, tool: Ref) -> CFrame {
@@ -58,7 +128,9 @@ pub fn gripped_tools(d: &Document, r: Ref, enters_ws: bool) -> Vec<GrippedTool> 
         tools.push(r);
     }
     if enters_ws {
-        tools.extend(d.dom.descendants_of(r).filter(|i| doc::is_a(&i.class, "Tool")).map(|i| i.referent()));
+        // descendants_of includes r itself. It was already added above when r
+        // is a Tool; adding it again repeats grip property writes on equip.
+        tools.extend(d.dom.descendants_of(r).skip(1).filter(|i| doc::is_a(&i.class, "Tool")).map(|i| i.referent()));
     }
     let child = |p: Ref, name: &str| {
         d.dom.get_by_ref(p)?.children().iter().copied().find(|c| d.dom.get_by_ref(*c).is_some_and(|i| i.name == name && doc::is_a(&i.class, "BasePart")))
@@ -74,14 +146,15 @@ pub fn gripped_tools(d: &Document, r: Ref, enters_ws: bool) -> Vec<GrippedTool> 
                 // Tools with RequiresHandle = false still create a grip when a Handle exists.
             }
             let hum = d.dom.get_by_ref(model)?.children().iter().copied().find(|c| d.class_of(*c).is_some_and(|k| doc::is_a(&k, "Humanoid")))?;
-            let r15 = rustudio_render::scene::enum_u32(d.prop(hum, "RigType")).unwrap_or(0) != 0;
-            let hand = child(model, if r15 { "RightHand" } else { "Right Arm" })?;
+            let r15 = is_r15_character(d, model, hum);
+            let hand = character_right_hand(d, model, r15)?;
             let handle = child(t, "Handle")?;
             let turn_off_collide = matches!(d.prop(handle, "CanCollide"), Some(Variant::Bool(true)) | None);
             Some(GrippedTool {
+                tool: t,
                 hand,
                 handle,
-                c0: grip_c0(d, hand),
+                c0: grip_c0(d, model, r15),
                 c1: grip_c1(d, t),
                 turn_off_collide,
             })
@@ -104,11 +177,8 @@ pub fn ungripped_welds(d: &Document, r: Ref, old_parent: Ref) -> Vec<Ref> {
     let Some(hum) = old_inst.children().iter().copied().find(|c| d.class_of(*c).is_some_and(|k| doc::is_a(&k, "Humanoid"))) else {
         return Vec::new();
     };
-    let r15 = rustudio_render::scene::enum_u32(d.prop(hum, "RigType")).unwrap_or(0) != 0;
-    let hand_name = if r15 { "RightHand" } else { "Right Arm" };
-    let Some(hand) = old_inst.children().iter().copied().find(|c| {
-        d.dom.get_by_ref(*c).is_some_and(|i| i.name == hand_name && doc::is_a(&i.class, "BasePart"))
-    }) else {
+    let r15 = is_r15_character(d, old_parent, hum);
+    let Some(hand) = character_right_hand(d, old_parent, r15) else {
         return Vec::new();
     };
     let handle = d.dom.get_by_ref(r).and_then(|t| {
@@ -129,11 +199,44 @@ pub fn ungripped_welds(d: &Document, r: Ref, old_parent: Ref) -> Vec<Ref> {
                 return false;
             }
             match d.prop(*c, "Part1") {
-                Some(Variant::Ref(p1)) => handle.is_some_and(|h| p1 == h) || p1.is_none(),
+                Some(Variant::Ref(p1)) => handle.is_some_and(|h| p1 == h),
                 _ => false,
             }
         })
         .collect()
+}
+
+/// Find the RightGrip weld that holds this tool's Handle in its character.
+pub fn right_grip_of(d: &Document, tool: Ref) -> Option<Ref> {
+    let model = d.dom.get_by_ref(tool)?.parent();
+    if !d.class_of(model).is_some_and(|c| doc::is_a(&c, "Model")) { return None; }
+    // `find_child` matches a class name, not an instance name. A Handle is
+    // normally a Part or MeshPart named "Handle", never a class "Handle".
+    let handle = d.find_child_named_where(tool, "Handle", |r| {
+        d.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart"))
+    })?;
+    let character = d.dom.get_by_ref(model)?;
+    let is_grip = |r: Ref| {
+        d.dom.get_by_ref(r).is_some_and(|i| i.name == "RightGrip" && doc::is_a(&i.class, "Weld"))
+            && matches!(d.prop(r, "Part1"), Some(Variant::Ref(p)) if p == handle)
+    };
+    if let Some(hum) = character.children().iter().copied().find(|r| d.class_of(*r).is_some_and(|c| doc::is_a(&c, "Humanoid"))) {
+        let r15 = is_r15_character(d, model, hum);
+        if let Some(hand) = character_right_hand(d, model, r15) {
+            if let Some(found) = d.dom.get_by_ref(hand).and_then(|h| h.children().iter().copied().find(|&r| is_grip(r))) {
+                return Some(found);
+            }
+        }
+    }
+    character.children().iter().copied().find_map(|limb| {
+        d.dom.get_by_ref(limb).and_then(|i| {
+            if doc::is_a(&i.class, "BasePart") {
+                i.children().iter().copied().find(|&r| is_grip(r))
+            } else {
+                None
+            }
+        })
+    })
 }
 
 /// Play / Run start: loading the session's DataModel parents every Tool, so each Tool the
@@ -246,6 +349,19 @@ print("R6", h6.CanCollide)
     }
 
     #[test]
+    fn entering_workspace_processes_the_tool_once_and_still_finds_nested_tools() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        d.dom.insert(character, InstanceBuilder::new("Part").with_name("Right Arm"));
+        let tool = d.dom.insert(character, InstanceBuilder::new("Tool"));
+        d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+        assert_eq!(super::gripped_tools(&d, tool, true).len(), 1);
+        assert_eq!(super::gripped_tools(&d, character, true).len(), 1);
+    }
+
+    #[test]
     fn saved_npc_tools_are_gripped_at_load() {
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
@@ -317,7 +433,7 @@ local rg = m.RightHand:FindFirstChild("RightGrip")
 assert(rg and rg:IsA("Weld"), "missing RightGrip on equip")
 assert(rg.Part0 == m.RightHand and rg.Part1 == h, "wrong RightGrip parts")
 assert((rg.C0.Position - Vector3.new(0, -0.15, 0)).Magnitude < 1e-4, tostring(rg.C0))
-assert(rg.C0.LookVector:FuzzyEq(Vector3.new(0, -1, 0), 1e-3), tostring(rg.C0.LookVector))
+assert(rg.C0.LookVector:FuzzyEq(Vector3.new(0, 0, -1), 1e-3), tostring(rg.C0.LookVector))
 assert((rg.C1.Position - Vector3.new(0.1, 0.2, 0.3)).Magnitude < 1e-4, tostring(rg.C1))
 t.Parent = game.ServerStorage
 assert(m.RightHand:FindFirstChild("RightGrip") == nil, "RightGrip not removed on unequip")
@@ -328,5 +444,157 @@ print("GRIP_OK")
         );
         let o = out.join("\n");
         assert!(o.contains("GRIP_OK"), "{o}");
+    }
+    #[test]
+    fn right_grip_lookup_finds_named_basepart_not_class_named_handle() {
+        use rbx_dom_weak::types::Variant;
+        for class in ["Part", "MeshPart", "UnionOperation"] {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+            d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+            let hand = d.dom.insert(model, InstanceBuilder::new("Part").with_name("Right Arm"));
+            let tool = d.dom.insert(model, InstanceBuilder::new("Tool"));
+            d.dom.insert(tool, InstanceBuilder::new("Folder").with_name("Handle"));
+            let handle = d.dom.insert(tool, InstanceBuilder::new(class).with_name("Handle"));
+            let other = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Other"));
+            d.dom.insert(hand, InstanceBuilder::new("Weld").with_name("RightGrip").with_property("Part1", Variant::Ref(other)));
+            let correct = d.dom.insert(hand, InstanceBuilder::new("Weld").with_name("RightGrip").with_property("Part1", Variant::Ref(handle)));
+            assert_eq!(super::right_grip_of(&d, tool), Some(correct), "{class}");
+        }
+    }
+
+    #[test]
+    fn native_grip_frame_respects_rig_and_attachment() {
+        use glam::{Mat3, Vec3};
+        use rbx_dom_weak::types::Variant;
+        use rustudio_core::math::Xform;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let hand = d.dom.insert(model, InstanceBuilder::new("Part").with_name("RightHand"));
+        let fallback = Xform::from_cframe(&super::grip_c0(&d, model, true));
+        assert!(fallback.pos.abs_diff_eq(Vec3::new(0.0, -0.2, 0.0), 1e-5));
+        let classic = Xform::from_cframe(&super::grip_c0(&d, model, false));
+        assert!(classic.pos.abs_diff_eq(Vec3::new(0.0, -1.0, 0.0), 1e-5));
+        d.dom.insert(hand, InstanceBuilder::new("Folder").with_name("RightGripAttachment"));
+        let expected = Xform { pos: Vec3::new(0.1, -0.15, 0.3), rot: Mat3::IDENTITY };
+        let attachment = d.dom.insert(hand, InstanceBuilder::new("Attachment").with_name("RightGripAttachment")
+            .with_property("CFrame", Variant::CFrame(expected.to_cframe())));
+        let actual = Xform::from_cframe(&super::grip_c0(&d, model, true));
+        assert!(actual.pos.abs_diff_eq(expected.pos, 1e-5));
+        assert!(actual.rot.abs_diff_eq(expected.rot, 1e-5));
+        let rotated = Xform { pos: expected.pos, rot: Mat3::from_rotation_y(0.7) };
+        d.dom.get_by_ref_mut(attachment).unwrap().properties.insert(rbx_dom_weak::ustr("CFrame"), Variant::CFrame(rotated.to_cframe()));
+        let actual = Xform::from_cframe(&super::grip_c0(&d, model, true));
+        assert!(actual.rot.abs_diff_eq(rotated.rot, 1e-5));
+        let classic = Xform::from_cframe(&super::grip_c0(&d, model, false));
+        assert!(classic.pos.abs_diff_eq(Vec3::new(0.0, -1.0, 0.0), 1e-5));
+    }
+
+    #[test]
+    fn unequip_only_removes_weld_for_matching_handle() {
+        use rbx_dom_weak::types::{Ref, Variant};
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let hand = d.dom.insert(model, InstanceBuilder::new("Part").with_name("Right Arm"));
+        let first = d.dom.insert(model, InstanceBuilder::new("Tool"));
+        let first_handle = d.dom.insert(first, InstanceBuilder::new("Part").with_name("Handle"));
+        let second = d.dom.insert(model, InstanceBuilder::new("Tool"));
+        let second_handle = d.dom.insert(second, InstanceBuilder::new("Part").with_name("Handle"));
+        let grip = |part| InstanceBuilder::new("Weld").with_name("RightGrip").with_property("Part1", Variant::Ref(part));
+        let first_grip = d.dom.insert(hand, grip(first_handle));
+        let second_grip = d.dom.insert(hand, grip(second_handle));
+        let unresolved = d.dom.insert(hand, grip(Ref::none()));
+        assert_eq!(super::ungripped_welds(&d, first, model), vec![first_grip]);
+        assert_eq!(super::ungripped_welds(&d, second, model), vec![second_grip]);
+        assert!(d.dom.get_by_ref(unresolved).is_some());
+    }
+
+    #[test]
+    fn grip_work_does_not_attach_tool_moved_by_immediate_listener() {
+        let out = run(
+            &format!("{RIG}{}", r#"
+local m = rig(false, workspace)
+local t, h = sword()
+t.Parent = game.ServerStorage
+t.AncestryChanged:Connect(function(_, parent)
+  if parent == m then t.Parent = game.ServerStorage end
+end)
+t.Parent = m
+assert(t.Parent == game.ServerStorage, "listener did not move tool")
+assert(m["Right Arm"]:FindFirstChild("RightGrip") == nil, "stale grip attached")
+assert(h.CanCollide, "stale grip disabled handle collision")
+print("REENTRANT_GRIP_OK")
+"#),
+            RunMode::Play,
+        );
+        assert!(out.join("\n").contains("REENTRANT_GRIP_OK"), "{out:?}");
+    }
+
+    #[test]
+    fn classic_tool_grip_updates_right_grip_c1() {
+        let out = run(
+            &format!("{RIG}{}", r#"
+local m = rig(false, workspace)
+local t = sword()
+t.Parent = m
+local weld = m["Right Arm"]:FindFirstChild("RightGrip")
+assert(weld, "missing RightGrip")
+t.Grip = CFrame.new(1, 2, 3)
+assert((weld.C1.Position - Vector3.new(1, 2, 3)).Magnitude < 1e-4, "Grip did not update C1")
+t.GripPos = Vector3.new(4, 5, 6)
+assert((weld.C1.Position - Vector3.new(4, 5, 6)).Magnitude < 1e-4, "GripPos did not update C1")
+weld.C1 = CFrame.new(7, 8, 9)
+assert((weld.C1.Position - Vector3.new(7, 8, 9)).Magnitude < 1e-4, "direct C1 edit lost")
+print("CLASSIC_GRIP_OK")
+"#),
+            RunMode::Play,
+        );
+        let o = out.join("\n");
+        assert!(o.contains("CLASSIC_GRIP_OK"), "{o}");
+    }
+
+    #[test]
+    fn r15_omitted_rig_type_infers_right_hand_and_grip_c0() {
+        use glam::{Mat3, Vec3};
+        use rbx_dom_weak::types::Variant;
+        use rustudio_core::math::Xform;
+
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        // Deliberately omit Humanoid.RigType (live servers omit defaults).
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let hand = d.dom.insert(model, InstanceBuilder::new("MeshPart").with_name("RightHand"));
+        let att_xf = Xform { pos: Vec3::new(0.0, -0.18, 0.0), rot: Mat3::IDENTITY };
+        d.dom.insert(
+            hand,
+            InstanceBuilder::new("Attachment")
+                .with_name("RightGripAttachment")
+                .with_property("CFrame", Variant::CFrame(att_xf.to_cframe())),
+        );
+        let tool = d.dom.insert(model, InstanceBuilder::new("Tool"));
+        let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+
+        let grips = super::gripped_tools(&d, tool, false);
+        assert_eq!(grips.len(), 1);
+        assert_eq!(grips[0].hand, hand);
+        assert_eq!(grips[0].handle, handle);
+        let c0 = Xform::from_cframe(&grips[0].c0);
+        assert!((c0.pos - Vec3::new(0.0, -0.18, 0.0)).length() < 1e-4);
+        assert!(c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4), "R15 RightGripAttachment keeps identity rotation");
+
+        let weld = d.dom.insert(
+            hand,
+            InstanceBuilder::new("Weld")
+                .with_name("RightGrip")
+                .with_property("Part0", Variant::Ref(hand))
+                .with_property("Part1", Variant::Ref(handle)),
+        );
+        assert_eq!(super::right_grip_of(&d, tool), Some(weld));
+        assert_eq!(super::ungripped_welds(&d, tool, model), vec![weld]);
     }
 }

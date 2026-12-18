@@ -454,7 +454,6 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("UnbindAction", "ContextActionService"),
     ("BindToRenderStep", "RunService"),
     ("UnbindFromRenderStep", "RunService"),
-    ("BulkMoveTo", "WorldRoot"),
     ("IsUserFeatureEnabled", "UserSettings"),
     ("GetService", "UserSettings"),
     ("FindService", "UserSettings"),
@@ -1014,11 +1013,9 @@ struct QPart {
 struct TagCache {
     doc_id: u64,
     valid: bool,
-    /// tag → (instances in tag-add order, membership). Removals only drop
-    /// from the set; the order list is compacted when read.
-    by_tag: HashMap<String, (Vec<Ref>, rustc_hash::FxHashSet<Ref>, bool)>,
-    /// instance → its tags as indexed.
-    of: rustc_hash::FxHashMap<Ref, Vec<String>>,
+    by_tag: HashMap<String, std::collections::BTreeMap<u64, Ref>>,
+    of: rustc_hash::FxHashMap<Ref, HashMap<String, u64>>,
+    sequence: u64,
 }
 
 fn tags_in(v: Option<&Variant>) -> Vec<String> {
@@ -1033,30 +1030,25 @@ fn tags_in(v: Option<&Variant>) -> Vec<String> {
 
 impl TagCache {
     fn set(&mut self, r: Ref, tags: Vec<String>) {
-        let old = self.of.remove(&r).unwrap_or_default();
-        if old == tags {
-            if !tags.is_empty() {
-                self.of.insert(r, tags);
-            }
-            return;
+        let mut old = self.of.remove(&r).unwrap_or_default();
+        let mut current = HashMap::new();
+        for tag in tags {
+            if current.contains_key(&tag) { continue; }
+            let order = old.remove(&tag).unwrap_or_else(|| {
+                self.sequence += 1;
+                self.by_tag.entry(tag.clone()).or_default().insert(self.sequence, r);
+                self.sequence
+            });
+            current.insert(tag, order);
         }
-        for t in &old {
-            if !tags.contains(t) {
-                if let Some(e) = self.by_tag.get_mut(t) {
-                    if e.1.remove(&r) {
-                        e.2 = true;
-                    }
-                }
-            }
-        }
-        for t in &tags {
-            let e = self.by_tag.entry(t.clone()).or_default();
-            if e.1.insert(r) {
-                e.0.push(r);
+        for (tag, order) in old {
+            if let std::collections::hash_map::Entry::Occupied(mut e) = self.by_tag.entry(tag) {
+                e.get_mut().remove(&order);
+                if e.get().is_empty() { e.remove(); }
             }
         }
-        if !tags.is_empty() {
-            self.of.insert(r, tags);
+        if !current.is_empty() {
+            self.of.insert(r, current);
         }
     }
 }
@@ -1077,8 +1069,7 @@ pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
     let marks = if c.doc_id != d.id || !c.valid { doc::Marks::All } else { marks };
     match marks {
         doc::Marks::All => {
-            c.by_tag.clear();
-            c.of.clear();
+            *c = TagCache::default();
             for i in d.dom.descendants() {
                 let t = tags_in(i.properties.get(&key));
                 if !t.is_empty() {
@@ -1089,10 +1080,12 @@ pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
             c.valid = true;
         }
         doc::Marks::Some(m) => {
+            let mut removed_tree = false;
             for mk in m {
                 match mk {
                     doc::Mark::Tree(r) => {
                         let inside = in_dm(r);
+                        removed_tree |= !d.exists(r);
                         for x in d.subtree(r) {
                             if inside {
                                 let t = d
@@ -1123,26 +1116,99 @@ pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
                     _ => {}
                 }
             }
+            if removed_tree {
+                let gone: Vec<_> = c.of.keys().copied().filter(|&r| !d.exists(r)).collect();
+                for r in gone { c.set(r, Vec::new()); }
+            }
         }
     }
-    let c = &mut *c;
-    Ok(match c.by_tag.get_mut(tag) {
-        Some(e) => {
-            // Drop instances freed or detached/destroyed out of the DataModel.
-            let (list, set, _) = e;
-            let of = &mut c.of;
-            list.retain(|r| {
-                let keep = set.contains(r) && d.dom.get_by_ref(*r).is_some() && in_dm(*r);
-                if !keep && set.remove(r) {
-                    of.remove(r);
+    Ok(c.by_tag.get(tag).map(|refs| refs.values().copied().collect()).unwrap_or_default())
+}
+
+/// Incremental Workspace Dialog index for `GuiService:GetClosestDialogToPosition`.
+/// Roblox's `MainBotChatScript2` CoreScript calls this on every `Heartbeat`;
+/// scanning `dom.descendants()` walked all 250k+ instances (50–65 ms/frame).
+#[derive(Default)]
+struct DialogCache {
+    doc_id: u64,
+    ws: Option<Ref>,
+    valid: bool,
+    dialogs: rustc_hash::FxHashSet<Ref>,
+}
+
+fn closest_dialog(lua: &Lua, pos: Vec3) -> mlua::Result<Option<Ref>> {
+    if lua.app_data_ref::<DialogCache>().is_none() {
+        lua.set_app_data(DialogCache::default());
+    }
+    let mut w = world(lua)?;
+    let d = w.dm();
+    let ws = d.workspace();
+    let marks = d.marks_for(doc::Reader::Dialogs);
+    let mut c = lua
+        .app_data_mut::<DialogCache>()
+        .ok_or_else(|| rt_err("dialog cache missing"))?;
+    let Some(ws) = ws else {
+        c.dialogs.clear();
+        c.doc_id = d.id;
+        c.ws = None;
+        c.valid = true;
+        return Ok(None);
+    };
+    let marks = if c.doc_id != d.id || c.ws != Some(ws) || !c.valid {
+        doc::Marks::All
+    } else {
+        marks
+    };
+    match marks {
+        doc::Marks::All => {
+            c.dialogs.clear();
+            for i in d.dom.descendants_of(ws) {
+                if i.class == "Dialog" {
+                    c.dialogs.insert(i.referent());
                 }
-                keep
-            });
-            e.2 = false;
-            e.0.clone()
+            }
+            c.doc_id = d.id;
+            c.ws = Some(ws);
+            c.valid = true;
         }
-        None => Vec::new(),
-    })
+        doc::Marks::Some(m) => {
+            let mut maybe_removed = false;
+            for mk in m {
+                if let doc::Mark::Tree(r) = mk {
+                    if d.exists(r) && d.is_ancestor(ws, r) {
+                        for i in d.dom.descendants_of(r) {
+                            if i.class == "Dialog" {
+                                c.dialogs.insert(i.referent());
+                            }
+                        }
+                    } else {
+                        maybe_removed = true;
+                    }
+                }
+            }
+            if maybe_removed && !c.dialogs.is_empty() {
+                c.dialogs.retain(|&r| d.exists(r) && d.is_ancestor(ws, r));
+            }
+        }
+    }
+    if c.dialogs.is_empty() {
+        return Ok(None);
+    }
+    Ok(c.dialogs
+        .iter()
+        .copied()
+        .filter_map(|r| {
+            let i = d.dom.get_by_ref(r)?;
+            let parent = i.parent();
+            let class = d.class_of(parent)?;
+            if !doc::is_a(&class, "BasePart") {
+                return None;
+            }
+            let frame = rustudio_render::scene::xform_of(d, parent)?;
+            Some((r, (frame.pos - pos).length_squared()))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(r, _)| r))
 }
 
 type TerrainQuery = (Ref, std::sync::Arc<rustudio_core::terrain::Voxels>, Option<([f32; 3], [f32; 3])>);
@@ -1636,6 +1702,9 @@ struct Filter {
     /// Collision groups that don't collide with the query's CollisionGroup
     /// (PhysicsService:CollisionGroupSetCollidable): their parts are passed.
     skip_groups: HashSet<String>,
+    /// Shared collision-group table used to resolve CollisionGroupId /
+    /// CollisionGroupReplicate / Default when `skip_groups` is non-empty.
+    groups: Option<rustudio_core::collision_groups::Shared>,
     /// RaycastParams.IgnoreWater (and the legacy ignoreWater argument):
     /// rays and shapecasts pass through water terrain.
     ignore_water: bool,
@@ -1648,16 +1717,26 @@ impl Filter {
             include: false,
             respect_collide: false,
             skip_groups: HashSet::new(),
+            groups: None,
             ignore_water: false,
         }
     }
 
     fn passes(&self, d: &Document, r: Ref) -> bool {
         if !self.skip_groups.is_empty() {
-            if let Some(Variant::String(g)) = d.prop(r, "CollisionGroup") {
-                if self.skip_groups.contains(&g) {
-                    return false;
+            let group = if let Some(shared) = self.groups.as_ref() {
+                shared
+                    .lock()
+                    .map(|g| g.resolve_part_group(d, r))
+                    .unwrap_or_else(|_| rustudio_core::collision_groups::DEFAULT.to_string())
+            } else {
+                match d.prop(r, "CollisionGroup") {
+                    Some(Variant::String(g)) if !g.is_empty() => g,
+                    _ => rustudio_core::collision_groups::DEFAULT.to_string(),
                 }
+            };
+            if self.skip_groups.contains(&group) {
+                return false;
             }
         }
         if self.list.is_empty() {
@@ -1713,6 +1792,9 @@ fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
         if let Ok(g) = w.groups.lock() {
             f.skip_groups.extend(g.uncollidable_with(&group));
         }
+        if !f.skip_groups.is_empty() {
+            f.groups = Some(w.groups.clone());
+        }
     }
     f
 }
@@ -1724,6 +1806,7 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
         include: q.is_include(),
         respect_collide: q.respect_can_collide,
         skip_groups: HashSet::new(),
+        groups: None,
         ignore_water: q.ignore_water,
     }
 }
@@ -1741,6 +1824,7 @@ fn params_filter(v: &Value) -> Filter {
         include,
         respect_collide,
         skip_groups: HashSet::new(),
+        groups: None,
         ignore_water,
     }
 }
@@ -3362,9 +3446,7 @@ fn character_root(d: &Document, player: Ref) -> Option<Vec3> {
         Some(Variant::Ref(c)) if c.is_some() => c,
         _ => return None,
     };
-    let root = d
-        .find_named(ch, "HumanoidRootPart")
-        .or_else(|| d.find_named(ch, "Torso"))?;
+    let root = d.character_root(ch)?;
     rustudio_render::scene::xform_of(d, root).map(|x| x.pos)
 }
 
@@ -3391,7 +3473,7 @@ pub fn sound(lua: &Lua, r: Ref, cmd: SoundCmd) -> mlua::Result<()> {
 
 /// A Sound's TimePosition as scripts read it (the playback clock while it
 /// plays, else what Play / Stop / the end or a script left).
-fn sound_time(w: &World, r: Ref) -> f64 {
+pub(crate) fn sound_time(w: &World, r: Ref) -> f64 {
     w.input
         .sound_pos
         .get(&r)
@@ -5006,19 +5088,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                     .get_by_ref(r)
                     .map(|i| i.parent())
                     .unwrap_or_else(Ref::none);
-                // RigType: R6 0, R15 1.
-                let r15 = rustudio_render::scene::enum_u32(d.prop(r, "RigType")).unwrap_or(0) != 0;
-                let fallback = if r15 { mech::ROOT_PART_FALLBACK_R15 } else { mech::ROOT_PART_FALLBACK_R6 };
-                let part_named = |name: &str| {
-                    d.dom.get_by_ref(parent).and_then(|p| {
-                        p.children().iter().copied().find(|c| {
-                            d.dom
-                                .get_by_ref(*c)
-                                .is_some_and(|i| i.name == name && doc::is_a(&i.class, "BasePart"))
-                        })
-                    })
-                };
-                part_named("HumanoidRootPart").or_else(|| part_named(fallback))
+                d.character_root(parent)
             };
             Ok(Some(match root {
                 Some(x) => inst_value(lua, x)?,
@@ -5670,6 +5740,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
     }
     match name {
         "BreakJoints" => {
+            if let Ok(mut w) = world(lua) {
+                maybe_mark_core_character_reset(lua, &mut w, this, false);
+            }
             break_joints(lua, this)?;
             none()
         }
@@ -5772,7 +5845,73 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "GetNetworkOwner" => one(Value::Nil),
         "CanSetNetworkOwnership" => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
-        "Resize" | "CanCollideWith" => one(Value::Boolean(true)),
+        "Resize" => one(Value::Boolean(true)),
+        "CanCollideWith" => {
+            let other = opt_inst(&arg(args, 1))
+                .ok_or_else(|| rt_err("CanCollideWith expects a BasePart argument."))?;
+            let can = {
+                let w = world(lua)?;
+                let d = w.d();
+                if !d.class_of(other).is_some_and(|c| doc::is_a(&c, "BasePart")) {
+                    return Err(rt_err("CanCollideWith expects a BasePart argument."));
+                }
+                let can_this = !matches!(d.prop(this, "CanCollide"), Some(Variant::Bool(false)));
+                let can_other = !matches!(d.prop(other, "CanCollide"), Some(Variant::Bool(false)));
+                if !can_this || !can_other {
+                    false
+                } else {
+                    let group_ok = w
+                        .groups
+                        .lock()
+                        .map(|cg| {
+                            let ga = cg.resolve_part_group(d, this);
+                            let gb = cg.resolve_part_group(d, other);
+                            cg.collidable(&ga, &gb)
+                        })
+                        .unwrap_or(true);
+                    if !group_ok {
+                        false
+                    } else {
+                        // Check active NoCollisionConstraint between `this` and `other`
+                        // under either part, their parents, or Workspace direct children.
+                        let has_ncc = |container: Ref| -> bool {
+                            let Some(inst) = d.dom.get_by_ref(container) else { return false };
+                            inst.children().iter().copied().any(|child| {
+                                if d.class_of(child).as_deref() != Some("NoCollisionConstraint") {
+                                    return false;
+                                }
+                                if matches!(d.prop(child, "Enabled"), Some(Variant::Bool(false))) {
+                                    return false;
+                                }
+                                let p0 = match d.prop(child, "Part0") {
+                                    Some(Variant::Ref(r)) if r.is_some() => r,
+                                    _ => return false,
+                                };
+                                let p1 = match d.prop(child, "Part1") {
+                                    Some(Variant::Ref(r)) if r.is_some() => r,
+                                    _ => return false,
+                                };
+                                (p0 == this && p1 == other) || (p0 == other && p1 == this)
+                            })
+                        };
+                        let mut blocked = has_ncc(this) || has_ncc(other);
+                        if !blocked {
+                            if let Some(p) = d.dom.get_by_ref(this).map(|i| i.parent()).filter(|p| p.is_some()) {
+                                blocked |= has_ncc(p);
+                            }
+                            if let Some(p) = d.dom.get_by_ref(other).map(|i| i.parent()).filter(|p| p.is_some()) {
+                                blocked |= has_ncc(p);
+                            }
+                            if let Some(ws) = d.workspace() {
+                                blocked |= has_ncc(ws);
+                            }
+                        }
+                        !blocked
+                    }
+                }
+            };
+            one(Value::Boolean(can))
+        }
         "GetVelocityAtPosition" => {
             let v = world(lua)?
                 .velocities
@@ -6074,6 +6213,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 include: name == "FindPartOnRayWithWhitelist",
                 respect_collide: false,
                 skip_groups: HashSet::new(),
+                groups: None,
                 ignore_water: matches!(arg(args, water_arg), Value::Boolean(true)),
             };
             match cast(lua, origin, dir, &filter)? {
@@ -6121,6 +6261,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 include: name.ends_with("WhiteList"),
                 respect_collide: false,
                 skip_groups: HashSet::new(),
+                groups: None,
                 ignore_water: false,
             };
             let max = num(&arg(args, 3)).map(|n| n as usize).unwrap_or(20);
@@ -6254,8 +6395,35 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // the rest (grip, server copy, events) from the request.
         "EquipTool" => {
             let tool = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("EquipTool: Tool expected"))?;
-            equip_now(lua, this, Some(tool))?;
-            world(lua)?.requests.equip.push((this, Some(tool)));
+            // Studio sends ServerEquipTool for a received tool already in
+            // Workspace. It does not optimistically parent that tool locally.
+            let server_equip = {
+                let w = world(lua)?;
+                let d = w.d();
+                let local_player = d.find_child(d.dom.root_ref(), "Players").and_then(|ps| match d.prop(ps, "LocalPlayer") {
+                    Some(Variant::Ref(p)) if d.exists(p) => Some(p), _ => None,
+                });
+                let character = local_player.and_then(|p| match d.prop(p, "Character") {
+                    Some(Variant::Ref(c)) if d.exists(c) => Some(c), _ => None,
+                });
+                let workspace = d.workspace();
+                let eligible = w.mode == RunMode::Client && d.replicated_peer.contains_key(&tool)
+                    && d.replicated_peer.contains_key(&this)
+                    && d.class_of(tool).as_deref() == Some("Tool")
+                    && character.is_some_and(|c| d.dom.get_by_ref(this).is_some_and(|h| h.parent() == c)
+                        && !d.is_ancestor(c, tool))
+                    && workspace.is_some_and(|ws| d.is_ancestor(ws, tool));
+                eligible
+            };
+            if server_equip {
+                // Native equip first unequips the old held tool, then asks
+                // the server for the Workspace tool.
+                equip_now(lua, this, None)?;
+                world(lua)?.outbox.push(RemoteMsg { inst: this, kind: RemoteKind::ServerEquipTool(tool), args: Vec::new() });
+            } else {
+                equip_now(lua, this, Some(tool))?;
+                world(lua)?.requests.equip.push((this, Some(tool)));
+            }
             none()
         }
         "UnequipTools" => {
@@ -6470,7 +6638,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             } else {
                 "Deactivated"
             };
-            world(lua)?.fire(this, ev, vec![]);
+            let mut w = world(lua)?;
+            w.queue_live_tool_signal(this, name == "Activate");
+            w.fire(this, ev, vec![]);
             none()
         }
         "AddTag" | "RemoveTag" | "HasTag" | "GetTags" => {
@@ -6553,14 +6723,23 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, kids)?))
         }
         "GetPlayers" => {
-            // Team:GetPlayers(): players whose Team is this one.
+            // Team:GetPlayers(): non-neutral players whose Team is this one.
             let found: Vec<Ref> = {
                 let w = world(lua)?;
                 let d = w.d();
                 let players = d.find_child(d.dom.root_ref(), "Players");
                 players
                     .and_then(|p| d.dom.get_by_ref(p))
-                    .map(|i| i.children().iter().copied().filter(|p| matches!(d.prop(*p, "Team"), Some(Variant::Ref(t)) if t == this)).collect())
+                    .map(|i| {
+                        i.children()
+                            .iter()
+                            .copied()
+                            .filter(|p| {
+                                !matches!(d.prop(*p, "Neutral"), Some(Variant::Bool(true)))
+                                    && matches!(d.prop(*p, "Team"), Some(Variant::Ref(t)) if t == this)
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default()
             };
             one(Value::Table(list(lua, found)?))
@@ -6710,24 +6889,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // is RobloxScriptSecurity; normal game scripts cannot call it.
         "GetClosestDialogToPosition" => {
             let pos = vec3_arg(args, 1, name)?;
-            let nearest = {
-                let w = world(lua)?;
-                let d = w.d();
-                d.workspace().and_then(|ws| {
-                    d.dom.descendants()
-                        .filter(|i| i.class == "Dialog" && d.is_ancestor(ws, i.referent()))
-                        .filter_map(|i| {
-                            let parent = i.parent();
-                            let class = d.class_of(parent)?;
-                            if !doc::is_a(&class, "BasePart") { return None; }
-                            let frame = rustudio_render::scene::xform_of(d, parent)?;
-                            Some((i.referent(), (frame.pos - pos).length_squared()))
-                        })
-                        .min_by(|a, b| a.1.total_cmp(&b.1))
-                        .map(|(r, _)| r)
-                })
-            };
-            match nearest {
+            match closest_dialog(lua, pos)? {
                 Some(r) => one(inst_value(lua, r)?),
                 None => one(Value::Nil),
             }
@@ -7125,6 +7287,8 @@ mod tests {
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
         doc.dom.get_by_ref_mut(ws).unwrap().name = "renamed-workspace".into();
+        // The raw DOM bypasses the lookup index; publish the rename.
+        doc.mark_prop(ws, rbx_dom_weak::ustr("Name"));
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(doc, RunMode::Play));
         rt.bind_globals().unwrap();

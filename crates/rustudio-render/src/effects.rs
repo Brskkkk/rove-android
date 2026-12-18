@@ -34,7 +34,17 @@ use crate::world_gui::{FxFrame, FxLook, FxParticle, FxVertex};
 #[path = "effects_constraints.rs"]
 mod constraints;
 
-const CLASSES: [&str; 7] = ["ParticleEmitter", "Sparkles", "Beam", "Trail", "RopeConstraint", "RodConstraint", "SpringConstraint"];
+const CLASSES: [&str; 9] = [
+    "ParticleEmitter",
+    "Sparkles",
+    "Fire",
+    "Smoke",
+    "Beam",
+    "Trail",
+    "RopeConstraint",
+    "RodConstraint",
+    "SpringConstraint",
+];
 
 // ------------------------------------------------------------ script calls
 
@@ -48,7 +58,56 @@ enum Req {
 
 /// `ParticleEmitter:Emit` / `:Clear` from scripts, by document id, until
 /// the viewport next draws that document.
+///
+/// **Live sessions put the server's bursts here too** (`live_remote.rs`:
+/// `OnEmitRequested`, the schema event RCC 2020's
+/// `CustomParticleEmitter::requestBurst` replicates), keyed by the document
+/// those requests belong to — the client's, because that is the one drawn.
 static REQUESTS: Mutex<Vec<(u64, Ref, Req)>> = Mutex::new(Vec::new());
+
+/// How many requests one document may have waiting. The cap is per document
+/// on purpose: a single global one let one document's unclaimed requests
+/// stop every other document's (a Play session's server side, a capture
+/// document, a session just closed).
+const REQUESTS_PER_DOC: usize = 4096;
+
+/// Requests refused because their own document already had
+/// [`REQUESTS_PER_DOC`] waiting. A counted loss, never a silent one.
+static DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `Emit`s waiting for one emitter fold into the request already queued for
+/// it: a server emote that fires `OnEmitRequested(1)` 1,024 times is one
+/// burst of 1,024 particles, not 1,024 queue entries — and the old code
+/// dropped everything past the queue's 4,096th entry, which is exactly a
+/// burst like that one (the log that started this: "1,024+ arrived at one
+/// emote"). Order is kept: an `Emit` only folds into a *later* `Emit`, so
+/// `Emit`, `Clear`, `Emit` stays three requests in that order.
+fn push_request(doc_id: u64, emitter: Ref, req: Req) {
+    let Ok(mut q) = REQUESTS.lock() else { return };
+    if let Req::Emit(n) = req {
+        let waiting = q
+            .iter_mut()
+            .rev()
+            .find(|e| e.0 == doc_id && e.1 == emitter && matches!(e.2, Req::Emit(_)));
+        if let Some((_, _, Req::Emit(prev))) = waiting {
+            *prev = prev.saturating_add(n);
+            return;
+        }
+    }
+    if q.iter().filter(|e| e.0 == doc_id).count() >= REQUESTS_PER_DOC {
+        DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rustudio_core::bench::add("fx_request_dropped", 1.0, 1);
+        return;
+    }
+    q.push((doc_id, emitter, req));
+}
+
+/// How many requests were refused because their document's queue was full
+/// (tests and the live overlay; every other request is either applied or
+/// still waiting).
+pub fn dropped_len() -> usize {
+    DROPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub(crate) struct SnapshotRequests(Vec<(Ref, Req)>);
 
@@ -83,33 +142,28 @@ impl SnapshotRequests {
 
 /// `emitter:Emit(n)`: n particles at once, whether or not it's Enabled.
 pub fn emit(doc_id: u64, emitter: Ref, n: u32) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        // (a script calling Emit every frame on a document nobody shows
-        // doesn't grow the queue for ever)
-        if q.len() < 4096 {
-            q.push((doc_id, emitter, Req::Emit(n)));
-        }
-    }
+    push_request(doc_id, emitter, Req::Emit(n));
 }
 
 /// `emitter:Clear()`: drops its live particles.
 pub fn clear(doc_id: u64, emitter: Ref) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        if q.len() < 4096 {
-            q.push((doc_id, emitter, Req::Clear));
-        }
-    }
+    push_request(doc_id, emitter, Req::Clear);
+}
+
+/// How many requests wait for `doc_id`'s next frame (tests: a received
+/// server emit has reached the queue; ids are unique per process).
+pub fn queued_len(doc_id: u64) -> usize {
+    REQUESTS
+        .lock()
+        .map(|q| q.iter().filter(|&&(id, _, _)| id == doc_id).count())
+        .unwrap_or(0)
 }
 
 /// `beam:SetTextureOffset(offset)`: the texture cycle's phase is `offset`
 /// now (Studio: 0.25 moves the texture a quarter of its length toward
 /// Attachment0) and TextureSpeed carries on from there.
 pub fn set_texture_offset(doc_id: u64, beam: Ref, offset: f32) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        if q.len() < 4096 {
-            q.push((doc_id, beam, Req::Offset(offset)));
-        }
-    }
+    push_request(doc_id, beam, Req::Offset(offset));
 }
 
 // ------------------------------------------------------------- the light
@@ -531,7 +585,7 @@ pub fn is_emitter_host(d: &Document, part: Ref) -> bool {
     fn contains(d: &Document, r: Ref) -> bool {
         d.dom.get_by_ref(r).is_some_and(|i| i.children().iter().any(|&child| {
             match d.class_of(child).as_deref() {
-                Some("ParticleEmitter") => true,
+                Some("ParticleEmitter" | "Fire" | "Smoke" | "Sparkles") => true,
                 Some("Attachment" | "Bone") => contains(d, child),
                 _ => false,
             }
@@ -848,6 +902,106 @@ fn sparkles_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 2] {
     e2.rot_speed = (-500.0, 500.0);
 
     [e1, e2]
+}
+
+fn color_prop(d: &Document, r: Ref, key: &str, default: Vec3) -> Vec3 {
+    match d.prop(r, key) {
+        Some(Variant::Color3(k)) => Vec3::new(k.r, k.g, k.b),
+        Some(Variant::Color3uint8(k)) => Vec3::new(k.r as f32, k.g as f32, k.b as f32) / 255.0,
+        _ => default,
+    }
+}
+
+/// Legacy `Fire` instance rendered through the standard billboard particle
+/// pipeline using Roblox's `fire_main.dds` texture and `Color`,
+/// `SecondaryColor`, `Heat`, `Size`, `Enabled`, and `TimeScale` properties.
+fn fire_cfg(d: &Document, r: Ref) -> EmitterCfg {
+    let base = emitter_cfg(d, r);
+    let primary = color_prop(d, r, "Color", Vec3::new(236.0, 139.0, 70.0) / 255.0);
+    let secondary = color_prop(d, r, "SecondaryColor", Vec3::new(139.0, 80.0, 55.0) / 255.0);
+    let heat = num(d, r, "Heat", 9.0).clamp(-25.0, 25.0);
+    let size = num(d, r, "Size", 5.0).clamp(2.0, 30.0);
+    let speed = heat.abs().max(1.0) * 0.45;
+    let mut e = base;
+    e.rate = 24.0;
+    e.life = (0.5, 0.85);
+    e.speed = (speed * 0.8, speed * 1.25);
+    e.spread = Vec2::new(18.0, 18.0);
+    e.dir = if heat >= 0.0 { 1 } else { 4 }; // Top (+Y) or Bottom (-Y)
+    e.shape = 0;
+    e.drag = 0.6;
+    e.accel = Vec3::new(0.0, heat * 0.6, 0.0);
+    e.size = Seq(vec![
+        (0.0, size * 0.35, 0.0),
+        (0.25, size * 0.50, 0.0),
+        (1.0, (size * 0.05).max(0.1), 0.0),
+    ]);
+    e.color = CSeq(vec![(0.0, primary), (0.65, secondary), (1.0, secondary)]);
+    e.transparency = Seq(vec![
+        (0.0, 0.9, 0.0),
+        (0.15, 0.15, 0.0),
+        (0.75, 0.35, 0.0),
+        (1.0, 1.0, 0.0),
+    ]);
+    e.squash = Seq(vec![(0.0, 0.0, 0.0)]);
+    e.rotation = (-180.0, 180.0);
+    e.rot_speed = (-90.0, 90.0);
+    e.texture = Some("rbxasset://textures/particles/fire_main.dds".into());
+    e.grid = (1, 1);
+    e.locked = false;
+    e.inherit = 0.0;
+    e.look = Look {
+        influence: 0.0,
+        brightness: 1.4,
+        emission: 0.85,
+        alpha: e.look.alpha,
+    };
+    e
+}
+
+/// Legacy `Smoke` instance rendered through the standard billboard particle
+/// pipeline using Roblox's `smoke_main.dds` texture and `Color`, `Opacity`,
+/// `RiseVelocity`, `Size`, `Enabled`, and `TimeScale` properties.
+fn smoke_cfg(d: &Document, r: Ref) -> EmitterCfg {
+    let base = emitter_cfg(d, r);
+    // Roblox initializes `Smoke.Color` to `Color3::white()` (1, 1, 1).
+    let color = color_prop(d, r, "Color", Vec3::ONE);
+    let opacity = num(d, r, "Opacity", 0.5).clamp(0.0, 1.0);
+    let rise = num(d, r, "RiseVelocity", 1.0).clamp(-25.0, 25.0);
+    let size = num(d, r, "Size", 1.0).clamp(0.1, 100.0);
+    let speed = rise.abs().max(0.25);
+    let peak_trans = (1.0 - opacity).clamp(0.0, 1.0);
+    let mut e = base;
+    e.rate = 8.0;
+    e.life = (3.5, 5.0);
+    e.speed = (speed * 0.75, speed * 1.25);
+    e.spread = Vec2::new(25.0, 25.0);
+    e.dir = if rise >= 0.0 { 1 } else { 4 }; // Top (+Y) or Bottom (-Y)
+    e.shape = 0;
+    e.drag = 0.35;
+    e.accel = Vec3::new(0.0, rise * 0.25, 0.0);
+    e.size = Seq(vec![(0.0, size * 0.65, 0.0), (1.0, size * 1.85, 0.0)]);
+    e.color = CSeq(vec![(0.0, color), (1.0, color)]);
+    e.transparency = Seq(vec![
+        (0.0, 1.0, 0.0),
+        (0.15, peak_trans, 0.0),
+        (0.7, (peak_trans + 0.25).min(1.0), 0.0),
+        (1.0, 1.0, 0.0),
+    ]);
+    e.squash = Seq(vec![(0.0, 0.0, 0.0)]);
+    e.rotation = (-180.0, 180.0);
+    e.rot_speed = (-30.0, 30.0);
+    e.texture = Some("rbxasset://textures/particles/smoke_main.dds".into());
+    e.grid = (1, 1);
+    e.locked = false;
+    e.inherit = 0.0;
+    e.look = Look {
+        influence: 1.0,
+        brightness: 1.0,
+        emission: 0.0,
+        alpha: e.look.alpha,
+    };
+    e
 }
 
 #[derive(Clone)]
@@ -2074,6 +2228,11 @@ impl Effects {
             if self.doc_id == d.id {
                 let ws = d.workspace();
                 let mut removed = false;
+                // Effect entries that a mark added and that it dropped: an
+                // emitter in the document that never appears in the list is a
+                // streaming/mark problem, while one that is listed and still
+                // draws nothing leaves through `frame`'s own exits.
+                let mut added = 0u64;
                 for m in marks {
                     match m {
                         doc::Mark::Tree(t) => {
@@ -2084,6 +2243,7 @@ impl Effects {
                                 self.cfg.remove(&r);
                                 if keep && self.set.insert(r) {
                                     self.list.push(r);
+                                    added += 1;
                                 } else if !keep && self.set.remove(&r) {
                                     removed = true;
                                 }
@@ -2097,7 +2257,11 @@ impl Effects {
                         }
                     }
                 }
+                if added > 0 {
+                    rustudio_core::bench::add("fx_refresh_added", added as f64, 1);
+                }
                 if removed {
+                    rustudio_core::bench::add("fx_refresh_dropped", 1.0, 1);
                     let set = &self.set;
                     self.kept.retain(|r, _| set.contains(r));
                     self.list.retain(|r| set.contains(r));
@@ -2125,6 +2289,7 @@ impl Effects {
                 .collect(),
             None => Vec::new(),
         };
+        rustudio_core::bench::add("fx_refresh_list", self.list.len() as f64, 1);
         self.set = self.list.iter().copied().collect();
         self.cfg.clear();
         self.poses.clear();
@@ -2240,6 +2405,8 @@ impl Effects {
             let cfg = self.cfg.entry(r).or_insert_with(|| {
                 match d.class_of(r).as_deref() {
                     Some("ParticleEmitter") => Cfg::Emitter(Box::new(emitter_cfg(d, r))),
+                    Some("Fire") => Cfg::Emitter(Box::new(fire_cfg(d, r))),
+                    Some("Smoke") => Cfg::Emitter(Box::new(smoke_cfg(d, r))),
                     Some("Sparkles") => Cfg::Sparkles(Box::new(sparkles_cfgs(d, r))),
                     Some("Beam") => Cfg::Beam(Box::new(beam_cfg(d, r))),
                     Some("RopeConstraint" | "RodConstraint" | "SpringConstraint") => Cfg::Constraint(r),
@@ -2259,10 +2426,24 @@ impl Effects {
                     t_con += rustudio_core::bench::now() - t0;
                 }
                 Cfg::Emitter(c) => {
-                    let Pose::Host(Some((xf, size)), moving) = pose else { continue };
+                    // Why a server-made emitter can be in the world and draw
+                    // nothing is not visible from the log unless each way out
+                    // is counted: no host, disabled (or Rate 0 and no burst
+                    // asked for), out of range, or live.
+                    rustudio_core::bench::add("fx_emit_list", 1.0, 1);
+                    let Pose::Host(Some((xf, size)), moving) = pose else {
+                        // (the host is a part or an attachment this frame did
+                        // not pose: a parent the renderer does not place)
+                        rustudio_core::bench::add("fx_emit_nohost", 1.0, 1);
+                        continue;
+                    };
+                    if !c.enabled || (c.rate <= 0.0 && !emits.contains_key(&r)) {
+                        rustudio_core::bench::add("fx_emit_off", 1.0, 1);
+                    }
                     let dist = (xf.pos - view.pos).length() - size.length() * 0.5;
                     if dist > mech::FX_MAX_DIST {
                         // (out of range: nothing kept, as if not streamed in)
+                        rustudio_core::bench::add("fx_emit_far", 1.0, 1);
                         if let Some(s) = self.emitters.get_mut(&r) {
                             s.particles.clear();
                             s.last = None;
@@ -2276,6 +2457,8 @@ impl Effects {
                     if !st.particles.is_empty() {
                         live = true;
                         emitters.push((dist, r, xf, size));
+                    } else {
+                        rustudio_core::bench::add("fx_emit_empty", 1.0, 1);
                     }
                 }
                 Cfg::Sparkles(pair) => {
@@ -2384,6 +2567,15 @@ impl Effects {
             }
         }
         drop(_l);
+        // Requests this frame that no emitter claimed: the instance was not
+        // an effect in this document any more (the server destroyed the
+        // burst's model before this frame), it was farther than
+        // FX_MAX_DIST, or its host had no transform. Counted, because a
+        // received burst that lands here is one nothing can be seen of.
+        if !emits.is_empty() {
+            let lost: u32 = emits.values().copied().sum();
+            rustudio_core::bench::add("fx_emit_lost", f64::from(lost), 1);
+        }
         rustudio_core::bench::add("fx_sim", t_sim, 1);
         rustudio_core::bench::add("fx_cfg", t_cfg, 1);
         rustudio_core::bench::add("fx_pose", t_pose, 1);
@@ -2494,6 +2686,76 @@ mod tests {
         assert!(matches!(got.as_slice(), [(a, Req::Emit(7)), (b, Req::Clear), (c, Req::Offset(0.5))]
             if [*a, *b, *c] == [target; 3]));
         assert!(SnapshotRequests::capture(client, Some((server, &map))).0.is_empty());
+    }
+
+    /// A server emote fires `OnEmitRequested(1)` a thousand times before the
+    /// next frame; the queue must hold that as one burst, in wire order, and
+    /// must not spend its capacity on entries one emitter repeats.
+    #[test]
+    fn repeated_emits_for_one_emitter_fold_into_one_burst() {
+        let doc = Document::empty().id;
+        let emitter = Ref::new();
+        let other = Ref::new();
+        emit(doc, emitter, 3);
+        emit(doc, emitter, 4);
+        assert_eq!(queued_len(doc), 1, "two emits for one emitter are one request");
+        // Order survives: an Emit only folds into a later Emit.
+        clear(doc, emitter);
+        emit(doc, emitter, 2);
+        emit(doc, other, 9);
+        let got = SnapshotRequests::capture(doc, None).0;
+        assert!(
+            matches!(got.as_slice(), [(a, Req::Emit(7)), (b, Req::Clear), (c, Req::Emit(2)), (d, Req::Emit(9))]
+                if [*a, *b, *c, *d] == [emitter, emitter, emitter, other]),
+            "Emit/Clear keep wire order; only Emit folds"
+        );
+        assert_eq!(queued_len(doc), 0);
+    }
+
+    /// A burst waiting in the queue is simulated by the frame that draws the
+    /// document it was queued for: the emit path and the draw path have to
+    /// meet on the same document id, which is the half no test covered (a
+    /// live session queued the server's bursts for one document and drew
+    /// another once).
+    #[test]
+    fn a_queued_burst_is_simulated_by_the_frame_that_draws_the_document() {
+        use rbx_dom_weak::types::{CFrame, ContentId, Matrix3, NumberRange, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_name("Burst")
+            .with_property("CFrame", CFrame::new(Vector3::new(0.0, 5.0, 0.0), Matrix3::identity()))
+            .with_property("Size", Vector3::new(4.0, 4.0, 4.0)));
+        // A one-shot emitter: nothing shows unless a received burst does.
+        let emitter = doc.dom.insert(part, InstanceBuilder::new("ParticleEmitter")
+            .with_property("Texture", ContentId::from("rbxassetid://1"))
+            .with_property("Enabled", false)
+            .with_property("Rate", 0.0f32)
+            .with_property("Lifetime", NumberRange::new(1.0, 1.0))
+            .with_property("Speed", NumberRange::new(1.0, 1.0)));
+        emit(doc.id, emitter, 5);
+        let cam = Camera { pos: Vec3::new(0.0, 5.0, 20.0), ..Camera::default() };
+        let light = SceneLight {
+            ambient: Vec3::ZERO, outdoor: Vec3::ZERO, sun: Vec3::ZERO, env: Vec3::ZERO,
+            soft: false, lights: Vec::new(), grid: None,
+        };
+        let mut effects = Effects::default();
+        let mut texture = |_: &str| Some(TextureId::default());
+        effects.frame(FrameIn {
+            quality: None,
+            doc: &mut doc,
+            cam: &cam,
+            rect: Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0)),
+            dt: 1.0 / 60.0,
+            texture: &mut texture,
+            light: &light,
+            glass: &[],
+            server: None,
+        });
+        assert_eq!(queued_len(doc.id), 0, "the frame took the request");
+        let particles = effects.emitters.get(&emitter).map_or(0, |s| s.particles.len());
+        assert_eq!(particles, 5, "the emitter the frame simulates got the burst");
     }
 
     #[test]
@@ -2971,5 +3233,60 @@ mod texture_tests {
         assert!(total >= 35, "expected >= 35 live sparkle particles, got {total}");
         let max_y = st1.particles.iter().map(|p| p.pos.y).fold(0.0f32, f32::max);
         assert!(max_y >= 4.0, "expected sparkles to rise >= 4 studs, got {max_y:.2}");
+    }
+
+    #[test]
+    fn legacy_fire_and_smoke_emit_and_respect_properties() {
+        use rbx_dom_weak::types::Color3;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part"));
+        let fire = d.dom.insert(
+            part,
+            InstanceBuilder::new("Fire")
+                .with_property("Color", Color3::new(1.0, 0.4, 0.1))
+                .with_property("SecondaryColor", Color3::new(0.8, 0.2, 0.0))
+                .with_property("Heat", 12.0f32)
+                .with_property("Size", 8.0f32),
+        );
+        let smoke = d.dom.insert(
+            part,
+            InstanceBuilder::new("Smoke")
+                .with_property("Color", Color3::new(0.3, 0.3, 0.3))
+                .with_property("Opacity", 0.7f32)
+                .with_property("RiseVelocity", 4.0f32)
+                .with_property("Size", 3.0f32),
+        );
+        assert!(is_effect(&d, fire));
+        assert!(is_effect(&d, smoke));
+        assert!(is_emitter_host(&d, part));
+
+        let fc = fire_cfg(&d, fire);
+        assert_eq!(fc.texture.as_deref(), Some("rbxasset://textures/particles/fire_main.dds"));
+        assert!(fc.look.emission > 0.5 && fc.enabled);
+        let mut fst = EmitterState { rng: Some(Rng(13)), ..Default::default() };
+        let xf = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+        for _ in 0..45 {
+            fst.step(&fc, fire, &xf, Vec3::ONE, 1.0 / 60.0, 0, None, Vec3::ZERO);
+        }
+        assert!(!fst.particles.is_empty(), "Fire must spawn rising particles");
+        let fmax_y = fst.particles.iter().map(|p| p.pos.y).fold(0.0f32, f32::max);
+        assert!(fmax_y > 0.5, "Fire with positive Heat must rise, got {fmax_y:.2}");
+
+        let sc = smoke_cfg(&d, smoke);
+        assert_eq!(sc.texture.as_deref(), Some("rbxasset://textures/particles/smoke_main.dds"));
+        assert!(sc.look.influence > 0.5 && sc.enabled);
+        let mut sst = EmitterState { rng: Some(Rng(29)), ..Default::default() };
+        for _ in 0..60 {
+            sst.step(&sc, smoke, &xf, Vec3::ONE, 1.0 / 60.0, 0, None, Vec3::ZERO);
+        }
+        assert!(!sst.particles.is_empty(), "Smoke must spawn rising particles");
+        let smax_y = sst.particles.iter().map(|p| p.pos.y).fold(0.0f32, f32::max);
+        assert!(smax_y > 0.5, "Smoke with positive RiseVelocity must rise, got {smax_y:.2}");
+
+        // Unset Smoke.Color defaults to Color3::white() (1, 1, 1).
+        let default_smoke = d.dom.insert(part, InstanceBuilder::new("Smoke"));
+        let dsc = smoke_cfg(&d, default_smoke);
+        assert_eq!(dsc.color.0.first().map(|&(_, c)| c), Some(Vec3::ONE));
     }
 }

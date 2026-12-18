@@ -24,8 +24,8 @@ sha2 = "0.10"
 mlua = { version = "0.12", features = ["luau"] }
 # Experimental, opt-in binary-loader integration. This is not the game VM or
 # an app selector. Keep the revision fixed while compatibility is established.
-luaur-rt = { git = "https://github.com/TouseefX/luaur.git", rev = "33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c", optional = true }
-luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c", optional = true }
+luaur-rt = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f", optional = true }
+luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "b42635206735f64ec90842db51d4e048bbb3a30f", optional = true }
 # The decoder this session feeds, and (behind `transport`) rove's own
 # WebTransport client: the same connect, pins and RUPP envelope a live session
 # uses, so this does not grow a second, subtly different one.

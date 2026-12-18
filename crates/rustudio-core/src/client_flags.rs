@@ -227,3 +227,101 @@ mod tests {
         assert_eq!(f.int("Extra", 1), Some(3));
     }
 }
+
+/// The document's full name for a flag the user typed: `FFlagX`, `DFIntY`,
+/// or a bare `X` with `kind` choosing `F`/`DF` + `Flag`/`Int`/`String`/`Log`.
+fn full_name(kind: Kind, typed: &str) -> Result<String, String> {
+    let t = typed.trim();
+    if t.is_empty() {
+        return Err("empty flag name".into());
+    }
+    if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("'{t}' is not a flag name"));
+    }
+    let stems = ["Flag", "Int", "String"];
+    // Already in the document's shape: DFFlagX / FFlagX / DFIntX / FIntX / …
+    for stem in stems {
+        for prefix in ["DF", "F"] {
+            let head = format!("{prefix}{stem}");
+            if t.starts_with(&head) {
+                return Ok(t.to_string());
+            }
+        }
+    }
+    let stem = match kind {
+        Kind::Flag => "Flag",
+        Kind::Int => "Int",
+        Kind::Str => "String",
+    };
+    Ok(format!("F{stem}{t}"))
+}
+
+/// Add or replace one flag in the user's override file (the in-app FFlag
+/// editor), then apply it to the running client's table at once: `current()`
+/// answers the new value before the next frame, with no relaunch.
+///
+/// `value` is `True`/`False` for a flag, digits for an int, anything for a
+/// string or log level. Returns the full name written, so the editor can show
+/// `FFlagFooBar = True` and not just `FooBar`.
+pub fn set_override(kind: Kind, typed: &str, value: &str) -> Result<String, String> {
+    let full = full_name(kind, typed)?;
+    let (text, json): (&str, serde_json::Value) = match kind {
+        Kind::Flag => {
+            let b = match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => "True",
+                "false" | "0" | "no" | "off" => "False",
+                other => return Err(format!("'{other}' is not a flag value (True or False)")),
+            };
+            (b, serde_json::Value::String(b.into()))
+        }
+        Kind::Int => {
+            let n: i64 = value.trim().parse().map_err(|_| format!("'{value}' is not an integer"))?;
+            (value.trim(), serde_json::Value::Number(n.into()))
+        }
+        Kind::Str => (value, serde_json::Value::String(value.to_string())),
+    };
+    let file = override_file();
+    let mut map: serde_json::Map<String, serde_json::Value> = std::fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    map.insert(full.clone(), json);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let body = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    std::fs::write(&file, body).map_err(|e| format!("{}: {e}", file.display()))?;
+
+    // The live table: merge one entry, copying when another holder (a Play
+    // reading flags, a CoreScript) still shares the Arc.
+    if let Some(mut cur) = CURRENT.write().ok() {
+        if let Some(arc) = cur.as_mut() {
+            let one = serde_json::json!({ "applicationSettings": { full.clone(): text } });
+            let mut entry = Flags::parse(one.to_string().as_bytes());
+            if let (Some(m), Some(mut e)) = (std::sync::Arc::get_mut(arc), entry.take()) {
+                m.merge(e);
+            } else if let Some(mut e) = entry {
+                let mut fresh = (**arc).clone();
+                fresh.merge(e);
+                *arc = Arc::new(fresh);
+            }
+        }
+    }
+    Ok(full)
+}
+
+/// Every flag the user has overridden, as (full name, value text), for the
+/// editor's list.
+pub fn overrides() -> Vec<(String, String)> {
+    std::fs::read(override_file())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&b).ok())
+        .map(|m| {
+            m.into_iter()
+                .map(|(k, v)| {
+                    (k, match v { serde_json::Value::String(s) => s, other => other.to_string() })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}

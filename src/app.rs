@@ -403,12 +403,48 @@ pub struct RustudioApp {
     /// CPU governor is told (src/android/perf_hint.rs).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     refresh_hz: f32,
+    /// The panel's highest supported mode (0 = unknown) and the rate this
+    /// window last asked the compositor for (0 = never asked).
+    refresh_top_hz: f32,
+    asked_rate: f32,
     /// eframe's CPU time of the frame before (`eframe::Frame::info`, the
     /// wait for the display left out), kept by `ui` for `frame`: the
     /// governor's hint. None offscreen (src/offscreen.rs) and before the
     /// first frame.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     cpu_usage: Option<f32>,
+    /// The game's frame-rate cap (`rustudio_settings::game_cap_fps`): one game
+    /// step per cap period.
+    play_cap: PlayCap,
+}
+
+/// Holds whole cap periods back from the frame loop: a game capped at 60 steps
+/// at 60 Hz with a 1/60 s dt, not with more steps of shorter time.
+#[derive(Default)]
+struct PlayCap {
+    owed: f32,
+}
+
+impl PlayCap {
+    fn reset(&mut self) {
+        self.owed = 0.0;
+    }
+
+    fn accrue(&mut self, dt: f32, cap: u32) {
+        let period = 1.0 / cap.max(1) as f32;
+        self.owed += dt.max(0.0);
+        // The same hitch cap `step_play` applies: a long frame steps once with
+        // an honest dt instead of a burst of catch-up steps.
+        let max = period * (rustudio_core::mech::MAX_FRAME_DT / period).ceil().max(1.0);
+        self.owed = self.owed.min(max);
+    }
+
+    fn take(&mut self) -> Option<f32> {
+        if self.owed <= 0.000_1 {
+            return None;
+        }
+        Some(std::mem::take(&mut self.owed))
+    }
 }
 
 /// Studio's starting layout, from the placement table (src/panels.rs):
@@ -762,7 +798,10 @@ impl RustudioApp {
             #[cfg(target_os = "android")]
             text_bar: Default::default(),
             refresh_hz: display_refresh_hz(),
+            refresh_top_hz: display_top_hz(),
+            asked_rate: 0.0,
             cpu_usage: None,
+            play_cap: PlayCap::default(),
         }
     }
 }
@@ -780,6 +819,31 @@ fn display_refresh_hz() -> f32 {
             Ok(_) => 0.0,
             Err(e) => {
                 log::info!("display refresh rate unknown: {e}");
+                0.0
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0.0
+    }
+}
+
+/// The panel's top mode (Android lists the display's modes; 0 elsewhere).
+fn display_top_hz() -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        match crate::android::jni::display_refresh_modes() {
+            Ok((now, top)) => {
+                let top = top.unwrap_or(0.0);
+                log::info!(
+                    "display: now {now:.0} Hz, panel modes up to {}",
+                    if top > 1.0 { format!("{top:.0} Hz") } else { "unknown".to_string() }
+                );
+                top
+            }
+            Err(e) => {
+                log::info!("display modes unknown: {e}");
                 0.0
             }
         }
@@ -977,6 +1041,31 @@ impl Editor {
         }
     }
 
+
+    /// Drops stale pooled HTTP sockets and retries subsystems that failed while
+    /// offline (saved account check, failed asset downloads, Start Page lists,
+    /// Player content, and Studio content). Called automatically when Android
+    /// connectivity recovers or the activity resumes with network up, and on an
+    /// explicit Retry tap.
+    #[cfg_attr(not(any(target_os = "android", feature = "live")), allow(dead_code))]
+    pub fn on_network_recovered(&mut self) {
+        rustudio_account::api::reset_agent_pool();
+        self.game.account.retry_if_network_failed();
+        rustudio_core::assets::forget_refusals();
+        self.game.assets.retry_failed();
+        self.start.retry_failed_lists();
+        #[cfg(feature = "live")]
+        {
+            self.start.retry_failed_player_app();
+            if matches!(
+                rustudio_engine::player_experience::status(),
+                rustudio_engine::player_experience::Status::Failed(_)
+            ) {
+                rustudio_engine::player_experience::start();
+            }
+        }
+        rustudio_core::studio_content::spawn_background_install_if_missing();
+    }
 
     pub fn open_path(&mut self, path: PathBuf) {
         // (the start counts as settled 20 s after this: android/storage.rs)
@@ -2777,6 +2866,10 @@ impl RustudioApp {
                 ed.request(PendingAction::Open(Some(p)));
             }
             crate::android::storage::settle();
+            let resumed = crate::android::lifecycle::take_resumed();
+            if crate::android::poll_network_recovery(resumed) {
+                ed.on_network_recovered();
+            }
         }
         // The first frames after the activity's surface came up are drawn
         // whatever the event loop says: a redraw request that arrives while
@@ -2806,6 +2899,28 @@ impl RustudioApp {
         // (Performance > Editor frame limit is native_loop.rs's pacing,
         // which the activity's eframe loop hasn't: vsync sets the rate on
         // a phone.)
+        // **The compositor's rate is the cap's**, not always the panel's
+        // top: Window.setFrameRate makes Android pick the mode nearest the
+        // rate asked for, so the Frame Rate Cap's 144 is drawn at 144 on a
+        // 144 Hz panel (and 60 is left at 60, which is the battery), and a
+        // cap above the panel tops out where the panel does.
+        #[cfg(target_os = "android")]
+        {
+            let cap = rustudio_core::rustudio_settings::game_cap_fps();
+            let top = if self.refresh_top_hz > 1.0 { self.refresh_top_hz } else { self.refresh_hz };
+            let want = if cap == 0 {
+                if top > 1.0 { top } else { 60.0 }
+            } else if top > 1.0 {
+                (cap as f32).min(top)
+            } else {
+                cap as f32
+            };
+            if (want - self.asked_rate).abs() > 0.5 {
+                self.asked_rate = want;
+                crate::android::jni::preferred_display_rate(want);
+                log::info!("display: asked the window for {want:.0} Hz (cap {}, panel top {top:.0})", if cap == 0 { "unlimited".to_string() } else { cap.to_string() });
+            }
+        }
         #[cfg(target_os = "android")]
         if let Some(cpu) = self.cpu_usage {
             let hz = if self.refresh_hz > 1.0 { self.refresh_hz } else { 60.0 };
@@ -2840,28 +2955,62 @@ impl RustudioApp {
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
                 *ed.harness.run.play_game_time.get_or_insert(0.0) += step;
             }
-            let _p = rustudio_core::bench::scope("play_tick");
-            ed.play_tick(&ctx, step);
-        }
-        self.watchdog.stage("Play tick", "plugins");
-        if ctx.input(|i| i.viewport().visible() != Some(false)) {
-            if !std::mem::take(&mut self.plugins_ticked_between_frames) {
-                Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
-                ed.edit_audio_tick();
+            // **The frame-rate cap steps the game whole frames.** Roblox's Frame
+            // Rate Cap is the game's *step* rate, not a throttle on drawing: at
+            // 30 the DataModel steps 30 times a second with a 1/30 s dt, so
+            // time(), physics and animation run at true speed. A fixed-step
+            // replay keeps its own dt.
+            let capped = if ed.game.fixed_dt.is_none() {
+                rustudio_core::rustudio_settings::game_cap_fps()
+            } else {
+                0
+            };
+            if capped > 0 {
+                self.play_cap.accrue(step, capped);
+                if let Some(cap_step) = self.play_cap.take() {
+                    let _p = rustudio_core::bench::scope("play_tick");
+                    ed.play_tick(&ctx, cap_step);
+                }
+            } else {
+                self.play_cap.reset();
+                let _p = rustudio_core::bench::scope("play_tick");
+                ed.play_tick(&ctx, step);
             }
-            Self::schedule_plugin_repaint(ed, &ctx);
+        } else {
+            self.play_cap.reset();
         }
-        self.watchdog.stage("plugins", "project and scene synchronization");
-        ed.project_tick();
-        ed.file_sync_tick();
-        ed.template_preview_tick();
-        ed.plugins_tick();
-        if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
-            ed.toolbox_tick(&ctx);
-        }
-        ed.asset_manager_tick(&ctx);
-        if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
-            ed.toolbox_harness_tick();
+        // In live player client mode (joining a Roblox server), Studio editor
+        // subsystems — plugin VMs, Rojo/file-sync watchers, template previews,
+        // Toolbox, Asset Manager, edit-mode audio — have no UI and only waste
+        // frame time and battery on mobile. Skip them completely while playing live.
+        let is_live_client = ed
+            .game
+            .play
+            .as_ref()
+            .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client);
+        if !is_live_client {
+            self.watchdog.stage("Play tick", "plugins");
+            if ctx.input(|i| i.viewport().visible() != Some(false)) {
+                if !std::mem::take(&mut self.plugins_ticked_between_frames) {
+                    Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
+                    ed.edit_audio_tick();
+                }
+                Self::schedule_plugin_repaint(ed, &ctx);
+            }
+            self.watchdog.stage("plugins", "project and scene synchronization");
+            ed.project_tick();
+            ed.file_sync_tick();
+            ed.template_preview_tick();
+            ed.plugins_tick();
+            if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
+                ed.toolbox_tick(&ctx);
+            }
+            ed.asset_manager_tick(&ctx);
+            if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
+                ed.toolbox_harness_tick();
+            }
+        } else {
+            self.watchdog.stage("Play tick", "live client frame");
         }
         if self.ed.harness.run.no_ui {
             self.no_ui_frame(ui, &ctx, frame_start, dt);
@@ -2905,7 +3054,16 @@ impl RustudioApp {
         // session ran. (M3; without the feature there is no live join.)
         #[cfg(feature = "live")]
         ed.live_join_frame();
-        {
+        // While the join cover obscures the editor and Play has not started,
+        // building a full GPU scene wastes memory and competes with applying
+        // the initial world. Scene's journal falls back to a full rebuild if
+        // its reader falls behind; the first live frame syncs before drawing.
+        #[cfg(feature = "live")]
+        let hidden_join_scene = crate::join_window::hide_live_bootstrap_scene(
+            ed.join_win.cover_until_played, ed.game.play.is_some(), ed.join_win.open);
+        #[cfg(not(feature = "live"))]
+        let hidden_join_scene = false;
+        if !hidden_join_scene {
             let _p = rustudio_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);
         }
@@ -2986,6 +3144,8 @@ impl RustudioApp {
             }
             if ed.game.account.busy() || ed.game.assets.busy() {
                 ctx.request_repaint();
+            } else if ed.game.account.retry_pending() {
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
             }
             // The start page returns before finish_frame and the regular
             // Android IME finalization. Without this, egui-winit controls the
@@ -3266,20 +3426,25 @@ impl RustudioApp {
                 ),
                 (None, _) => String::new(),
             };
-            let game = &self.ed.game;
-            crate::android::memory::tick(&doing, || {
-                let mut parts = vec![format!("DataModel {} instances", game.doc.dom.descendants().count())];
-                if let Some(r) = game.renderer.as_ref() {
-                    parts.push(r.memory_summary());
-                }
-                if let Some(rs) = game.render_state.as_ref() {
-                    let gpu = crate::android::memory::gpu_line(&rs.device);
-                    if !gpu.is_empty() {
-                        parts.push(gpu);
+            let should_trim = {
+                let game = &self.ed.game;
+                crate::android::memory::tick(&doing, || {
+                    let mut parts = vec![format!("DataModel {} instances", game.doc.dom.descendants().count())];
+                    if let Some(r) = game.renderer.as_ref() {
+                        parts.push(r.memory_summary());
                     }
-                }
-                parts.join("; ")
-            });
+                    if let Some(rs) = game.render_state.as_ref() {
+                        let gpu = crate::android::memory::gpu_line(&rs.device);
+                        if !gpu.is_empty() {
+                            parts.push(gpu);
+                        }
+                    }
+                    parts.join("; ")
+                })
+            };
+            if should_trim {
+                self.ed.game.trim_memory();
+            }
         }
     }
 }
@@ -3340,6 +3505,8 @@ impl RustudioApp {
             || ed.game.account.busy()
         {
             ctx.request_repaint();
+        } else if ed.game.account.retry_pending() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         // Text copied this frame goes to the system clipboard too; a long
         // press on a text field has its Cut / Copy / Paste menu.
@@ -3468,20 +3635,25 @@ impl RustudioApp {
                 Some(p) => format!("playing {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
                 None => String::new(),
             };
-            let game = &self.ed.game;
-            crate::android::memory::tick(&doing, || {
-                let mut parts = vec![format!("DataModel {} instances", game.doc.dom.descendants().count())];
-                if let Some(r) = game.renderer.as_ref() {
-                    parts.push(r.memory_summary());
-                }
-                if let Some(rs) = game.render_state.as_ref() {
-                    let gpu = crate::android::memory::gpu_line(&rs.device);
-                    if !gpu.is_empty() {
-                        parts.push(gpu);
+            let should_trim = {
+                let game = &self.ed.game;
+                crate::android::memory::tick(&doing, || {
+                    let mut parts = vec![format!("DataModel {} instances", game.doc.dom.descendants().count())];
+                    if let Some(r) = game.renderer.as_ref() {
+                        parts.push(r.memory_summary());
                     }
-                }
-                parts.join("; ")
-            });
+                    if let Some(rs) = game.render_state.as_ref() {
+                        let gpu = crate::android::memory::gpu_line(&rs.device);
+                        if !gpu.is_empty() {
+                            parts.push(gpu);
+                        }
+                    }
+                    parts.join("; ")
+                })
+            };
+            if should_trim {
+                self.ed.game.trim_memory();
+            }
             // As in `frame`: a copy made while the game fills the screen
             // (the bar's Copy of a TextBox, the game's own Ctrl+C) reaches
             // the system clipboard too — it didn't, so a text copied in

@@ -207,10 +207,17 @@ fn nested_worlds_are_isolated_but_sweep_templates_can_be_unparented() {
     local target=part(Vector3.new(10,0,0))
     assert(workspace:Shapecast(source,Vector3.new(20,0,0))==nil)
     assert(world:Shapecast(source,Vector3.new(20,0,0)).Instance==target)
-    assert(not pcall(function() workspace:GetPartsInPart(source) end))
+    -- A foreign or detached source is a shape template. Only the receiver's
+    -- parts can appear in the result.
+    local outer=part(Vector3.zero);outer.Parent=workspace
+    local inner=part(Vector3.zero)
+    local hits=workspace:GetPartsInPart(source)
+    assert(#hits==1 and hits[1]==outer)
     source.Parent=nil
     assert(world:Shapecast(source,Vector3.new(20,0,0)).Instance==target)
-    assert(not pcall(function() world:GetPartsInPart(source) end))
+    hits=world:GetPartsInPart(source)
+    assert(#hits==1 and hits[1]==inner)
+    inner:Destroy();outer:Destroy()
     source.Parent=world
     local nested=Instance.new("WorldModel",world)
     target.Parent=nested
@@ -236,8 +243,10 @@ fn invalid_arguments_and_missing_meshes_report_errors() {
     }
     for i,f in bad do assert(not pcall(f),"accepted invalid case "..i) end
     local mesh=part(Vector3.new(10,0,0),nil,nil,"MeshPart")
-    local ok,e=pcall(function() world:Shapecast(source,Vector3.new(20,0,0)) end)
-    assert(not ok and string.find(e,"collision geometry"))
+    -- A nearby MeshPart without decoded collision data answers as its box;
+    -- Roblox never fails a query because of a part being tested against.
+    local ok,e=pcall(function() return world:Shapecast(source,Vector3.new(20,0,0)) end)
+    assert(ok,e)
     mesh:Destroy(); source:Destroy()
     assert(not pcall(function() world:Shapecast(source,Vector3.xAxis) end))
     "#);
@@ -407,6 +416,51 @@ fn hollow_mesh_keeps_its_cavity_empty_and_reports_inner_wall() {
 }
 
 #[test]
+fn cloned_mesh_keeps_edited_geometry_independent_of_original_pose() {
+    let (v, f) = cube([10., 0., 0.], 1.);
+    run_mesh(
+        mesh_node("mesh", [10., 0., 0.], [2.; 3], v, f),
+        r#"
+        mesh.Size=Vector3.new(4,2,2)
+        mesh.CFrame=CFrame.new(30,0,0)*CFrame.Angles(0,0,math.pi/2)
+        local copy=mesh:Clone()
+        mesh:Destroy()
+        copy.Parent=workspace
+        local delta=Vector3.new(40,0,0)
+        near(workspace:Shapecast(source,delta).Distance,28)
+        copy.CFrame=CFrame.new(14,0,0)
+        copy.Size=Vector3.new(6,2,2)
+        local second=copy:Clone()
+        copy:Destroy()
+        second.Parent=workspace
+        near(workspace:Shapecast(source,delta).Distance,10)
+        near(workspace:Raycast(Vector3.new(3,0,0),delta).Distance,8)
+    "#,
+    );
+}
+
+#[test]
+fn distant_mesh_retains_source_vertices_for_pose_overrides_and_apply_mesh() {
+    let (v, f) = cube([10., 0., 0.], 1.);
+    run_mesh(
+        mesh_node("mesh", [10., 0., 0.], [2.; 3], v, f),
+        r#"
+        mesh.Size=Vector3.new(4,2,2)
+        mesh.CFrame=CFrame.new(1e20,0,0)*CFrame.Angles(0,0,math.pi/2)
+        local delta=Vector3.new(-20,0,0)
+        local pose=CFrame.new(10,0,0)
+        near(workspace:Shapecast(mesh,delta,nil,pose).Distance,7)
+        near(workspace:Shapecast(mesh,delta,nil,pose,Vector3.new(6,2,2)).Distance,6)
+        local copy=Instance.new("MeshPart",workspace)
+        copy:ApplyMesh(mesh)
+        copy.Size=Vector3.new(6,2,2)
+        copy.CFrame=pose
+        near(workspace:Shapecast(copy,delta).Distance,6)
+    "#,
+    );
+}
+
+#[test]
 fn mesh_source_can_be_swept_scaled_rotated_and_flattened() {
     let (v, f) = cube([10., 0., 0.], 1.);
     run_mesh(
@@ -425,6 +479,71 @@ fn mesh_source_can_be_swept_scaled_rotated_and_flattened() {
         near(workspace:Shapecast(source,Vector3.new(20,0,0)).Distance,9)
     "#,
     );
+}
+
+#[test]
+fn apply_mesh_rejects_invalid_vertices_and_faces_before_replacing_target() {
+    for (normalized, vertices) in [
+        (true, json!([[0,0,0],[1,0,0],[0,"bad",0]])),
+        (true, json!([[0,0,0],[1,0,0],[0,1e39,0]])),
+        (true, json!([[0,0,0],[1,0,0],[0,1e38,0]])),
+        (true, json!([[0,0,0],[1,0,0],[2,0,0]])),
+        (false, json!([[9,0,0],[10,0,0],[11,0,0]])),
+    ] {
+        let mut mesh = mesh_node("mesh", [10.,0.,0.], [2.;3], vec![], vec![[0,1,2]]);
+        mesh["properties"]["CollisionGeometry"]["vertices"] = vertices;
+        mesh["properties"]["CollisionGeometry"]["local_scaled"] = json!(normalized);
+        mesh["properties"]["TextureID"] = json!("rbxassetid://6");
+        run_mesh(mesh, r#"
+            local dst=Instance.new("MeshPart",workspace)
+            dst.Anchored=true
+            dst.Size=Vector3.new(4,4,4)
+            dst.CFrame=CFrame.new(10,0,0)
+            dst.TextureID="rbxassetid://5"
+            assert(not pcall(function() dst:ApplyMesh(mesh) end),"accepted invalid mesh")
+            assert(dst.TextureID=="rbxassetid://5")
+            mesh:Destroy()
+            local hit=workspace:Shapecast(source,Vector3.new(20,0,0))
+            assert(hit.Instance==dst)
+            near(hit.Distance,7)
+        "#);
+    }
+}
+
+#[test]
+fn copied_mesh_reports_target_material_for_rays_and_shape_casts() {
+    let (v, f) = cube([10., 0., 0.], 1.);
+    let mut mesh = mesh_node("mesh", [10., 0., 0.], [2.; 3], v, f);
+    mesh["properties"]["CollisionGeometry"]["material"] =
+        json!({"$enum":{"type":"Material","value":1088}});
+    run_mesh(mesh, r#"
+        mesh.Position=Vector3.new(40,0,0)
+        local template=mesh:Clone()
+        local dst=Instance.new("MeshPart",workspace)
+        dst.Anchored=true
+        dst.CFrame=CFrame.new(10,0,0)
+        dst.Size=Vector3.new(2,2,2)
+        dst.Material=Enum.Material.Wood
+        dst:ApplyMesh(template)
+        local function check(part, expected)
+            local delta=Vector3.new(20,0,0)
+            local ray=workspace:Raycast(Vector3.new(3,0,0),delta)
+            local sweep=workspace:Shapecast(source,delta)
+            assert(ray.Instance==part and ray.Material==expected,tostring(ray.Material))
+            assert(sweep.Instance==part and sweep.Material==expected,tostring(sweep.Material))
+        end
+        check(dst,Enum.Material.Wood)
+        dst:Destroy()
+        template.CFrame=CFrame.new(10,0,0)
+        template.Parent=workspace
+        check(template,Enum.Material.Metal)
+        template.Material=Enum.Material.Glass
+        check(template,Enum.Material.Glass)
+        local duplicate=template:Clone()
+        template:Destroy()
+        duplicate.Parent=workspace
+        check(duplicate,Enum.Material.Glass)
+    "#);
 }
 
 #[test]

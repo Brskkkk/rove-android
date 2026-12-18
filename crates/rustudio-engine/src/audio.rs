@@ -121,6 +121,130 @@ struct LenCell {
     scanning: AtomicBool,
 }
 
+/// A decoded sound kept whole: PCM, format and length, by asset bytes.
+///
+/// **A re-start must not decode again.** Every `Playing = true` a replicated
+/// Sound receives re-starts it through `play()` (`play_game.rs`), and the
+/// 2026-12-08 capture shows one sound started 104 times in 45 s — each start
+/// decoded the file and opened a fresh symphonia stream on the frame thread.
+struct PcmEntry {
+    bytes: std::sync::Weak<Vec<u8>>,
+    rate: u32,
+    channels: u16,
+    samples: Arc<Vec<f32>>,
+    len: f64,
+}
+
+static PCM_CACHE: Mutex<Vec<PcmEntry>> = Mutex::new(Vec::new());
+/// A handful of assets: a phone plays few at once, and each entry is one
+/// asset's whole PCM (a long looped track is tens of MB, so the list is short).
+const PCM_CACHE_MAX: usize = 6;
+/// The longest clip kept whole (8 minutes; a place's music library will not fit).
+const PCM_KEEP_S: f64 = 480.0;
+
+fn pcm_lookup(bytes: &Arc<Vec<u8>>) -> Option<(u32, u16, Arc<Vec<f32>>, f64)> {
+    let mut cache = PCM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let at = cache.iter().position(|e| {
+        e.bytes.strong_count() > 0 && e.bytes.upgrade().is_some_and(|b| Arc::ptr_eq(&b, bytes))
+    })?;
+    let e = cache.remove(at); // most recently used goes last
+    let out = (e.rate, e.channels, e.samples.clone(), e.len);
+    cache.push(e);
+    Some(out)
+}
+
+fn pcm_store(bytes: &Arc<Vec<u8>>, rate: u32, channels: u16, samples: Arc<Vec<f32>>, len: f64) {
+    let mut cache = PCM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|e| e.bytes.strong_count() > 0);
+    if cache.len() >= PCM_CACHE_MAX {
+        cache.remove(0);
+    }
+    cache.push(PcmEntry { bytes: Arc::downgrade(bytes), rate, channels, samples, len });
+}
+
+/// The whole file as PCM, decoded once and shared: (rate, channels,
+/// interleaved samples, length in seconds).
+fn decoded_pcm(bytes: &Arc<Vec<u8>>) -> Result<(u32, u16, Arc<Vec<f32>>, f64), String> {
+    if let Some(hit) = pcm_lookup(bytes) {
+        return Ok(hit);
+    }
+    let dec = decoder(bytes)?;
+    let rate = dec.sample_rate().get();
+    let channels = dec.channels().get();
+    let known = dec.total_duration().map(|d| d.as_secs_f64());
+    // (rodio 0.23's Decoder already hands out `f32` samples: `rodio::Sample`
+    // is `Float`.)
+    let samples: Vec<f32> = dec.collect();
+    if samples.is_empty() {
+        return Err(format!(
+            "cannot decode sound ({} bytes, looks like {}): the stream has no audio frames",
+            bytes.len(),
+            sniff(bytes)
+        ));
+    }
+    let samples = Arc::new(samples);
+    let counted = samples.len() as f64 / channels.max(1) as f64 / rate.max(1) as f64;
+    let secs = known.filter(|s| *s > 0.0).unwrap_or(counted);
+    if secs <= PCM_KEEP_S {
+        pcm_store(bytes, rate, channels, samples.clone(), secs);
+    }
+    Ok((rate, channels, samples, secs))
+}
+
+/// A decoded file as a seekable `Source`: the interleaved PCM a decoder would
+/// hand out, with the same channels, rate and seek semantics. Shared, so a
+/// re-start is a new cursor over the same buffer. A `try_seek` is an index,
+/// which is exact where an MP3/Ogg seek through symphonia is not (the reason
+/// `LoopSource` rebuilt its decoder on every wrap).
+struct PcmReader {
+    samples: Arc<Vec<f32>>,
+    rate: u32,
+    channels: u16,
+    at: usize,
+}
+
+impl PcmReader {
+    fn index_of(&self, t: f64) -> usize {
+        let frames = (t.max(0.0) * self.rate as f64) as usize;
+        frames
+            .saturating_mul(self.channels.max(1) as usize)
+            .min(self.samples.len())
+    }
+}
+
+impl Iterator for PcmReader {
+    type Item = rodio::Sample;
+    fn next(&mut self) -> Option<Self::Item> {
+        let s = *self.samples.get(self.at)?;
+        self.at += 1;
+        Some(s)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.samples.len().saturating_sub(self.at);
+        (left, Some(left))
+    }
+}
+
+impl Source for PcmReader {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::new(self.channels.max(1)).unwrap_or(ChannelCount::new(1).expect("one channel"))
+    }
+    fn sample_rate(&self) -> SampleRate {
+        SampleRate::new(self.rate.max(1)).unwrap_or(SampleRate::new(44_100).expect("a rate"))
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        let frames = self.samples.len() / self.channels.max(1) as usize;
+        Some(Duration::from_secs_f64(frames as f64 / self.rate.max(1) as f64))
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.at = self.index_of(pos.as_secs_f64());
+        Ok(())
+    }
+}
+
 /// Sound.PlaybackRegion / LoopRegion in source seconds (with
 /// PlaybackRegionsEnabled): the sound plays `play` (min..max) and, looped,
 /// wraps over `looped` (or `play` when there is no loop region). Games keep
@@ -147,7 +271,7 @@ impl Region {
 
 /// Puts `dec` at `t` seconds (exact seek, else by skipping samples); returns
 /// the interleaved sample index it now stands at.
-fn seek_to(dec: &mut Dec, t: f64) -> u64 {
+fn seek_to<S: Source + ?Sized>(dec: &mut S, t: f64) -> u64 {
     if t <= 0.0 {
         return 0;
     }
@@ -173,8 +297,7 @@ struct Ctl {
 /// is mutable); it stops at the playback region's end and wraps over the loop
 /// region.
 struct LoopSource {
-    inner: Dec,
-    bytes: Arc<Vec<u8>>,
+    inner: PcmReader,
     ctl: Arc<Ctl>,
     region: Region,
     /// Interleaved samples from the start of the file.
@@ -188,11 +311,13 @@ impl LoopSource {
         if !self.ctl.looped.load(Ordering::Relaxed) {
             return None;
         }
-        // Rebuild instead of seeking back: symphonia's MP3/Ogg seeks are not always exact.
-        let mut dec = decoder(&self.bytes).ok()?;
+        // **A wrap is a rewind, not a re-decode.** The decoded buffer's index is
+        // exact, which is what the old rebuild was working around (symphonia's
+        // MP3/Ogg seeks are not), and it costs no decompression on the audio
+        // thread for every pass of a short loop.
         let at = self.region.loop_range().map_or(0.0, |r| r.0);
-        self.pos = seek_to(&mut dec, at);
-        self.inner = dec;
+        self.inner.at = self.inner.index_of(at);
+        self.pos = self.inner.at as u64;
         self.ctl.loops.fetch_add(1, Ordering::Relaxed);
         let s = self.inner.next();
         if s.is_some() {
@@ -707,11 +832,14 @@ impl Audio {
             _ => start,
         };
         let speed = sane_speed(speed);
-        let mut dec = decoder(&bytes)?;
         let len = self.length_cell(&bytes);
-        if let Some(d) = dec.total_duration() {
-            let _ = len.secs.set(d.as_secs_f64());
+        // **A re-start serves the decoded PCM** (see `PcmEntry`): the capture's
+        // 104 restarts of one sound were 104 full decodes on the frame thread.
+        let (rate, channels, pcm, pcm_len) = decoded_pcm(&bytes)?;
+        if len.secs.get().is_none() && pcm_len > 0.0 {
+            let _ = len.secs.set(pcm_len);
         }
+        let mut dec = PcmReader { samples: pcm, rate, channels, at: 0 };
 
         // The same stream (decoder, seek, loop wrapper, resampler, effects)
         // is opened with or without a device and must yield audio, so a
@@ -731,7 +859,6 @@ impl Audio {
         let mut source = rodio::source::UniformSourceIterator::new(
             LoopSource {
                 inner: dec,
-                bytes: bytes.clone(),
                 ctl: ctl.clone(),
                 region,
                 pos,
@@ -752,18 +879,16 @@ impl Audio {
         let (player, ctl) = match self.mixer() {
             None => {
                 if len.secs.get().is_none() {
-                    // Silent timing needs the length now: count the decoded frames.
-                    match decoder(&bytes).ok().and_then(length_of) {
-                        Some(l) => {
-                            let _ = len.secs.set(l);
-                        }
-                        None => {
-                            return Err(format!(
-                                "cannot decode sound ({} bytes, looks like {}): no audio frames",
-                                bytes.len(),
-                                sniff(&bytes)
-                            ))
-                        }
+                    // Silent timing needs the length now (the PCM is decoded
+                    // already, so this costs nothing more).
+                    if pcm_len > 0.0 {
+                        let _ = len.secs.set(pcm_len);
+                    } else {
+                        return Err(format!(
+                            "cannot decode sound ({} bytes, looks like {}): no audio frames",
+                            bytes.len(),
+                            sniff(&bytes)
+                        ));
                     }
                 }
                 (None, None)
@@ -981,7 +1106,12 @@ impl Audio {
 
     /// Sound.TimeLength: from the container headers, or by decoding when they don't say.
     pub fn length(bytes: &[u8]) -> Option<f64> {
-        decoder(&Arc::new(bytes.to_vec())).ok().and_then(length_of)
+        // One Arc, so the decoded PCM a `play` cached is found by a later ask.
+        let bytes = Arc::new(bytes.to_vec());
+        if let Some(hit) = pcm_lookup(&bytes) {
+            return Some(hit.3);
+        }
+        decoder(&bytes).ok().and_then(length_of)
     }
 
     /// Keys of sounds that reached their end (not looped) since the last call, for
@@ -1491,18 +1621,18 @@ mod tests {
     fn audio_loop_source_respects_regions() {
         let bytes = wav(2.0, 8000);
         let make = |looped: bool, region: Region| {
-            let mut dec = decoder(&bytes).unwrap();
-            let per_sec = dec.sample_rate().get() as f64 * dec.channels().get() as f64;
+            let (rate, channels, pcm, _len) = decoded_pcm(&bytes).unwrap();
+            let per_sec = rate as f64 * channels as f64;
+            let mut inner = PcmReader { samples: pcm, rate, channels, at: 0 };
             let start = region.play_range().map_or(0.0, |r| r.0);
-            let pos = seek_to(&mut dec, start);
+            let pos = seek_to(&mut inner, start);
             let ctl = Arc::new(Ctl {
                 looped: AtomicBool::new(looped),
                 loops: AtomicU64::new(0),
             });
             (
                 LoopSource {
-                    inner: dec,
-                    bytes: bytes.clone(),
+                    inner,
                     ctl: ctl.clone(),
                     region,
                     pos,
@@ -1563,6 +1693,26 @@ pub fn decode_pcm(bytes: &Arc<Vec<u8>>) -> Result<Pcm, String> {
         c.truncate(n);
     }
     Ok(Pcm { rate, chans })
+}
+
+/// Measures an audio asset's duration in seconds without retaining decoded PCM
+/// samples in memory (for legacy `Sound.TimeLength` / `Sound.Loaded`). Matches
+/// `decode_pcm`'s Ogg Vorbis granule length when present, reads container
+/// duration headers in O(1) when available, and otherwise counts frames in
+/// streaming O(1) RAM.
+pub fn decode_length(bytes: &Arc<Vec<u8>>) -> Result<f64, String> {
+    let dec = decoder(bytes)?;
+    if let Some(end) = ogg_vorbis_frames(bytes) {
+        let rate = dec.sample_rate().get().max(1) as f64;
+        return Ok(end as f64 / rate);
+    }
+    if let Some(d) = dec.total_duration() {
+        return Ok(d.as_secs_f64());
+    }
+    let ch = dec.channels().get().max(1) as f64;
+    let rate = dec.sample_rate().get().max(1) as f64;
+    let n = dec.count();
+    Ok(n as f64 / ch / rate)
 }
 
 /// Ogg Vorbis: the last page's granule position is the stream's length in

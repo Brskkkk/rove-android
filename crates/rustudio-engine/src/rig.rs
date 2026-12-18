@@ -1106,13 +1106,8 @@ fn r15_hip_height(dom: &rbx_dom_weak::WeakDom, m: Ref) -> Option<f32> {
 
 /// Distance from the HumanoidRootPart centre down to the floor.
 pub fn root_height(doc: &Document, model: Ref) -> f32 {
-    let humanoid = doc.dom.get_by_ref(model).and_then(|m| {
-        m.children()
-            .iter()
-            .copied()
-            .find(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
-    });
-    let root = doc.find_named(model, "HumanoidRootPart");
+    let humanoid = doc.character_humanoid(model);
+    let root = doc.character_root(model);
     let hip = humanoid
         .and_then(|h| f32_of(doc.prop(h, "HipHeight")))
         .unwrap_or(0.0);
@@ -1120,10 +1115,34 @@ pub fn root_height(doc: &Document, model: Ref) -> f32 {
         .and_then(|r| vec3_of(doc.prop(r, "Size")))
         .map(|s| s.y * 0.5)
         .unwrap_or(1.0);
-    let r6 = humanoid.is_some_and(|h| rustudio_render::scene::enum_u32(doc.prop(h, "RigType")) == Some(0));
-    // R6 characters stand on 2-stud legs below a 2-stud torso.
+    let r6 = !doc.character_is_r15(model);
+    // R6 characters stand on 2-stud legs below a 2-stud torso (plus HipHeight).
+    // For custom R6 rigs without Left Leg / Right Leg, only apply the +2.0
+    // placeholder leg height when HipHeight <= 0 and either a classic Torso
+    // exists or no joints have arrived yet (streaming skeleton).
     if r6 {
-        half + 2.0
+        let leg = ["Left Leg", "Right Leg"]
+            .iter()
+            .filter_map(|n| doc.find_named(model, n))
+            .filter_map(|r| vec3_of(doc.prop(r, "Size")))
+            .map(|s| s.y)
+            .fold(0.0f32, f32::max);
+        let leg = if leg > 1e-3 {
+            leg
+        } else if hip <= 0.0
+            && (doc.find_named(model, "Torso").is_some()
+                || !doc.dom.descendants_of(model).any(|i| {
+                    matches!(
+                        i.class.as_str(),
+                        "Motor6D" | "Motor" | "Weld" | "ManualWeld" | "WeldConstraint" | "AnimationConstraint"
+                    ) && rustudio_core::body::joint_enabled(doc, i.referent())
+                }))
+        {
+            2.0
+        } else {
+            0.0
+        };
+        half + leg + hip
     } else {
         hip + half
     }
@@ -1140,6 +1159,11 @@ pub struct Joint {
     pub part1: Ref,
     pub c0: Xform,
     pub c1: Xform,
+    /// True when the authored joint had `Part1` closer to the root than `Part0`
+    /// and we reversed `(part0, part1)` and `(c0, c1)` to solve outward from the
+    /// root; `Rig::solve` inverts `Motor6D.Transform` so the relative pose stays
+    /// exact (`Part0 = Part1 · C1 · Transform⁻¹ · C0⁻¹`).
+    pub flipped: bool,
 }
 
 /// Something rigidly attached to a body part (accessory handles).
@@ -1148,6 +1172,17 @@ pub struct Attached {
     pub handle: Ref,
     pub part: Ref,
     pub offset: Xform,
+    /// How the offset was decided: 0 the joint the part arrived with, 1 an
+    /// accessory joint, 2 an accessory attachment matched by name, 3 the legacy
+    /// "a hat sits on the head", 4 a base the simulation carries. Only the
+    /// live rig map reads it; a wrong face accessory is a `via` question.
+    pub via: u8,
+    /// A base the rig does not pose: the part it hangs from is driven from
+    /// outside the model (a saw Motor6D'd to the hand from the Workspace, whose
+    /// animation and simulation carry it). `solve` leaves these to
+    /// `place_loose`, which reads the base's *current* CFrame from the document
+    /// instead of the joint chain's rest pose.
+    pub loose: bool,
 }
 
 /// A character's joint tree, solved from its HumanoidRootPart.
@@ -1156,6 +1191,26 @@ pub struct Rig {
     pub root: Ref,
     pub joints: Vec<Joint>,
     pub attached: Vec<Attached>,
+}
+
+/// The frames a legacy accessory (one with no joint and no attachment that
+/// matches a body attachment) is welded by: `(C0, C1)` = (the accessory's
+/// `AttachmentPoint`, the head's top). The handle goes where a Weld with
+/// those frames puts it, `head · C1 · C0⁻¹`, which is what
+/// `avatar::weld_accessory` writes and what this module's `Attached` offset
+/// must agree with.
+pub(crate) fn legacy_accessory_frames(dom: &rbx_dom_weak::WeakDom, head: Ref, acc: Ref) -> (Xform, Xform) {
+    let cf = |r: Ref, name: &str| match dom.get_by_ref(r).and_then(|i| i.properties.get(&rbx_dom_weak::ustr(name))) {
+        Some(Variant::CFrame(c)) => Xform::from_cframe(c),
+        _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+    };
+    let half = match dom.get_by_ref(head).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("Size"))) {
+        Some(Variant::Vector3(s)) => s.y / 2.0,
+        // (a Head with no Size yet: R6's 1.2-tall head, the classic hat
+        // height — the size is always there for a real BasePart.)
+        _ => 0.6,
+    };
+    (cf(acc, "AttachmentPoint"), Xform { pos: Vec3::Y * half, rot: Mat3::IDENTITY })
 }
 
 fn cf_prop(doc: &Document, r: Ref, name: &str) -> Xform {
@@ -1168,36 +1223,173 @@ fn cf_prop(doc: &Document, r: Ref, name: &str) -> Xform {
     }
 }
 
+/// Rigid joints under `root`, as `(Part0, Part1, Part0⁻¹ · Part1 when the
+/// joint says)`. `seen` keeps a joint from being read twice when two parts of
+/// the same assembly both hang it.
+fn rigid_edge(doc: &Document, j: Ref) -> Option<(Ref, Ref, Option<Xform>)> {
+    let class = doc.class_of(j)?;
+    if !rustudio_core::body::is_rigid_joint(&class) || !rustudio_core::body::joint_enabled(doc, j) {
+        return None;
+    }
+    let (a, b) = rustudio_core::body::joint_parts(doc, j)?;
+    let held = match class.as_str() {
+        // An offset-less WeldConstraint is not allowed to invent a pose from
+        // frames observed after physics. The pre-step activation pass stores
+        // the Weld-equivalent offset before it becomes a rig edge.
+        "WeldConstraint" => Some(crate::runtime::weld_offset(doc, j)?),
+        "RigidConstraint" => {
+            let att = |k: &str| match doc.prop(j, k) {
+                Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
+                _ => None,
+            };
+            Some(cf_mul(&att("Attachment0")?, &cf_inv(&att("Attachment1")?)))
+        }
+        _ => {
+            let (_, _, c0, c1) = joint_frames(doc, j)?;
+            Some(cf_mul(&c0, &cf_inv(&c1)))
+        }
+    };
+    Some((a, b, held))
+}
+
+fn rigid_edges_under(
+    doc: &Document,
+    root: Ref,
+    motors: &std::collections::HashSet<Ref>,
+    seen: &mut std::collections::HashSet<Ref>,
+    out: &mut Vec<(Ref, Ref, Option<Xform>)>,
+) {
+    // A joint's endpoint, the model that holds it, or the rig's own root can
+    // be a ref that has been destroyed since the rig was read (a live update
+    // removes the root part first), and `descendants_of` panics on one.
+    if !doc.exists(root) {
+        return;
+    }
+    for i in doc.dom.descendants_of(root) {
+        let j = i.referent();
+        if !seen.insert(j) || motors.contains(&j) || i.class == "AnimationConstraint" {
+            continue;
+        }
+        if let Some(edge) = rigid_edge(doc, j) {
+            out.push(edge);
+        }
+    }
+}
+
+/// The `Model` a part belongs to: what a game clones, parents and pivots as
+/// one thing. `Ref::none()` when nothing above it is a Model.
+fn holder_of(doc: &Document, r: Ref) -> Ref {
+    let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
+    while let Some(p) = cur.filter(|p| p.is_some()) {
+        if doc.class_of(p).is_some_and(|k| doc::is_a(&k, "Model")) {
+            return p;
+        }
+        cur = doc.dom.get_by_ref(p).map(|i| i.parent());
+    }
+    Ref::none()
+}
+
+fn is_local_player_character(doc: &Document, model: Ref) -> bool {
+    let root = doc.dom.root_ref();
+    let players = doc.find_child(root, "Players");
+    match players.and_then(|ps| match doc.prop(ps, "LocalPlayer") {
+        Some(Variant::Ref(lp)) if doc.exists(lp) => Some(lp),
+        _ => None,
+    }) {
+        Some(lp) => matches!(doc.prop(lp, "Character"), Some(Variant::Ref(c)) if c == model),
+        None => players.is_some_and(|ps| {
+            doc.dom.get_by_ref(ps).is_some_and(|pinst| {
+                pinst.children().iter().any(|&pl| {
+                    doc.class_of(pl).is_some_and(|c| c == "Player")
+                        && matches!(doc.prop(pl, "Character"), Some(Variant::Ref(c)) if c == model)
+                })
+            })
+        }),
+    }
+}
+
+fn part_in_tool(doc: &Document, model: Ref, r: Ref) -> bool {
+    let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
+    while let Some(p) = cur.filter(|p| *p != model && p.is_some()) {
+        if doc.class_of(p).is_some_and(|k| doc::is_a(&k, "BackpackItem")) {
+            return true;
+        }
+        cur = doc.dom.get_by_ref(p).map(|i| i.parent());
+    }
+    false
+}
+
 impl Rig {
     /// Reads the Motor6Ds of a character, ordered from the root outward,
     /// and attaches accessories by matching attachment names.
     pub fn read(doc: &Document, model: Ref) -> Rig {
-        let root = doc
-            .find_named(model, "HumanoidRootPart")
-            .unwrap_or_else(Ref::none);
+        Self::read_with(doc, model, &[])
+    }
+
+    /// `read`, plus the rigid joints filed outside the model that a live reader
+    /// has met (see `refresh_attached_with`): a game's saw Motor6D'd to the hand
+    /// from the Workspace is not under the character model, so the scan below
+    /// would never see the joint that carries the rest of it.
+    pub fn read_with(doc: &Document, model: Ref, outside: &[Ref]) -> Rig {
+        let root = doc.character_root(model).unwrap_or_else(Ref::none);
+        // On the local player's character, `tool_pose` reads `RightGrip`'s
+        // live `Part0`/`C0`/`C1` every frame. Including `RightGrip` here would
+        // snapshot stale `C0`/`C1` into `Rig::joints` and double-write `Handle`
+        // each frame (while custom `Motor6D` weapon joints are still kept so
+        // `Animator` transforms animate them).
+        let skip_local_right_grip = is_local_player_character(doc, model);
         let mut motors: Vec<Joint> = doc
             .dom
             .descendants_of(model)
             .filter(|i| {
-                matches!(i.class.as_str(), "Motor6D" | "Weld" | "ManualWeld" | "AnimationConstraint")
+                matches!(
+                    i.class.as_str(),
+                    "Motor6D" | "Motor" | "Weld" | "ManualWeld" | "AnimationConstraint"
+                )
             })
             .filter_map(|i| {
                 let r = i.referent();
+                if !rustudio_core::body::joint_enabled(doc, r) {
+                    return None;
+                }
                 let (part0, part1, c0, c1) = joint_frames(doc, r)?;
-                Some(Joint { motor: r, name: i.name.clone(), part0, part1, c0, c1 })
+                if skip_local_right_grip
+                    && i.name == "RightGrip"
+                    && doc::is_a(i.class.as_str(), "Weld")
+                    && part_in_tool(doc, model, part1)
+                {
+                    return None;
+                }
+                Some(Joint { motor: r, name: i.name.clone(), part0, part1, c0, c1, flipped: false })
             })
             .collect();
-        // Order so every joint's Part0 is placed before it is used.
+        // Order outward from `root`. Support custom rigs where a Motor6D/Weld
+        // was wired with `Part1` closer to the root than `Part0` by flipping
+        // `(part0, part1)` and `(c0, c1)` and marking `flipped = true` so
+        // `Rig::solve` inverts `Transform`.
         let mut placed = vec![root];
         let mut ordered = Vec::new();
         while !motors.is_empty() {
             let before = motors.len();
             let mut i = 0;
             while i < motors.len() {
-                if placed.contains(&motors[i].part0) {
+                let p0_placed = placed.contains(&motors[i].part0);
+                let p1_placed = placed.contains(&motors[i].part1);
+                if p0_placed && !p1_placed {
                     let j = motors.swap_remove(i);
                     placed.push(j.part1);
                     ordered.push(j);
+                } else if p1_placed && !p0_placed {
+                    let mut j = motors.swap_remove(i);
+                    std::mem::swap(&mut j.part0, &mut j.part1);
+                    std::mem::swap(&mut j.c0, &mut j.c1);
+                    j.flipped = true;
+                    placed.push(j.part1);
+                    ordered.push(j);
+                } else if p0_placed && p1_placed {
+                    // Redundant cycle edge between two already-placed parts:
+                    // drop so it cannot overwrite the root or an earlier limb.
+                    motors.swap_remove(i);
                 } else {
                     i += 1;
                 }
@@ -1211,7 +1403,7 @@ impl Rig {
             joints: ordered,
             attached: Vec::new(),
         };
-        rig.refresh_attached(doc, model);
+        rig.refresh_attached_with(doc, model, outside);
         rig
     }
 
@@ -1222,18 +1414,115 @@ impl Rig {
         self.attach_accessories(doc, model);
     }
 
-    /// Accessories, then every other part in the model a game welded to the
-    /// body (WeldConstraint, Snap, Glue, RigidConstraint …: Roblox moves them
-    /// as one assembly with it), carried from the body part they hang from
+    /// Accessories, then every other part a game welded to the body
+    /// (WeldConstraint, Snap, Glue, RigidConstraint …: Roblox moves them as
+    /// one assembly with it), carried from the body part they hang from
     /// at the offset their welds hold (a WeldConstraint's CFrame0, C0 · C1⁻¹,
     /// Attachment0 · Attachment1⁻¹; where they are now only for a weld with
-    /// no offset yet). Returns those parts, which the simulation must leave
-    /// alone (round 19: Place C welds its ship to the HumanoidRootPart; it
-    /// fell away and was destroyed). A game's hunters weld their gowns, masks
+    /// no offset yet). The assembly is not limited to the character model:
+    /// a kernel joint binds two primitives in one world root, so a model the
+    /// game cloned beside the character and jointed to it is carried too.
+    /// Returns those parts, which the simulation must leave alone (round 19:
+    /// Place C welds its ship to the HumanoidRootPart; it fell away and was
+    /// destroyed). A game's hunters weld their gowns, masks
     /// and syringes to the limbs: an NPC posed only its Motor6D parts, so
     /// those stayed where the rig was spawned, below the standing body.
     pub fn refresh_attached(&mut self, doc: &Document, model: Ref) -> Vec<Ref> {
+        self.refresh_attached_with(doc, model, &[])
+    }
+
+    /// `refresh_attached`, plus the rigid joints a live reader has met that
+    /// touch this rig but are filed outside the model (`Rig::read_with`).
+    pub fn refresh_attached_with(&mut self, doc: &Document, model: Ref, outside: &[Ref]) -> Vec<Ref> {
         self.refresh_accessories(doc, model);
+        // On the local player's character, an equipped Tool's parts follow its
+        // grip (`play_game::tool_pose`). Remote players and NPCs have no
+        // `tool_pose`, so their equipped Tools must ride their replicated
+        // `RightGrip` weld and internal rigid joints through this rig.
+        let skip_tools = is_local_player_character(doc, model);
+        let in_tool = |r: Ref| skip_tools && part_in_tool(doc, model, r);
+        // A Motor6D or AnimationConstraint between a body part and a part filed
+        // outside the model is that part's own drive: a game clones its saw into
+        // the Workspace and Motor6Ds it to the hand, and the rest of the saw is
+        // held together by its own WeldConstraints. The joint is not under the
+        // model, so the scan below never sees it and the saw's welds have no
+        // base to hang from.
+        //
+        // The far part is a *chain* joint of this rig, not a loose part: in the
+        // client both primitives are in one world root, so the Motor6D is a
+        // solver joint of the same assembly as the limbs (`createKernelJoint`),
+        // and the saw follows the hand through the pose the animation writes —
+        // rotation *and* animation. Left loose it was placed from its own
+        // document CFrame, which follows a local player's own rotation but not
+        // the animation the hand receives: "one part follows my rotation but
+        // not the animation". The exceptions stay loose: an equipped Tool's
+        // handle (its grip poses it), a part no world root simulates, and a
+        // different character (that rig's own limbs).
+        // An adopted joint whose Motor6D or far part went away (the saw was
+        // unequipped) goes with it, or the rig keeps posing a part nothing
+        // drives. The model's own motors are the read's, not this loop's.
+        self.joints.retain(|x| {
+            doc.is_ancestor(model, x.motor) || (doc.exists(x.motor) && doc.exists(x.part1))
+        });
+        for j in outside {
+            if !doc.exists(*j) {
+                continue;
+            }
+            let Some(i) = doc.dom.get_by_ref(*j) else { continue };
+            if !matches!(i.class.as_str(), "Motor6D" | "AnimationConstraint")
+                || self.joints.iter().any(|x| x.motor == *j)
+                || !rustudio_core::body::joint_enabled(doc, *j)
+            {
+                continue;
+            }
+            let Some((mut p0, mut p1, mut c0, mut c1)) = joint_frames(doc, *j) else { continue };
+            let in_model = |r: Ref| doc.is_ancestor(model, r);
+            let far = if in_model(p0) {
+                p1
+            } else if in_model(p1) {
+                p0
+            } else {
+                continue;
+            };
+            // The chain runs from the body outward, so the body is Part0.
+            let flipped = !in_model(p0);
+            if flipped {
+                std::mem::swap(&mut p0, &mut p1);
+                std::mem::swap(&mut c0, &mut c1);
+            }
+            let live = doc.workspace().is_some_and(|ws| doc.is_ancestor(ws, far));
+            let holder = holder_of(doc, far);
+            let other_rig =
+                holder.is_some() && holder != model && doc.find_named(holder, "Humanoid").is_some();
+            if live && !other_rig && !in_tool(far) {
+                // A streamed joint can be discovered while its far part is
+                // outside Workspace (or temporarily belongs to another rig),
+                // leaving a loose placeholder. Once the part becomes eligible
+                // for the Motor6D solver, promote it: retaining that placeholder
+                // would make `placed` treat the part as already handled and
+                // leave the now-valid Motor6D out of the animation pose.
+                self.attached.retain(|x| !(x.handle == far && x.loose && x.via == 4));
+                if self.joints.iter().any(|x| x.part1 == far)
+                    || self.attached.iter().any(|x| x.handle == far)
+                {
+                    continue;
+                }
+                self.joints.push(Joint { motor: *j, name: i.name.clone(), part0: p0, part1: p1, c0, c1, flipped });
+                continue;
+            }
+            if self.joints.iter().any(|x| x.part1 == far)
+                || self.attached.iter().any(|x| x.handle == far)
+            {
+                continue;
+            }
+            self.attached.push(Attached {
+                handle: far,
+                part: far,
+                offset: Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                via: 4,
+                loose: true,
+            });
+        }
         let mut placed: std::collections::HashSet<Ref> = self
             .joints
             .iter()
@@ -1245,72 +1534,166 @@ impl Rig {
             self.joints.iter().map(|j| j.motor).collect();
         // (Part0, Part1, Part0⁻¹ · Part1 as the joint holds it, if it says)
         let mut edges: Vec<(Ref, Ref, Option<Xform>)> = Vec::new();
-        for i in doc.dom.descendants_of(model) {
-            // (AnimationConstraint is the rig's own; the rest hold parts
-            // rigidly. Parts are read alias-aware: a live Team Create place
-            // keeps a WeldConstraint's as Part0Internal / Part1Internal.)
-            let j = i.referent();
-            let rigid = i.class != "AnimationConstraint" && rustudio_core::body::is_rigid_joint(&i.class);
-            if !rigid || motors.contains(&j) || !rustudio_core::body::joint_enabled(doc, j) {
+        let mut seen_joints: std::collections::HashSet<Ref> = std::collections::HashSet::new();
+        // The external joint itself may live under an unrelated Model rather
+        // than either endpoint part, so the descendant walk below cannot find
+        // it. Feed the joints collected from this rig's streamed journal into
+        // the same connected-edge solver explicitly.
+        for &j in outside {
+            if !doc.exists(j) || motors.contains(&j) || !seen_joints.insert(j) {
                 continue;
             }
-            if let Some((a, b)) = rustudio_core::body::joint_parts(doc, j) {
-                let held = match i.class.as_str() {
-                    "WeldConstraint" => crate::runtime::weld_offset(doc, j),
-                    "RigidConstraint" => {
-                        let att = |k: &str| match doc.prop(j, k) {
-                            Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
-                            _ => None,
-                        };
-                        att("Attachment0").zip(att("Attachment1")).map(|(a0, a1)| cf_mul(&a0, &cf_inv(&a1)))
-                    }
-                    _ => joint_frames(doc, j).map(|(_, _, c0, c1)| cf_mul(&c0, &cf_inv(&c1))),
-                };
-                edges.push((a, b, held));
+            if matches!(doc.class_of(j).as_deref(), Some("Motor6D" | "AnimationConstraint")) {
+                continue;
+            }
+            if let Some(edge) = rigid_edge(doc, j) {
+                edges.push(edge);
             }
         }
-        // An equipped Tool's parts follow its grip (play_game::tool_pose).
-        let in_tool = |r: Ref| {
-            let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
-            while let Some(p) = cur.filter(|p| *p != model && p.is_some()) {
-                if doc.class_of(p).is_some_and(|k| doc::is_a(&k, "BackpackItem")) {
-                    return true;
-                }
-                cur = doc.dom.get_by_ref(p).map(|i| i.parent());
-            }
-            false
-        };
+        rigid_edges_under(doc, model, &motors, &mut seen_joints, &mut edges);
         let in_model = |r: Ref| {
             doc.is_ancestor(model, r)
                 && doc.class_of(r).is_some_and(|k| doc::is_a(&k, "BasePart"))
                 && !in_tool(r)
         };
+        // **A rigid joint's scope is the world root, not the model.** The
+        // studio client's `createKernelJoint` (`physics/WeldConstraint.c`)
+        // takes `Part0` and `Part1` whenever both primitives are in the
+        // constraint's own world root and then inserts the joint into that
+        // world, so anything jointed to the body moves with it no matter
+        // which model it is filed under. Carrying only the model's own parts
+        // left a game's saw — cloned into the Workspace and Motor6D'd to the
+        // hand, its parts held together by its own welds — following the hand
+        // with the rest of itself left behind: *it followed, but it was off*.
+        let ws = doc.workspace();
+        for p in placed.clone() {
+            if !p.is_some() || in_model(p) {
+                continue;
+            }
+            rigid_edges_under(doc, p, &motors, &mut seen_joints, &mut edges);
+            // A joint is usually a child of one of its parts, but a game may
+            // parent it to a Folder or the enclosing Model (e.g. a holstered
+            // weapon or prop Model with parts nested in sub-folders). Never
+            // scan Workspace itself.
+            if let Some(m) = doc
+                .dom
+                .get_by_ref(p)
+                .map(|i| i.parent())
+                .filter(|m| {
+                    m.is_some()
+                        && Some(*m) != ws
+                        && !doc.class_of(*m).is_some_and(|k| doc::is_a(&k, "BasePart"))
+                })
+            {
+                rigid_edges_under(doc, m, &motors, &mut seen_joints, &mut edges);
+            }
+            let h = holder_of(doc, p);
+            if h.is_some() && h != model && Some(h) != ws {
+                rigid_edges_under(doc, h, &motors, &mut seen_joints, &mut edges);
+            }
+        }
+        // Whether a part reached through a joint joins this rig: another
+        // character's limbs are that rig's to place, an equipped Tool's are
+        // its grip's, and nothing outside the Workspace is simulated at all.
+        let other_rigs: std::cell::RefCell<HashMap<Ref, bool>> = std::cell::RefCell::new(HashMap::new());
+        let carried = |held: Ref, free: Ref| -> bool {
+            if !held.is_some()
+                || in_tool(free)
+                || !doc.class_of(free).is_some_and(|k| doc::is_a(&k, "BasePart"))
+            {
+                return false;
+            }
+            if in_model(free) {
+                return true;
+            }
+            if !doc.workspace().is_some_and(|ws| doc.is_ancestor(ws, free)) {
+                return false;
+            }
+            // (one subtree search per holder: a carried model can have
+            // hundreds of parts welded to it)
+            let holder = holder_of(doc, free);
+            if !holder.is_some() || holder == model {
+                return true;
+            }
+            !*other_rigs
+                .borrow_mut()
+                .entry(holder)
+                .or_insert_with(|| doc.find_named(holder, "Humanoid").is_some())
+        };
         // Which body part each carried part hangs from (through welds), and at what offset.
         let mut from: HashMap<Ref, (Ref, Xform)> = HashMap::new();
         let mut added = Vec::new();
         let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        // Index-based: a part carried in brings its own joints with it (a
+        // saw's welds are children of the saw's parts), and those edges are
+        // appended while this walk is running.
+        //
+        // Every pass starts from the first edge again. The edges come in the
+        // document's walk order, which says nothing about which one reaches the
+        // body first: a game that parents `Root → Hand` and `Root → Bar` ahead
+        // of `Right Arm → Root` has them read while `Root` is not carried yet.
+        // A cursor that only moves forward never came back to them, so `Root`
+        // followed the arm and `Hand` and `Bar` stayed where the server left
+        // them ("some don't even follow me if I walk"). An edge whose far end
+        // is already placed does nothing on a later pass, so the re-reads cost
+        // one more scan, not more work.
+        let mut next;
         loop {
             let mut grew = false;
-            for (a, b, rel) in &edges {
+            next = 0;
+            while next < edges.len() {
+                let (a, b, rel) = edges[next];
+                next += 1;
                 // (rel is Part0⁻¹ · Part1: from Part1's side it is inverted)
-                for (held, free, step) in [(*a, *b, rel.map(|x| x)), (*b, *a, rel.map(|x| cf_inv(&x)))] {
-                    if placed.contains(&held) && !placed.contains(&free) && in_model(free) {
+                for (held, free, step) in [(a, b, rel), (b, a, rel.map(|x| cf_inv(&x)))] {
+                    if placed.contains(&held) && !placed.contains(&free) && carried(held, free) {
                         let (body, to_held) = from.get(&held).copied().unwrap_or((held, ident));
+                        // Prefer the stored activation-time relative. Falling back to
+                        // live document CFrames is only safe *before* animation has
+                        // moved the parent; after that it locks in a relative that
+                        // is relative to the already-animated pose and the child
+                        // ends up in a random place. WeldConstraints that have
+                        // already been activated by `activate_weld_offsets` always
+                        // take the Some path.
                         let offset = match step {
                             Some(step) => cf_mul(&to_held, &step),
-                            None => cf_mul(
-                                &cf_inv(&cf_prop(doc, body, "CFrame")),
-                                &cf_prop(doc, free, "CFrame"),
-                            ),
+                            None => {
+                                // Only use live CFrames when the weld has no stored
+                                // offset yet (template / just-arrived). Once CFrame0
+                                // exists this branch is not taken.
+                                cf_mul(
+                                    &cf_inv(&cf_prop(doc, body, "CFrame")),
+                                    &cf_prop(doc, free, "CFrame"),
+                                )
+                            }
                         };
                         self.attached.push(Attached {
                             handle: free,
                             part: body,
                             offset,
+                            via: 0,
+                            loose: false,
                         });
                         from.insert(free, (body, offset));
                         placed.insert(free);
                         added.push(free);
+                        rigid_edges_under(doc, free, &motors, &mut seen_joints, &mut edges);
+                        if let Some(m) = doc
+                            .dom
+                            .get_by_ref(free)
+                            .map(|i| i.parent())
+                            .filter(|m| {
+                                m.is_some()
+                                    && Some(*m) != ws
+                                    && !doc.class_of(*m).is_some_and(|k| doc::is_a(&k, "BasePart"))
+                            })
+                        {
+                            rigid_edges_under(doc, m, &motors, &mut seen_joints, &mut edges);
+                        }
+                        let h = holder_of(doc, free);
+                        if h.is_some() && h != model && Some(h) != ws {
+                            rigid_edges_under(doc, h, &motors, &mut seen_joints, &mut edges);
+                        }
                         grew = true;
                     }
                 }
@@ -1325,31 +1708,35 @@ impl Rig {
     /// Accessory handles go where their attachment matches a body
     /// attachment of the same name (as Humanoid:AddAccessory does).
     fn attach_accessories(&mut self, doc: &Document, model: Ref) {
-        let body: Vec<Ref> = doc
-            .dom
-            .get_by_ref(model)
-            .map(|m| {
-                m.children()
-                    .iter()
-                    .copied()
-                    .filter(|c| doc.class_of(*c).is_some_and(|k| doc::is_a(&k, "BasePart")))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut body_atts: HashMap<String, (Ref, Xform)> = HashMap::new();
-        for p in &body {
-            for c in doc
-                .dom
-                .get_by_ref(*p)
-                .map(|i| i.children().to_vec())
-                .unwrap_or_default()
-            {
-                if let Some(i) = doc.dom.get_by_ref(c) {
-                    if i.class == "Attachment" {
-                        body_atts.insert(i.name.clone(), (*p, cf_prop(doc, c, "CFrame")));
-                    }
+        // `Accoutrement::findFirstMatchingAttachment` (v8datamodel/
+        // Accoutrement.cpp, 0x13e4f60) walks *every* child of the character,
+        // recursing, and the first Attachment of that name decides — not only
+        // the parts that happen to be direct children of the model. Built from
+        // direct children, a body with one Model between it and the character,
+        // or a match on a part that is itself carried, matched nothing, and
+        // every such accessory fell back to the legacy head weld: "the face
+        // accessories are still not welded right".
+        let in_acc = |p: Ref| {
+            let mut cur = doc.dom.get_by_ref(p).map(|i| i.parent());
+            while let Some(x) = cur.filter(|x| *x != model && x.is_some()) {
+                if doc.class_of(x).is_some_and(|k| doc::is_a(&k, "Accoutrement")) {
+                    return true;
                 }
+                cur = doc.dom.get_by_ref(x).map(|i| i.parent());
             }
+            false
+        };
+        let mut body_atts: HashMap<String, (Ref, Xform)> = HashMap::new();
+        let mut acc_atts: HashMap<String, (Ref, Xform)> = HashMap::new();
+        for i in doc.dom.descendants_of(model) {
+            if i.class != "Attachment" {
+                continue;
+            }
+            let att = i.referent();
+            let Some(part) = rustudio_core::body::attachment_part(doc, att) else { continue };
+            let sink = if in_acc(part) { &mut acc_atts } else { &mut body_atts };
+            // (the first in walk order wins, as the client's recursion does)
+            sink.entry(i.name.clone()).or_insert((part, cf_prop(doc, att, "CFrame")));
         }
         let accessories: Vec<Ref> = doc
             .dom
@@ -1369,6 +1756,48 @@ impl Rig {
             let Some(handle) = doc.find_named(acc, "Handle") else {
                 continue;
             };
+            // **The joint the accessory already carries decides where it
+            // goes.** In a live session that joint is the server's own
+            // AccessoryWeld, and the studio client reads it first:
+            // `Humanoid::scaleAccessory` takes the accessory's joint and asks
+            // which of its ends is not the Handle, and only when there is no
+            // joint does it fall back to the Handle's first Attachment matched
+            // against the character (`Accoutrement::
+            // rebuildWeldOrRigidConstraint` keeps exactly one joint per
+            // accessory, and `rebuildAllAccoutrementWelds` re-derives it).
+            // Matching names first put a face accessory on top of the head
+            // whenever its attachment name matched nothing, while the weld
+            // that arrived with it said where it belongs — and the entry
+            // written here is applied *after* the joint chain in `solve`, so
+            // the guess overrode the authoritative placement. That is the
+            // "my face looked offset" report.
+            let jointed = doc.dom.descendants_of(acc).find_map(|i| {
+                let j = i.referent();
+                if j == handle
+                    || !rustudio_core::body::is_rigid_joint(&i.class)
+                    || !rustudio_core::body::joint_enabled(doc, j)
+                {
+                    return None;
+                }
+                let (p0, p1, c0, c1) = joint_frames(doc, j)?;
+                let body = if p0 == handle { p1 } else if p1 == handle { p0 } else { return None };
+                // The far end has to be a part of this character, not another
+                // part of the accessory itself.
+                if doc.is_ancestor(acc, body) || !doc.is_ancestor(model, body) {
+                    return None;
+                }
+                // C0 · C1⁻¹ is Part0⁻¹ · Part1. Identity means the joint
+                // states no offset at all (a wire create that carried no
+                // C0/C1): nothing to take, so the name match below decides as
+                // it always did.
+                let rel = cf_mul(&c0, &cf_inv(&c1));
+                if rel.pos.length() < 1e-6 && rel.rot.abs_diff_eq(Mat3::IDENTITY, 1e-6) {
+                    return None;
+                }
+                // Part1 = Part0 · rel: from the body's side the offset is rel
+                // when the Handle is Part1 and its inverse when it is Part0.
+                Some((body, if p1 == handle { rel } else { cf_inv(&rel) }, 1u8))
+            });
             let atts: Vec<Ref> = doc
                 .dom
                 .get_by_ref(handle)
@@ -1380,30 +1809,45 @@ impl Rig {
                         .collect()
                 })
                 .unwrap_or_default();
-            let found = atts.iter().find_map(|a| {
-                let name = doc.dom.get_by_ref(*a)?.name.clone();
-                let (part, body_cf) = body_atts.get(&name)?;
-                Some((*part, cf_mul(body_cf, &cf_inv(&cf_prop(doc, *a, "CFrame")))))
+            let found = jointed.or_else(|| {
+                atts.iter().find_map(|a| {
+                    let name = doc.dom.get_by_ref(*a)?.name.clone();
+                    // A body match first; failing that, a match on another
+                    // accessory's part — but never the accessory's own
+                    // Handle, which would weld it to itself.
+                    let (part, body_cf) = match body_atts.get(&name) {
+                        Some(hit) => *hit,
+                        None => {
+                            let (part, cf) = *acc_atts
+                                .get(&name)
+                                .filter(|(part, _)| !doc.is_ancestor(acc, *part))?;
+                            (part, cf)
+                        }
+                    };
+                    Some((part, cf_mul(&body_cf, &cf_inv(&cf_prop(doc, *a, "CFrame"))), 2u8))
+                })
             });
-            // Hats without a matching attachment sit on the head (legacy behaviour).
+            // Hats with no joint and no matching attachment sit on the head
+            // (legacy behaviour), shifted by the accessory's own
+            // `AttachmentPoint` — the frame the studio client keeps for this
+            // (`AccoutrementProp::setAttachmentPoint`) and the one
+            // `avatar::weld_accessory` already reads, so both paths place a
+            // legacy hat the same way.
             let found = found.or_else(|| {
-                let head = body
-                    .iter()
-                    .copied()
-                    .find(|p| doc.dom.get_by_ref(*p).is_some_and(|i| i.name == "Head"))?;
-                Some((
-                    head,
-                    Xform {
-                        pos: Vec3::Y * 0.6,
-                        rot: Mat3::IDENTITY,
-                    },
-                ))
+                // (`getHeadSlow`: the part named Head, wherever it is filed)
+                let head = doc
+                    .find_named(model, "Head")
+                    .filter(|p| doc.class_of(*p).is_some_and(|k| doc::is_a(&k, "BasePart")))?;
+                let (c0, c1) = legacy_accessory_frames(&doc.dom, head, acc);
+                Some((head, cf_mul(&c1, &cf_inv(&c0)), 3u8))
             });
-            if let Some((part, offset)) = found {
+            if let Some((part, offset, via)) = found {
                 self.attached.push(Attached {
                     handle,
                     part,
                     offset,
+                    via,
+                    loose: false,
                 });
             }
         }
@@ -1424,16 +1868,133 @@ impl Rig {
                 pos: Vec3::ZERO,
                 rot: Mat3::IDENTITY,
             });
+            let t = if j.flipped { cf_inv(&t) } else { t };
             let xf = cf_mul(&cf_mul(&cf_mul(&p0, &j.c0), &t), &cf_inv(&j.c1));
             world.insert(j.part1, xf);
             out.push((j.part1, xf));
         }
-        for a in &self.attached {
-            if let Some(p) = world.get(&a.part) {
-                out.push((a.handle, cf_mul(p, &a.offset)));
+        // A welded part hangs from a body part, and a welded part can be what
+        // another accessory's weld hangs from (a face mask welded to a hat the
+        // hat weld carried). Placing every `attached` entry in one pass left
+        // anything past the first link where it arrived, while the Motor6D
+        // joints followed — the shape of "all the other welds are broken".
+        //
+        // CRITICAL: the offset stored in `Attached` must be the *activation-time*
+        // relative (WeldConstraint.CFrame0 or the equivalent), never re-derived
+        // from the live document CFrames after the animation has already written
+        // a new pose to the parent. Here we apply `solved_parent * stored_offset`
+        // using the parent pose that was just computed from the Motor6D chain.
+        // Re-capturing the offset after the animation move is what puts the
+        // child parts (saw, Bar, Hand, etc.) at random positions.
+        // Place what the pose already has and repeat while that adds anything.
+        let mut placed = vec![false; self.attached.len()];
+        loop {
+            let mut grew = false;
+            for (i, a) in self.attached.iter().enumerate() {
+                if placed[i] || a.loose {
+                    continue;
+                }
+                let Some(p) = world.get(&a.part).copied() else { continue };
+                let xf = cf_mul(&p, &a.offset);
+                world.insert(a.handle, xf);
+                out.push((a.handle, xf));
+                placed[i] = true;
+                grew = true;
+            }
+            if !grew {
+                break;
             }
         }
         out
+    }
+
+    /// The `attached` entries no solve can place: the part they hang from is
+    /// neither the root nor a part of the joint chain, so nothing in the rig
+    /// says where they go and they keep the CFrame they arrived with. A live
+    /// session's status line counts them (`attached=3 frozen=0`), which tells a
+    /// welded part that never follows from one placed in the wrong spot.
+    pub fn frozen_attached(&self) -> usize {
+        if self.attached.is_empty() {
+            return 0;
+        }
+        let mut seen: std::collections::HashSet<Ref> =
+            std::collections::HashSet::with_capacity(self.joints.len() + self.attached.len() + 1);
+        seen.insert(self.root);
+        for j in &self.joints {
+            seen.insert(j.part1);
+        }
+        // (A `loose` base is placed from its own current CFrame, so what hangs
+        // off it is not frozen.)
+        for a in &self.attached {
+            if a.loose {
+                seen.insert(a.handle);
+            }
+        }
+        let mut placed = vec![false; self.attached.len()];
+        loop {
+            let mut grew = false;
+            for (i, a) in self.attached.iter().enumerate() {
+                if placed[i] || a.loose {
+                    continue;
+                }
+                if !seen.contains(&a.part) {
+                    continue;
+                }
+                seen.insert(a.handle);
+                placed[i] = true;
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+        self.attached
+            .iter()
+            .zip(placed.iter())
+            .filter(|(a, p)| !a.loose && !**p)
+            .count()
+    }
+
+    /// The parts this rig poses as chain joints that are filed outside the
+    /// model — a saw the game cloned into the Workspace and Motor6D'd to the
+    /// hand. `solve` places them from the body, so nothing else may write
+    /// them: they are in neither the model's parts nor the carried welds.
+    pub fn joints_outside(&self, doc: &Document, model: Ref) -> Vec<Ref> {
+        self.joints
+            .iter()
+            .map(|j| j.part1)
+            .filter(|p| p.is_some() && !doc.is_ancestor(model, *p))
+            .collect()
+    }
+
+    /// Places the attached parts `solve` leaves alone: a base the simulation or
+    /// a script carries (`loose` — an equipped Tool's handle, another
+    /// character's part) and everything welded to it. Their frame is the base's
+    /// *current* CFrame in the document times the weld's offset, because the
+    /// rig has no rest pose for a part it does not pose.
+    pub fn place_loose(&self, doc: &Document, pose: &mut Vec<(Ref, Xform)>) {
+        if self.attached.is_empty() {
+            return;
+        }
+        loop {
+            let mut grew = false;
+            for a in &self.attached {
+                if pose.iter().any(|(r, _)| *r == a.handle) {
+                    continue;
+                }
+                let base = pose
+                    .iter()
+                    .find(|(r, _)| *r == a.part)
+                    .map(|(_, xf)| *xf)
+                    .or_else(|| rustudio_render::scene::xform_of(doc, a.part));
+                let Some(base) = base else { continue };
+                pose.push((a.handle, cf_mul(&base, &a.offset)));
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
     }
 }
 
@@ -1457,23 +2018,19 @@ pub fn character_pool(rigs: usize) -> Option<&'static rapier3d::rayon::ThreadPoo
     }).as_ref()
 }
 
-/// Writes solved part CFrames into a document.
+/// Writes solved part CFrames into a document in one batched journal pass,
+/// skipping parts whose CFrame is already equal within solver tolerance.
 pub fn write_pose(doc: &mut Document, pose: &[(Ref, Xform)], map: Option<&rustudio_core::RefMap>) {
-    let key = ustr("CFrame");
-    for (r, xf) in pose {
-        let target = match map {
-            Some(m) => match m.get(r) {
-                Some(t) => *t,
-                None => continue,
-            },
-            None => *r,
-        };
-        if let Some(inst) = doc.dom.get_by_ref_mut(target) {
-            let value = Variant::CFrame(xf.to_cframe());
-            if inst.properties.get(&key) != Some(&value) {
-                inst.properties.insert(key, value);
-                doc.mark_prop(target, key);
-            }
+    match map {
+        None => {
+            doc.batch_set_cframes(pose);
+        }
+        Some(m) => {
+            let mapped: Vec<(Ref, Xform)> = pose
+                .iter()
+                .filter_map(|(r, xf)| m.get(r).copied().map(|t| (t, *xf)))
+                .collect();
+            doc.batch_set_cframes(&mapped);
         }
     }
 }
@@ -1498,6 +2055,38 @@ mod tests {
             ),
         );
         (d, m)
+    }
+
+    /// A live update can remove the root part while a Motor6D still names it.
+    /// The next read has no root and must not walk into a dead referent:
+    /// `descendants_of` panics on one, and that panic took the whole frame
+    /// down (`Live character rig regression`).
+    #[test]
+    fn a_destroyed_root_part_leaves_a_rig_with_no_root_and_no_walk_into_it() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let m = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("M"));
+        let root = d
+            .dom
+            .insert(m, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let limb = d.dom.insert(m, InstanceBuilder::new("Part").with_name("UpperTorso"));
+        d.dom.insert(
+            m,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Joint")
+                .with_property("Part0", root)
+                .with_property("Part1", limb),
+        );
+        let rig = Rig::read(&d, m);
+        assert_eq!(rig.root, root);
+        assert_eq!(rig.joints.len(), 1);
+        d.dom.destroy(root);
+        let mut rig = Rig::read(&d, m);
+        assert!(rig.root.is_none(), "the root part is gone");
+        assert!(rig.joints.is_empty(), "a joint whose Part0 is gone is not placed");
+        let carried = rig.refresh_attached(&d, m);
+        assert!(carried.is_empty(), "{carried:?}");
     }
 
     #[test]
@@ -1643,6 +2232,451 @@ mod tests {
         assert!(near(local(arm, barrel), Vec3::new(0.0, -1.15, -1.3)), "barrel in the swung hand: {:?}", local(arm, barrel));
         assert!(near(local(arm, tip), Vec3::new(0.0, -2.05, -1.3)), "needle through the barrel: {:?}", local(arm, tip));
     }
+
+    /// The welds are read in the order the document lists them, and that order
+    /// can put a weld ahead of the one that carries its base: `Root → Hand` and
+    /// `Root → Bar` listed before `Right Arm → Root`. `Root` followed the arm
+    /// while `Hand` and `Bar` were never carried, so they stayed where the server
+    /// left them whether the character walked or the arm swung.
+    #[test]
+    fn welds_listed_before_the_weld_that_carries_their_base_still_follow_the_limb() {
+        let (mut d, m) = spawn(RigType::R6);
+        let arm = d.find_named(m, "Right Arm").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let root_part = d.dom.insert(m, InstanceBuilder::new("Part").with_name("Root").with_property("CFrame", at(5.0, 5.0, 5.0)));
+        let hand = d.dom.insert(m, InstanceBuilder::new("Part").with_name("Hand").with_property("CFrame", at(8.0, 8.0, 8.0)));
+        let bar = d.dom.insert(m, InstanceBuilder::new("Part").with_name("Bar").with_property("CFrame", at(-8.0, 8.0, 8.0)));
+        // Listed first: Root → Hand (under Hand), Root → Bar (under Bar).
+        d.dom.insert(hand, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(root_part))
+            .with_property("Part1", Variant::Ref(hand))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, -0.5, 0.0)));
+        d.dom.insert(bar, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(root_part))
+            .with_property("Part1", Variant::Ref(bar))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, 0.0, 1.0)));
+        // Listed last: the weld that puts Root on the arm.
+        d.dom.insert(m, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(arm))
+            .with_property("Part1", Variant::Ref(root_part))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, -1.0, 0.0)));
+        let rig = Rig::read(&d, m);
+        for (name, part) in [("Root", root_part), ("Hand", hand), ("Bar", bar)] {
+            assert!(rig.attached.iter().any(|a| a.handle == part), "{name} was never carried: {:?}", rig.attached);
+        }
+        let root = Xform { pos: Vec3::new(10.0, 20.0, 30.0), rot: Mat3::from_rotation_y(0.7) };
+        let shoulder = rig.joints.iter().find(|j| j.name == "Right Shoulder").unwrap().motor;
+        let swing = HashMap::from([(shoulder, Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(0.6) })]);
+        let pose: HashMap<Ref, Xform> = rig.solve(root, &swing).into_iter().collect();
+        let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-4;
+        let local = |part: Ref, p: Ref| cf_inv(&pose[&part]).apply(pose[&p].pos);
+        // Part1 = Part0 · CFrame0, so through the arm: Root 1 down, Hand 0.5 further, Bar 1 back.
+        assert!(near(local(arm, root_part), Vec3::new(0.0, -1.0, 0.0)), "root on the arm: {:?}", local(arm, root_part));
+        assert!(near(local(arm, hand), Vec3::new(0.0, -1.5, 0.0)), "hand through the root: {:?}", local(arm, hand));
+        assert!(near(local(arm, bar), Vec3::new(0.0, -1.0, 1.0)), "bar through the root: {:?}", local(arm, bar));
+    }
+
+    /// A model the game cloned beside the character and jointed to it — a saw
+    /// on a Motor6D to the hand, the saw's own parts held by its own welds —
+    /// is one assembly with the body in the studio client: a kernel joint's
+    /// scope is the world root (`createKernelJoint` asks only that both
+    /// primitives be in the constraint's own world), not the character model.
+    /// Carrying the model's own parts only followed the hand with the saw's
+    /// root and left the rest of the saw where the server made it.
+    #[test]
+    fn a_model_jointed_onto_the_body_beside_it_is_carried_whole() {
+        let (mut d, m) = spawn(RigType::R6);
+        let arm = d.find_named(m, "Right Arm").unwrap();
+        let ws = d.workspace().unwrap();
+        let at = |x: f32, y: f32, z: f32| {
+            Variant::CFrame(CFrame::new(
+                Vector3::new(x, y, z),
+                rbx_dom_weak::types::Matrix3::identity(),
+            ))
+        };
+        // The saw: its own model in the Workspace, held together by its own
+        // welds (one under the Handle, one under the model, as a game that
+        // hangs joints off the model writes them).
+        let saw = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Saw"));
+        let handle = d.dom.insert(
+            saw,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        let blade = d.dom.insert(
+            saw,
+            InstanceBuilder::new("Part")
+                .with_name("Blade")
+                .with_property("CFrame", at(0.0, -1.5, 0.0)),
+        );
+        let teeth = d.dom.insert(
+            saw,
+            InstanceBuilder::new("Part")
+                .with_name("Teeth")
+                .with_property("CFrame", at(0.0, -3.0, 0.0)),
+        );
+        d.dom.insert(
+            handle,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(handle))
+                .with_property("Part1", Variant::Ref(blade))
+                .with_property("State", 3i32)
+                .with_property("CFrame0", at(0.0, -1.5, 0.0)),
+        );
+        d.dom.insert(
+            saw,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(blade))
+                .with_property("Part1", Variant::Ref(teeth))
+                .with_property("State", 3i32)
+                .with_property("CFrame0", at(0.0, -1.5, 0.0)),
+        );
+        // The server's Motor6D into the character (inside the character, as
+        // live replication leaves it): Hand → saw Handle.
+        let grip = d.dom.insert(
+            arm,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Handle")
+                .with_property("Part0", Variant::Ref(arm))
+                .with_property("Part1", Variant::Ref(handle))
+                .with_property("C0", at(0.0, -0.9, 0.0))
+                .with_property("C1", at(0.0, 0.0, 0.0)),
+        );
+        let mut rig = Rig::read(&d, m);
+        assert!(
+            rig.joints.iter().any(|j| j.motor == grip),
+            "the server's Motor6D is the joint into the hand"
+        );
+        let added = rig.refresh_attached(&d, m);
+        assert!(
+            added.contains(&blade) && added.contains(&teeth),
+            "the saw's own parts are carried: {added:?}"
+        );
+        let root = Xform {
+            pos: Vec3::new(5.0, 4.0, 3.0),
+            rot: Mat3::from_rotation_y(0.3),
+        };
+        let shoulder = rig
+            .joints
+            .iter()
+            .find(|j| j.name == "Right Shoulder")
+            .unwrap()
+            .motor;
+        let swing = HashMap::from([(
+            shoulder,
+            Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::from_rotation_x(0.4),
+            },
+        )]);
+        let pose: HashMap<Ref, Xform> = rig.solve(root, &swing).into_iter().collect();
+        let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-4;
+        let local = |part: Ref, p: Ref| cf_inv(&pose[&part]).apply(pose[&p].pos);
+        // Wherever the hand is, the saw keeps the saw's own layout.
+        assert!(
+            near(local(handle, blade), Vec3::new(0.0, -1.5, 0.0)),
+            "blade under the handle: {:?}",
+            local(handle, blade)
+        );
+        assert!(
+            near(local(handle, teeth), Vec3::new(0.0, -3.0, 0.0)),
+            "teeth under the blade: {:?}",
+            local(handle, teeth)
+        );
+        // Another character is another rig's to place: a limb of it welded to
+        // the saw is not carried by this one.
+        let other = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Other"));
+        d.dom.insert(other, InstanceBuilder::new("Humanoid"));
+        let limb = d.dom.insert(
+            other,
+            InstanceBuilder::new("Part")
+                .with_name("OtherArm")
+                .with_property("CFrame", at(40.0, 0.0, 0.0)),
+        );
+        d.dom.insert(
+            limb,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(blade))
+                .with_property("Part1", Variant::Ref(limb))
+                .with_property("State", 3i32)
+                .with_property("CFrame0", at(0.0, 0.0, 0.0)),
+        );
+        let mut rig2 = Rig::read(&d, m);
+        let added2 = rig2.refresh_attached(&d, m);
+        assert!(
+            !added2.contains(&limb),
+            "another character's part stays its own: {added2:?}"
+        );
+    }
+
+    /// A server-built accessory as a live character gets one: the Handle
+    /// carries no CFrame of its own (the weld is the placement), an
+    /// AccessoryWeld holds it to the Head by C0/C1, and the attachments
+    /// match by name. Both rig paths must resolve it — the weld into the
+    /// joint chain and the attachment match into `attached` — or the
+    /// handle never enters the solved pose and the accessories sit away
+    /// from the body from the first frame (the R6 report).
+    #[test]
+    fn server_built_accessory_resolves_onto_the_head_without_a_handle_cframe() {
+        let (mut d, m) = spawn(RigType::R6);
+        let head = d.find_named(m, "Head").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let acc = d.dom.insert(m, InstanceBuilder::new("Accessory").with_name("Hair"));
+        // No CFrame on the Handle: a server that lets the weld place it
+        // replicates no non-default value here.
+        let handle = d.dom.insert(acc, InstanceBuilder::new("Handle"));
+        d.dom.insert(handle, InstanceBuilder::new("Attachment").with_name("HatAttachment"));
+        let weld = d.dom.insert(handle, InstanceBuilder::new("Weld").with_name("AccessoryWeld")
+            .with_property("Part0", Variant::Ref(head))
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property("C0", at(0.0, 0.6, 0.0))
+            .with_property("C1", at(0.0, 0.0, 0.0)));
+        let rig = Rig::read(&d, m);
+        assert_eq!(d.dom.get_by_ref(weld).map(|i| i.class.as_str()), Some("Weld"));
+        assert!(rig.joints.iter().any(|j| j.motor == weld && j.part1 == handle),
+            "the AccessoryWeld never entered the joint chain: {:?}", rig.joints);
+        assert!(rig.attached.iter().any(|a| a.handle == handle),
+            "the attachment match never carried the handle: {:?}", rig.attached);
+        let pose: HashMap<Ref, Xform> = rig.solve(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }, &HashMap::new()).into_iter().collect();
+        let local = |part: Ref, p: Ref| cf_inv(&pose[&part]).apply(pose[&p].pos);
+        let on_head = local(head, handle);
+        assert!((on_head - Vec3::new(0.0, 0.6, 0.0)).length() < 1e-4,
+            "handle solved off the head: {on_head:?}");
+    }
+
+    /// A face accessory whose Handle attachment matches nothing on the body
+    /// used to be placed as a hat, on top of the head (+0.6 y), while the
+    /// AccessoryWeld that arrived with it said it hangs 0.7 studs in front of
+    /// the head's centre — the "my face looked offset" report. The studio
+    /// client reads the accessory's joint first (`Humanoid::scaleAccessory`:
+    /// the accessory's joint, and only then the Handle's first attachment
+    /// matched against the character); the rig must place it from the same
+    /// joint, and with the same offset the joint chain solves, since `solve`
+    /// writes `attached` *after* the chain.
+    #[test]
+    fn accessory_joint_places_it_where_the_weld_says_when_no_attachment_matches() {
+        let (mut d, m) = spawn(RigType::R6);
+        let head = d.find_named(m, "Head").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let acc = d.dom.insert(m, InstanceBuilder::new("Accessory").with_name("Face"));
+        let handle = d.dom.insert(acc, InstanceBuilder::new("Handle"));
+        // A name the body does not have: no attachment match is possible.
+        d.dom.insert(handle, InstanceBuilder::new("Attachment").with_name("NoseAttachment"));
+        d.dom.insert(handle, InstanceBuilder::new("Weld").with_name("AccessoryWeld")
+            .with_property("Part0", Variant::Ref(head))
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property("C0", at(0.0, 0.1, -0.7))
+            .with_property("C1", at(0.0, 0.0, 0.0)));
+        let rig = Rig::read(&d, m);
+        let attached = rig.attached.iter().find(|a| a.handle == handle)
+            .unwrap_or_else(|| panic!("the joint never attached the handle: {:?}", rig.attached));
+        assert!((attached.offset.pos - Vec3::new(0.0, 0.1, -0.7)).length() < 1e-4,
+            "the handle was attached at the hat position, not at the weld's: {:?}", attached.offset.pos);
+        let pose: HashMap<Ref, Xform> = rig.solve(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }, &HashMap::new()).into_iter().collect();
+        let on_head = cf_inv(&pose[&head]).apply(pose[&handle].pos);
+        assert!((on_head - Vec3::new(0.0, 0.1, -0.7)).length() < 1e-4,
+            "the solved pose put the face at {on_head:?}");
+    }
+
+    /// A face accessory welded to a part that is itself only welded to the
+    /// body: the rig says the face hangs from the hat, and the hat is carried
+    /// by the head. Accessories are read before the carry walk, so the face's
+    /// base is not a joint part and one pass over `attached` left the face
+    /// where it arrived while the head it sits on moved — the "Motor6D is
+    /// fine, the Welds and WeldConstraints are broken" report.
+    #[test]
+    fn an_accessory_welded_to_a_carried_part_follows_the_body_as_well() {
+        let (mut d, m) = spawn(RigType::R6);
+        let head = d.find_named(m, "Head").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        // A hat with no motor and no attachment: the carry walk has it, one
+        // stud above the head (a `Weld` would be read as a motor of the rig and
+        // become a joint, which is the case this test is not about).
+        let hat = d.dom.insert(m, InstanceBuilder::new("Part").with_name("HatPart"));
+        d.dom.insert(head, InstanceBuilder::new("WeldConstraint").with_name("HatWeld")
+            .with_property("Part0", Variant::Ref(head))
+            .with_property("Part1", Variant::Ref(hat))
+            .with_property("CFrame0", at(0.0, 1.0, 0.0))
+            .with_property("State", Variant::Int32(3)));
+        // A face whose weld names the hat, on the hat's front.
+        let acc = d.dom.insert(m, InstanceBuilder::new("Accessory").with_name("Face"));
+        let handle = d.dom.insert(acc, InstanceBuilder::new("Handle"));
+        d.dom.insert(handle, InstanceBuilder::new("Attachment").with_name("NoseAttachment"));
+        d.dom.insert(handle, InstanceBuilder::new("Weld").with_name("AccessoryWeld")
+            .with_property("Part0", Variant::Ref(hat))
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property("C0", at(0.0, 0.4, -0.6))
+            .with_property("C1", at(0.0, 0.0, 0.0)));
+        let rig = Rig::read(&d, m);
+        assert_eq!(rig.attached.len(), 2, "the face and the hat ride the rig: {:?}", rig.attached);
+        assert_eq!(rig.frozen_attached(), 0, "both have a base the rig can reach: {:?}", rig.attached);
+        let root = Xform { pos: Vec3::new(10.0, 0.0, 0.0), rot: Mat3::IDENTITY };
+        let pose: HashMap<Ref, Xform> = rig.solve(root, &HashMap::new()).into_iter().collect();
+        let Some(on_head) = pose.get(&handle).map(|h| cf_inv(&pose[&head]).apply(h.pos)) else {
+            panic!("the face never reached the pose: {:?}", rig.attached);
+        };
+        assert!((on_head - Vec3::new(0.0, 1.4, -0.6)).length() < 1e-3,
+            "the face did not stay 0.4 above and 0.6 in front of the hat on the head: {on_head:?}");
+    }
+
+    /// `Accoutrement::findFirstMatchingAttachment` *recurses* over the
+    /// character: its attachments are not only on the model's direct children.
+    /// Matched against the direct children alone, an accessory whose name
+    /// lives on a part filed one Model deeper matched nothing and fell back to
+    /// the legacy head weld, sitting in the wrong place — "the face
+    /// accessories are still not welded right".
+    #[test]
+    fn an_accessory_matches_an_attachment_nested_in_the_character() {
+        let (mut d, m) = spawn(RigType::R6);
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        // A part of this body, one Model deep, carrying the attachment the
+        // accessory's handle names.
+        let armor = d.dom.insert(m, InstanceBuilder::new("Model").with_name("Armor"));
+        let visor = d.dom.insert(armor, InstanceBuilder::new("Part").with_name("Visor"));
+        d.dom.insert(visor, InstanceBuilder::new("Attachment").with_name("FaceAttachment")
+            .with_property("CFrame", at(0.0, 0.3, -0.5)));
+        // An accessory whose handle attachment has the same name, at its origin.
+        let acc = d.dom.insert(m, InstanceBuilder::new("Accessory").with_name("Face"));
+        let handle = d.dom.insert(acc, InstanceBuilder::new("Handle"));
+        d.dom.insert(handle, InstanceBuilder::new("Attachment").with_name("FaceAttachment"));
+        let rig = Rig::read(&d, m);
+        let Some(found) = rig.attached.iter().find(|a| a.handle == handle) else {
+            panic!("the face never joined the rig: {:?}", rig.attached);
+        };
+        assert_eq!(found.part, visor,
+            "the face did not take the nested part's attachment: {:?}", found);
+        assert_eq!(found.via, 2, "the name match did not decide: {:?}", found);
+        assert!((found.offset.pos - Vec3::new(0.0, 0.3, -0.5)).length() < 1e-3,
+            "the face did not take the attachment frame: {:?}", found.offset.pos);
+    }
+
+    #[test]
+    fn streamed_outside_motor_promotes_a_stale_loose_part_to_the_rig_pose() {
+        let (mut d, m) = spawn(RigType::R6);
+        let arm = d.find_named(m, "Right Arm").unwrap();
+        let ws = d.workspace().unwrap();
+        let saw = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Saw"));
+        let blade = d.dom.insert(saw, InstanceBuilder::new("Part").with_name("Blade"));
+        let motor = d.dom.insert(saw, InstanceBuilder::new("Motor6D").with_name("HandToSaw")
+            .with_property("Part0", Variant::Ref(arm))
+            .with_property("Part1", Variant::Ref(blade)));
+
+        // The far endpoint was previously encountered while streamed outside
+        // Workspace and recorded as a loose base. It is now in Workspace and
+        // this refresh sees the completed external Motor6D.
+        let mut rig = Rig::read(&d, m);
+        rig.attached.push(Attached {
+            handle: blade,
+            part: blade,
+            offset: Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            via: 4,
+            loose: true,
+        });
+        rig.refresh_attached_with(&d, m, &[motor]);
+        assert!(rig.joints.iter().any(|j| j.motor == motor && j.part1 == blade),
+            "the completed Motor6D was not adopted: {:?}", rig.joints.iter().map(|j| j.name.as_str()).collect::<Vec<_>>());
+        assert!(!rig.attached.iter().any(|a| a.handle == blade && a.loose),
+            "the stale loose placeholder still suppresses animated placement: {:?}", rig.attached);
+
+        let shoulder = rig.joints.iter().find(|j| j.name == "Right Shoulder").unwrap().motor;
+        let swing = HashMap::from([(shoulder, Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(0.5) })]);
+        let pose: HashMap<Ref, Xform> = rig.solve(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }, &swing).into_iter().collect();
+        assert!(pose.contains_key(&blade), "the saw blade is absent from the solved pose");
+    }
+
+    /// A game clones its saw into the Workspace and Motor6Ds it to the hand.
+    /// The joint that carries the saw is filed under the saw, not under the
+    /// character, so the rig's own scan never sees it; its parts are held
+    /// together by WeldConstraints. In the client that Motor6D is a solver
+    /// joint of the same world root as the limbs (`createKernelJoint`), so the
+    /// blade is a *chain* joint of this rig: it follows the hand through the
+    /// pose the animation writes, and everything its WeldConstraints hold
+    /// follows the blade. Read as a loose part instead, the blade only
+    /// followed the document's own CFrame writes — "one part follows my
+    /// rotation but not the animation".
+    #[test]
+    fn a_saw_motor6d_d_to_the_hand_follows_the_hand_and_carries_its_welds() {
+        let (mut d, m) = spawn(RigType::R6);
+        let arm = d.find_named(m, "Right Arm").unwrap();
+        let cf = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let ws = d.workspace().unwrap();
+        let saw = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Saw"));
+        let blade = d.dom.insert(saw, InstanceBuilder::new("Part").with_name("Blade"));
+        let handle = d.dom.insert(saw, InstanceBuilder::new("Part").with_name("Handle"));
+        let connector = d.dom.insert(saw, InstanceBuilder::new("Part").with_name("HandleConnector"));
+        let external_mount = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("ExternalMount"));
+        let tag = d.dom.insert(external_mount, InstanceBuilder::new("Part").with_name("Tag"));
+        d.dom.insert(external_mount, InstanceBuilder::new("WeldConstraint").with_name("ArmTag")
+            .with_property("Part0", Variant::Ref(arm))
+            .with_property("Part1", Variant::Ref(tag))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", cf(0.0, 0.0, -3.0)));
+        d.dom.get_by_ref_mut(handle).unwrap().properties.insert(ustr("CFrame"), cf(0.0, 0.0, -1.0));
+        d.dom.get_by_ref_mut(connector).unwrap().properties.insert(ustr("CFrame"), cf(0.0, 0.0, -2.0));
+        // The joint that carries the saw lives in the saw, not in the character.
+        let motor = d.dom.insert(saw, InstanceBuilder::new("Motor6D").with_name("HandToSaw")
+            .with_property("Part0", Variant::Ref(arm))
+            .with_property("Part1", Variant::Ref(blade)));
+        let mount_weld = d.find_named(external_mount, "ArmTag").unwrap();
+        d.dom.insert(saw, InstanceBuilder::new("WeldConstraint").with_name("BladeToHandle")
+            .with_property("Part0", Variant::Ref(blade))
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", cf(0.0, 0.0, -1.0)));
+        d.dom.insert(saw, InstanceBuilder::new("WeldConstraint").with_name("HandleToConnector")
+            .with_property("Part0", Variant::Ref(handle))
+            .with_property("Part1", Variant::Ref(connector))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", cf(0.0, 0.0, -1.0)));
+        // Without the joint from the reader's marks the rig knows nothing of it.
+        assert!(Rig::read(&d, m).attached.iter().all(|a| a.handle != handle),
+            "the saw joined a rig that never met its joint");
+        let rig = Rig::read_with(&d, m, &[motor, mount_weld]);
+        assert!(rig.joints.iter().any(|j| j.motor == motor && j.part1 == blade),
+            "the saw's Motor6D is not a chain joint of the rig: {:?}",
+            rig.joints.iter().map(|j| j.name.clone()).collect::<Vec<_>>());
+        let entry = |r: Ref| rig.attached.iter().find(|a| a.handle == r);
+        assert!(entry(blade).is_none(),
+            "the rig poses the blade through the Motor6D; it must not also carry it: {:?}", rig.attached);
+        assert!(entry(handle).is_some_and(|a| !a.loose && a.part == blade),
+            "the handle never joined the saw: {:?}", rig.attached);
+        assert!(entry(connector).is_some_and(|a| !a.loose),
+            "the connector never joined the saw: {:?}", rig.attached);
+        assert!(entry(tag).is_some_and(|a| !a.loose && a.part == arm),
+            "an external WeldConstraint nested under another Model was missed: {:?}", rig.attached);
+        assert_eq!(rig.frozen_attached(), 0, "nothing about the saw is frozen: {:?}", rig.attached);
+        // The hand poses the blade (identity C0/C1: it sits on the arm) and
+        // the blade's own welds carry the rest — at the rest pose and under a
+        // rotated root alike, which is what "follows the rotation but not the
+        // animation" failed at.
+        for ang in [0.0f32, 1.2] {
+            let root = Xform { pos: Vec3::new(0.0, 3.0, 0.0), rot: Mat3::from_rotation_y(ang) };
+            let shoulder = rig.joints.iter().find(|j| j.name == "Right Shoulder").unwrap().motor;
+            let transforms = HashMap::from([(shoulder, Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::from_rotation_x(0.65),
+            })]);
+            let pose = rig.solve(root, &transforms);
+            let at = |r: Ref| pose.iter().find(|(x, _)| *x == r).map(|(_, xf)| *xf);
+            let arm_at = at(arm).expect("the arm was never placed");
+            let blade_at = at(blade).expect("the blade did not follow the hand");
+            assert!((blade_at.pos - arm_at.pos).length() < 1e-3,
+                "the blade left the hand at {ang} rad: {:?} vs {:?}", blade_at.pos, arm_at.pos);
+            let on_blade = cf_inv(&blade_at).apply(at(handle).expect("the handle never reached the pose").pos);
+            assert!((on_blade - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-3,
+                "the handle did not stay on the blade at {ang} rad: {on_blade:?}");
+            let on_handle = cf_inv(&at(handle).unwrap()).apply(at(connector).unwrap().pos);
+            assert!((on_handle - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-3,
+                "the connector did not stay on the handle at {ang} rad: {on_handle:?}");
+            let on_arm = cf_inv(&arm_at).apply(at(tag).expect("the external WeldConstraint was not posed").pos);
+            assert!((on_arm - Vec3::new(0.0, 0.0, -3.0)).length() < 1e-3,
+                "the nested WeldConstraint did not follow the animated arm at {ang} rad: {on_arm:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1763,6 +2797,72 @@ mod hip_tests {
         assert!(sole.abs() < 1e-4, "soles at {sole}");
         let h = dom_class_child(&file, m, "Humanoid").unwrap();
         assert!(matches!(file.get_by_ref(h).unwrap().properties.get(&ustr("HipHeight")), Some(Variant::Float32(v)) if (v - hip).abs() < 1e-6));
+    }
+
+    #[test]
+    fn custom_rig_primary_part_flipped_joint_and_hip_height() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let m = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Spider"));
+        let body = d.dom.insert(
+            m,
+            InstanceBuilder::new("Part")
+                .with_name("Body")
+                .with_property("Size", Vector3::new(3.0, 2.0, 4.0)),
+        );
+        let limb = d.dom.insert(
+            m,
+            InstanceBuilder::new("Part")
+                .with_name("Leg1")
+                .with_property("Size", Vector3::new(1.0, 1.0, 1.0)),
+        );
+        if let Some(model_inst) = d.dom.get_by_ref_mut(m) {
+            model_inst.properties.insert(ustr("PrimaryPart"), Variant::Ref(body));
+        }
+        d.dom.insert(
+            m,
+            InstanceBuilder::new("Humanoid")
+                .with_property("RigType", Enum::from_u32(0))
+                .with_property("HipHeight", 1.5f32),
+        );
+        // Reversed polarity joint: Part1 is the root (`body`), Part0 is `limb`.
+        let c0 = CFrame::new(Vector3::new(0.0, 1.0, 0.0), rbx_dom_weak::types::Matrix3::identity());
+        let c1 = CFrame::new(Vector3::new(2.0, 0.0, 0.0), rbx_dom_weak::types::Matrix3::identity());
+        let motor = d.dom.insert(
+            m,
+            InstanceBuilder::new("Motor6D")
+                .with_name("FlippedHip")
+                .with_property("Part0", limb)
+                .with_property("Part1", body)
+                .with_property("C0", c0)
+                .with_property("C1", c1),
+        );
+        let rig = Rig::read(&d, m);
+        assert_eq!(rig.root, body, "Model.PrimaryPart resolves custom rig root");
+        assert_eq!(rig.joints.len(), 1, "flipped Part1->root joint must be included");
+        assert!(rig.joints[0].flipped, "joint must be marked flipped");
+        assert_eq!(rig.joints[0].part0, body);
+        assert_eq!(rig.joints[0].part1, limb);
+
+        // Solve with a non-identity Transform and verify the exact Motor6D
+        // invariant: `Part1_world * C1 == Part0_world * C0 * Transform`.
+        let root_xf = Xform { pos: Vec3::new(10.0, 5.0, -3.0), rot: Mat3::from_rotation_y(0.7) };
+        let transform = Xform { pos: Vec3::new(0.5, -0.25, 1.0), rot: Mat3::from_rotation_x(0.4) };
+        let mut transforms = HashMap::new();
+        transforms.insert(motor, transform);
+        let posed: HashMap<Ref, Xform> = rig.solve(root_xf, &transforms).into_iter().collect();
+        let limb_xf = posed[&limb];
+        let lhs = cf_mul(&root_xf, &Xform::from_cframe(&c1));
+        let rhs = cf_mul(&cf_mul(&limb_xf, &Xform::from_cframe(&c0)), &transform);
+        assert!((lhs.pos - rhs.pos).length() < 1e-4, "pos mismatch: {:?} vs {:?}", lhs.pos, rhs.pos);
+        assert!((lhs.rot.x_axis - rhs.rot.x_axis).length() < 1e-4);
+        assert!((lhs.rot.y_axis - rhs.rot.y_axis).length() < 1e-4);
+
+        // Custom R6 rig with explicit HipHeight=1.5 and no Torso/Left Leg must
+        // NOT add the +2.0 phantom R6 leg height: root_height = half(1.0) + hip(1.5) = 2.5.
+        let rh = root_height(&d, m);
+        assert!((rh - 2.5).abs() < 1e-4, "expected 2.5 without phantom legs, got {rh}");
     }
 }
 

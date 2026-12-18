@@ -62,6 +62,9 @@ pub struct Node {
     /// `None`: a service (or whatever else) at the DataModel root.
     pub parent: Option<String>,
     pub properties: J,
+    /// A known server attribute map; None means it was not supplied or could
+    /// not be trusted, not an authoritative empty map.
+    pub attributes: Option<J>,
     pub children: Vec<String>,
 }
 
@@ -154,6 +157,9 @@ pub fn parse(text: &str) -> Result<Snapshot, String> {
             name,
             parent,
             properties,
+            attributes: (node.get("attributes_known").and_then(J::as_bool) == Some(true))
+                .then(|| node.get("attributes").filter(|v| v.is_object()).cloned())
+                .flatten(),
             children,
         });
     }
@@ -192,6 +198,18 @@ impl ValueConverter {
     /// bridge does not know is not a dead end either — `via_place_value` reads
     /// the payload as the property's declared type before anything is refused.
     pub fn value(&mut self, property: &str, class: &str, v: &J) -> Result<Variant, String> {
+        // Studio's GuiButton EventReplicator keeps these server listener
+        // counts in hidden integer properties absent from the public API dump.
+        // Preserve received evidence for the live event bridge; this alone
+        // does not send any button event back to the server.
+        if rustudio_core::doc::is_a(class, "GuiButton") && matches!(property,
+            "MouseButton1ClickConnectionCount" | "MouseButton1DownConnectionCount" |
+            "MouseButton1UpConnectionCount" | "MouseButton2ClickConnectionCount" |
+            "MouseButton2DownConnectionCount" | "MouseButton2UpConnectionCount") {
+            let count = v.as_i64().and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| format!("{property} wants a 32-bit integer"))?;
+            return Ok(Variant::Int32(count));
+        }
         // The live wire uses distinct Animator structs; do not parse them as
         // Studio's BinaryString slots or as ordinary script-visible properties.
         if class == "Animator" {
@@ -280,6 +298,32 @@ impl ValueConverter {
         if property.eq_ignore_ascii_case("tags") {
             return Ok(Variant::BinaryString(tags(v)));
         }
+        // Roblox collision-group replication properties are absent from
+        // `api-dump.json`, so untagged JSON strings (`CollisionGroups` text,
+        // UTF-8 `CollisionGroupReplicate` / `CollisionGroupData`) would be
+        // refused by `project_values`. Tagged `$bytes_hex` still decodes hex
+        // bytes cleanly; plain strings preserve their raw bytes/text.
+        if matches!(property, "CollisionGroupData" | "CollisionGroupReplicate") {
+            if let Some((tag, inner)) = tagged(v) {
+                self.converted += 1;
+                return self.tagged(tag, inner, property, class).map(|var| match var {
+                    Variant::String(s) => Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(s.into_bytes())),
+                    other => other,
+                });
+            }
+            if let J::String(s) = v {
+                self.converted += 1;
+                return Ok(Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(
+                    s.as_bytes().to_vec(),
+                )));
+            }
+        }
+        if property == "CollisionGroups" {
+            if let J::String(s) = v {
+                self.converted += 1;
+                return Ok(Variant::String(s.clone()));
+            }
+        }
         // The `…Value` family's `Value`, which the class types and the stream
         // tags: read where both are known (`Vector3Value.Value` was a refusal,
         // `Vector3Value.Value ×7` in the phone's report).
@@ -327,7 +371,7 @@ impl ValueConverter {
         // typed reader has said no, so a property whose own type is not a frame
         // is never forced into one.
         if v.get("position").is_some() {
-            if let Some(frame) = crate::cframe::frame(v) {
+            if let Some(frame) = crate::cframe::frame_in(v, Some(property)) {
                 return Ok(Variant::CFrame(frame));
             }
         }
@@ -339,6 +383,15 @@ impl ValueConverter {
         if let J::Bool(b) = v {
             self.converted += 1;
             return Ok(Variant::Bool(*b));
+        }
+        // Roblox 0.735 ISR internal Motor/Motor6D replication angle property
+        // (`InstanceStateReplicationBridge::nextGenReplicationPropWhiteList`):
+        // absent from `api-dump.json`, replicated as a finite float32 angle.
+        if property == "ReplicateCurrentAngle" && matches!(class, "Motor" | "Motor6D") {
+            if let Some(n) = v.as_f64().filter(|n| n.is_finite() && (*n as f32).is_finite()) {
+                self.converted += 1;
+                return Ok(Variant::Float32(n as f32));
+            }
         }
         via_place_value(class, property, v)
     }
@@ -366,7 +419,7 @@ impl ValueConverter {
                             .map(|n| n as f32).ok_or("invalid attribute NumberRange");
                         Ok(Variant::NumberRange(rbx_dom_weak::types::NumberRange::new(n(&a[0])?, n(&a[1])?)))
                     }
-                    "$udim" | "$udim2" | "$color3" | "$vector2" | "$vector3" | "$number_sequence" | "$color_sequence" | "$rect" | "$bytes_hex" =>
+                    "$udim" | "$udim2" | "$color3" | "$vector2" | "$vector3" | "$cframe" | "$number_sequence" | "$color_sequence" | "$rect" | "$bytes_hex" =>
                         self.tagged(tag, inner, "attribute", "Instance"),
                     _ => Err("unsupported attribute type".into()),
                 }
@@ -405,7 +458,7 @@ impl ValueConverter {
             // reader; see its module docs for the four shapes and where each
             // comes from in rove.
             "$cframe" => Variant::CFrame(
-                crate::cframe::frame(inner)
+                crate::cframe::frame_in(inner, Some(property))
                     .ok_or_else(|| format!("$cframe: no position, or an unusable rotation {}", ctx()))?,
             ),
 

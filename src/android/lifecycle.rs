@@ -32,9 +32,15 @@ static CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 static ORIGINAL: Mutex<Option<unsafe extern "C" fn(*mut ndk_sys::ANativeActivity)>> = Mutex::new(None);
 /// The glue's own `onLowMemory`.
 static ORIGINAL_LOW_MEMORY: Mutex<Option<unsafe extern "C" fn(*mut ndk_sys::ANativeActivity)>> = Mutex::new(None);
+/// The glue's own `onResume`.
+static ORIGINAL_RESUME: Mutex<Option<unsafe extern "C" fn(*mut ndk_sys::ANativeActivity)>> = Mutex::new(None);
 /// The system said memory is short (`Activity.onLowMemory`) since the
 /// last [`take_low_memory`].
 static LOW_MEMORY: AtomicBool = AtomicBool::new(false);
+/// The activity returned to the foreground (`Activity.onResume`) since the
+/// last [`take_resumed`]. Used to re-check connectivity after the person
+/// switches to Android Settings to fix Wi-Fi and comes back.
+static RESUMED: AtomicBool = AtomicBool::new(false);
 /// `run_native` has returned.
 pub static LOOP_DONE: AtomicBool = AtomicBool::new(false);
 /// [`hook`] ran: the process has its activity, the one the editor's loop
@@ -96,6 +102,8 @@ pub unsafe fn hook(activity: *mut std::ffi::c_void) {
         // reaches the editor's frame (src/android/memory.rs).
         *ORIGINAL_LOW_MEMORY.lock().unwrap() = (*callbacks).onLowMemory;
         (*callbacks).onLowMemory = Some(on_low_memory);
+        *ORIGINAL_RESUME.lock().unwrap() = (*callbacks).onResume;
+        (*callbacks).onResume = Some(on_resume);
     }
     LOOP_OWNED.store(true, Ordering::SeqCst);
     log::info!("destroy hook installed");
@@ -114,6 +122,22 @@ unsafe extern "C" fn on_low_memory(activity: *mut ndk_sys::ANativeActivity) {
 /// Whether the system sent a low-memory notice since the last call.
 pub fn take_low_memory() -> bool {
     LOW_MEMORY.swap(false, Ordering::SeqCst)
+}
+
+unsafe extern "C" fn on_resume(activity: *mut ndk_sys::ANativeActivity) {
+    RESUMED.store(true, Ordering::SeqCst);
+    wake();
+    let original = *ORIGINAL_RESUME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = original {
+        // SAFETY: the glue's own callback, with the activity it was
+        // registered for.
+        unsafe { f(activity) };
+    }
+}
+
+/// Whether the activity resumed to the foreground since the last call.
+pub fn take_resumed() -> bool {
+    RESUMED.swap(false, Ordering::SeqCst)
 }
 
 unsafe extern "C" fn on_destroy(activity: *mut ndk_sys::ANativeActivity) {

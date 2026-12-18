@@ -26,6 +26,7 @@
 //! Ported from `rove/rust-client/src/allocation.rs`, which is the reference for
 //! the current wire shape. The differences are noted at each site.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -54,26 +55,32 @@ impl fmt::Debug for Secret {
 
 /// Why an allocation was refused, or a request could not be made.
 ///
-/// A `&'static str` like rove's, because every message is a fixed decision the
-/// caller acts on; the interesting part of a failure is which stage it was.
+/// Fixed decisions use borrowed static strings; OS/transport failures preserve
+/// the non-secret error reason so callers and logs can tell a network outage
+/// from a refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AllocationError(&'static str);
+pub struct AllocationError(Cow<'static, str>);
 
 impl AllocationError {
     pub(crate) fn new(message: &'static str) -> Self {
-        Self(message)
+        Self(Cow::Borrowed(message))
+    }
+
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
+    pub(crate) fn owned(message: impl Into<String>) -> Self {
+        Self(Cow::Owned(message.into()))
     }
 
     /// The reason, for a log or a diagnostics overlay. Never contains a value
     /// from the response.
-    pub fn message(&self) -> &'static str {
-        self.0
+    pub fn message(&self) -> &str {
+        &self.0
     }
 }
 
 impl fmt::Display for AllocationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -81,8 +88,14 @@ impl std::error::Error for AllocationError {}
 
 /// Response and token bounds shared with the live client. Unused when the crate
 /// is built without `live`, which is the build the offline tests run in.
+/// Bound on any single gamejoin reply: a crowded place's join script with
+/// server metadata and feature tables stays well below this, while a bogus
+/// response cannot exhaust memory.
 #[cfg_attr(not(feature = "live"), allow(dead_code))]
-pub(crate) const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+/// Maximum GameJoin poll attempts while the server reports pending/queued
+/// (`status` 0, 1, or 6 — waiting, loading, or server-full queue).
+pub const MAX_ALLOCATION_POLL_ATTEMPTS: usize = 20;
 #[cfg_attr(not(feature = "live"), allow(dead_code))]
 const MAX_CSRF_TOKEN: usize = 8 * 1024;
 const MAX_CERT_PINS: usize = 16;
@@ -282,6 +295,10 @@ pub struct IssuedJoinAllocation {
     pub has_verified_badge: bool,
     /// Where to dial, if the response carried a usable address and port.
     pub endpoint: Option<SocketAddr>,
+    /// Additional dialable addresses from `UdmuxEndpoints` (and a global
+    /// `MachineAddress` fallback), tried in order if the primary endpoint
+    /// rejects or fails WebTransport connect.
+    pub alternate_endpoints: Vec<SocketAddr>,
     /// The machine the server says it is, which goes into the routing header.
     pub backend: Option<Ipv4Addr>,
     /// The SHA-256 of each certificate the server may present.
@@ -351,6 +368,7 @@ impl fmt::Debug for IssuedJoinAllocation {
             .field("display_name", &"[REDACTED]")
             .field("has_verified_badge", &self.has_verified_badge)
             .field("endpoint", &self.endpoint)
+            .field("alternate_endpoints", &self.alternate_endpoints)
             .field("backend", &self.backend)
             .field("session_id", &"[REDACTED]")
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
@@ -474,9 +492,9 @@ pub fn classify(
         && data
             .and_then(|d| d.get("joinScriptUrl"))
             .map_or(true, Value::is_null);
-    if reply.http_status == 200 && matches!(status, Some(0 | 1)) && no_script {
+    if reply.http_status == 200 && matches!(status, Some(0 | 1 | 6)) && no_script {
         return Ok(AllocationResult::Pending {
-            status: status.expect("matched 0 or 1"),
+            status: status.expect("matched 0, 1, or 6"),
             http_status: reply.http_status,
         });
     }
@@ -577,7 +595,7 @@ pub fn parse_allocation(
     }
     let _ = requested_vip_server_id;
 
-    let address = parse_endpoint(join);
+    let addresses = parse_endpoints(join);
     let backend = parse_backend(join);
     // Current allocations omit the routing token entirely; only an absent or
     // empty field falls back to zeros. A malformed value still fails, because
@@ -599,11 +617,16 @@ pub fn parse_allocation(
                 .and_then(value_u64)
                 .and_then(|p| u16::try_from(p).ok())
         });
-    let endpoint = address.and_then(|ip| {
-        netstack_port
-            .or(direct_port)
-            .map(|port| SocketAddr::new(IpAddr::V4(ip), port))
-    });
+    let dial_port = netstack_port.or(direct_port);
+    let all_endpoints: Vec<SocketAddr> = match dial_port {
+        Some(port) => addresses
+            .into_iter()
+            .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+            .collect(),
+        None => Vec::new(),
+    };
+    let endpoint = all_endpoints.first().copied();
+    let alternate_endpoints = all_endpoints.into_iter().skip(1).collect();
     let tickets = SessionTicketMetadata {
         client_ticket: secret_field(join, "ClientTicket"),
         join_ticket: data
@@ -621,6 +644,7 @@ pub fn parse_allocation(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         endpoint,
+        alternate_endpoints,
         backend,
         certificate_sha256: pins,
         capabilities: 0,
@@ -685,26 +709,38 @@ fn parse_private_routing_id(
     ))
 }
 
-/// The address to dial: the udmux front, else the machine itself.
-fn parse_endpoint(join: &serde_json::Map<String, Value>) -> Option<Ipv4Addr> {
+/// All dialable addresses in priority order: every global IPv4 `UdmuxEndpoints`
+/// entry first, followed by a global `MachineAddress` fallback if distinct.
+fn parse_endpoints(join: &serde_json::Map<String, Value>) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
     if let Some(endpoints) = join.get("UdmuxEndpoints").and_then(Value::as_array) {
-        if let Some(addr) = endpoints
-            .first()
-            .and_then(Value::as_object)
-            .and_then(|first| first.get("Address").or_else(|| first.get("address")))
-            .and_then(Value::as_str)
-            .and_then(|text| text.parse::<Ipv4Addr>().ok())
-            .filter(|addr| is_global_ipv4(*addr))
-        {
-            return Some(addr);
+        for entry in endpoints {
+            if let Some(addr) = entry
+                .as_object()
+                .and_then(|obj| obj.get("Address").or_else(|| obj.get("address")))
+                .and_then(Value::as_str)
+                .and_then(|text| text.parse::<Ipv4Addr>().ok())
+                .filter(|addr| is_global_ipv4(*addr))
+            {
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
         }
     }
-    // Servers without udmux fronting expose the game host directly; the join
-    // is reachable at that address on NetStackPort/ServerPort.
-    join.get("MachineAddress")
+    // Servers without udmux fronting (or when a udmux relay rejects) expose the
+    // game host directly; reachable at that address on NetStackPort/ServerPort.
+    if let Some(addr) = join
+        .get("MachineAddress")
         .and_then(Value::as_str)
         .and_then(|text| text.parse::<Ipv4Addr>().ok())
         .filter(|addr| is_global_ipv4(*addr))
+    {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
 }
 
 /// The machine the server reports, which the routing header names.
@@ -877,9 +913,10 @@ pub(crate) fn valid_csrf_token(token: &str) -> bool {
         && token.bytes().all(|b| (33..=126).contains(&b))
 }
 
-/// At most eight POSTs, three seconds apart, and only while the server keeps
-/// saying "pending". A challenge or a rejection stops at once, because neither
-/// becomes a join by waiting.
+/// At most [`MAX_ALLOCATION_POLL_ATTEMPTS`] POSTs, three seconds apart, and
+/// only while the server keeps saying "pending" or queued (`status` 0, 1, 6).
+/// A challenge or a rejection stops at once, because neither becomes a join by
+/// waiting.
 pub fn request_allocation_until_ready(
     http: &mut dyn HttpClient,
     target: &JoinTarget,
@@ -904,9 +941,10 @@ pub fn request_allocation_until_ready_with(
 ) -> Result<AllocationResult, AllocationError> {
     #[cfg_attr(not(feature = "live"), allow(unused_mut, unused_variables))]
     let mut refreshed_version = false;
-    for attempt in 0..8 {
+    let last_attempt = MAX_ALLOCATION_POLL_ATTEMPTS - 1;
+    for attempt in 0..MAX_ALLOCATION_POLL_ATTEMPTS {
         let result = request_allocation(http, target, invite, attempt_id, expected_user_id)?;
-        if matches!(result, AllocationResult::Pending { .. }) && attempt < 7 {
+        if matches!(result, AllocationResult::Pending { .. }) && attempt < last_attempt {
             wait(attempt);
             continue;
         }
@@ -918,7 +956,7 @@ pub fn request_allocation_until_ready_with(
         #[cfg(feature = "live")]
         if !refreshed_version
             && matches!(result, AllocationResult::Rejected { status: Some(12), .. })
-            && attempt < 7
+            && attempt < last_attempt
         {
             refreshed_version = true;
             crate::client_version::invalidate();

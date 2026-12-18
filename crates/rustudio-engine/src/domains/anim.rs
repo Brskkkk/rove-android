@@ -24,7 +24,7 @@
 //! NotScriptable ("not a valid member", as Studio says).
 #![allow(unused_imports, unused_variables)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use glam::{Mat3, Vec3};
 use mlua::{Function, Lua, MultiValue, Value};
@@ -217,17 +217,24 @@ pub const EVENTS: &[(&str, &str)] = &[
 /// Per-Lua-state animation state.
 #[derive(Default)]
 struct AnimState {
-    frame: u64,
+    scanned: Option<(u64, u64)>,
+    doc_id: u64,
     dirty: bool,
-    scanned: bool,
-    motors: Vec<Ref>,
+    /// Only Motor / Motor6D instances currently moving toward DesiredAngle
+    /// (`MaxVelocity > 0` and `|DesiredAngle - CurrentAngle| >= 1e-7`).
+    /// Keeps `dstep_anim` O(active) instead of scanning thousands of idle
+    /// Motor6Ds in a large place every frame.
+    active_motors: HashSet<Ref>,
+    ik_set: HashSet<Ref>,
     iks: Vec<Ref>,
     ik: HashMap<Ref, anim_ik::IkState>,
-    /// Motors and IKControls, kept from the document's change journal.
-    index: Option<rustudio_core::doc::ClassIndex>,
     /// Downloaded animation models being decoded off the gameplay thread.
     /// Kept per VM so a stopped session cannot hand its results to the next.
     clip_decodes: rustudio_core::asset_work::Jobs<Option<rbx_dom_weak::WeakDom>>,
+    /// Downloaded animation clips decoded & converted into `NativeSeq` off the
+    /// gameplay thread (zero live DOM instances, zero Luau pose tables, zero
+    /// `Mark::Tree` journal churn for KeyframeSequences).
+    native_clips: rustudio_core::asset_work::Jobs<anim_tracks::DecodedClip>,
 }
 
 fn state(lua: &Lua) -> mlua::AppDataRefMut<'_, AnimState> {
@@ -235,6 +242,83 @@ fn state(lua: &Lua) -> mlua::AppDataRefMut<'_, AnimState> {
         lua.set_app_data(AnimState::default());
     }
     lua.app_data_mut::<AnimState>().expect("anim state")
+}
+
+pub(super) enum NativeClipPoll {
+    Ready(anim_tracks::DecodedClip),
+    Pending,
+    Unavailable,
+}
+
+/// Starts or polls a worker-thread animation clip decode for `aid`.
+pub(super) fn poll_native_clip(lua: &Lua, aid: u64) -> NativeClipPoll {
+    if rbx_dom_weak::deterministic() {
+        return match rustudio_core::assets::public_ready(aid) {
+            None => NativeClipPoll::Pending,
+            Some(Err(_)) => NativeClipPoll::Unavailable,
+            Some(Ok(())) => {
+                let rustudio_core::assets::Fetch::Ready(bytes) =
+                    rustudio_core::assets::public_prefetch(aid)
+                else {
+                    return NativeClipPoll::Unavailable;
+                };
+                NativeClipPoll::Ready(anim_tracks::decode_clip_from_bytes(&bytes))
+            }
+        };
+    }
+    let key = aid.to_string();
+    {
+        let mut s = state(lua);
+        s.native_clips.poll();
+        if let Some(result) = s.native_clips.take(&key) {
+            return NativeClipPoll::Ready(result);
+        }
+        if s.native_clips.running(&key) {
+            return NativeClipPoll::Pending;
+        }
+    }
+    match rustudio_core::assets::public_ready(aid) {
+        None => NativeClipPoll::Pending,
+        Some(Err(_)) => NativeClipPoll::Unavailable,
+        Some(Ok(())) => {
+            let rustudio_core::assets::Fetch::Ready(bytes) =
+                rustudio_core::assets::public_prefetch(aid)
+            else {
+                return NativeClipPoll::Unavailable;
+            };
+            let mut s = state(lua);
+            s.native_clips
+                .start(&key, move || anim_tracks::decode_clip_from_bytes(&bytes));
+            NativeClipPoll::Pending
+        }
+    }
+}
+
+/// Hands an already-decoded CurveAnimation WeakDom to `__rs_anim_asset_async`
+/// so the Luau fallback does not decode the asset bytes a second time.
+pub(super) fn stash_curve_dom(lua: &Lua, aid: u64, dom: rbx_dom_weak::WeakDom) {
+    state(lua).clip_decodes.put_back(aid.to_string(), Some(dom));
+}
+
+/// Checks whether a clip decode is already finished or in flight without
+/// touching disk via `public_prefetch`.
+enum ClipPoll {
+    Ready(Option<rbx_dom_weak::WeakDom>),
+    Running,
+    NotStarted,
+}
+
+fn poll_clip_decode_existing(lua: &Lua, id: u64) -> ClipPoll {
+    let key = id.to_string();
+    let mut s = state(lua);
+    s.clip_decodes.poll();
+    if let Some(result) = s.clip_decodes.take(&key) {
+        return ClipPoll::Ready(result);
+    }
+    if s.clip_decodes.running(&key) {
+        return ClipPoll::Running;
+    }
+    ClipPoll::NotStarted
 }
 
 /// Starts or polls one decoded clip. The shared asset pool limits CPU workers;
@@ -313,7 +397,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                 }
             };
             store_prop(lua, this, "DesiredAngle", Variant::Float32(v))?;
-            state(lua).dirty = true;
+            let mut s = state(lua);
+            s.active_motors.insert(this);
+            s.dirty = true;
             Ok(MultiValue::new())
         }
         "StepAnimations" => {
@@ -422,8 +508,16 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
 
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
     match class {
-        "IKControl" | "Motor" => {
+        "IKControl" => {
             state(lua).dirty = true;
+            Ok(false)
+        }
+        "Motor" | "Motor6D" => {
+            if matches!(key, "DesiredAngle" | "CurrentAngle" | "MaxVelocity") {
+                let mut s = state(lua);
+                s.active_motors.insert(r);
+                s.dirty = true;
+            }
             Ok(false)
         }
         "RTAnimationTracker" | "AnimationStreamTrack" => {
@@ -437,7 +531,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(class: &str, key: &str) -> bool {
     matches!(
         (class, key),
-        ("Motor", "DesiredAngle" | "MaxVelocity")
+        ("Motor" | "Motor6D", "DesiredAngle" | "MaxVelocity")
             | ("IKControl", _)
             | ("Motor6D", "Transform")
     )
@@ -496,13 +590,33 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "__rs_anim_asset_async",
         lua.create_function(|lua, id: f64| {
-            let rustudio_core::assets::Fetch::Ready(bytes) = rustudio_core::assets::public_prefetch(id as u64) else {
-                return Ok((Value::Nil, false));
-            };
+            let aid = id as u64;
             let decoded = if rbx_dom_weak::deterministic() {
-                Some(rustudio_core::doc::Document::decode(&bytes).ok())
+                if let ClipPoll::Ready(res) = poll_clip_decode_existing(lua, aid) {
+                    Some(res)
+                } else {
+                    let rustudio_core::assets::Fetch::Ready(bytes) =
+                        rustudio_core::assets::public_prefetch(aid)
+                    else {
+                        return Ok((Value::Nil, false));
+                    };
+                    Some(rustudio_core::doc::Document::decode(&bytes).ok())
+                }
             } else {
-                poll_clip_decode(lua, id as u64, bytes)
+                // Check existing/finished decode jobs first so retrying frames
+                // do not re-read the cached asset from disk via public_prefetch.
+                match poll_clip_decode_existing(lua, aid) {
+                    ClipPoll::Ready(res) => Some(res),
+                    ClipPoll::Running => None,
+                    ClipPoll::NotStarted => {
+                        let rustudio_core::assets::Fetch::Ready(bytes) =
+                            rustudio_core::assets::public_prefetch(aid)
+                        else {
+                            return Ok((Value::Nil, false));
+                        };
+                        poll_clip_decode(lua, aid, bytes)
+                    }
+                }
             };
             let Some(decoded) = decoded else { return Ok((Value::Nil, true)) };
             let Some(mut tmp) = decoded else { return Ok((Value::Nil, false)) };
@@ -516,6 +630,22 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok((inst_value(lua, r)?, false))
         })?,
     )?;
+    // Snapshot the default clip-loader globals installed by runtime + library
+    // + anim so `anim_tracks::load` can take its zero-DOM worker-thread fast
+    // path while transparently deferring to Luau whenever a test overrides any
+    // of these globals.
+    {
+        let g = lua.globals();
+        if let Ok(v) = g.get::<Value>("__rs_anim_load") {
+            lua.set_named_registry_value("rs_default_anim_load", v)?;
+        }
+        if let Ok(v) = g.get::<Value>("__rs_anim_asset_async") {
+            lua.set_named_registry_value("rs_default_anim_asset_async", v)?;
+        }
+        if let Ok(v) = g.get::<Value>("__rs_asset_ready") {
+            lua.set_named_registry_value("rs_default_asset_ready", v)?;
+        }
+    }
     // StarterPlayer.AvatarJointUpgrade (rig.rs) and the upgraded joint
     // builder, for BuildRigFromAttachments / ReplaceBodyPartR15.
     lua.globals().set(
@@ -548,49 +678,164 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Finds the Motors and IKControls (every 30 frames, or after a script
-/// touched one). Only what changed in the DataModel since the last look is
-/// visited (doc::ClassIndex), so this is cheap even when a script writes a
-/// Motor every frame.
+fn motor_is_active(d: &rustudio_core::doc::Document, r: Ref) -> bool {
+    let Some(inst) = d.dom.get_by_ref(r) else {
+        return false;
+    };
+    if !matches!(inst.class.as_str(), "Motor" | "Motor6D") {
+        return false;
+    }
+    let k_cur = rbx_dom_weak::ustr("CurrentAngle");
+    let k_want = rbx_dom_weak::ustr("DesiredAngle");
+    if !inst.properties.contains_key(&k_cur) && !inst.properties.contains_key(&k_want) {
+        return false;
+    }
+    let f = |k: &str| rustudio_render::scene::f32_of(d.prop(r, k)).unwrap_or(0.0);
+    let cur = f("CurrentAngle");
+    let want = f("DesiredAngle");
+    let vel = f("MaxVelocity").abs();
+    vel > 0.0 && (want - cur).abs() >= 1e-7
+}
+
+/// Updates active Motors / Motor6Ds and IKControls incrementally from the
+/// document's change journal (`Mark::Tree` and `Mark::Prop`).
 fn rescan(lua: &Lua) -> mlua::Result<()> {
-    let mut index = state(lua)
-        .index
-        .take()
-        .unwrap_or_else(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::Anim));
-    let (motors, iks) = {
+    let (prev_doc, mut active_motors, mut ik_set) = {
+        let mut s = state(lua);
+        (
+            s.doc_id,
+            std::mem::take(&mut s.active_motors),
+            std::mem::take(&mut s.ik_set),
+        )
+    };
+    let (doc_id, version, iks_opt) = {
         let mut w = world(lua)?;
         let d = w.dm();
-        index.update(d, |c| c == "Motor" || c == "IKControl");
-        let mut motors = Vec::new();
-        let mut iks = Vec::new();
-        for r in index.list() {
-            match d.dom.get_by_ref(*r).map(|i| i.class.as_str()) {
-                Some("Motor") => motors.push(*r),
-                Some("IKControl") => iks.push(*r),
-                _ => {}
+        let marks = d.marks_for(rustudio_core::doc::Reader::Anim);
+        let iks_opt = match marks {
+            rustudio_core::doc::Marks::Some(marks) if prev_doc == d.id => {
+                let k_cur = rbx_dom_weak::ustr("CurrentAngle");
+                let k_want = rbx_dom_weak::ustr("DesiredAngle");
+                let k_vel = rbx_dom_weak::ustr("MaxVelocity");
+                let mut tree_changed = false;
+                let mut iks_dirty = false;
+                for m in marks {
+                    match m {
+                        rustudio_core::doc::Mark::Tree(t) => {
+                            tree_changed = true;
+                            if d.dom.get_by_ref(t).is_none() {
+                                continue;
+                            }
+                            for inst in d.dom.descendants_of(t) {
+                                let r = inst.referent();
+                                match inst.class.as_str() {
+                                    "Motor" | "Motor6D" => {
+                                        if motor_is_active(d, r) {
+                                            active_motors.insert(r);
+                                        }
+                                    }
+                                    "IKControl" => {
+                                        if ik_set.insert(r) {
+                                            iks_dirty = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        rustudio_core::doc::Mark::Prop(r, key) => {
+                            let Some(inst) = d.dom.get_by_ref(r) else {
+                                continue;
+                            };
+                            match inst.class.as_str() {
+                                "Motor" | "Motor6D"
+                                    if key == k_cur || key == k_want || key == k_vel =>
+                                {
+                                    if motor_is_active(d, r) {
+                                        active_motors.insert(r);
+                                    } else {
+                                        active_motors.remove(&r);
+                                    }
+                                }
+                                "IKControl" => {
+                                    iks_dirty = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if tree_changed {
+                    active_motors.retain(|r| d.dom.get_by_ref(*r).is_some());
+                    let before = ik_set.len();
+                    ik_set.retain(|r| d.dom.get_by_ref(*r).is_some());
+                    if ik_set.len() != before {
+                        iks_dirty = true;
+                    }
+                }
+                if iks_dirty {
+                    let list: Vec<Ref> = ik_set.iter().copied().collect();
+                    Some(anim_ik::by_priority(d, &list))
+                } else {
+                    None
+                }
             }
-        }
-        let iks = anim_ik::by_priority(d, &iks);
-        (motors, iks)
+            _ => {
+                active_motors.clear();
+                ik_set.clear();
+                let mut ik_list = Vec::new();
+                for inst in d.dom.descendants() {
+                    let r = inst.referent();
+                    match inst.class.as_str() {
+                        "Motor" | "Motor6D" => {
+                            if motor_is_active(d, r) {
+                                active_motors.insert(r);
+                            }
+                        }
+                        "IKControl" => {
+                            ik_set.insert(r);
+                            ik_list.push(r);
+                        }
+                        _ => {}
+                    }
+                }
+                Some(anim_ik::by_priority(d, &ik_list))
+            }
+        };
+        (d.id, (d.id, d.journal_end()), iks_opt)
     };
     let mut s = state(lua);
-    s.index = Some(index);
-    s.motors = motors;
-    s.ik.retain(|k, _| iks.contains(k));
-    s.iks = iks;
+    s.doc_id = doc_id;
+    s.active_motors = active_motors;
+    if let Some(iks) = iks_opt {
+        s.ik.retain(|k, _| ik_set.contains(k));
+        s.iks = iks;
+    }
+    s.ik_set = ik_set;
     s.dirty = false;
-    s.scanned = true;
+    s.scanned = Some(version);
     Ok(())
+}
+
+fn scan_version(lua: &Lua) -> mlua::Result<(u64, u64)> {
+    let w = world(lua)?;
+    Ok((w.d().id, w.d().journal_end()))
+}
+
+pub(super) fn needs_step(lua: &Lua) -> bool {
+    let Ok(version) = scan_version(lua) else { return false };
+    lua.app_data_ref::<AnimState>()
+        .is_none_or(|s| s.dirty || s.scanned != Some(version) || !s.active_motors.is_empty())
 }
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     if world(lua)?.mode == RunMode::Edit {
         return Ok(());
     }
+    let version = scan_version(lua)?;
     let need = {
-        let mut s = state(lua);
-        s.frame += 1;
-        !s.scanned || s.dirty || s.frame % 30 == 0
+        let s = state(lua);
+        s.scanned != Some(version) || s.dirty
     };
     if need {
         rescan(lua)?;
@@ -598,52 +843,77 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     step_motors(lua, dt as f32)
 }
 
-/// Motor: CurrentAngle moves to DesiredAngle at MaxVelocity per 1/60 s
-/// (Studio 0.746: 0.025 per 1/240 s step at MaxVelocity 0.1), and Part1
-/// follows Part0 · C0 · Rz(CurrentAngle) · C1⁻¹. Motor6D doesn't step.
+/// Motor / Motor6D: CurrentAngle moves to DesiredAngle at MaxVelocity per 1/60 s
+/// (Studio 0.746: 0.025 per 1/240 s step at MaxVelocity 0.1). Plain `Motor` on
+/// the server places Part1 directly (`Part0 · C0 · Rz(CurrentAngle) · C1⁻¹`);
+/// `Motor6D` and client-side motors advance `CurrentAngle` and let the rig /
+/// joint solver apply `C0 · Rz(CurrentAngle) · Transform · C1⁻¹`.
 fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
-    let motors = state(lua).motors.clone();
-    if motors.is_empty() {
-        return Ok(());
-    }
-    let mut writes: Vec<(Ref, f32, Option<(Ref, rustudio_core::math::Xform)>)> = Vec::new();
-    {
-        let w = world(lua)?;
-        if w.side != Side::Server {
+    let motors: Vec<Ref> = {
+        let s = state(lua);
+        if s.active_motors.is_empty() {
             return Ok(());
         }
+        s.active_motors.iter().copied().collect()
+    };
+    let mut writes: Vec<(Ref, f32, Option<(Ref, rustudio_core::math::Xform)>)> = Vec::new();
+    let mut done: Vec<Ref> = Vec::new();
+    {
+        let w = world(lua)?;
+        let is_server = w.side == Side::Server;
+        let is_live_client = w.mode == RunMode::Client;
         let d = w.d();
         let f = |r: Ref, k: &str| rustudio_render::scene::f32_of(d.prop(r, k)).unwrap_or(0.0);
         for m in motors {
-            if !d.exists(m) {
+            let Some(inst) = d.dom.get_by_ref(m) else {
+                done.push(m);
+                continue;
+            };
+            let is_motor6d = inst.class == "Motor6D";
+            if !is_server && !is_live_client && !is_motor6d {
+                done.push(m);
                 continue;
             }
             let (cur, want, vel) = (f(m, "CurrentAngle"), f(m, "DesiredAngle"), f(m, "MaxVelocity").abs());
-            if (want - cur).abs() < 1e-7 {
+            if vel <= 0.0 || (want - cur).abs() < 1e-7 {
+                done.push(m);
                 continue;
             }
             let stepv = vel * 60.0 * dt;
             let new = cur + (want - cur).clamp(-stepv, stepv);
-            let part = |k: &str| match d.prop(m, k) {
-                Some(Variant::Ref(p)) if p.is_some() && d.exists(p) => Some(p),
-                _ => None,
-            };
-            let place = match (part("Part0"), part("Part1")) {
-                (Some(p0), Some(p1)) if !matches!(d.prop(p1, "Anchored"), Some(Variant::Bool(true))) => {
-                    let cf = |r: Ref, k: &str| match d.prop(r, k) {
-                        Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(&c),
-                        _ => anim_ik::ident(),
-                    };
-                    let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(new) };
-                    let xf = anim_ik::mul(
-                        &anim_ik::mul(&anim_ik::mul(&cf(p0, "CFrame"), &cf(m, "C0")), &rz),
-                        &cf(m, "C1").inverse(),
-                    );
-                    Some((p1, xf))
+            if (want - new).abs() < 1e-7 {
+                done.push(m);
+            }
+            let place = if is_server && !is_motor6d {
+                let part = |k: &str| match d.prop(m, k) {
+                    Some(Variant::Ref(p)) if p.is_some() && d.exists(p) => Some(p),
+                    _ => None,
+                };
+                match (part("Part0"), part("Part1")) {
+                    (Some(p0), Some(p1)) if !matches!(d.prop(p1, "Anchored"), Some(Variant::Bool(true))) => {
+                        let cf = |r: Ref, k: &str| match d.prop(r, k) {
+                            Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(&c),
+                            _ => anim_ik::ident(),
+                        };
+                        let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(new) };
+                        let xf = anim_ik::mul(
+                            &anim_ik::mul(&anim_ik::mul(&cf(p0, "CFrame"), &cf(m, "C0")), &rz),
+                            &cf(m, "C1").inverse(),
+                        );
+                        Some((p1, xf))
+                    }
+                    _ => None,
                 }
-                _ => None,
+            } else {
+                None
             };
             writes.push((m, new, place));
+        }
+    }
+    if !done.is_empty() {
+        let mut s = state(lua);
+        for m in done {
+            s.active_motors.remove(&m);
         }
     }
     for (m, a, place) in writes {
@@ -862,6 +1132,79 @@ mod tests {
             assert(calls == 2)
             assert(__rs_anim_load("rbxassetid://987654321") == seq)
         "#).exec().unwrap();
+    }
+
+    /// A TimePosition written while the clip was still loading reads back
+    /// at once and applies the moment the sequence arrives: a late asset
+    /// joins the sender's position instead of restarting at 0 (the
+    /// sound/animation sync fix, animation side).
+    /// A TimePosition written while the clip was still loading reads back
+    /// at once and applies the moment the sequence arrives: a late asset
+    /// joins the sender's position instead of restarting at 0 (the
+    /// sound/animation sync fix, animation side). Deliberately not run()
+    /// through a Script instance: script envs keep bare global writes
+    /// local, and `load_sequence` has to see these loader overrides —
+    /// `rt.lua.load(...).exec()` runs on the shared globals, as the
+    /// direct-load test above does.
+    #[test]
+    fn time_position_written_while_loading_applies_when_the_clip_arrives() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(doc, RunMode::Run));
+        rt.bind_globals().unwrap();
+        let t = rt
+            .lua
+            .load(
+                r#"
+local model = Instance.new("Model")
+local clip = Instance.new("KeyframeSequence")
+clip.Parent = model
+local key = Instance.new("Keyframe")
+key.Time = 4
+key.Parent = clip
+__rs_asset_ready = function() return true end
+local calls = 0
+__rs_anim_asset_async = function()
+    calls += 1
+    if calls <= 2 then return nil, true end
+    return model, false
+end
+local m = Instance.new("Model", workspace)
+local animator = Instance.new("Animator", Instance.new("AnimationController", m))
+local a = Instance.new("Animation")
+a.AnimationId = "rbxassetid://987654321"
+local t = animator:LoadAnimation(a)
+t:Play(0, 1, 0)
+t.TimePosition = 2
+-- Still loading: the request reads back instead of collapsing to 0.
+assert(t.TimePosition == 2, "tp0=" .. tostring(t.TimePosition))
+return t
+"#,
+            )
+            .eval::<mlua::Value>()
+            .unwrap();
+        let rs = {
+            let w = rt.world_mut().unwrap();
+            w.d().find_child(w.d().dom.root_ref(), "RunService").unwrap()
+        };
+        // The track's step polls the loader: two pending answers, then the
+        // sequence. 45 frames at 1/60 cover it with room to spare.
+        for _ in 0..45 {
+            rt.fire(rs, "PreAnimation", vec![mlua::Value::Number(1.0 / 60.0)]);
+            rt.step(1.0 / 60.0);
+        }
+        rt.lua
+            .load(
+                r#"
+local t = ...
+-- The clip arrived: playback continues from 2, not from 0.
+assert(t.Length == 4, "len=" .. tostring(t.Length))
+assert(t.TimePosition >= 2, "tp=" .. tostring(t.TimePosition))
+"#,
+            )
+            .call::<()>(t)
+            .unwrap();
     }
 
     /// Runs a server Script for up to `frames` frames (PreAnimation fired

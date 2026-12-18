@@ -139,12 +139,13 @@ impl Game {
             if Some(model) == mine || !doc.class_of(model).is_some_and(|c| c == "Model") {
                 return None;
             }
-            let root = doc.find_named(model, "HumanoidRootPart")?;
+            let root = doc.character_root(model)?;
             if !doc.class_of(root).is_some_and(|c| doc::is_a(&c, "BasePart")) {
                 return None;
             }
             if let Some(owner) = owner {
-                if !owner.owns(doc, root, root) {
+                let assembly = doc.character_assembly_root(model, root);
+                if !owner.owns(doc, root, assembly) {
                     return None;
                 }
             }
@@ -238,7 +239,7 @@ impl Game {
                 continue;
             }
             let rig = rig::Rig::read(&self.doc, model);
-            let r6 = self.doc.find_named(model, "UpperTorso").is_none();
+            let r6 = !self.doc.character_is_r15(model);
             let shape = hum_shape(&self.doc, model, 0.0);
             let npc = Npc {
                 humanoid,
@@ -637,7 +638,7 @@ impl Game {
                                 // this can safely pose newly connected replicated parts.
                                 if s.mode != RunMode::Client && !mine_dirty
                                     && matches!(key, "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
-                                        | "Attachment0" | "Attachment1" | "Enabled" | "C0" | "C1"
+                                        | "Attachment0" | "Attachment1" | "Enabled" | "State" | "C0" | "C1"
                                         | "CFrame0" | "CFrame1" | "CFrame" | "Name")
                                     && self.doc.class_of(r).is_some_and(|class| {
                                         (rustudio_core::body::is_rigid_joint(&class) && key != "CFrame" && key != "Name")
@@ -648,7 +649,30 @@ impl Game {
                                     mine_dirty = true;
                                 }
                                 let Some(&(model, part)) = npcs.member_of.get(&r) else { continue };
-                                let relevant = if part { !motion.contains(&name) } else { name == name_key };
+                                let relevant = if part {
+                                    !motion.contains(&name)
+                                } else {
+                                    name == name_key
+                                        || (matches!(
+                                            key,
+                                            "Part0"
+                                                | "Part1"
+                                                | "Part0Internal"
+                                                | "Part1Internal"
+                                                | "Attachment0"
+                                                | "Attachment1"
+                                                | "Enabled"
+                                                | "State"
+                                                | "C0"
+                                                | "C1"
+                                                | "CFrame0"
+                                                | "CFrame1"
+                                        ) && self.doc.class_of(r).is_some_and(|c| {
+                                            rustudio_core::body::is_rigid_joint(&c)
+                                        }))
+                                        || (key == "CFrame"
+                                            && self.doc.class_of(r).is_some_and(|c| c == "Attachment"))
+                                };
                                 if relevant {
                                     dirty.push(model);
                                 }
@@ -677,6 +701,7 @@ impl Game {
         if mine_dirty {
             if let Some(ch) = s.character.as_mut().filter(|c| self.doc.exists(c.model)) {
                 ch.rig.refresh_attached(&self.doc, ch.model);
+                ch.dynamic.rest_pose = None;
                 // A part welded on since spawn joins the character's assembly
                 // (Roblox moves it as one body with it): out of the loose
                 // simulation, as the spawn's parts are. Left there, it was
@@ -685,7 +710,16 @@ impl Game {
                 // FallenPartsDestroyHeight while its original stayed hidden).
                 // A part that leaves the character goes back to the loose simulation.
                 if !ch.dead {
-                    let now: HashSet<Ref> = ch.rig.attached.iter().map(|a| a.handle).collect();
+                    // (`loose` bases belong to a grip or another rig.)
+                    let posed_outside = ch.rig.joints_outside(&self.doc, ch.model);
+                    let now: HashSet<Ref> = ch
+                        .rig
+                        .attached
+                        .iter()
+                        .filter(|a| !a.loose)
+                        .map(|a| a.handle)
+                        .chain(posed_outside)
+                        .collect();
                     let mut changed: Vec<Ref> = Vec::new();
                     for r in &now {
                         if !s.physics.skip.contains(r) {
@@ -777,13 +811,16 @@ impl Game {
                 None => inputs.into_iter().map(solve).collect::<Vec<_>>(),
             }
         };
-        for (model, root_xf, pose) in poses {
+        for (model, root_xf, mut pose) in poses {
             let Some(s) = self.play.as_mut() else { return };
             let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
             if let Some(c) = s.physics.humanoid_ctl(model) {
                 n.hum = c.hum.clone();
             }
             n.last_root = Some(root_xf);
+            // A welded part whose base the rig does not pose (a saw Motor6D'd to
+            // the hand from the Workspace) follows that base's current CFrame.
+            n.rig.place_loose(&self.doc, &mut pose);
             let state = n.hum.state;
             let humanoid = n.humanoid;
             let floor = match n.floor_part.filter(|_| senses_floor(state) && n.had_floor) {

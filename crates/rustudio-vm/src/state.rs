@@ -523,6 +523,26 @@ impl Lua {
         }
     }
 
+    /// Tune Luau's incremental GC (`LUA_GCSETGOAL` and `LUA_GCSETSTEPMUL`).
+    /// Non-positive values leave that parameter unchanged.
+    pub fn gc_tune(&self, goal: i32, step_mul: i32) {
+        match self {
+            Lua::Mlua(m) => {
+                let mut params = mlua_c::state::GcIncParams::default();
+                if goal > 0 {
+                    params = params.goal(goal as std::ffi::c_int);
+                }
+                if step_mul > 0 {
+                    params = params.step_multiplier(step_mul as std::ffi::c_int);
+                }
+                m.gc_set_mode(mlua_c::state::GcMode::Incremental(params));
+            }
+            Lua::Luaur(l) => {
+                l.gc_inc(goal as std::ffi::c_int, step_mul as std::ffi::c_int, 0);
+            }
+        }
+    }
+
     pub fn used_memory(&self) -> usize {
         match self {
             Lua::Mlua(m) => m.used_memory(),
@@ -596,21 +616,30 @@ impl Lua {
         }
     }
 
-    /// Toggles mlua's JIT. On luaur, `--!native` modules / `@native` functions
-    /// are already AOT-compiled at chunk load (`luaur-rt` `CodeGen_OnlyNativeModules`)
-    /// where native codegen + unwind are supported; there is no separate toggle.
+    /// Toggles JIT compilation of `--!native` / `@native` chunks on load across
+    /// both `mlua` and `luaur` backends (honors `RUSTUDIO_NO_NATIVE=1` and
+    /// `NativeQueue` deferred loading).
     pub fn enable_jit(&self, enable: bool) {
-        if let Lua::Mlua(m) = self {
-            m.enable_jit(enable);
+        match self {
+            Lua::Mlua(m) => m.enable_jit(enable),
+            Lua::Luaur(l) => l.enable_jit(enable),
         }
     }
 
-    /// Queues a single function for mlua native compilation. No-op on luaur
-    /// (native compilation happens at chunk load).
+    /// Compiles `--!native` / `@native` protos of an already-loaded function
+    /// immediately on either backend (used by `NativeQueue` / `native_drain`).
     pub fn compile_native(&self, f: &Function) {
-        if let (Lua::Mlua(m), Function::Mlua(f)) = (self, f) {
-            m.compile_native(f);
+        match (self, f) {
+            (Lua::Mlua(m), Function::Mlua(f)) => m.compile_native(f),
+            (Lua::Luaur(l), Function::Luaur(f)) => l.compile_native(f),
+            _ => {}
         }
+    }
+
+    /// Whether the `luaur` backend has native JIT codegen compiled in and
+    /// supported on the current CPU/OS (including Android `aarch64` & `x86_64`).
+    pub fn luaur_codegen_supported() -> bool {
+        luaur_rt::Lua::codegen_supported()
     }
     /// Sets a Luau fast-flag by name on both backends (see `runtime::luau_flags`).
     pub fn set_fflag(name: &str, enabled: bool) -> std::result::Result<(), ()> {
@@ -670,7 +699,9 @@ impl Lua {
     /// `state` must belong to this VM and `idx` must be a valid stack index.
     pub unsafe fn raw_stack_value(&self, state: *mut ffi::lua_State, idx: std::ffi::c_int) -> Result<Value> {
         let _g = self.enter();
-        match self {
+        // The raw API accepts an explicit thread. It may differ from the
+        // currently installed thread (e.g. nested coroutine callbacks).
+        unsafe { self.with_current_state(state, || match self {
             Lua::Mlua(m) => m
                 .exec_raw_lua(|raw| unsafe { raw.rs_stack_value(idx) })
                 .map(Value::from_mlua)
@@ -678,7 +709,7 @@ impl Lua {
             Lua::Luaur(l) => luaur_rt::value_from_stack(l, idx)
                 .map(Value::from_luaur)
                 .map_err(Error::from),
-        }
+        }) }
     }
 
     /// VM-unique key for a raw state belonging to this VM (main `lua_State*`).

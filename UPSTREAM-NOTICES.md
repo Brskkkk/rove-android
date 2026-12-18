@@ -37,3 +37,33 @@ The terrain-water rebuild fix and regression test in
 `crates/rustudio-player/src/game_view.rs` are adapted from rustudio commit
 [`83b35c27`](https://github.com/rustudio-org/rustudio/commit/83b35c27)
 (rustudio contributors; GPL-3.0-only).
+
+## CFrame acknowledgement encoding
+
+The signed zigzag CFrame receipt version fix and regression strategy in
+`rove/client-core/src/property_acknowledgments.rs` are adapted from
+[alexkkork/rove pull request 14](https://github.com/alexkkork/rove/pull/14),
+head commit `612dfb379428`, distributed at that revision under Rove's MIT
+license. The queue-draining change is adapted to rustudio-join's own session
+architecture; the rest of the upstream PR is not imported.
+
+## Rove client-core updates
+
+Schema allocation bounds, acknowledgment pruning and child-list allocation in `rove/client-core` are
+adapted from alexkkork/rove commits `5b23d5e`, `16af6d0` and `a5803ad`; the lightweight
+animation-property retention fix and test come from `b048331`. These commits were
+published under the MIT license in effect at those revisions. See
+`rove/LICENSE-rove` for the original notice. They are not a full upstream sync.
+
+## Rove join compatibility updates (2026-12-09)
+
+Build-specific login values and reference vectors were updated using
+[alexkkork/rove commit 923eab4](https://github.com/alexkkork/rove/commit/923eab495fded4bb6e91ba7e7cebdbcba318e9bc).
+The reliable-ping channel correction follows the protocol findings in
+[7532452](https://github.com/alexkkork/rove/commit/7532452aaa1c618fa4f1d9bf5a3226c14e8b6493).
+The legacy-PV evidence check follows
+[9394ab9](https://github.com/alexkkork/rove/commit/9394ab9b042d332e93b75ca0a2f88f33a1847d03).
+Those commits' upstream repository license is PolyForm Noncommercial 1.0.0
+with additional attribution requirements, not the earlier MIT license. The
+project's maintainers must review compatibility and distribution permissions
+before releasing material derived from those revisions.

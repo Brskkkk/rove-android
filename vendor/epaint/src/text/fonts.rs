@@ -1028,13 +1028,17 @@ impl FontsImpl {
     /// Create a new [`FontsImpl`] for text layout.
     /// This call is expensive, so only create one [`FontsImpl`] and then reuse it.
     pub fn new(options: TextOptions, definitions: FontDefinitions) -> Self {
-        let texture_width = options.max_texture_side.at_most(16 * 1024);
-        // rustudio: start with about 8M texels (a power-of-two height, so
-        // glyph UVs and their texel footprint are exactly what a doubled
-        // small atlas gives). Each doubling changes every glyph's normalized
-        // UV, so rustudio re-lays out every GUI it keeps: a game's signs
-        // doubled the atlas 32 -> 2048 six times in a Play session.
-        let initial_height = (8 * 1024 * 1024 / texture_width.max(1))
+        // On Android, GPUs like Adreno report max_texture_side = 16384, which
+        // made even the initial font atlas 32 MiB and caused just two height
+        // doublings to allocate 128 MiB of GPU + CPU RAM. Cap the font atlas
+        // width to 4096 and start at 2M texels (8 MiB) on Android so normal
+        // sessions stay compact while still growing vertically on demand.
+        let max_atlas_width = if cfg!(target_os = "android") { 4 * 1024 } else { 16 * 1024 };
+        let initial_texels = if cfg!(target_os = "android") { 2 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+        let texture_width = options.max_texture_side.at_most(max_atlas_width);
+        // rustudio: start with a power-of-two height, so glyph UVs and their
+        // texel footprint are exactly what a doubled small atlas gives.
+        let initial_height = (initial_texels / texture_width.max(1))
             .next_power_of_two()
             .clamp(32, texture_width.max(32));
         // (RUSTUDIO_ATLAS_START_ROWS: a test switch that starts it shorter,

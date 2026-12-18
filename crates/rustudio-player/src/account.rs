@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rustudio_account::{AccountConfig, Client, CookieSource, Profile, PublishKeyStore, SavedAccount, SignedOut};
 
@@ -23,7 +24,10 @@ enum Msg {
     Head(u64, egui::ColorImage),
     /// A switch or add that failed; the previous session was kept.
     Failed(String),
-    SignedOut(String),
+    SignedOut {
+        why: String,
+        transient: bool,
+    },
     CachedName(Option<String>),
     Avatar(Box<rustudio_engine::avatar::AvatarLook>),
     Done,
@@ -68,6 +72,13 @@ pub struct Account {
     adding_pending: bool,
     /// A Quick Sign-in in progress (Sign in with your browser).
     pub quick: Option<QuickView>,
+    /// True when the last session check failed due to a transient network/OS
+    /// error (`could not reach Roblox:`) rather than a missing or refused cookie.
+    network_error: bool,
+    /// Next automatic retry time after a transient network error.
+    retry_at: Option<Instant>,
+    /// Consecutive transient network failures since the last success or manual retry.
+    retry_attempts: u32,
 }
 
 /// What the Quick Sign-in job shares with the panel: the code to show, a
@@ -114,6 +125,9 @@ impl Account {
             heads_asked: HashSet::new(),
             adding_pending: false,
             quick: None,
+            network_error: false,
+            retry_at: None,
+            retry_attempts: 0,
         }
     }
 
@@ -176,13 +190,55 @@ impl Account {
         if let Ok(mut g) = self.client.lock() {
             *g = None;
         }
+        self.network_error = false;
+        self.retry_at = None;
+        self.retry_attempts = 0;
         self.state = SessionState::SignedOut("signed out (session closed for this run)".into());
     }
 
     /// Starts a session check now (self-test).
     pub fn check_now(&mut self) {
         self.restored = true;
+        self.retry_at = None;
         self.check_session();
+    }
+
+    /// Immediately retries the Roblox session check after a network error or
+    /// user tap, dropping stale pooled HTTP connections first.
+    pub fn retry_now(&mut self) {
+        if self.busy() {
+            return;
+        }
+        self.restored = true;
+        self.retry_at = None;
+        self.retry_attempts = 0;
+        rustudio_account::api::reset_agent_pool();
+        self.check_session();
+    }
+
+    /// Retries automatically when the saved session failed to validate because
+    /// Roblox was unreachable (for example Wi-Fi just came back up).
+    pub fn retry_if_network_failed(&mut self) {
+        if self.network_error && !self.busy() {
+            self.retry_now();
+        }
+    }
+
+    /// Returns the error text if the account is currently signed out solely
+    /// because Roblox could not be reached over the network.
+    pub fn network_error(&self) -> Option<&str> {
+        if !self.network_error {
+            return None;
+        }
+        match &self.state {
+            SessionState::SignedOut(why) => Some(why.as_str()),
+            _ => None,
+        }
+    }
+
+    /// True while a background retry for a transient network failure is scheduled.
+    pub fn retry_pending(&self) -> bool {
+        self.network_error && self.retry_at.is_some()
     }
 
     /// The signed-in account's user id (Play's local player takes it, as in
@@ -284,13 +340,16 @@ impl Account {
                     self.profile = Some(profile);
                     self.state = SessionState::SignedIn(who);
                     self.source = Some(source);
+                    self.network_error = false;
+                    self.retry_at = None;
+                    self.retry_attempts = 0;
                 }
                 Msg::Head(id, img) => self.head_images.push((id, img)),
                 Msg::Failed(e) => {
                     logs.push((Level::Error, format!("Roblox: {e}")));
                     self.add_error = Some(e);
                 }
-                Msg::SignedOut(why) => {
+                Msg::SignedOut { why, transient } => {
                     logs.push((Level::Info, format!("Roblox: {why}")));
                     if self.user.take().is_some() {
                         self.changed = true;
@@ -301,6 +360,22 @@ impl Account {
                     self.profile = None;
                     self.avatar = None;
                     self.avatar_requested = false;
+                    if transient {
+                        self.network_error = true;
+                        self.retry_attempts = self.retry_attempts.saturating_add(1);
+                        let backoff_secs = match self.retry_attempts {
+                            1 => 3,
+                            2 => 6,
+                            3 => 12,
+                            4 => 20,
+                            _ => 30,
+                        };
+                        self.retry_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
+                    } else {
+                        self.network_error = false;
+                        self.retry_at = None;
+                        self.retry_attempts = 0;
+                    }
                 }
                 Msg::CachedName(name) => {
                     if matches!(self.state, SessionState::Checking(_)) {
@@ -330,6 +405,14 @@ impl Account {
         }
         if self.signed_in() && !self.avatar_requested {
             self.load_avatar();
+        }
+        if self.network_error
+            && self.jobs == 0
+            && self.retry_at.is_some_and(|at| Instant::now() >= at)
+        {
+            self.retry_at = None;
+            rustudio_account::api::reset_agent_pool();
+            self.check_session();
         }
         logs
     }
@@ -435,9 +518,13 @@ impl Account {
                     });
                 }
                 Err(e) => {
+                    let transient = e.is_network_error();
                     *client.lock().unwrap() = None;
                     rustudio_core::assets::session_ready(None);
-                    let _ = tx.send(Msg::SignedOut(e.describe()));
+                    let _ = tx.send(Msg::SignedOut {
+                        why: e.describe(),
+                        transient,
+                    });
                 }
             }
             Ok(())
@@ -503,6 +590,9 @@ impl Account {
 
     /// Sign in after a sign-out: the import file may be read again.
     pub fn sign_in(&mut self) {
+        self.retry_at = None;
+        self.retry_attempts = 0;
+        rustudio_account::api::reset_agent_pool();
         self.config().signed_out = false;
         let _ = self.config().save();
         self.check_session();
@@ -613,6 +703,9 @@ impl Account {
     /// Signs the active account out and forgets it on this computer; other
     /// saved accounts stay for switching.
     pub fn sign_out(&mut self) {
+        self.network_error = false;
+        self.retry_at = None;
+        self.retry_attempts = 0;
         let id = self.user;
         if let Some(id) = id {
             self.config().accounts.retain(|a| a.id != id);
@@ -626,7 +719,10 @@ impl Account {
                 Client::forget_account(id);
             }
             Client::sign_out(cfg)?;
-            let _ = tx.send(Msg::SignedOut("signed out".into()));
+            let _ = tx.send(Msg::SignedOut {
+                why: "signed out".into(),
+                transient: false,
+            });
             Ok(())
         });
     }

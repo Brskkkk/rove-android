@@ -9,15 +9,27 @@
 //! client Animator's tracks). Transform never replicates: each side poses
 //! its own Motor6Ds.
 //!
-//! Slot layouts, from the getters / setters (16 / 16 / 4 bytes, int64):
-//! - AnimTrackPlayState: f64 time position, f32 speed, u8 playing
-//! - AnimTrackWeight: f64 (written: the server time of the change), f32
-//!   target weight, f32 fade time
-//! - AnimTrackMetadata: u16 priority, u8 looped
+//! Slot layouts — the wire's, in the wire's order (`docs/rove-docs.md`,
+//! PropertyTypes 65/66/67), for Play-mode slots and live slots alike:
+//! - AnimTrackPlayState: u8 playing, f32 speed, f64 ref_step (13 B)
+//! - AnimTrackMetadata: u8 looped, i16 priority (3 B)
+//! - AnimTrackWeight: f32 weight, f32 fade, f64 ref_step (16 B)
 //! - AnimationId: Studio's is the asset number (int64); rustudio keeps the
 //!   whole content id string (local and rbxtemp ids have no number).
 //!
 //! Here the structs are stored as BinaryString values in those layouts.
+//!
+//! **The wire's field meanings are not Studio's in-memory ones.** The double
+//! is a *reference step* on a 240 Hz clock, not a time position:
+//! `Animator::computeTimePositionFromRefStepId` (0x1058d8f14) is
+//! `speed · (step_now − ref_step) / 240`, its inverse is
+//! `computeRefStepIdFromTimePosition`, and `computeRemainingFadeTime` measures
+//! a fade the same way. Studio keeps the same three fields in its own order in
+//! memory (`rbx/AnimatorProp.c`: double at +64, float at +72, bool at +76),
+//! with three bytes of padding that rustudio once used to carry a restart
+//! generation. Nothing derived from the in-memory order is stored here any
+//! more: a restart is a moved reference step, and Play-mode slots are written
+//! in the wire layout too, so there is one set of meanings to reason about.
 
 use std::collections::HashMap;
 
@@ -42,9 +54,16 @@ struct Snap {
     fade: f32,
     looped: bool,
     priority: u16,
-    /// Play restart counter (24-bit) so calling Play() on an already-playing
-    /// track restarts the mirrored track and fires AnimationPlayed again.
+    /// Play restart counter, for the combined-update path only (`OnCombinedUpdate`
+    /// carries it as the owner's Play). It is **not** on the slot wire and no
+    /// longer in our own slots either; there a restart is a moved `anchor`.
     play_gen: u32,
+    /// The slot's reference step for the time position (the play state's
+    /// double: `Animator::getRefStepIdForTimePositionForSlot`). The position
+    /// is `speed · (step_now − ref_step) / 240`
+    /// (`Animator::computeTimePositionFromRefStepId`), so a replay or a seek
+    /// re-anchors it and that is the only restart signal a real server sends.
+    anchor: f64,
 }
 
 /// Server side: the tracks in each Animator's slots and what was sent.
@@ -57,6 +76,13 @@ struct Published {
 #[derive(Default)]
 struct Mirrored {
     slots: HashMap<(Ref, usize), (Value, Snap)>,
+    /// The slots mirrored while the animator was **not** the LocalPlayer's: the
+    /// server's track for somebody else's character. A join's Player arrives
+    /// after its rig, so a slot mirrored before that belongs to our own
+    /// character now and has to stop (`sync_live`); a track mirrored on our own
+    /// rig is the server's `LoadAnimation(...):Play()` on our character and
+    /// keeps playing (`anim_slot_own_applied`).
+    remote: std::collections::HashSet<(Ref, usize)>,
     helper: Option<Function>,
 }
 
@@ -92,38 +118,54 @@ pub fn is_slot_prop(name: &str) -> Option<usize> {
     None
 }
 
-fn play_state(time: f64, speed: f32, playing: bool, play_gen: u32) -> Variant {
-    let mut b = Vec::with_capacity(16);
-    b.extend_from_slice(&time.to_le_bytes());
-    b.extend_from_slice(&speed.to_le_bytes());
+/// The wire clock is 240 Hz (`Animator::computeTimePositionFromRefStepId`).
+const STEP_HZ: f64 = 240.0;
+
+/// The wire's `PropertyType 65`: `u8 playing, f32 speed, f64 ref_step`.
+fn play_state(playing: bool, speed: f32, anchor: f64) -> Variant {
+    let mut b = Vec::with_capacity(13);
     b.push(playing as u8);
-    let g = play_gen & 0x00FF_FFFF;
-    b.push((g & 0xFF) as u8);
-    b.push(((g >> 8) & 0xFF) as u8);
-    b.push(((g >> 16) & 0xFF) as u8);
+    b.extend_from_slice(&speed.to_le_bytes());
+    b.extend_from_slice(&anchor.to_le_bytes());
     Variant::BinaryString(BinaryString::from(b))
 }
 
-fn gen_from_ps(b: &[u8]) -> u32 {
-    let b0 = b.get(13).copied().unwrap_or(0) as u32;
-    let b1 = b.get(14).copied().unwrap_or(0) as u32;
-    let b2 = b.get(15).copied().unwrap_or(0) as u32;
-    b0 | (b1 << 8) | (b2 << 16)
-}
-
-fn weight(at: f64, target: f32, fade: f32) -> Variant {
+/// The wire's `PropertyType 67`: `f32 weight, f32 fade, f64 ref_step`.
+fn weight(target: f32, fade: f32, anchor: f64) -> Variant {
     let mut b = Vec::with_capacity(16);
-    b.extend_from_slice(&at.to_le_bytes());
     b.extend_from_slice(&target.to_le_bytes());
     b.extend_from_slice(&fade.to_le_bytes());
+    b.extend_from_slice(&anchor.to_le_bytes());
     Variant::BinaryString(BinaryString::from(b))
 }
 
-fn metadata(priority: u16, looped: bool) -> Variant {
-    let mut b = priority.to_le_bytes().to_vec();
+/// The wire's `PropertyType 66`: `u8 looped, i16 priority`.
+fn metadata(looped: bool, priority: i16) -> Variant {
+    let mut b = Vec::with_capacity(3);
     b.push(looped as u8);
-    b.push(0);
+    b.extend_from_slice(&priority.to_le_bytes());
     Variant::BinaryString(BinaryString::from(b))
+}
+
+/// Where a live session thinks the server's step clock stands. The reference
+/// step of a play state was taken when the server wrote it, so its arrival is
+/// the best origin this client has: zero latency is assumed, which makes an
+/// elapsed interval read slightly short and never long.
+#[derive(Default, Clone, Copy)]
+struct ServerClock {
+    local: f64,
+    step: f64,
+    valid: bool,
+}
+
+fn set_server_clock(lua: &Lua, now_local: f64, step: f64) {
+    lua.set_app_data(ServerClock { local: now_local, step, valid: true });
+}
+
+fn server_step_now(lua: &Lua, now_local: f64) -> Option<f64> {
+    lua.app_data_ref::<ServerClock>()
+        .filter(|c| c.valid)
+        .map(|c| c.step + (now_local - c.local) * STEP_HZ)
 }
 
 fn bytes(v: Option<&Variant>) -> Vec<u8> {
@@ -192,6 +234,7 @@ pub fn publish(lua: &Lua) {
                 looped: t.looped,
                 priority: t.priority as u16,
                 play_gen: (t.play_gen & 0x00FF_FFFF) as u32,
+                anchor: 0.0,
             };
             match slots.iter().position(|s| s.as_ref().is_some_and(|s| s.0 == t.track)) {
                 Some(i) => fresh[i] = Some((t.track, snap, t.time)),
@@ -203,26 +246,51 @@ pub fn publish(lua: &Lua) {
                 fresh[i] = Some(u);
             }
         }
+        // Reference steps are this side's own clock (`time · 240`) in Play
+        // mode, which is exact: both ends of an in-process slot share it.
+        let step = now * STEP_HZ;
         for i in 0..SLOTS {
-            let old = slots[i].as_ref().map(|s| (s.0, &s.1));
-            let new = fresh[i].as_ref().map(|s| (s.0, &s.1));
-            if old == new {
-                continue;
-            }
-            match &fresh[i] {
-                Some((track, snap, time)) => {
-                    writes.push((owner, format!("AnimationId{i}"), Variant::String(snap.id.clone())));
-                    writes.push((owner, format!("AnimTrackMetadata{i}"), metadata(snap.priority, snap.looped)));
-                    writes.push((owner, format!("AnimTrackWeight{i}"), weight(now, snap.target, snap.fade)));
-                    writes.push((owner, format!("AnimTrackPlayState{i}"), play_state(*time, snap.speed, snap.playing, snap.play_gen)));
-                    slots[i] = Some((*track, snap.clone()));
-                }
-                None => {
+            let prev = slots[i].as_ref().map(|s| (s.0, s.1.clone()));
+            let Some((track, mut snap, time)) = fresh[i].clone() else {
+                if prev.is_some() {
                     writes.push((owner, format!("AnimationId{i}"), Variant::String(String::new())));
-                    writes.push((owner, format!("AnimTrackPlayState{i}"), play_state(0.0, 0.0, false, 0)));
+                    writes.push((owner, format!("AnimTrackPlayState{i}"), play_state(false, 0.0, 0.0)));
                     slots[i] = None;
                 }
+                continue;
+            };
+            // A slot's reference step marks where its position starts, so a
+            // start or a replay re-anchors it to now — that is the restart
+            // signal the other side reacts to — while a speed, weight or
+            // metadata change keeps the anchor it has, so the receiver
+            // adjusts the track it is already running instead of restarting
+            // it. (The engine re-anchors on a speed change too, because its
+            // position is derived; ours lives in the track, so it must not.)
+            let started = snap.playing
+                && match &prev {
+                    None => true,
+                    Some((ptrack, p)) => {
+                        *ptrack != track || p.id != snap.id || !p.playing || p.play_gen != snap.play_gen
+                    }
+                };
+            snap.anchor = if started {
+                // The step this track stands at now: zero after a start or a
+                // replay, its real position for a slot that only just became
+                // free. A stopped slot keeps its anchor, so nothing is
+                // rewritten while it waits.
+                let speed = if snap.speed.abs() > 1e-6 { f64::from(snap.speed) } else { 1.0 };
+                (step - time * STEP_HZ / speed).min(step)
+            } else {
+                prev.as_ref().map_or(0.0, |(_, p)| p.anchor)
+            };
+            if prev.as_ref().map(|(_, p)| p) == Some(&snap) {
+                continue;
             }
+            writes.push((owner, format!("AnimationId{i}"), Variant::String(snap.id.clone())));
+            writes.push((owner, format!("AnimTrackMetadata{i}"), metadata(snap.looped, snap.priority as i16)));
+            writes.push((owner, format!("AnimTrackWeight{i}"), weight(snap.target, snap.fade, step)));
+            writes.push((owner, format!("AnimTrackPlayState{i}"), play_state(snap.playing, snap.speed, snap.anchor)));
+            slots[i] = Some((track, snap));
         }
         if slots.iter().all(|s| s.is_none()) {
             p.slots.remove(&owner);
@@ -335,7 +403,7 @@ pub fn sync(lua: &Lua, dirty: Vec<(Ref, usize)>) {
 }
 
 fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::Result<()> {
-    let (snap, time) = {
+    let snap = {
         let w = crate::runtime::world(lua)?;
         let Some(i) = w.d().dom.get_by_ref(animator) else { return Ok(()) };
         let prop = |n: &str| i.properties.get(&ustr(&format!("{n}{slot}")));
@@ -346,34 +414,54 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
         let ps = bytes(prop("AnimTrackPlayState"));
         let wt = bytes(prop("AnimTrackWeight"));
         let md = bytes(prop("AnimTrackMetadata"));
-        (
-            Snap {
-                id,
-                playing: ps.get(12).is_some_and(|b| *b != 0),
-                speed: f32_at(&ps, 8),
-                target: f32_at(&wt, 8),
-                fade: f32_at(&wt, 12),
-                looped: md.get(2).is_some_and(|b| *b != 0),
-                priority: md.get(0..2).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0),
-                play_gen: gen_from_ps(&ps),
-            },
-            f64_at(&ps, 0),
-        )
+        let speed = if ps.len() == 13 { f32_at(&ps, 1) } else { 1.0 };
+        let anchor = if ps.len() == 13 { f64_at(&ps, 5) } else { 0.0 };
+        let priority = md.get(1..3).map(|b| i16::from_le_bytes([b[0], b[1]])).unwrap_or(0);
+        Snap {
+            id,
+            // Wire order (PropertyType 65): playing, speed, ref_step.
+            playing: ps.first().is_some_and(|b| *b != 0),
+            speed,
+            // PropertyType 67: weight, fade, the step of the change.
+            target: if wt.len() == 16 { f32_at(&wt, 0) } else { 1.0 },
+            fade: if wt.len() == 16 { f32_at(&wt, 4).max(0.0) } else { 0.0 },
+            // PropertyType 66: looped, priority.
+            looped: md.first().is_some_and(|b| *b != 0),
+            priority: u16::try_from(priority).unwrap_or(0),
+            play_gen: 0,
+            anchor,
+        }
     };
-    apply_snap(lua, helper, animator, slot, snap, time)
+    // The anchor is not a position this side can evaluate: the peer's step
+    // clock is not shared, so a start begins at zero and a moved anchor
+    // re-anchors against the previous one (`reanchor_time`).
+    apply_snap(lua, helper, animator, slot, snap, 0.0)
+}
+
+/// Where a track stands after the server re-anchored it, in seconds.
+///
+/// `Animator::computeTimePositionFromRefStepId` (`animation/Animator.c`,
+/// 0x1058d8f14) is `speed · (step_now − ref_step) / 240` — a 240 Hz step —
+/// and `computeRefStepIdFromTimePosition` is its inverse. Steps only move
+/// forward, so the shift between the old and the new anchor is the shift in
+/// position, and a replay (the anchor jumps forward to now) lands at 0
+/// without needing the server's step clock.
+fn reanchor_time(prev_anchor: f64, anchor: f64, speed: f32, time: f64) -> f64 {
+    (time + f64::from(speed) * (prev_anchor - anchor) / 240.0).max(0.0)
 }
 
 fn apply_snap(lua: &Lua, helper: &Function, animator: Ref, slot: usize, snap: Snap, time: f64) -> mlua::Result<()> {
     let me = crate::runtime::inst_value(lua, animator)?;
     let old = lua.app_data_mut::<Mirrored>().and_then(|mut m| m.slots.remove(&(animator, slot)));
-    let call = |op: &str, track: &Value, s: &Snap| -> mlua::Result<Value> {
-        helper.call((op, me.clone(), track.clone(), s.id.clone(), s.looped, s.priority, s.fade, s.target, s.speed, time))
+    let mut time = time;
+    let call = |op: &str, track: &Value, s: &Snap, at: f64| -> mlua::Result<Value> {
+        helper.call((op, me.clone(), track.clone(), s.id.clone(), s.looped, s.priority, s.fade, s.target, s.speed, at))
     };
     if snap.id.is_empty() {
         // The track ended on the server (faded out): end ours.
         if let Some((track, s)) = old {
             if s.playing {
-                call("stop", &track, &Snap { fade: 0.0, ..s })?;
+                call("stop", &track, &Snap { fade: 0.0, ..s }, time)?;
             }
         }
         return Ok(());
@@ -382,36 +470,56 @@ fn apply_snap(lua: &Lua, helper: &Function, animator: Ref, slot: usize, snap: Sn
         Some((track, s)) if s.id == snap.id => (track, Some(s)),
         other => {
             if let Some((track, s)) = other {
-                call("stop", &track, &Snap { fade: 0.0, ..s })?;
+                call("stop", &track, &Snap { fade: 0.0, ..s }, time)?;
             }
-            let t = call("load", &Value::Nil, &snap)?;
+            let t = call("load", &Value::Nil, &snap, time)?;
             anim_tracks::mark_mirrored(lua, &t);
+            // Which side of the join this mirror started on decides whether a
+            // local identity arriving later stops it.
+            let remote = !is_local_character(lua, animator);
+            if let Some(mut m) = lua.app_data_mut::<Mirrored>() {
+                if remote {
+                    m.remote.insert((animator, slot));
+                } else {
+                    m.remote.remove(&(animator, slot));
+                }
+            }
             (t, None)
         }
     };
     let prev_playing = prev.as_ref().is_some_and(|p| p.playing);
     if let Some(p) = &prev {
         if p.looped != snap.looped || p.priority != snap.priority {
-            call("meta", &track, &snap)?;
+            call("meta", &track, &snap, time)?;
         }
     }
     match (prev_playing, snap.playing) {
         (false, true) => {
-            call("play", &track, &snap)?;
+            call("play", &track, &snap, time)?;
         }
         (true, false) => {
-            call("stop", &track, &snap)?;
+            call("stop", &track, &snap, time)?;
         }
         (true, true) => {
             let p = prev.as_ref().expect("prev");
-            if p.play_gen != snap.play_gen {
-                call("play", &track, &snap)?;
+            // The engine restarts a track by **re-anchoring its reference
+            // step**, not by sending a generation: a reply of the same
+            // animation in the same slot with `playing` still true looks
+            // identical unless the anchor moves. That is why a second emote
+            // did nothing while the first played. Our own Play-mode slots
+            // move it only for a start or a replay, so this stays a restart.
+            let reanchored = snap.anchor != 0.0 && p.anchor != snap.anchor;
+            if p.play_gen != snap.play_gen || reanchored {
+                if reanchored {
+                    time = reanchor_time(p.anchor, snap.anchor, snap.speed, time);
+                }
+                call("play", &track, &snap, time)?;
             } else {
                 if p.speed != snap.speed {
-                    call("speed", &track, &snap)?;
+                    call("speed", &track, &snap, time)?;
                 }
                 if p.target != snap.target || p.fade != snap.fade {
-                    call("weight", &track, &snap)?;
+                    call("weight", &track, &snap, time)?;
                 }
             }
         }
@@ -488,6 +596,7 @@ pub fn owner_updates(lua: &Lua, animators: &std::collections::HashSet<Ref>, sent
             looped: t.looped,
             priority: t.priority.min(u32::from(u16::MAX)) as u16,
             play_gen: (t.play_gen & 0x00FF_FFFF) as u32,
+            anchor: 0.0,
         };
         let key = (t.owner, id);
         if now.get(&key).is_none_or(|(s, _)| !s.playing) {
@@ -796,27 +905,68 @@ pub fn live_animation_counts(lua: &Lua) -> (usize, usize, usize, usize) {
     (pending, slots, active, ready)
 }
 
-/// Apply live wire slots, never Studio's BinaryString layouts. The wire's
-/// reference-step values are retained in the document but cannot be treated
-/// as seconds without the server simulation clock. Until that clock is wired,
-/// a newly received track starts at zero; subsequent speed/weight changes do
-/// not reset it. This is an approximation, not synchronized seeking.
+/// Apply live wire slots. The wire's reference-step values are retained in the
+/// document but cannot be turned into a position without the server's step
+/// clock; a newly received track starts at zero and a moved anchor
+/// re-anchors (`reanchor_time`), which is what restarts a replay. The one
+/// thing the clock estimate in this file is used for is a fade's *remaining*
+/// time, because that is a difference of two server-side steps.
 pub fn sync_live(lua: &Lua, dirty: impl IntoIterator<Item = (Ref, usize)>) {
     retry_live_combined(lua);
-    // The LocalPlayer/Character reference can stream in after an Animator.
-    // Drop previously mirrored tracks when that rig becomes ours; checking
-    // only at receipt leaves the local Animate script fighting a stale mirror.
-    let mirrored_animators: Vec<Ref> = lua.app_data_ref::<Mirrored>()
-        .map(|m| m.slots.keys().map(|(animator, _)| *animator).collect()).unwrap_or_default();
-    if !mirrored_animators.is_empty() {
-        let local = if let Ok(w) = crate::runtime::world(lua) {
-            let d = w.d();
-            let model = d.find_child(d.dom.root_ref(), "Players")
-                .and_then(|p| match d.prop(p, "LocalPlayer") { Some(Variant::Ref(r)) => Some(r), _ => None })
-                .and_then(|p| match d.prop(p, "Character") { Some(Variant::Ref(r)) if d.exists(r) => Some(r), _ => None });
-            mirrored_animators.into_iter().filter(|animator| model.is_some_and(|m| d.is_ancestor(m, *animator))).collect()
-        } else { Default::default() };
-        forget_live(lua, &local);
+    // Slots mirrored on the local rig are kept (the engine plays a server's
+    // track there too, see `sync_live_slot`); only a slot whose Animator is
+    // gone is released, so a mirror cannot outlive its instance.
+    let dead: std::collections::HashSet<Ref> = {
+        let mirrored: Vec<Ref> = lua.app_data_ref::<Mirrored>()
+            .map(|m| m.slots.keys().map(|(animator, _)| *animator).collect()).unwrap_or_default();
+        match crate::runtime::world(lua) {
+            Ok(w) if !mirrored.is_empty() => {
+                let d = w.d();
+                mirrored.into_iter().filter(|animator| !d.exists(*animator)).collect()
+            }
+            _ => Default::default(),
+        }
+    };
+    forget_live(lua, &dead);
+    // A mirror started before the join's Player arrived belongs to somebody
+    // else's character then and to ours now: stop it here, without waiting for
+    // another slot write — a join's Player is later than its rig and nothing
+    // may change afterwards (`live_remote::tests::
+    // live_animation_wire_reaches_runtime_and_poses_remote_rig`). Only those: a
+    // server track mirrored on our own rig is the server asking our character
+    // to play it and must keep playing.
+    let remote_animators: Vec<Ref> = lua
+        .app_data_ref::<Mirrored>()
+        .map(|m| m.remote.iter().map(|(a, _)| *a).collect())
+        .unwrap_or_default();
+    if !remote_animators.is_empty() {
+        // (one look at the world for the whole sweep: the local character, then
+        // a parent walk per mirrored animator — this runs with the packets, not
+        // once per animator)
+        let ours: std::collections::HashSet<Ref> = {
+            let mut ours = std::collections::HashSet::new();
+            if let Ok(w) = crate::runtime::world(lua) {
+                let d = w.d();
+                let local = d
+                    .find_child(d.dom.root_ref(), "Players")
+                    .and_then(|p| match d.prop(p, "LocalPlayer") { Some(Variant::Ref(r)) => Some(r), _ => None })
+                    .and_then(|p| match d.prop(p, "Character") { Some(Variant::Ref(r)) if d.exists(r) => Some(r), _ => None });
+                if let Some(model) = local {
+                    for a in remote_animators {
+                        if a == model || d.is_ancestor(model, a) {
+                            ours.insert(a);
+                        }
+                    }
+                }
+            }
+            ours
+        };
+        if !ours.is_empty() {
+            if let Some(mut m) = lua.app_data_mut::<Mirrored>() {
+                m.remote.retain(|(a, _)| !ours.contains(a));
+            }
+            forget_live(lua, &ours);
+        }
     }
     if lua.app_data_ref::<LivePending>().is_none() { lua.set_app_data(LivePending::default()); }
     {
@@ -867,23 +1017,11 @@ pub fn sync_live_initial(lua: &Lua) {
 }
 
 fn sync_live_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::Result<()> {
-    let local_character = {
-        let w = crate::runtime::world(lua)?;
-        let d = w.d();
-        let mine = d.find_child(d.dom.root_ref(), "Players")
-            .and_then(|p| match d.prop(p, "LocalPlayer") { Some(Variant::Ref(r)) => Some(r), _ => None })
-            .and_then(|p| match d.prop(p, "Character") { Some(Variant::Ref(r)) if d.exists(r) => Some(r), _ => None });
-        mine.is_some_and(|model| animator == model || d.is_ancestor(model, animator))
-    };
-    if local_character {
-        forget_live(lua, &[animator].into_iter().collect());
-        return Ok(());
-    }
-    let snap = {
+    let (id, ps, wt, md, now) = {
         let w = crate::runtime::world(lua)?;
         let d = w.d();
         let Some(i) = d.dom.get_by_ref(animator) else { return Ok(()) };
-        if i.class != "Animator" || !d.replicated_peer.contains_key(&animator) { return Ok(()); }
+        if i.class != "Animator" || !d.replicated_peer.contains_key(&animator) { return Ok(()) }
         // Animator creation can precede either parent edge. Do not load a
         // track bound to a nil rig; retry after later streaming/tree changes.
         let controller = d.dom.get_by_ref(i.parent());
@@ -898,22 +1036,58 @@ fn sync_live_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> m
         let ps = bytes(prop("AnimTrackPlayState"));
         // An empty ID removes the slot even if the play-state hasn't arrived.
         if !id.is_empty() && ps.len() != 13 { return Ok(()) }
-        let wt = bytes(prop("AnimTrackWeight"));
-        let md = bytes(prop("AnimTrackMetadata"));
-        let priority = md.get(1..3).map(|b| i16::from_le_bytes([b[0], b[1]])).unwrap_or(0);
-        Snap {
-            id: id.clone(),
-            playing: ps.first().is_some_and(|b| *b != 0),
-            speed: if ps.len() == 13 { f32_at(&ps, 1) } else { 1.0 },
-            target: if wt.len() == 16 { f32_at(&wt, 0) } else { 1.0 },
-            fade: if wt.len() == 16 { f32_at(&wt, 4).max(0.0) } else { 0.0 },
-            looped: md.first().is_some_and(|b| *b != 0),
-            priority: u16::try_from(priority).unwrap_or(0),
-            // The network play state has no Studio restart generation.
-            play_gen: 0,
-        }
+        (id.clone(), ps, bytes(prop("AnimTrackWeight")), bytes(prop("AnimTrackMetadata")), w.time)
     };
+    let anchor = if ps.len() == 13 { f64_at(&ps, 5) } else { 0.0 };
+    // A play state's reference step was taken when the server wrote it, so
+    // receiving one (re-)origins this client's estimate of the server clock.
+    if anchor != 0.0 {
+        set_server_clock(lua, now, anchor);
+    }
+    let step_now = server_step_now(lua, now);
+    let mut fade = if wt.len() == 16 { f32_at(&wt, 4).max(0.0) } else { 0.0 };
+    // A fade is a state, not a duration: the remaining fade is
+    // `fade - (step_now - ref_step) / 240` (`Animator::computeRemainingFadeTime`),
+    // so a weight slot received late fades shorter instead of starting over.
+    let weight_step = if wt.len() == 16 { f64_at(&wt, 8) } else { 0.0 };
+    if let Some(step_now) = step_now.filter(|_| weight_step != 0.0) {
+        fade = (f64::from(fade) - (step_now - weight_step) / STEP_HZ).max(0.0) as f32;
+    }
+    let priority = md.get(1..3).map(|b| i16::from_le_bytes([b[0], b[1]])).unwrap_or(0);
+    let snap = Snap {
+        id,
+        // Wire order, which is not the in-memory order: `bool playing`,
+        // `f32 speed`, `f64 ref_step` (13 B, PropertyType 65).
+        playing: ps.first().is_some_and(|b| *b != 0),
+        speed: if ps.len() == 13 { f32_at(&ps, 1) } else { 1.0 },
+        target: if wt.len() == 16 { f32_at(&wt, 0) } else { 1.0 },
+        fade,
+        looped: md.first().is_some_and(|b| *b != 0),
+        priority: u16::try_from(priority).unwrap_or(0),
+        // The network play state has no Studio restart generation; its
+        // restart signal is the reference step.
+        play_gen: 0,
+        anchor,
+    };
+    if snap.playing && is_local_character(lua, animator) {
+        // The server started a track on *our* rig. The engine plays it here
+        // too -- a replicated slot is applied to the local player's Animator
+        // like any other, which is what makes a server-side
+        // `LoadAnimation(...):Play()` on a player's character show up for
+        // that player -- so it is mirrored rather than dropped.
+        rustudio_core::bench::add("anim_slot_own_applied", 1.0, 1);
+    }
     apply_snap(lua, helper, animator, slot, snap, 0.0)
+}
+
+/// Is this Animator inside the LocalPlayer's character?
+fn is_local_character(lua: &Lua, animator: Ref) -> bool {
+    let Ok(w) = crate::runtime::world(lua) else { return false };
+    let d = w.d();
+    let mine = d.find_child(d.dom.root_ref(), "Players")
+        .and_then(|p| match d.prop(p, "LocalPlayer") { Some(Variant::Ref(r)) => Some(r), _ => None })
+        .and_then(|p| match d.prop(p, "Character") { Some(Variant::Ref(r)) if d.exists(r) => Some(r), _ => None });
+    mine.is_some_and(|model| animator == model || d.is_ancestor(model, animator))
 }
 
 /// Release mirrored tracks and deferred updates when their replicated
@@ -944,6 +1118,7 @@ pub fn forget_live(lua: &Lua, animators: &std::collections::HashSet<Ref>) {
     }
     let (helper, removed) = if let Some(mut mirrored) = lua.app_data_mut::<Mirrored>() {
         let keys: Vec<_> = mirrored.slots.keys().copied().filter(|(a, _)| animators.contains(a)).collect();
+        mirrored.remote.retain(|(a, _)| !animators.contains(a));
         let removed = keys.into_iter().filter_map(|key| mirrored.slots.remove(&key)).collect::<Vec<_>>();
         (mirrored.helper.clone(), removed)
     } else { return };
@@ -1075,6 +1250,7 @@ fn sync_from_client_inner(
             looped: ct.looped,
             priority: ct.priority,
             play_gen: ct.play_gen,
+            anchor: 0.0,
         };
         let (track, prev) = match existing.remove(&ct.track) {
             Some((track, s)) if s.id == snap.id => (track, Some(s)),
@@ -1139,6 +1315,23 @@ mod live_tests {
     use crate::runtime::{RunMode, Runtime, World};
     use rbx_dom_weak::InstanceBuilder;
     use rustudio_core::doc::Document;
+
+    /// A replay of the same animation in the same slot only moves the
+    /// reference step, so that is what has to restart the mirrored track.
+    /// `speed · (step − ref_step) / 240` over the anchor shift puts a replay
+    /// back at the start, and a backwards anchor (a seek forward) keeps the
+    /// elapsed part.
+    #[test]
+    fn a_moved_reference_step_re_anchors_the_position() {
+        // A replay: the anchor jumps forward 120 steps (half a second).
+        assert_eq!(reanchor_time(1000.0, 1120.0, 1.0, 0.0), 0.0);
+        // A seek forward: the anchor goes back 240 steps — one second on.
+        assert!((reanchor_time(1120.0, 880.0, 1.0, 0.5) - 1.5).abs() < 1e-9);
+        // Half speed.
+        assert!((reanchor_time(1000.0, 760.0, 0.5, 0.0) - 0.5).abs() < 1e-9);
+        // Never before the start of the track.
+        assert_eq!(reanchor_time(240.0, 2400.0, 1.0, 0.0), 0.0);
+    }
 
     #[test]
     fn live_animator_retries_after_rig_streams_in() {

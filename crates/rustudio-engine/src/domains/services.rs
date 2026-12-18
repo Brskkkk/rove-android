@@ -779,6 +779,10 @@ struct State {
     sim_hooked: bool,
     /// The DataModel's services at the last observed tree revision.
     services: Option<((Ref, u64), HashSet<Ref>)>,
+    /// Cached `(InstanceCount, PrimitivesCount)` by `(doc_id, tree_revision)`.
+    /// Both are pure functions of the tree shape, so a cache hit avoids
+    /// walking the whole DataModel / Workspace on every Stats read.
+    stats_counts: Option<((u64, u64), (i64, i64))>,
     last_step: Option<Instant>,
     frame_time: f64,
     step_started: Option<Instant>,
@@ -2020,28 +2024,68 @@ fn ugs(lua: &Lua) -> mlua::Result<mlua::Table> {
     lua.named_registry_value("rs_user_game_settings")
 }
 
+/// `(InstanceCount, PrimitivesCount)`, cached by `(doc_id, tree_revision)`:
+/// both counts are pure functions of the tree shape, so repeated Stats reads
+/// between structural changes are O(1) instead of a full DataModel walk.
+fn stats_counts(lua: &Lua) -> mlua::Result<(i64, i64)> {
+    let (doc_id, tree_rev) = {
+        let w = world(lua)?;
+        let d = w.d();
+        (d.id, d.tree_revision)
+    };
+    if let Some(s) = lua.app_data_ref::<State>() {
+        if let Some((key, counts)) = s.stats_counts {
+            if key == (doc_id, tree_rev) {
+                return Ok(counts);
+            }
+        }
+    }
+    let counts = {
+        let w = world(lua)?;
+        let d = w.d();
+        let instance_count = d.dom.descendants_of(d.dom.root_ref()).count() as i64;
+        let primitives_count = d
+            .workspace()
+            .map(|ws| {
+                d.dom
+                    .descendants_of(ws)
+                    .filter(|i| rustudio_core::doc::is_a(&i.class, "BasePart"))
+                    .count() as i64
+            })
+            .unwrap_or(0);
+        (instance_count, primitives_count)
+    };
+    if let Some(mut s) = lua.app_data_mut::<State>() {
+        s.stats_counts = Some(((doc_id, tree_rev), counts));
+    }
+    Ok(counts)
+}
+
+/// Moving BaseParts under Workspace, counted from the physics velocity map
+/// (only parts with a recorded velocity are candidates) instead of scanning
+/// every BasePart in the place.
+fn moving_primitives_count(lua: &Lua) -> mlua::Result<i64> {
+    let w = world(lua)?;
+    let d = w.d();
+    let Some(ws) = d.workspace() else { return Ok(0) };
+    let n = w
+        .velocities
+        .iter()
+        .filter(|(r, v)| {
+            v.length_squared() > 1e-6
+                && d.dom.get_by_ref(**r).is_some_and(|i| rustudio_core::doc::is_a(&i.class, "BasePart"))
+                && d.is_ancestor(ws, **r)
+        })
+        .count();
+    Ok(n as i64)
+}
+
 fn stats_prop(lua: &Lua, key: &str) -> mlua::Result<Option<Value>> {
     let st = |f: fn(&State) -> f64| -> mlua::Result<f64> { Ok(state(lua).map(|s| f(&s)).unwrap_or(0.0)) };
     Ok(Some(match key {
-        "InstanceCount" => {
-            let w = world(lua)?;
-            let d = w.d();
-            Value::Integer(d.dom.descendants_of(d.dom.root_ref()).count() as i64)
-        }
-        "PrimitivesCount" | "MovingPrimitivesCount" => {
-            let w = world(lua)?;
-            let d = w.d();
-            let Some(ws) = d.workspace() else { return Ok(Some(Value::Integer(0))) };
-            let parts = d.dom.descendants_of(ws).filter(|i| rustudio_core::doc::is_a(&i.class, "BasePart"));
-            let n = if key == "PrimitivesCount" {
-                parts.count()
-            } else {
-                parts
-                    .filter(|i| w.velocities.get(&i.referent()).is_some_and(|v| v.length_squared() > 1e-6))
-                    .count()
-            };
-            Value::Integer(n as i64)
-        }
+        "InstanceCount" => Value::Integer(stats_counts(lua)?.0),
+        "PrimitivesCount" => Value::Integer(stats_counts(lua)?.1),
+        "MovingPrimitivesCount" => Value::Integer(moving_primitives_count(lua)?),
         "ContactsCount" => Value::Integer(perf::contacts(world(lua)?.d().id) as i64),
         "MemoryTrackingEnabled" => Value::Boolean(true),
         "FrameTime" => Value::Number(st(|s| s.frame_time)?),
@@ -2797,7 +2841,9 @@ fn tag_and_service_events(lua: &Lua) -> mlua::Result<()> {
         let (mut svc_new, mut svc_gone) = (Vec::new(), Vec::new());
         let mut st = state(lua)?;
         let version = (root, d.tree_revision);
-        if w.listening.contains(&root) && st.services.as_ref().is_none_or(|(prev, _)| *prev != version) {
+        if (w.hears(root, "ServiceAdded") || w.hears(root, "ServiceRemoving"))
+            && st.services.as_ref().is_none_or(|(prev, _)| *prev != version)
+        {
             let api = rustudio_core::api::get();
             let now: HashSet<Ref> = d
                 .dom
@@ -2889,7 +2935,13 @@ pub fn on_fire(w: &World, r: Ref, name: &str, args: &[Value]) {
 }
 
 fn flush_item_changed(lua: &Lua) -> mlua::Result<()> {
-    let root = world(lua)?.d().dom.root_ref();
+    let (root, listening) = {
+        let w = world(lua)?;
+        (w.d().dom.root_ref(), w.item_changed)
+    };
+    if !listening && ITEM_CHANGED.with(|q| q.borrow().is_empty()) {
+        return Ok(());
+    }
     // Server and client share this thread: take only this DataModel's.
     let list: Vec<(Ref, String)> = ITEM_CHANGED.with(|q| {
         let mut q = q.borrow_mut();

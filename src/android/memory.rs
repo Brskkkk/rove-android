@@ -38,10 +38,15 @@ const STEP_UP_MB: u64 = 256;
 /// ... and when it has fallen this far below the last line's size.
 const STEP_DOWN_MB: u64 = 512;
 
+/// Minimum interval between proactive `/proc/meminfo`-triggered cache trims.
+const TRIM_COOLDOWN: Duration = Duration::from_secs(15);
+
 struct Watch {
     read: Instant,
     /// The size the last line reported, and when.
     logged: Option<(u64, Instant)>,
+    /// Last time a proactive or OS-requested cache trim was requested.
+    last_trim: Option<Instant>,
 }
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
@@ -54,6 +59,24 @@ pub fn resident_mb() -> Option<u64> {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     let page = if page > 0 { page as u64 } else { 4096 };
     Some(pages * page / (1024 * 1024))
+}
+
+/// Process memory categories reported by Linux. These are observations, not
+/// evidence of a particular allocation or of an Android low-memory kill.
+fn process_memory_line(status: &str) -> String {
+    let keys = ["RssAnon", "RssFile", "RssShmem", "VmSwap"];
+    let parts: Vec<String> = keys.iter().filter_map(|key| {
+        let value = status.lines().find_map(|line| {
+            let (name, rest) = line.split_once(':')?;
+            if name != *key { return None; }
+            let mut words = rest.split_whitespace();
+            let kib = words.next()?.parse::<u64>().ok()?;
+            if words.next()? != "kB" { return None; }
+            Some(kib / 1024)
+        })?;
+        Some(format!("{key} {value} MB"))
+    }).collect();
+    parts.join(", ")
 }
 
 /// The device's memory as `ActivityManager.getMemoryInfo` tells it, in MB.
@@ -111,12 +134,16 @@ fn device_line() -> String {
 }
 
 /// Once a frame: logs the resident size when it has moved a step (the
-/// module comment), and answers the system's low-memory notice. `doing`
-/// names what the app is at (the place opening).
-pub fn tick(doing: &str, detail: impl FnOnce() -> String) {
+/// module comment), and answers the system's low-memory notice. Returns `true`
+/// when the caller should run `Game::trim_memory()` to release cached GPU/CPU
+/// textures, asset bytes, scratch vectors, and Luau GC heaps.
+pub fn tick(doing: &str, detail: impl FnOnce() -> String) -> bool {
     let now = Instant::now();
+    let mut should_trim = false;
     if super::lifecycle::take_low_memory() {
+        rustudio_core::heap::signal_memory_pressure();
         rustudio_core::heap::trim();
+        should_trim = true;
         log::warn!(
             "memory: the system is low on memory at {} MB resident{}{}",
             resident_mb().unwrap_or(0),
@@ -125,19 +152,37 @@ pub fn tick(doing: &str, detail: impl FnOnce() -> String) {
         );
     }
     let mut w = WATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let w = w.get_or_insert_with(|| Watch { read: now - EVERY, logged: None });
+    let w = w.get_or_insert_with(|| Watch { read: now - EVERY, logged: None, last_trim: None });
+    if should_trim {
+        w.last_trim = Some(now);
+    }
     if now.duration_since(w.read) < EVERY {
-        return;
+        return should_trim;
     }
     w.read = now;
-    let Some(mb) = resident_mb() else { return };
+    if !should_trim
+        && rustudio_core::platform::low_memory()
+        && w.last_trim.is_none_or(|t| now.duration_since(t) >= TRIM_COOLDOWN)
+    {
+        w.last_trim = Some(now);
+        should_trim = true;
+        rustudio_core::heap::signal_memory_pressure();
+        log::warn!(
+            "memory: proactive trim at {} MB resident (available {} MB, tier={:?}){}",
+            resident_mb().unwrap_or(0),
+            rustudio_core::platform::available_ram_mb().unwrap_or(0),
+            rustudio_core::heap::memory_tier(),
+            if doing.is_empty() { String::new() } else { format!(", {doing}") }
+        );
+    }
+    let Some(mb) = resident_mb() else { return should_trim };
     let first = w.logged.is_none();
     let line = match w.logged {
         None => true,
         Some((last, _)) => mb >= last + STEP_UP_MB || mb + STEP_DOWN_MB <= last,
     };
     if !line {
-        return;
+        return should_trim;
     }
     let change = match w.logged {
         Some((last, when)) => format!(
@@ -149,7 +194,11 @@ pub fn tick(doing: &str, detail: impl FnOnce() -> String) {
         None => String::new(),
     };
     let doing = if doing.is_empty() { String::new() } else { format!(", {doing}") };
-    let device = if first { device_line() } else { String::new() };
+    let device = if first {
+        format!("{}; tier={:?}", device_line(), rustudio_core::heap::memory_tier())
+    } else {
+        String::new()
+    };
     log::info!("memory: {mb} MB resident{change}{doing}{device}");
     w.logged = Some((mb, now));
     drop(w);
@@ -159,6 +208,11 @@ pub fn tick(doing: &str, detail: impl FnOnce() -> String) {
     if !detail.is_empty() {
         log::info!("memory: {detail}");
     }
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let breakdown = process_memory_line(&status);
+        if !breakdown.is_empty() { log::info!("memory: process categories: {breakdown}"); }
+    }
+    should_trim
 }
 
 /// The GPU allocator's account (wgpu's Vulkan backend sub-allocates
@@ -190,4 +244,16 @@ pub fn gpu_line(device: &egui_wgpu::wgpu::Device) -> String {
         report.blocks.len(),
         top.join(", ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::process_memory_line;
+
+    #[test]
+    fn status_breakdown_reports_only_valid_memory_fields() {
+        let status = "Name:	app\nRssAnon:	2048 kB\nRssFile:	1024 kB\nRssShmem:	bad kB\nVmSwap:	3072 kB\n";
+        assert_eq!(process_memory_line(status), "RssAnon 2 MB, RssFile 1 MB, VmSwap 3 MB");
+        assert_eq!(process_memory_line("Name:	app\n"), "");
+    }
 }

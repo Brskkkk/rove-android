@@ -308,6 +308,25 @@ fn bridge_coroutine_enums_and_userdata() {
     );
 }
 
+/// Instance.Name accepts both integral and fractional numeric Luau values.
+/// Run with each backend: the facade may expose a numeric value as Integer.
+#[test]
+fn bridge_instance_name_numeric() {
+    let text = run(
+        r#"
+        local p = Instance.new("Part")
+        p.Name = 205
+        print("intname", p.Name)
+        p.Name = -12.5
+        print("floatname", p.Name)
+        local ok = pcall(function() p.Name = {} end)
+        print("invalidname", ok)
+        "#,
+        1,
+    );
+    expect(&text, &["intname 205", "floatname -12.5", "invalidname false"]);
+}
+
 /// Studio probes 4: index/newindex argument and assignment errors.
 #[test]
 fn bridge_index_errors() {

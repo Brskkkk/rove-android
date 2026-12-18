@@ -103,12 +103,109 @@ impl fmt::Debug for RuppSocket {
     }
 }
 
+/// Best-effort gaming DSCP (`CS4` = `0x80`, RFC 4594 Real-Time Interactive / Wi-Fi WMM `AC_VI`)
+/// and 1 MiB UDP kernel buffers for the Team Create RUPP socket. Honors `RUSTUDIO_NET_TOS`.
+fn configure_gaming_udp_socket(socket: &std::net::UdpSocket) {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64"
+        )
+    ))]
+    {
+        use std::ffi::{c_int, c_void};
+        use std::os::fd::AsRawFd;
+
+        extern "C" {
+            fn setsockopt(
+                socket: c_int,
+                level: c_int,
+                name: c_int,
+                value: *const c_void,
+                option_len: u32,
+            ) -> c_int;
+        }
+
+        const IPPROTO_IP: c_int = 0;
+        const IP_TOS: c_int = 1;
+        const SOL_SOCKET: c_int = 1;
+        const SO_SNDBUF: c_int = 7;
+        const SO_RCVBUF: c_int = 8;
+        const DEFAULT_GAMING_TOS: c_int = 0x80;
+        const UDP_BUF_BYTES: c_int = 1024 * 1024;
+
+        let tos = match std::env::var("RUSTUDIO_NET_TOS").ok().as_deref().map(str::trim) {
+            None | Some("") => Some(DEFAULT_GAMING_TOS),
+            Some(s) => match s.to_ascii_lowercase().as_str() {
+                "off" | "none" | "default" | "cs0" => None,
+                "gaming" | "interactive" | "cs4" => Some(0x80),
+                "af41" => Some(0x88),
+                "cs5" => Some(0xA0),
+                "ef" | "voice" => Some(0xB8),
+                "lowdelay" => Some(0x10),
+                other => {
+                    let parsed = if let Some(hex) = other.strip_prefix("0x") {
+                        u8::from_str_radix(hex, 16).ok()
+                    } else {
+                        other.parse::<u8>().ok()
+                    };
+                    let v = parsed.map(c_int::from).unwrap_or(DEFAULT_GAMING_TOS) & !0x03;
+                    if v == 0 { None } else { Some(v) }
+                }
+            },
+        };
+
+        let fd = socket.as_raw_fd();
+        if let Some(val) = tos {
+            // SAFETY: `fd` is an open IPv4 UDP socket owned by `socket`, and `val` is a valid `c_int`.
+            let _ = unsafe {
+                setsockopt(
+                    fd,
+                    IPPROTO_IP,
+                    IP_TOS,
+                    (&val as *const c_int).cast::<c_void>(),
+                    std::mem::size_of::<c_int>() as u32,
+                )
+            };
+        }
+        let buf = UDP_BUF_BYTES;
+        for opt in [SO_RCVBUF, SO_SNDBUF] {
+            // SAFETY: `fd` is an open UDP socket owned by `socket`, and `buf` is a valid `c_int`.
+            let _ = unsafe {
+                setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    opt,
+                    (&buf as *const c_int).cast::<c_void>(),
+                    std::mem::size_of::<c_int>() as u32,
+                )
+            };
+        }
+    }
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64"
+        )
+    )))]
+    {
+        let _ = socket;
+    }
+}
+
 impl RuppSocket {
     /// Bind an ephemeral UDP socket for a relay. Must run inside a tokio runtime.
     /// With no `join_token` the socket dials `relay` (then the RCC itself)
     /// directly and adds or strips no RUPP header.
     pub fn bind(relay: SocketAddr, rcc: (Ipv4Addr, u16), join_token: Option<[u8; 16]>) -> io::Result<Arc<RuppSocket>> {
         let std = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        configure_gaming_udp_socket(&std);
         std.set_nonblocking(true)?;
         Ok(Arc::new(RuppSocket {
             io: tokio::net::UdpSocket::from_std(std)?,

@@ -21,16 +21,21 @@ pub enum MenuPage {
     Captures,
     Report,
     Help,
+    /// Not a Roblox page: the fast-flag editor (client-handled flags: a name
+    /// and a value here is what `DataModel:GetFastFlag` and the CoreScripts
+    /// read next frame, and what the override file keeps).
+    FFlags,
     ConfirmReset,
     ConfirmLeave,
 }
 
-const TABS: [(MenuPage, &str, &str); 5] = [
+const TABS: [(MenuPage, &str, &str); 6] = [
     (MenuPage::People, "People", "users"),
     (MenuPage::Settings, "Settings", "settings"),
     (MenuPage::Captures, "Captures", "camera"),
     (MenuPage::Report, "Report", "flag"),
     (MenuPage::Help, "Help", "help-circle"),
+    (MenuPage::FFlags, "Fast Flags", "sliders"),
 ];
 
 /// The client's UserGameSettings the Settings page shows.
@@ -67,7 +72,7 @@ pub struct MenuState {
     /// When it last opened or closed (egui time), for the shield tween.
     pub(crate) changed_at: Option<f64>,
     /// Scroll of the page view, per tab.
-    scroll: [f32; 5],
+    scroll: [f32; 6],
     /// Where each button was drawn last frame (self-test clicks them).
     pub rects: HashMap<&'static str, Rect>,
     /// Client Luau to run next tick (UserGameSettings changes).
@@ -84,6 +89,31 @@ pub struct MenuState {
     /// The view has let go of the cursor for this opening of the menu
     /// (viewport.rs: free_cursor_for_menu); false again once it closes.
     pub cursor_freed: bool,
+    /// The Fast Flags editor: the name and value being typed, the kind the
+    /// value is read as, and the last line it answered.
+    pub flag_name: String,
+    pub flag_value: String,
+    pub flag_kind: FlagKind,
+    pub flag_note: Option<(String, bool)>,
+}
+
+/// How the Fast Flags editor reads a value it writes.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum FlagKind {
+    #[default]
+    Flag,
+    Int,
+    Str,
+}
+
+impl FlagKind {
+    fn kind(self) -> rustudio_core::client_flags::Kind {
+        match self {
+            FlagKind::Flag => rustudio_core::client_flags::Kind::Flag,
+            FlagKind::Int => rustudio_core::client_flags::Kind::Int,
+            FlagKind::Str => rustudio_core::client_flags::Kind::Str,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- theme
@@ -192,6 +222,10 @@ struct Asked {
     /// The settings the page showed (what a change starts from).
     settings: Option<MenuSettings>,
     fullscreen: Option<bool>,
+    /// A new Frame Rate Cap, as its setting key ("60", "90", "120", "144").
+    fps_cap: Option<&'static str>,
+    /// The Fast Flags editor's Set: (kind, name, value).
+    flag_set: Option<(FlagKind, String, String)>,
 }
 
 impl Game {
@@ -485,6 +519,30 @@ impl Game {
             if on != self.fullscreen {
                 self.fullscreen = on;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+            }
+        }
+        // **The cap is the person's, not the place's.** Saved on this machine
+        // whatever `keep_game_settings` says: a game cannot set it, and Roblox's
+        // own row persists per device too.
+        if let Some(key) = asked.fps_cap {
+            rustudio_core::rustudio_settings::set_choice("game_fps", key, "60");
+            rustudio_core::rustudio_settings::flush();
+            log::info!("Settings: game frame rate cap set to {key}");
+        }
+        // Fast Flags: written to the override file and merged into the
+        // running table, so the next GetFastFlag answers the new value with
+        // no relaunch.
+        if let Some((kind, name, value)) = asked.flag_set {
+            let note = match rustudio_core::client_flags::set_override(kind.kind(), &name, &value) {
+                Ok(full) => {
+                    log::info!("Fast flag: {full} = {value}");
+                    (format!("{full} = {value}"), true)
+                }
+                Err(e) => (e, false),
+            };
+            if let Some(s) = self.play.as_mut() {
+                s.game.menu.flag_note = Some(note);
+                s.game.menu.flag_value.clear();
             }
         }
         let keep = self.keep_game_settings;
@@ -786,6 +844,7 @@ impl Game {
         let height = match page {
             MenuPage::People => self.menu_people(&ctx, &p, top, view.width()),
             MenuPage::Settings => self.menu_settings(ui, &p, view, top, interactive, asked),
+            MenuPage::FFlags => self.menu_flags(ui, &p, top, view.width(), interactive, asked),
             MenuPage::Captures => {
                 let c = Pos2::new(view.center().x, top.y + 120.0);
                 rustudio_engine::ti::paint(&p, Rect::from_center_size(c, Vec2::splat(48.0)), "photo", white(0.5));
@@ -918,6 +977,149 @@ impl Game {
         80.0 * players.len() as f32
     }
 
+    /// The Fast Flags page: what the client's flag table answers now, and an
+    /// editor that writes one flag without leaving the game.
+    ///
+    /// Roblox has no such page; its flags arrive from the settings document
+    /// and a person's own `ClientAppSettings.json`, which means editing a file
+    /// and relaunching. Here the write is the running table's, so a flag
+    /// change is visible in the next frame (chat, top bar, whatever reads
+    /// it), and the override file carries it to later sessions.
+    fn menu_flags(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &egui::Painter,
+        top: Pos2,
+        w: f32,
+        interactive: bool,
+        asked: &mut Asked,
+    ) -> f32 {
+        let ctx = ui.ctx().clone();
+        let title = font(&ctx, 20.0 * NOMINAL, Weight::Medium);
+        let small = font(&ctx, 15.0, Weight::Regular);
+        let muted = white(0.5);
+        let mut y = top.y + 6.0;
+        p.text(Pos2::new(top.x + 4.0, y), egui::Align2::LEFT_TOP, "Fast Flags", title.clone(), Color32::WHITE);
+        y += 28.0;
+        p.text(
+            Pos2::new(top.x + 4.0, y),
+            egui::Align2::LEFT_TOP,
+            "A flag set here is answered by DataModel:GetFastFlag and the CoreScripts from the next frame, \
+             and saved for later sessions. A bare name gets its F prefix (FFlag, FInt or FString).",
+            small.clone(),
+            muted,
+        );
+        y += 44.0;
+
+        // What the table answers now (the saved overrides, newest last).
+        let overrides = rustudio_core::client_flags::overrides();
+        if overrides.is_empty() {
+            p.text(Pos2::new(top.x + 4.0, y), egui::Align2::LEFT_TOP, "No flags overridden.", small.clone(), muted);
+            y += 30.0;
+        } else {
+            p.text(
+                Pos2::new(top.x + 4.0, y),
+                egui::Align2::LEFT_TOP,
+                format!("{} overridden", overrides.len()),
+                small.clone(),
+                muted,
+            );
+            y += 26.0;
+            for (name, value) in overrides.iter().take(12) {
+                p.text(Pos2::new(top.x + 4.0, y), egui::Align2::LEFT_TOP, name, small.clone(), Color32::WHITE);
+                p.text(
+                    Pos2::new(top.x + w * 0.62, y),
+                    egui::Align2::LEFT_TOP,
+                    value,
+                    small.clone(),
+                    muted,
+                );
+                y += 24.0;
+            }
+            if overrides.len() > 12 {
+                p.text(
+                    Pos2::new(top.x + 4.0, y),
+                    egui::Align2::LEFT_TOP,
+                    format!("and {} more", overrides.len() - 12),
+                    small.clone(),
+                    muted,
+                );
+                y += 24.0;
+            }
+            y += 8.0;
+        }
+
+        // The editor: a name field, a value field, the kind, Set.
+        //
+        // Text fields are egui TextEdits placed over the menu's own layout so
+        // the on-screen keyboard opens for them (the menu's key sink leaves
+        // TextEdit input alone; see toggle_game_menu's focus check).
+        let row = |y: f32| Rect::from_min_size(Pos2::new(top.x + 4.0, y), Vec2::new(w - 8.0, 40.0));
+        let mut typed = false;
+        if interactive {
+            let half = (w - 8.0) * 0.6;
+            let (mut name, mut value, mut kind) = {
+                let m = &self.play.as_ref().unwrap().game.menu;
+                (m.flag_name.clone(), m.flag_value.clone(), m.flag_kind)
+            };
+            let r = row(y);
+            ui.put(
+                Rect::from_min_size(r.min, Vec2::new(half - 6.0, 40.0)),
+                egui::TextEdit::singleline(&mut name).hint_text("FlagName").font(egui::FontId::proportional(16.0)),
+            );
+            ui.put(
+                Rect::from_min_size(Pos2::new(r.min.x + half, r.min.y), Vec2::new(w - 8.0 - half - 90.0, 40.0)),
+                egui::TextEdit::singleline(&mut value).hint_text("True / False / value").font(egui::FontId::proportional(16.0)),
+            );
+            // The kind selector, 84 wide at the row's end.
+            let kr = Rect::from_min_size(Pos2::new(r.max.x - 84.0, r.min.y), Vec2::new(84.0, 40.0));
+            let resp = ui.interact(kr, ui.id().with("flag_kind"), Sense::click());
+            if resp.clicked() {
+                kind = match kind {
+                    FlagKind::Flag => FlagKind::Int,
+                    FlagKind::Int => FlagKind::Str,
+                    FlagKind::Str => FlagKind::Flag,
+                };
+                typed = true;
+            }
+            p.rect_filled(kr, CornerRadius::same(RADIUS as u8), HOVER);
+            p.text(
+                kr.center(),
+                egui::Align2::CENTER_CENTER,
+                match kind { FlagKind::Flag => "Flag", FlagKind::Int => "Int", FlagKind::Str => "String" },
+                small.clone(),
+                Color32::WHITE,
+            );
+            let set = Rect::from_min_size(Pos2::new(top.x + 4.0, y + 48.0), Vec2::new(160.0, 40.0));
+            let resp = ui.interact(set, ui.id().with("flag_set"), Sense::click());
+            p.rect_filled(set, CornerRadius::same(RADIUS as u8), HOVER);
+            p.text(set.center(), egui::Align2::CENTER_CENTER, "Set", font(&ctx, 17.0, Weight::Medium), Color32::WHITE);
+            if resp.clicked() && !name.trim().is_empty() {
+                asked.flag_set = Some((kind, name.clone(), value.clone()));
+            }
+            if let Some(m) = self.play.as_mut().map(|s| &mut s.game.menu) {
+                m.flag_name = name;
+                m.flag_value = value;
+                m.flag_kind = kind;
+            }
+            y += 100.0;
+        } else {
+            y += 100.0;
+        }
+        let _ = typed;
+        if let Some((note, ok)) = self.play.as_ref().and_then(|s| s.game.menu.flag_note.clone()) {
+            p.text(
+                Pos2::new(top.x + 4.0, y),
+                egui::Align2::LEFT_TOP,
+                note,
+                small,
+                if ok { Color32::from_rgb(130, 220, 130) } else { Color32::from_rgb(230, 120, 120) },
+            );
+            y += 30.0;
+        }
+        y - top.y + 10.0
+    }
+
     /// GameSettings.lua rows (Utility AddNewRow, 50 tall): the label on the
     /// left 40%, the control on the right 60%.
     fn menu_settings(
@@ -1006,7 +1208,37 @@ impl Game {
             asked.fullscreen = Some(i == 0);
         }
         n += 1;
+        // **Frame Rate Cap**, the official client's row: the four rates phones
+        // present at, and the rate the *game steps* at here (app.rs's
+        // `PlayCap`), so time(), physics and animation run at true speed on a
+        // phone that cannot draw that fast.
+        let r = label(p, n, "Frame Rate Cap");
+        let choices: Vec<&str> = rustudio_core::rustudio_settings::GAME_FPS_CHOICES
+            .iter()
+            .map(|(_, shown)| *shown)
+            .collect();
+        let current = rustudio_core::rustudio_settings::game_cap_fps();
+        let current_index = rustudio_core::rustudio_settings::GAME_FPS_CHOICES
+            .iter()
+            .position(|(key, _)| Self::game_cap_label_of(key) == Self::game_cap_label(current))
+            .unwrap_or(0);
+        if let Some(i) = self.menu_selector(ui, p, r, w, "fpscap", &choices, current_index, interactive) {
+            asked.fps_cap = rustudio_core::rustudio_settings::GAME_FPS_CHOICES
+                .get(i)
+                .map(|(key, _)| *key);
+        }
+        n += 1;
         50.0 * n as f32
+    }
+
+    /// The "Frame Rate Cap" row's label for a cap in frames per second.
+    fn game_cap_label(fps: u32) -> String {
+        if fps == 0 { "Unlimited".to_string() } else { format!("{fps} FPS") }
+    }
+
+    /// The cap a GAME_FPS_CHOICES key means.
+    fn game_cap_label_of(key: &str) -> String {
+        Self::game_cap_label(key.parse().unwrap_or(rustudio_core::rustudio_settings::GAME_FPS_DEFAULT_CAPPED))
     }
 
     /// Utility CreateNewSlider: Less / More arrows (32 wide) round `steps`

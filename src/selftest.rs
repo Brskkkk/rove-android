@@ -14,6 +14,7 @@ use crate::app::{Editor, Tool};
 use rustudio_core::doc::Document;
 use crate::viewport::Handle;
 
+mod cframe_wire;
 mod duplicate_drag;
 mod drag_parity;
 mod movement_r6;
@@ -697,6 +698,8 @@ impl SelfTest {
         let movement_dir = self.out.with_extension("movement-r6");
         let movement = movement_r6::run(&movement_dir);
         self.steps.push(Step { step: "movement-r6-traces", passed: movement.is_ok(), detail: format!("{}; {}", movement_dir.display(), movement.unwrap_or_else(|e|e)) });
+        let wire = cframe_wire::run();
+        self.steps.push(Step { step: "cframe-wire-decode", passed: wire.is_ok(), detail: wire.unwrap_or_else(|e| e) });
         let body = json!({
             "version": 1,
             "steps": self.steps.iter().map(|s| json!({"step": s.step, "passed": s.passed, "detail": s.detail})).collect::<Vec<_>>(),

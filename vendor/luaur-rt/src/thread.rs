@@ -70,6 +70,25 @@ pub struct Thread {
 #[cfg(feature = "send")]
 unsafe impl Send for Thread {}
 
+/// Move only the coroutine's error object; values below it are not results.
+/// The coroutine may retain those slots until it is closed or collected.
+unsafe fn resume_error_object(lua: &Lua, parent: *mut lua_State, co: *mut lua_State, status: c_int) -> Error {
+    unsafe {
+        if lua_gettop(co) <= 0 {
+            return if status == luaur_vm::enums::lua_status::lua_Status::LUA_ERRMEM as c_int {
+                Error::MemoryError("not enough memory".to_string())
+            } else {
+                Error::RuntimeError("coroutine failed without an error object".to_string())
+            };
+        }
+        if lua_checkstack(parent, 1) == 0 {
+            return Error::RuntimeError("stack overflow while retrieving coroutine error".to_string());
+        }
+        lua_xmove(co, parent, 1);
+        lua.pop_error(status)
+    }
+}
+
 impl Thread {
     /// Build a [`Thread`] from a registry ref to a thread value. Caches the
     /// coroutine's raw state via `lua_tothread`.
@@ -178,14 +197,10 @@ impl Thread {
         let co = self.thread_state;
         unsafe {
             if status != status::OK && status != status::YIELD && status != status::BREAK {
-                // Error: the coroutine left the error object on its own stack.
-                let nres = lua_gettop(co);
-                if nres > 0 {
-                    lua_xmove(co, parent, nres);
-                }
-                let err = lua.pop_error(status);
-                // Clear any extra values the coroutine left on the parent.
-                return Err(err);
+                // Error stacks may contain live slots below the error object.
+                // Moving them all and popping only the error leaked those slots
+                // on the parent on every failed resume. Transfer only the top.
+                return Err(resume_error_object(lua, parent, co, status));
             }
             // `LUA_BREAK` is an interrupt-driven yield: the coroutine produced
             // no values and its entire register window is still *live* (it must
@@ -247,11 +262,7 @@ impl Thread {
             let status = lua_resume(co, parent, nargs);
 
             if status != status::OK && status != status::YIELD {
-                let nres = lua_gettop(co);
-                if nres > 0 {
-                    lua_xmove(co, parent, nres);
-                }
-                return Err(lua.pop_error(status));
+                return Err(resume_error_object(&lua, parent, co, status));
             }
 
             let yielded = status == status::YIELD;

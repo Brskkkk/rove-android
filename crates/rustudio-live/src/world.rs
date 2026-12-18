@@ -42,6 +42,9 @@ pub struct World {
     pub ids: std::collections::HashMap<String, Ref>,
     /// This world's `Ref` → rove id (the inverse, for remotes and physics).
     pub refs: std::collections::HashMap<Ref, String>,
+    /// Server-owned attribute names, including unsupported values, for later
+    /// snapshot reconciliation without deleting client-local attributes.
+    pub server_attributes: std::collections::HashMap<Ref, std::collections::HashSet<String>>,
     /// `Players.LocalPlayer`, once the snapshot's `local_player` resolved.
     pub local_player: Option<Ref>,
     /// What the build did: the numbers the harness prints.
@@ -112,6 +115,7 @@ pub fn build(snapshot: Snapshot, title: String) -> Result<Built, String> {
     }
 
     // Properties, now that every Ref exists.
+    let mut server_attributes = std::collections::HashMap::new();
     for node in &snapshot.nodes {
         let r = ids[&node.id];
         let Some(object) = node.properties.as_object() else { continue };
@@ -147,6 +151,18 @@ pub fn build(snapshot: Snapshot, title: String) -> Result<Built, String> {
                     log::warn!("rustudio-live: {e} — the property keeps its default");
                 }
             }
+        }
+        if let Some(attributes) = node.attributes.as_ref().and_then(J::as_object) {
+            let names = attributes.keys().cloned().collect();
+            server_attributes.insert(r, names);
+            let mut converted = rbx_dom_weak::types::Attributes::new();
+            for (name, value) in attributes {
+                match converter.attribute(value) {
+                    Ok(value) => { converted.insert(name.clone(), value); }
+                    Err(_) => { stats.refused_values += 1; }
+                }
+            }
+            values.push(("Attributes".into(), Variant::Attributes(converted)));
         }
         if let Some(instance) = dom.get_by_ref_mut(r) {
             for (property, value) in values {
@@ -243,7 +259,7 @@ pub fn build(snapshot: Snapshot, title: String) -> Result<Built, String> {
     stats.duration_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     // (a field-by-field construction: `stats` is measured, not copied)
-    let world = World { doc, dom, ids, refs, local_player, stats };
+    let world = World { doc, dom, ids, refs, server_attributes, local_player, stats };
     let report = world.report(&converter);
     Ok(Built { world, report })
 }

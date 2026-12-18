@@ -10,10 +10,11 @@ cargo build --release
 cargo test --workspace
 ```
 
-The workspace is the app (`src/`) plus `crates/rustudio-account` (Roblox
-session, downloads, publishing) and `crates/rustudio-net` (Team Create /
-network protocol). Crates in `vendor/` are third-party; change them only
-when there is no way around it.
+The workspace is the app (`src/`, the editor shell only) plus the engine
+crates under `crates/`. Engine code lives there and nowhere else: `src/` once
+carried a stale copy of it, which was deleted in December 2026. Why, and what
+the client actually runs, is [docs/CLIENT.md](docs/CLIENT.md). Crates in
+`vendor/` are third-party; change them only when there is no way around it.
 
 ## Seeing a change work
 

@@ -366,6 +366,10 @@ impl Renderer {
             let _s = rustudio_core::bench::scope("vf_draw");
             self.vf.drawn += 1;
             let enc = encoder.get_or_insert_with(|| {
+                // ViewportFrame draws write shared renderer uniforms (`queue.write_buffer`)
+                // and submit directly; submit any held 3D scene first so staged queue
+                // writes and submissions cannot overtake the main scene.
+                crate::render_thread::wait();
                 rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") })
             });
             self.draw_vf(rs, enc, vf, req, size, base, &glass_bg);

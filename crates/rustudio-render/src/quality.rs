@@ -262,6 +262,10 @@ impl Automatic {
         } else if self.up_delay == 0
             && steady
             && self.level < MAX_LEVEL
+            // A cheap scene is not a reason to add work when simulation,
+            // UI, or presentation is already keeping the frame over budget.
+            // This is a rustudio guard using the existing next-level target.
+            && average <= TARGET_MS[row + 1]
             && render_average < (TARGET_MS[row + 1] * 0.8 - self.step_hill[row + 1]).max(17.5)
         {
             self.step(true, false);
@@ -361,6 +365,22 @@ mod tests {
             automatic.observe(90.0, Some(14.0));
         }
         assert_eq!(automatic.level, START_LEVEL);
+    }
+
+    #[test]
+    fn cheap_render_does_not_raise_quality_while_whole_frames_are_over_budget() {
+        let mut automatic = Automatic::default();
+        automatic.level = WEAK_START_LEVEL;
+        for _ in 0..300 {
+            automatic.observe(90.0, Some(14.0));
+        }
+        assert_eq!(automatic.level, WEAK_START_LEVEL);
+
+        // Once the whole frame recovers, Automatic can climb again.
+        for _ in 0..100 {
+            automatic.observe(16.0, Some(14.0));
+        }
+        assert_eq!(automatic.level, WEAK_START_LEVEL + 1);
     }
 
     #[test]
