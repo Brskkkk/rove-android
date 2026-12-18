@@ -756,6 +756,8 @@ pub struct Runtime {
     shared: Table,
     /// This VM's lua_Callbacks (the watchdog arms its interrupt).
     callbacks: usize,
+    /// Last `rustudio_core::heap::memory_pressure_epoch()` handled by this VM.
+    gc_pressure_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for Runtime {
@@ -7025,6 +7027,13 @@ impl Runtime {
         domains::plugin_api::freeze();
         luau_flags();
         let lua = Lua::new();
+        // Tighten Luau's incremental GC on low-RAM devices so the Lua heap
+        // stays closer to live memory instead of defaulting to 200% headroom.
+        match rustudio_core::heap::memory_tier() {
+            rustudio_core::heap::MemoryTier::UltraLow => lua.gc_tune(140, 250),
+            rustudio_core::heap::MemoryTier::Low => lua.gc_tune(165, 220),
+            _ => {}
+        }
         // Scripts marked --!native (and @native functions) run as native
         // code, as in Roblox (vendor mlua state/raw.rs: other chunks are
         // interpreted). RUSTUDIO_NO_NATIVE=1: everything interpreted.
@@ -7135,7 +7144,14 @@ impl Runtime {
         let shared = lua.create_table().map_err(|e| e.to_string())?;
         crate::script_profiler::attach(&lua, lua.interrupt_slot_ptr());
         interrupt_watchdog::register(lua.interrupt_slot_ptr());
-        let rt = Runtime { lua, shared, callbacks };
+        let rt = Runtime {
+            lua,
+            shared,
+            callbacks,
+            gc_pressure_epoch: std::sync::atomic::AtomicU64::new(
+                rustudio_core::heap::memory_pressure_epoch(),
+            ),
+        };
         rustudio_core::load_trace::mark("runtime: hooks");
         rt.install().map_err(|e| describe_error(&e))?;
         rustudio_core::load_trace::mark("runtime: installed");
@@ -8645,6 +8661,18 @@ impl Runtime {
         freed
     }
 
+    /// Runs a full Luau garbage collection and returns freed heap pages to the OS
+    /// under OS memory pressure (`onLowMemory` / low `MemAvailable`). Call on the
+    /// VM-owning thread; asynchronous notifications only increment the pressure epoch.
+    pub fn gc_pressure_collect(&self) {
+        self.gc_pressure_epoch.store(
+            rustudio_core::heap::memory_pressure_epoch(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let _ = self.lua.gc_collect();
+        rustudio_core::heap::trim();
+    }
+
     /// Steps the Luau collector by this frame's share of a cycle. Roblox's
     /// collector runs all the time; Luau's runs as scripts allocate, so a
     /// quiet script could keep dead values (and the unparented instances
@@ -8661,6 +8689,15 @@ impl Runtime {
     /// Nothing to do while no unparented instance is watched.
     pub fn gc_step(&self, dt: f64) {
         let lua = &self.lua;
+        // Cross-thread memory-pressure signal from Android `onLowMemory` / UI trim:
+        // collect on the VM thread cleanly without needing a lock or message.
+        let pressure_epoch = rustudio_core::heap::memory_pressure_epoch();
+        if self.gc_pressure_epoch.swap(pressure_epoch, std::sync::atomic::Ordering::Relaxed)
+            != pressure_epoch
+        {
+            self.gc_pressure_collect();
+            return;
+        }
         let Some(busy) = lua
             .app_data_ref::<World>()
             .filter(|w| w.doc.is_some() && !w.orphans.is_empty())
