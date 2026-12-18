@@ -10694,13 +10694,13 @@ mod character_set_tests {
         assert!(!game.live_character_owned(), "revoking Hull owner must stop local ownership");
 
         // RigType / HipHeight property updates resync rig_type and shape without a tree mark.
-        assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().rig_type, RigType::R6);
+        assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().rig_type, rustudio_engine::rig::RigType::R6);
         let before_lift = game.play.as_ref().unwrap().character.as_ref().unwrap().root_lift;
         game.doc.set_prop_live(hum, ustr("RigType"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)));
         game.doc.set_prop_live(hum, ustr("HipHeight"), Variant::Float32(4.0));
         game.bind_live_character();
         let ch = game.play.as_ref().unwrap().character.as_ref().unwrap();
-        assert_eq!(ch.rig_type, RigType::R15, "explicit RigType=R15 update must resync ch.rig_type");
+        assert_eq!(ch.rig_type, rustudio_engine::rig::RigType::R15, "explicit RigType=R15 update must resync ch.rig_type");
         assert!(
             (ch.root_lift - before_lift - 2.5).abs() < 1e-3,
             "HipHeight 1.5 -> 4.0 must update root_lift by +2.5 (before={before_lift}, after={})",

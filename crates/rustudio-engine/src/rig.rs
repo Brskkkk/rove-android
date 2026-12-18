@@ -2827,8 +2827,8 @@ mod hip_tests {
                 .with_property("HipHeight", 1.5f32),
         );
         // Reversed polarity joint: Part1 is the root (`body`), Part0 is `limb`.
-        let c0 = CFrame::new(Vector3::new(0.0, 1.0, 0.0), Matrix3::identity());
-        let c1 = CFrame::new(Vector3::new(2.0, 0.0, 0.0), Matrix3::identity());
+        let c0 = CFrame::new(Vector3::new(0.0, 1.0, 0.0), rbx_dom_weak::types::Matrix3::identity());
+        let c1 = CFrame::new(Vector3::new(2.0, 0.0, 0.0), rbx_dom_weak::types::Matrix3::identity());
         let motor = d.dom.insert(
             m,
             InstanceBuilder::new("Motor6D")
