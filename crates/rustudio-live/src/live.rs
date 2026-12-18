@@ -599,11 +599,11 @@ impl Live {
         // whose ref this side still holds, and `WeakDom::insert` **panics** with
         // "cannot insert into parent that does not exist" (dom.rs:313) rather
         // than refusing — the phone's crash report, 22:30:22, was this line.
-        let parent_ref = wanted_parent
+        let resolved_parent = wanted_parent
             .as_deref()
             .and_then(|p| self.ids.get(p).copied())
-            .filter(|r| doc.dom.get_by_ref(*r).is_some())
-            .unwrap_or(root_ref);
+            .filter(|r| doc.dom.get_by_ref(*r).is_some());
+        let parent_ref = resolved_parent.unwrap_or(root_ref);
         let name = node
             .get("properties")
             .and_then(|p| p.get("Name"))
@@ -681,8 +681,10 @@ impl Live {
             stats.changes.push(LiveChange::Created { child: r, parent: parent_ref });
             if parent_ref != root_ref {
                 stats.parents += 1;
-            } else if let Some(parent) = wanted_parent {
-                self.set_waiting_parent(id.to_string(), parent);
+            } else if resolved_parent.is_none() {
+                if let Some(parent) = wanted_parent {
+                    self.set_waiting_parent(id.to_string(), parent);
+                }
             }
             r
         };
@@ -727,13 +729,32 @@ impl Live {
                 continue;
             }
             match self.convert(property, class, value, conv) {
-                Ok(v) => values.push((property.clone(), v)),
-                // A reference into the same delta: the target is made by a
-                // create later in this batch, so it is held, not refused.
-                // `Model.PrimaryPart` and a weld's `Part1` arrive this way.
+                Ok(v) => {
+                    if notify_changes && !self.pending_refs.is_empty() {
+                        self.remove_pending_ref(&(id.to_string(), property.to_string()));
+                    }
+                    values.push((property.clone(), v));
+                }
+                // A `$ref` in a create's initial properties: resolve immediately
+                // when the target is already live in the document (e.g. a later
+                // Motor6D/Weld/AccessoryWeld/RightGrip referencing existing parts),
+                // and hold only when the target has not arrived yet.
                 Err(ConvertError::Ref(target)) => {
-                    values.push((property.clone(), Variant::Ref(Ref::none())));
-                    self.hold_ref(id, property, &target);
+                    if let Some(target_ref) = self
+                        .ids
+                        .get(&target)
+                        .copied()
+                        .filter(|tr| doc.dom.get_by_ref(*tr).is_some())
+                    {
+                        if !self.pending_refs.is_empty() {
+                            self.remove_pending_ref(&(id.to_string(), property.to_string()));
+                        }
+                        values.push((property.clone(), Variant::Ref(target_ref)));
+                        self.refs_bound += 1;
+                    } else {
+                        values.push((property.clone(), Variant::Ref(Ref::none())));
+                        self.hold_ref(id, property, &target);
+                    }
                 }
                 Err(ConvertError::Value(_)) => {
                     self.refuse(class, property, stats);
@@ -756,6 +777,9 @@ impl Live {
                     derived_cg = decode_replicated_collision_group(&value);
                 }
                 let key = ustr(&property);
+                if notify_changes {
+                    clear_weld_script_shadow(instance, &property);
+                }
                 // A bound singleton/container or duplicate full create already
                 // existed: report changed server writes just as `set` does so
                 // `Changed` / `GetPropertyChangedSignal` and physics marks see them.
@@ -1186,17 +1210,19 @@ impl Live {
 
     fn set_waiting_parent(&mut self, child: String, parent: String) {
         if let Some(old_parent) = self.waiting_for_parent.insert(child.clone(), parent.clone()) {
-            if old_parent == parent {
-                return;
-            }
-            if let Some(list) = self.waiting_by_parent.get_mut(&old_parent) {
-                list.retain(|c| c != &child);
-                if list.is_empty() {
-                    self.waiting_by_parent.remove(&old_parent);
+            if old_parent != parent {
+                if let Some(list) = self.waiting_by_parent.get_mut(&old_parent) {
+                    list.retain(|c| c != &child);
+                    if list.is_empty() {
+                        self.waiting_by_parent.remove(&old_parent);
+                    }
                 }
             }
         }
-        self.waiting_by_parent.entry(parent).or_default().push(child);
+        let list = self.waiting_by_parent.entry(parent).or_default();
+        if !list.iter().any(|c| c == &child) {
+            list.push(child);
+        }
     }
 
     fn clear_waiting_parent(&mut self, child: &str) {
@@ -1339,20 +1365,19 @@ impl Live {
     fn hold_ref(&mut self, owner: &str, property: &str, target: &str) {
         let key = (owner.to_string(), property.to_string());
         if let Some(old_target) = self.pending_refs.insert(key.clone(), target.to_string()) {
-            if old_target == target {
-                return;
-            }
-            if let Some(waiters) = self.pending_ref_targets.get_mut(&old_target) {
-                waiters.retain(|k| k != &key);
-                if waiters.is_empty() {
-                    self.pending_ref_targets.remove(&old_target);
+            if old_target != target {
+                if let Some(waiters) = self.pending_ref_targets.get_mut(&old_target) {
+                    waiters.retain(|k| k != &key);
+                    if waiters.is_empty() {
+                        self.pending_ref_targets.remove(&old_target);
+                    }
                 }
             }
         }
-        self.pending_ref_targets
-            .entry(target.to_string())
-            .or_default()
-            .push(key);
+        let waiters = self.pending_ref_targets.entry(target.to_string()).or_default();
+        if !waiters.iter().any(|k| k == &key) {
+            waiters.push(key);
+        }
     }
 
     /// Write every held `$ref` whose target arrived in `new_ids`.
@@ -2928,6 +2953,120 @@ mod tests {
         ], &mut conv);
         assert_eq!(stats.duplicate_creates, 1);
         assert_eq!(doc.prop(p, "Team"), Some(Variant::Ref(white_team)));
+    }
+
+    /// Regression test: a `create` arriving in a later batch with `$ref`
+    /// properties pointing at targets created in an earlier batch (such as
+    /// `Motor6D`, `AccessoryWeld`, `RightGrip`, or respawn rig joints) must
+    /// resolve those references immediately instead of stranding them in
+    /// `pending_refs` as `Ref::none()`.
+    #[test]
+    fn create_resolves_refs_to_targets_from_earlier_batches() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        let torso = action(serde_json::json!({
+            "sequence": 1, "kind": "create", "id": "3:1",
+            "node": {"id": "3:1", "class_name": "Part", "properties": {"Name": "Torso"}},
+        }));
+        let head = action(serde_json::json!({
+            "sequence": 2, "kind": "create", "id": "3:2",
+            "node": {"id": "3:2", "class_name": "Part", "properties": {"Name": "Head"}},
+        }));
+        live.apply(&mut doc, &[torso, head], &mut conv);
+        let torso_ref = live.referent("3:1").unwrap();
+        let head_ref = live.referent("3:2").unwrap();
+
+        // Separate batch creates Motor6D referencing parts from Batch 1.
+        let neck = action(serde_json::json!({
+            "sequence": 3, "kind": "create", "id": "3:3",
+            "node": {
+                "id": "3:3", "class_name": "Motor6D", "parent": "3:1",
+                "properties": {
+                    "Name": "Neck",
+                    "Part0": {"$ref": "3:1"},
+                    "Part1": {"$ref": "3:2"},
+                }
+            },
+        }));
+        live.apply(&mut doc, &[neck], &mut conv);
+        let neck_ref = live.referent("3:3").unwrap();
+        assert_eq!(doc.prop(neck_ref, "Part0"), Some(Variant::Ref(torso_ref)));
+        assert_eq!(doc.prop(neck_ref, "Part1"), Some(Variant::Ref(head_ref)));
+        assert_eq!(live.refs_pending(), 0);
+        assert!(live.refs_bound() >= 2);
+    }
+
+    /// Regression test: a duplicate same-class `create` delivering a `$ref` to
+    /// an earlier-batch target must resolve it, clear any stale pending ref,
+    /// and emit `LiveChange::Property`.
+    #[test]
+    fn duplicate_create_resolves_ref_to_earlier_batch_target() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[
+            action(serde_json::json!({
+                "sequence": 1, "kind": "create", "id": "3:1",
+                "node": {"id": "3:1", "class_name": "Part", "properties": {"Name": "Handle"}},
+            })),
+            action(serde_json::json!({
+                "sequence": 2, "kind": "create", "id": "3:2",
+                "node": {
+                    "id": "3:2", "class_name": "Weld",
+                    "properties": {"Name": "RightGrip", "Part0": {"$ref": "3:99"}}
+                },
+            })),
+        ], &mut conv);
+        assert_eq!(live.refs_pending(), 1);
+        let handle_ref = live.referent("3:1").unwrap();
+        let weld_ref = live.referent("3:2").unwrap();
+
+        let stats = live.apply(&mut doc, &[action(serde_json::json!({
+            "sequence": 3, "kind": "create", "id": "3:2",
+            "node": {
+                "id": "3:2", "class_name": "Weld",
+                "properties": {"Name": "RightGrip", "Part0": {"$ref": "3:1"}}
+            },
+        }))], &mut conv);
+        assert_eq!(stats.duplicate_creates, 1);
+        assert_eq!(doc.prop(weld_ref, "Part0"), Some(Variant::Ref(handle_ref)));
+        assert_eq!(live.refs_pending(), 0);
+        assert!(stats.changes.contains(&LiveChange::Property {
+            instance: weld_ref,
+            name: ustr("Part0"),
+        }));
+    }
+
+    /// Regression test: if `attach_waiting` attempts to reparent a child to a
+    /// parent that was created and removed in the same batch, the child must
+    /// remain indexed in `waiting_by_parent` so a later recreate attaches it.
+    #[test]
+    fn waiting_child_survives_same_batch_parent_create_and_remove() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        let child = action(serde_json::json!({
+            "sequence": 1, "kind": "create", "id": "3:2",
+            "node": {"id": "3:2", "class_name": "Part", "parent": "3:1", "properties": {}},
+        }));
+        live.apply(&mut doc, &[child], &mut conv);
+        assert_eq!(live.waiting(), 1);
+
+        // Parent arrives and is immediately removed in the same batch.
+        let parent_create = action(serde_json::json!({
+            "sequence": 2, "kind": "create", "id": "3:1",
+            "node": {"id": "3:1", "class_name": "Model", "properties": {}},
+        }));
+        let parent_remove = action(serde_json::json!({
+            "sequence": 3, "kind": "remove", "id": "3:1",
+        }));
+        live.apply(&mut doc, &[parent_create.clone(), parent_remove], &mut conv);
+        assert_eq!(live.waiting(), 1);
+
+        // Parent is recreated in a subsequent batch -> child must attach.
+        live.apply(&mut doc, &[parent_create], &mut conv);
+        let child_ref = live.referent("3:2").unwrap();
+        let parent_ref = live.referent("3:1").unwrap();
+        assert_eq!(live.waiting(), 0);
+        assert_eq!(doc.dom.get_by_ref(child_ref).unwrap().parent(), parent_ref);
     }
 }
 
