@@ -65,13 +65,13 @@ on:
       vm:
         description: "Default game VM when debug.rustudio.env omits RUSTUDIO_VM (both VMs are compiled in, with luaur JIT enabled)"
         required: false
-        default: "mlua"
+        default: "luaur"
         type: choice
         options: [mlua, luaur]
       pgo:
         description: "Android PGO mode: off (default), generate (instrumented APK writing /data/local/tmp/rustudio-pgo/*.profraw), or use (apply pgo_profile_url)"
         required: false
-        default: "off"
+        default: "generate"
         type: choice
         options: [off, generate, use]
       pgo_profile_url:
