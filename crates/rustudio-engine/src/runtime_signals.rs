@@ -205,8 +205,8 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: u64
     //
     // `is_listened` is a superset of what `deliver` can run: it ignores the
     // connect sequence that filters `deliver`'s handlers, and it already
-    // counts a destroyed instance's retired `AncestryChanged` handlers. So a
-    // fire skipped here could not have run a handler, and one that skips a
+    // counts a destroyed instance's retired handlers. So a fire skipped here
+    // could not have run a handler, and one that skips a
     // `once` connection's removal in `deliver` cannot have one to remove (an
     // empty handler list leaves `removed` false).
     match has_handlers_try(lua, &key, seq) {
@@ -309,7 +309,7 @@ fn has_handlers(lua: &Lua, key: &(Ref, String), seq: u64) -> bool {
 fn is_listened(s: &Signals, key: &(Ref, String), seq: u64) -> bool {
     s.conns.get(key).and_then(|v| v.first()).is_some_and(|c| c.id <= seq)
         || s.waiters.get(key).and_then(|v| v.first()).is_some_and(|(id, _)| *id <= seq)
-        || key.1 == "AncestryChanged" && s.destroyed_ancestry.get(&key.0)
+        || s.destroyed_events.get(key)
             .is_some_and(|(cutoff, v)| seq <= *cutoff && v.first().is_some_and(|c| c.id <= seq))
 }
 
@@ -377,12 +377,10 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
             .map(|v| v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident)).collect())
             .unwrap_or_default();
         let mut removed = s.remove_connections(key, false, |c| c.once && c.id <= seq);
-        if key.1 == "AncestryChanged" {
-            if let Some((cutoff, v)) = s.destroyed_ancestry.get(&key.0) {
-                if seq <= *cutoff {
-                    funcs.extend(v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident)));
-                    s.remove_connections(key, true, |c| c.once && c.id <= seq);
-                }
+        if let Some((cutoff, v)) = s.destroyed_events.get(key) {
+            if seq <= *cutoff {
+                funcs.extend(v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident)));
+                s.remove_connections(key, true, |c| c.once && c.id <= seq);
             }
         }
         let all = s.waiters.remove(key).unwrap_or_default();

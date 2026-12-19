@@ -598,13 +598,15 @@ struct Signals {
     conns: rustc_hash::FxHashMap<(Ref, String), Vec<Conn>>,
     waiters: rustc_hash::FxHashMap<(Ref, String), Vec<(u64, Thread)>>,
     next_id: u64,
-    /// Destroy disconnects these handlers from future fires. A queued
-    /// AncestryChanged can still deliver through the last pre-Destroy sequence.
-    destroyed_ancestry: rustc_hash::FxHashMap<Ref, (u64, Vec<Conn>)>,
+    /// Destroy disconnects these handlers from future fires. Events queued
+    /// before the cutoff can still deliver through the retired connections
+    /// (notably AncestryChanged, and prompt removal notifications emitted
+    /// while Destroy tears the instance down).
+    destroyed_events: rustc_hash::FxHashMap<(Ref, String), (u64, Vec<Conn>)>,
     /// Signal names indexed by instance so Destroy and GUI listener cleanup
     /// can look up handlers without walking the other instances' signals.
     conn_names: rustc_hash::FxHashMap<Ref, Vec<String>>,
-    /// Active and queued AncestryChanged handlers by their callback's script.
+    /// Active and queued retired handlers by their callback's script.
     /// Destroy can stop a script without inspecting other scripts' callbacks.
     script_connections: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<(Ref, String), usize>>,
     /// Pre-connect invocations queued for reliable `RemoteEvent`s while no
@@ -645,7 +647,7 @@ impl Signals {
 
     fn remove_connections(&mut self, key: &(Ref, String), retired: bool, mut remove: impl FnMut(&Conn) -> bool) -> bool {
         let list = if retired {
-            self.destroyed_ancestry.get_mut(&key.0).map(|(_, list)| list)
+            self.destroyed_events.get_mut(key).map(|(_, list)| list)
         } else {
             self.conns.get_mut(key)
         };
@@ -679,14 +681,13 @@ impl Signals {
     }
 }
 
-fn retire_ancestry(lua: &Lua) {
+fn retire_destroyed(lua: &Lua) {
     if !matches!(lua.try_app_data_ref::<World>(), Ok(Some(w)) if w.now.is_empty() && w.events.is_empty()) {
         return;
     }
     if let Ok(Some(mut s)) = lua.try_app_data_mut::<Signals>() {
-        if s.destroyed_ancestry.is_empty() { return; }
-        for (r, (_, list)) in std::mem::take(&mut s.destroyed_ancestry) {
-            let key = (r, "AncestryChanged".to_string());
+        if s.destroyed_events.is_empty() { return; }
+        for (key, (_, list)) in std::mem::take(&mut s.destroyed_events) {
             for conn in list {
                 s.forget_connection(&key, conn.owner);
             }
@@ -1149,7 +1150,7 @@ impl World {
         // ChildAdded and AttributeChanged fires would each copy their name and
         // queue a `Value` vector that `deliver_immediate` would then drop.
         // `listened_events` is a conservative superset of `is_listened` (kept
-        // across disconnects and Destroy's retired `AncestryChanged` handlers),
+        // across disconnects and Destroy's retired handlers),
         // so a miss here could not have run a handler or waiter.
         if !self.hears(r, name) {
             rustudio_core::bench::add("fire_listened_instance", 1.0, 1);
@@ -1384,9 +1385,7 @@ impl UserData for LConn {
                                 {
                                     let mut s = signals(lua)?;
                                     s.remove_connections(&this.key, false, |c| c.id == this.id);
-                                    if this.key.1 == "AncestryChanged" {
-                                        s.remove_connections(&this.key, true, |c| c.id == this.id);
-                                    }
+                                    s.remove_connections(&this.key, true, |c| c.id == this.id);
                                 }
                                 prune_layout_listener(lua, this.key.0);
                                 Ok(true)
@@ -2609,6 +2608,16 @@ fn brightness_write(lua: &Lua, r: Ref, atom: i32, value: f32) -> Option<mlua::Re
     Some(store_prop_in_world(lua, w, r, info.canon, value, true, false).map(|_| quiet))
 }
 
+/// Apply the native ProximityPromptService setter's integer cap on either
+/// property-write path. `MaxPromptsVisible` deliberately keeps its raw value.
+fn clamp_prompt_service_write(class: &str, canon: &str, value: &mut Variant) {
+    if class == "ProximityPromptService" && canon == "MaxIndicatorsVisible" {
+        if let Variant::Int32(n) = value {
+            *n = (*n).clamp(0, 64);
+        }
+    }
+}
+
 /// A written value read straight off the Lua stack (`typed_write`).
 #[derive(Clone, Copy)]
 pub(crate) enum FastVal {
@@ -2710,7 +2719,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         return None;
     }
     let (ty, _) = info.ty?;
-    let value = match (ty, val) {
+    let mut value = match (ty, val) {
         (VariantType::Float32, FastVal::Num(n)) => {
             let f = n as f32;
             Variant::Float32(mech::setter_clamp(class, canon, f).unwrap_or(f))
@@ -2743,6 +2752,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         }
         _ => return None,
     };
+    clamp_prompt_service_write(class, canon, &mut value);
     rustudio_core::telemetry::touch(class, key);
     if !info.acts {
         crate::lua_bridge::plain_write(lua, class, canon);
@@ -5043,11 +5053,7 @@ fn newindex_routed(
     let mut v = lua_to_variant(key, &value, ty, enum_name, existing.as_ref())?;
     // ProximityPromptService's indicator setter clamps to [0, 64]. The
     // full-prompt cap deliberately keeps the raw integer.
-    if class == "ProximityPromptService" && canon == "MaxIndicatorsVisible" {
-        if let Variant::Int32(n) = &v {
-            v = Variant::Int32((*n).clamp(0, 64));
-        }
-    }
+    clamp_prompt_service_write(class, canon, &mut v);
     // Studio's own setters clamp these (mech::setter_clamp, with addresses).
     if let Variant::Float32(f) = v {
         if let Some(c) = mech::setter_clamp(class, canon, f) {
@@ -5267,7 +5273,7 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
             if s.remove_connections(&key, false, remove) {
                 changed.push(key.0);
             }
-            if include_retired && key.1 == "AncestryChanged" {
+            if include_retired {
                 s.remove_connections(&key, true, remove);
             }
         }
@@ -5855,34 +5861,61 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         }
     }
     // The GUI domain drops its references to exactly these (input_prune).
-    domains::gui_input::note_destroyed(lua, std::iter::once(r).chain(order.iter().map(|x| x.0)));
+    let destroyed_refs: Vec<Ref> = std::iter::once(r).chain(order.iter().map(|x| x.0)).collect();
+    domains::gui_input::note_destroyed(lua, destroyed_refs.iter().copied());
+    // Mark the subtree before running prompt-removal handlers: a handler that
+    // calls Destroy again must take the existing no-op path.
+    {
+        let mut w = world(lua)?;
+        w.destroyed.insert(r);
+        w.destroyed.extend(order.iter().map(|x| x.0));
+    }
+    // Prompt removal is part of Destroy, not a later frame's housekeeping.
+    // Run it while the destroyed prompt's own connections still exist. In a
+    // deferred place the retired connections below deliver these queued fires
+    // at the normal resumption point; in an immediate place flush them now.
+    let prompt_removed = match domains::gui_input::remove_destroyed_prompts(lua, &destroyed_refs) {
+        Ok(removed) => removed,
+        Err(e) => {
+            report(lua, &e);
+            false
+        }
+    };
+    if prompt_removed {
+        signal_timing::flush_immediate(lua);
+    }
     // Connections go only when something in the subtree has any (a walk of
     // every connection in the DataModel otherwise: 125 us per Destroy in
     // Place E, 1.6 ms in a live Place A match, whose effect parts and
     // tracers have none).
-    let (listened, stopped_scripts) = {
+    let (listened, stopped_scripts, prompt_listened) = {
         let mut w = world(lua)?;
-        w.destroyed.insert(r);
-        w.destroyed.extend(order.iter().map(|x| x.0));
-        let stopped_scripts = std::iter::once(r)
-            .chain(order.iter().map(|x| x.0))
+        let stopped_scripts = destroyed_refs
+            .iter()
+            .copied()
             .filter(|x| w.started.contains(x))
             .collect();
-        let listened: Vec<_> = std::iter::once(r)
-            .chain(order.iter().map(|x| x.0))
+        let listened: Vec<_> = destroyed_refs
+            .iter()
+            .copied()
             .filter(|x| w.listening.contains(x))
+            .collect();
+        let prompt_listened: HashSet<Ref> = listened
+            .iter()
+            .copied()
+            .filter(|x| w.d().class_of(*x).as_deref() == Some("ProximityPrompt"))
             .collect();
         for &x in &listened {
             w.forget_layout_listener(x);
             w.abs_seen.remove(&x);
             w.scroll_seen.remove(&x);
         }
-        (listened, stopped_scripts)
+        (listened, stopped_scripts, prompt_listened)
     };
     if !listened.is_empty() {
         let mut s = signals(lua)?;
         let cutoff = s.next_id;
-        let mut retired_ancestry = false;
+        let mut retired_events = false;
         for &x in &listened {
             let Some(mut names) = s.conn_names.remove(&x) else { continue };
             names.retain(|name| {
@@ -5891,13 +5924,23 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
                 }
                 let key = (x, name.clone());
                 if let Some(v) = s.conns.remove(&key) {
-                    if name == "AncestryChanged" && !v.is_empty() {
-                        if let Some((_, old)) = s.destroyed_ancestry.insert(x, (cutoff, v)) {
+                    // AncestryChanged already has this pre-Destroy delivery
+                    // rule. Prompt hold-end/hidden fires need the same rule:
+                    // Destroy emits them before disconnecting, but a deferred
+                    // place delivers them after this teardown.
+                    let retire = name == "AncestryChanged"
+                        || (prompt_listened.contains(&x)
+                            && matches!(
+                                name.as_str(),
+                                "PromptButtonHoldEnded" | "TriggerEnded" | "PromptHidden" | "IndicatorHidden"
+                            ));
+                    if retire && !v.is_empty() {
+                        if let Some((_, old)) = s.destroyed_events.insert(key.clone(), (cutoff, v)) {
                             for conn in old {
                                 s.forget_connection(&key, conn.owner);
                             }
                         }
-                        retired_ancestry = true;
+                        retired_events = true;
                     } else {
                         for conn in v {
                             s.forget_connection(&key, conn.owner);
@@ -5910,7 +5953,9 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
                 s.conn_names.insert(x, names);
             }
         }
-        if retired_ancestry {
+        if retired_events {
+            // Fires queued before this point keep their old sequence. Any
+            // later fire gets a new one and cannot resurrect retired handlers.
             s.next_id += 1;
             world(lua)?.conn_seq = s.next_id;
         }
@@ -8683,6 +8728,20 @@ impl Runtime {
                 }
             }
             s.waiters.retain(|(r, _), _| !gone.contains(r));
+            // Retired connections still have script-owner bookkeeping. Drain
+            // the map so freed instances unregister those owners just like
+            // active connections do above, while preserving other instances'
+            // queued delivery.
+            let retired = std::mem::take(&mut s.destroyed_events);
+            for (key, (cutoff, connections)) in retired {
+                if gone.contains(&key.0) {
+                    for conn in connections {
+                        s.forget_connection(&key, conn.owner);
+                    }
+                } else {
+                    s.destroyed_events.insert(key, (cutoff, connections));
+                }
+            }
             s.remote_queue.retain(|(r, _), _| !gone.contains(r));
             s.remote_queue_warned.retain(|(r, _)| !gone.contains(r));
         }
@@ -8826,7 +8885,7 @@ impl Runtime {
             w.is_some_and(|w| !w.to_start.is_empty() || !w.now.is_empty() || !w.events.is_empty())
         }) || lua.try_app_data_ref::<Sched>().is_ok_and(|s| s.is_some_and(|s| !s.deferred.is_empty()));
         if !queued {
-            retire_ancestry(lua);
+            retire_destroyed(lua);
             return;
         }
         // Frame-wide total over every `dispatch` call (a frame makes three: inside
@@ -8881,7 +8940,7 @@ impl Runtime {
                     || lua.app_data_ref::<World>().is_some_and(|w| !w.to_start.is_empty())
             };
             if deferred.is_empty() && events.is_empty() && !more() {
-                retire_ancestry(lua);
+                retire_destroyed(lua);
                 return;
             }
             let _sc = rustudio_core::bench::scope("dis_deferred");

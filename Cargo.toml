@@ -31,11 +31,12 @@ name = "rustudio"
 path = "src/main.rs"
 
 [features]
-default = []
+# Desktop gets the same player home and official-server join path as Android.
+# Use `--no-default-features` for a Studio-only build without the live transport.
+default = ["live"]
 # Joining an official Roblox server (M2c): the join window, the player path and
-# rustudio-join's live transport. The Android APK is built with it
-# (`--features live` in .github/workflows/android.yml); a desktop build without
-# it is unchanged.
+# rustudio-join's live transport. Android explicitly selects this feature in
+# .github/workflows/android.yml; its dependency disables default features.
 live = ["rustudio-join/live"]
 # Make pure-Rust luaur the default game VM when RUSTUDIO_VM is unset.
 default-luaur = ["mlua/default-luaur", "rustudio-engine/default-luaur"]

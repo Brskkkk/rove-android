@@ -74,8 +74,10 @@ branches).
 
 ## How a person starts a join
 
-The Android APK is built with `--features live` (`.github/workflows/android.yml`);
-a desktop build without it is unchanged and has no QUIC stack.
+The Android APK is built with `--features live` (`.github/workflows/android.yml`).
+The desktop package enables `live` by default, so its normal build has the player
+home and the QUIC stack too. Use `--no-default-features` for a Studio-only build
+without the live transport.
 
 | where | what |
 |---|---|

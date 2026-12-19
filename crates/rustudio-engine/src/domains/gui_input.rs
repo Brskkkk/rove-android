@@ -34,6 +34,29 @@ pub(crate) fn note_destroyed(lua: &Lua, refs: impl IntoIterator<Item = Ref>) {
     lua.remove_app_data::<EditStepCache>();
 }
 
+/// Runs the prompt publication removal before `Destroy` disconnects the
+/// prompt's own handlers. The boolean says whether any hold/hidden fire was
+/// queued, so the runtime can flush immediate handlers before teardown.
+pub(crate) fn remove_destroyed_prompts(lua: &Lua, refs: &[Ref]) -> mlua::Result<bool> {
+    let prompts = {
+        let w = world(lua)?;
+        refs.iter()
+            .copied()
+            .filter(|r| w.d().class_of(*r).as_deref() == Some("ProximityPrompt"))
+            .collect::<Vec<_>>()
+    };
+    if prompts.is_empty() {
+        return Ok(false);
+    }
+    let m: Table = module(lua)?;
+    let remove: Function = m.get("prune_prompt_publication")?;
+    let dead = lua.create_table()?;
+    for r in prompts {
+        dead.push(inst_value(lua, r)?)?;
+    }
+    remove.call(dead)
+}
+
 fn style_walk(d: &Document, root: Ref, seeds: Option<Vec<Ref>>) -> Vec<Ref> {
     fn blocked(class: &str) -> bool {
         matches!(class, "CorePackages" | "ModuleScript" | "LocalScript" | "Script" | "LocalizationTable")

@@ -3685,22 +3685,39 @@ local publish_prompts = (function()
     -- The reference removes focused prompts before focused indicators, and
     -- ends a hold before emitting PromptHidden for that prompt.
     local function remove(dead)
-        local pps = svc("ProximityPromptService")
+        local needed = false
         for _, p in dead do
+            if holds[p] or shown_prompts[p] or indicated[p] then
+                needed = true
+                break
+            end
+        end
+        if not needed then return false end
+        local pps = svc("ProximityPromptService")
+        local indicator_removals = {}
+        for _, p in dead do
+            local was_shown = shown_prompts[p]
+            -- Clear publication state before running hold-end handlers. The
+            -- normal publication path does this too; otherwise a nested
+            -- publication can hide the prompt again and duplicate events.
+            if was_shown then shown_prompts[p] = nil end
+            if indicated[p] then
+                indicated[p] = nil
+                indicator_removals[#indicator_removals + 1] = p
+            end
             if holds[p] then hold_end(p) end
-            if shown_prompts[p] then
-                shown_prompts[p] = nil
+            if was_shown then
                 if pps then fire(pps, "PromptHidden", p) end
                 fire(p, "PromptHidden")
             end
         end
-        for _, p in dead do
-            if indicated[p] then
-                indicated[p] = nil
-                if pps then fire(pps, "IndicatorHidden", p) end
-                fire(p, "IndicatorHidden")
-            end
+        -- Keep indicator removal in its own later phase, as in the native
+        -- service, but only for state captured before any handler ran.
+        for _, p in indicator_removals do
+            if pps then fire(pps, "IndicatorHidden", p) end
+            fire(p, "IndicatorHidden")
         end
+        return true
     end
     return { run = run, idle = idle, remove = remove }
 end)()

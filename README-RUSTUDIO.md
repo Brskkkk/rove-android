@@ -83,6 +83,9 @@ it on the device. See [docs/ANDROID.md](docs/ANDROID.md).
 git clone https://github.com/rippelz/rustudio
 cd rustudio
 cargo build --release
+# The default desktop build includes the player home and official-server join.
+# For a Studio-only build without the live transport, use:
+#   cargo build --release --no-default-features
 ./target/release/rustudio --demo           # sample scene
 ./target/release/rustudio my_place.rbxl    # open a place
 ```

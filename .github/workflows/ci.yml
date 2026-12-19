@@ -61,10 +61,10 @@ jobs:
           set -o pipefail
           cargo check --workspace --all-targets --locked \
             --message-format=short 2>&1 | tee "$RUNNER_TEMP/check.log"
-      # The Android APK is built with `--features live`, which is what compiles
-      # src/join_window.rs and the Start Page's Play button — code the step
-      # above never sees, because it uses default features. The APK job would
-      # find a mistake in it 40 minutes and one artifact later.
+      # The Android APK explicitly selects `--features live`; the desktop
+      # package enables it by default. Keep this explicit check as coverage for
+      # the APK's feature set, including src/join_window.rs and the Start Page's
+      # Join button.
       - name: The app with the join in it (the APK's feature set)
         shell: bash
         run: |
