@@ -555,7 +555,16 @@ impl Live {
     }
 
     fn create(&mut self, doc: &mut Document, action: &J, conv: &mut ValueConverter, stats: &mut ApplyStats) {
-        let Some(id) = action.get("id").and_then(J::as_str) else {
+        // Normalized deltas carry the id on the action. Raw deltas can carry
+        // only `node.id` (rove's WorldStore accepts that form too), and the
+        // session deliberately falls back to raw actions when no normalizer is
+        // available. Accept both forms instead of silently dropping the create.
+        let node = action.get("node");
+        let id = action
+            .get("id")
+            .and_then(J::as_str)
+            .or_else(|| node.and_then(|n| n.get("id")).and_then(J::as_str));
+        let Some(id) = id else {
             stats.unknown_ids += 1;
             return;
         };
@@ -3223,13 +3232,16 @@ mod tests {
         let mut live = Live::new();
         let mut conv = ValueConverter::default();
         let actions = vec![
-            serde_json::json!({"kind": "create", "node": {"id": "1:1", "class": "Workspace", "name": "Workspace", "parent": "0:0", "properties": {}}}),
-            serde_json::json!({"kind": "create", "node": {"id": "1:2", "class": "Part", "name": "Root", "parent": "1:1", "properties": {}}}),
-            serde_json::json!({"kind": "create", "node": {"id": "1:3", "class": "Motor6D", "name": "Neck", "parent": "1:2", "properties": {}}}),
+            // Raw create actions may keep the id on `node`; class_name is the
+            // journal's canonical class key.
+            serde_json::json!({"kind": "create", "node": {"id": "1:1", "class_name": "Workspace", "name": "Workspace", "parent": null, "properties": {}}}),
+            serde_json::json!({"kind": "create", "node": {"id": "1:2", "class_name": "Part", "name": "Root", "parent": "1:1", "properties": {}}}),
+            serde_json::json!({"kind": "create", "node": {"id": "1:3", "class_name": "Motor6D", "name": "Neck", "parent": "1:2", "properties": {}}}),
             serde_json::json!({"kind": "set", "id": "1:3", "fields": {"ReplicateCurrentAngle": 0.75}}),
             serde_json::json!({"kind": "set", "id": "1:2", "fields": {"PhysicsRepRootPart": null}}),
         ];
         let stats = live.apply(&mut doc, &actions, &mut conv);
+        assert_eq!(stats.unknown_ids, 0, "raw creates must retain their node.id");
         assert_eq!(stats.refused_values, 0, "ISR internal props must not be refused");
         let neck = live.referent("1:3").unwrap();
         let root = live.referent("1:2").unwrap();
