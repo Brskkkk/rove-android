@@ -574,8 +574,9 @@ impl Live {
                 // later full receipt may carry authoritative properties and/or
                 // an attribute snapshot absent from an earlier placeholder.
                 let existing_class = existing.class.to_string();
-                let same_class = action.get("node").and_then(|n| n.get("class_name"))
-                    .and_then(J::as_str).is_some_and(|class| existing_class == class);
+                let same_class = action.get("node").and_then(|n| {
+                    n.get("class_name").or_else(|| n.get("class"))
+                }).and_then(J::as_str).is_some_and(|class| existing_class == class);
                 stats.duplicate_creates += 1;
                 if same_class {
                     if let Some(node) = action.get("node") {
@@ -624,7 +625,10 @@ impl Live {
             stats.unknown_ids += 1;
             return;
         };
-        let Some(class) = node.get("class_name").and_then(J::as_str) else {
+        // Normalized deltas use `class_name`; raw WorldStore deltas may use
+        // the older `class` spelling. Both carry the same class name.
+        let Some(class) = node.get("class_name").or_else(|| node.get("class"))
+            .and_then(J::as_str) else {
             stats.unknown_ids += 1;
             *self.refused_classes.entry("<no class_name>".to_owned()).or_default() += 1;
             return;
@@ -3232,11 +3236,11 @@ mod tests {
         let mut live = Live::new();
         let mut conv = ValueConverter::default();
         let actions = vec![
-            // Raw create actions may keep the id on `node`; class_name is the
-            // journal's canonical class key.
+            // Raw creates may keep the id on `node` and use either the
+            // normalized `class_name` key or the older raw `class` key.
             serde_json::json!({"kind": "create", "node": {"id": "1:1", "class_name": "Workspace", "name": "Workspace", "parent": null, "properties": {}}}),
-            serde_json::json!({"kind": "create", "node": {"id": "1:2", "class_name": "Part", "name": "Root", "parent": "1:1", "properties": {}}}),
-            serde_json::json!({"kind": "create", "node": {"id": "1:3", "class_name": "Motor6D", "name": "Neck", "parent": "1:2", "properties": {}}}),
+            serde_json::json!({"kind": "create", "node": {"id": "1:2", "class": "Part", "name": "Root", "parent": "1:1", "properties": {}}}),
+            serde_json::json!({"kind": "create", "node": {"id": "1:3", "class": "Motor6D", "name": "Neck", "parent": "1:2", "properties": {}}}),
             serde_json::json!({"kind": "set", "id": "1:3", "fields": {"ReplicateCurrentAngle": 0.75}}),
             serde_json::json!({"kind": "set", "id": "1:2", "fields": {"PhysicsRepRootPart": null}}),
         ];

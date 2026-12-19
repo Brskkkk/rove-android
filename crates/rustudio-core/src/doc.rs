@@ -1360,7 +1360,7 @@ impl Document {
                 // the prompt UI stale until something else moved: Enabled,
                 // Exclusivity, the key code, line of sight, the drawn offset
                 // and the texts are here for that reason, not for the grid.
-                matches!(name.as_str(), "Position" | "CFrame" | "Transform" | "MaxActivationDistance" | "PrimaryPart" | "WorldPivot" | "WorldPivotData" | "PivotOffset" | "Size"
+                matches!(name.as_str(), "Position" | "CFrame" | "Transform" | "MaxActivationDistance" | "MaxIndicatorDistance" | "PrimaryPart" | "WorldPivot" | "WorldPivotData" | "PivotOffset" | "Size"
                     | "Enabled" | "Exclusivity" | "KeyboardKeyCode" | "RequiresLineOfSight" | "UIOffset"
                     | "HoldDuration" | "Style" | "ObjectText" | "ActionText" | "ClickablePrompt"),
                 name == "Tags",

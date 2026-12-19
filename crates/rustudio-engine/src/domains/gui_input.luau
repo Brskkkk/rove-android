@@ -3342,8 +3342,11 @@ local prompt_ui_started = false
 local prompt_ui_retry_at = 0
 local prompt_ui_warned = false
 local function preferred_prompt(candidate, current)
-    return not current or candidate.alignment > current.alignment
-        or (candidate.alignment == current.alignment and candidate.order < current.order)
+    -- Roblox's priority heuristic is distance from the projected screen
+    -- centre, not alignment with the camera's look vector. Smaller wins;
+    -- creation order is the stable tie-breaker.
+    return not current or candidate.priority < current.priority
+        or (candidate.priority == current.priority and candidate.order < current.order)
 end
 local function prompt_clear(prompt, character, origin, direction)
     local params = RaycastParams.new()
@@ -3473,34 +3476,67 @@ select_prompts = function(char, root, camera, baseline)
         last_origin = origin
         last_cam_pos = view.Position
         last_cam_look = view.LookVector
+        -- The viewport centre is hoisted out of the candidate loop. Roblox's
+        -- priority heuristic uses projected screen-centre distance; it does
+        -- not use LookVector:Dot(direction).
+        local viewport_width, viewport_height = G.view()
         for k, v in candidates do
             local p = if baseline then k else v
             local order = if baseline then v else tracked.ProximityPrompt[p]
             if order and p.Enabled and (not baseline or p:IsDescendantOf(workspace)) then
                 local pos = prompt_pos(p)
-                if pos and (pos - origin).Magnitude <= p.MaxActivationDistance then
-                    -- UIOffset only positions the drawn widget. Eligibility
-                    -- and priority use the projected world attachment.
-                    local _, on_screen = camera:WorldToViewportPoint(pos)
-                    local sightline = pos - view.Position
-                    if on_screen and (not p.RequiresLineOfSight or prompt_clear(p, char, view.Position, sightline)) then
-                        local ex = p.Exclusivity
-                        local c = {
-                            p = p,
-                            order = order,
-                            alignment = view.LookVector:Dot(sightline.Unit),
-                            -- A Custom prompt is drawn by the game, so the
-                            -- engine gives it no indicator either.
-                            custom = p.Style == Enum.ProximityPromptStyle.Custom,
-                        }
-                        eligible[#eligible + 1] = c
-                        if ex == Enum.ProximityPromptExclusivity.AlwaysShow then
-                            want[p] = true
-                        elseif ex == Enum.ProximityPromptExclusivity.OneGlobally then
-                            if preferred_prompt(c, best_all) then best_all = c end
-                        else
-                            local k = p.KeyboardKeyCode
-                            if preferred_prompt(c, best_key[k]) then best_key[k] = c end
+                if pos then
+                    local delta = pos - origin
+                    local distance_squared = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
+                    local activation_distance = p.MaxActivationDistance
+                    local indicator_distance = p.MaxIndicatorDistance
+                    -- These are deliberately different checks. In the
+                    -- decompile activation is strictly inside its radius;
+                    -- indicator range is inclusive and may be larger.
+                    local in_activation = activation_distance > 0
+                        and distance_squared < activation_distance * activation_distance
+                    local in_indicator = indicator_distance > 0
+                        and distance_squared <= indicator_distance * indicator_distance
+                    if in_activation or in_indicator then
+                        -- UIOffset only positions the drawn widget. Eligibility
+                        -- and priority use the projected world attachment.
+                        local screen_pos, on_screen = camera:WorldToViewportPoint(pos)
+                        local sightline = pos - view.Position
+                        -- A full prompt needs a clear line of sight. An
+                        -- indicator-only candidate does not: Studio's indicator
+                        -- path does not subscribe to RequiresLineOfSight. Keep
+                        -- the record either way so an occluded or displaced full
+                        -- prompt can still produce its in-range indicator.
+                        local clear = not in_activation or not p.RequiresLineOfSight
+                            or prompt_clear(p, char, view.Position, sightline)
+                        if on_screen then
+                            local priority = math.sqrt(
+                                (screen_pos.X - viewport_width * 0.5) ^ 2
+                                + (screen_pos.Y - viewport_height * 0.5) ^ 2)
+                            local c = {
+                                p = p,
+                                order = order,
+                                priority = priority,
+                                activation = in_activation,
+                                indicator = in_indicator,
+                                -- A Custom prompt is drawn by the game, so the
+                                -- engine gives it no indicator either.
+                                custom = p.Style == Enum.ProximityPromptStyle.Custom,
+                            }
+                            eligible[#eligible + 1] = c
+                            -- Indicator-only candidates are retained for
+                            -- publication but never participate in selection.
+                            if in_activation and clear then
+                                local ex = p.Exclusivity
+                                if ex == Enum.ProximityPromptExclusivity.AlwaysShow then
+                                    want[p] = true
+                                elseif ex == Enum.ProximityPromptExclusivity.OneGlobally then
+                                    if preferred_prompt(c, best_all) then best_all = c end
+                                else
+                                    local key = p.KeyboardKeyCode
+                                    if preferred_prompt(c, best_key[key]) then best_key[key] = c end
+                                end
+                            end
                         end
                     end
                 end
@@ -3561,8 +3597,8 @@ end
 local publish_prompts = (function()
     local indicated = {}
     local function best_first(a, b)
-        return a.alignment > b.alignment
-            or (a.alignment == b.alignment and a.order < b.order)
+        return a.priority < b.priority
+            or (a.priority == b.priority and a.order < b.order)
     end
     local function run(want, eligible)
         local pps = profile_step(30, prompt_publication_service)
@@ -3576,10 +3612,12 @@ local publish_prompts = (function()
             want = empty_prompt_want
             if eligible then eligible = empty_prompt_want end
         end
-        -- A cap of 0 (an unset stub) is not a cap: the engine's default is 16.
+        -- The service constructor initializes both caps to 16. A real zero is
+        -- a zero cap, not an unset value; missing reflection stubs fall back to
+        -- the constructor default.
         local shown = want
-        local max_shown = (pps and pps.MaxPromptsVisible) or 0
-        if eligible and max_shown > 0 then
+        local max_shown = math.max(0, tonumber(pps and pps.MaxPromptsVisible) or 16)
+        if eligible then
             local keep = {}
             for _, c in eligible do
                 if want[c.p] then keep[#keep + 1] = c end
@@ -3592,11 +3630,13 @@ local publish_prompts = (function()
         end
         local want_ind = nil
         if eligible then
-            local max_ind = (pps and pps.MaxIndicatorsVisible) or 0
+            local max_ind = math.min(64, math.max(0, tonumber(pps and pps.MaxIndicatorsVisible) or 16))
             if max_ind > 0 then
                 local rest = {}
                 for _, c in eligible do
-                    if not shown[c.p] and not c.custom then rest[#rest + 1] = c end
+                    if c.indicator and not shown[c.p] and not c.custom then
+                        rest[#rest + 1] = c
+                    end
                 end
                 table.sort(rest, best_first)
                 want_ind = {}
@@ -3641,8 +3681,30 @@ local publish_prompts = (function()
     local function idle()
         return next(indicated) == nil
     end
-    return { run = run, idle = idle }
+    -- Destroyed focused prompts still owe their hold-end and hidden signals.
+    -- The reference removes focused prompts before focused indicators, and
+    -- ends a hold before emitting PromptHidden for that prompt.
+    local function remove(dead)
+        local pps = svc("ProximityPromptService")
+        for _, p in dead do
+            if holds[p] then hold_end(p) end
+            if shown_prompts[p] then
+                shown_prompts[p] = nil
+                if pps then fire(pps, "PromptHidden", p) end
+                fire(p, "PromptHidden")
+            end
+        end
+        for _, p in dead do
+            if indicated[p] then
+                indicated[p] = nil
+                if pps then fire(pps, "IndicatorHidden", p) end
+                fire(p, "IndicatorHidden")
+            end
+        end
+    end
+    return { run = run, idle = idle, remove = remove }
 end)()
+M.prune_prompt_publication = publish_prompts.remove
 
 -- Sample only occasionally, with aggregate counts and no instance names.
 local prompt_diag_steps = 0
@@ -3749,6 +3811,10 @@ end
 
 ---------------------------------------------------------------------- step
 local function prune(dead)
+    -- Publication owns the prompt state until these removal notifications
+    -- have been delivered; clearing it here would suppress PromptHidden and
+    -- IndicatorHidden (and leave an active hold unfinished).
+    M.prune_prompt_publication(dead)
     for _, i in dead do
         for _, set_ in tracked do
             if set_[i] then

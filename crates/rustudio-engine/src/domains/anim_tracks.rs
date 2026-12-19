@@ -1633,6 +1633,22 @@ pub fn step_animator(lua: &Lua, animator: Ref, dt: f64) -> mlua::Result<()> {
     step_filtered(lua, Some(animator), dt)
 }
 
+/// The part whose position animation LOD uses to locate a rig. Keep the
+/// direct-child fast path for ordinary characters, but search the whole rig
+/// as a fallback: custom and cinematic rigs can nest their root in a Folder.
+/// HumanoidRootPart still takes priority over Torso, as in the original LOD
+/// lookup.
+fn animation_lod_root(d: &rustudio_core::doc::Document, rig: Ref) -> Option<Ref> {
+    d.find_child_named(rig, "HumanoidRootPart")
+        .or_else(|| d.find_named(rig, "HumanoidRootPart"))
+        .or_else(|| d.find_child_named(rig, "Torso"))
+        .or_else(|| d.find_named(rig, "Torso"))
+        .or_else(|| match d.prop(rig, "PrimaryPart") {
+            Some(Variant::Ref(p)) if p.is_some() => Some(p),
+            _ => None,
+        })
+}
+
 fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()> {
     let _animator = rustudio_core::bench::scope("animator");
     let advance = rustudio_core::bench::scope("anim_tracks_advance");
@@ -1750,13 +1766,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                     if !d.is_ancestor(ws, *rig) {
                         0
                     } else {
-                        let root = d
-                            .find_child_named(*rig, "HumanoidRootPart")
-                            .or_else(|| d.find_child_named(*rig, "Torso"))
-                            .or_else(|| match d.prop(*rig, "PrimaryPart") {
-                                Some(Variant::Ref(p)) if p.is_some() => Some(p),
-                                _ => None,
-                            });
+                        let root = animation_lod_root(d, *rig);
                         match root.and_then(|r| match d.prop(r, "CFrame") {
                             Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf).pos),
                             _ => None,
@@ -2318,6 +2328,23 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_lod_root_finds_a_nested_cinematic_rig_root() {
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let rig = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let nested = doc.dom.insert(rig, InstanceBuilder::new("Folder"));
+        let root = doc.dom.insert(
+            nested,
+            InstanceBuilder::new("Part").with_name("HumanoidRootPart"),
+        );
+        // A direct-child-only lookup misses this root, so LOD can use an
+        // unrelated part and incorrectly throttle the cinematic rig's poses.
+        assert_eq!(animation_lod_root(&doc, rig), Some(root));
+    }
 
     #[test]
     fn keyframe_search_keeps_duplicate_and_endpoint_semantics() {

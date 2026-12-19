@@ -5041,6 +5041,13 @@ fn newindex_routed(
         None
     };
     let mut v = lua_to_variant(key, &value, ty, enum_name, existing.as_ref())?;
+    // ProximityPromptService's indicator setter clamps to [0, 64]. The
+    // full-prompt cap deliberately keeps the raw integer.
+    if class == "ProximityPromptService" && canon == "MaxIndicatorsVisible" {
+        if let Variant::Int32(n) = &v {
+            v = Variant::Int32((*n).clamp(0, 64));
+        }
+    }
     // Studio's own setters clamp these (mech::setter_clamp, with addresses).
     if let Variant::Float32(f) = v {
         if let Some(c) = mech::setter_clamp(class, canon, f) {
@@ -13470,6 +13477,190 @@ mod legacy_tests {
         step.call::<()>(()).unwrap();
         step.call::<()>(()).unwrap();
         assert_eq!(rt.lua.load("return attempts").eval::<u32>().unwrap(), 2);
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn gui_prompt_candidate_cache_invalidates_on_range_category_change() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_property("CFrame", rbx_dom_weak::types::CFrame::new(
+                Vector3::new(5.0, 0.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
+        d.dom.insert(part, InstanceBuilder::new("ProximityPrompt")
+            .with_property("MaxActivationDistance", 5.0f32)
+            .with_property("MaxIndicatorDistance", 10.0f32));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let glue: Table = rt.lua.globals().get("__test_gui_input_glue").unwrap();
+        let candidates: Function = glue.get("prompt_candidates").unwrap();
+        let workspace: Value = rt.lua.globals().get("workspace").unwrap();
+        let call = |x| {
+            let (found, changed): (Value, bool) = candidates
+                .call((workspace.clone(), LVector3(Vec3::new(x, 0.0, 0.0))))
+                .unwrap();
+            (found, changed)
+        };
+
+        // At distance five the prompt is indicator-only (the activation test
+        // is strict), but it remains in the candidate union.
+        let (first, first_changed) = call(0.0);
+        assert!(first_changed);
+        assert!(!first.is_nil());
+        let (_, stable) = call(0.0);
+        assert!(!stable, "an unchanged cell and range category must reuse the selection");
+
+        // Moving one stud into activation range leaves the union unchanged,
+        // but changes activation/indicator membership and must invalidate it.
+        let (second, category_changed) = call(1.0);
+        assert!(category_changed);
+        assert!(!second.is_nil());
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn gui_prompt_service_indicator_cap_clamps_on_write() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local pps = game:GetService("ProximityPromptService")
+            pps.MaxIndicatorsVisible = 100
+            assert(pps.MaxIndicatorsVisible == 64)
+            pps.MaxIndicatorsVisible = -1
+            assert(pps.MaxIndicatorsVisible == 0)
+            pps.MaxPromptsVisible = 100
+            assert(pps.MaxPromptsVisible == 100)
+        "#).exec().unwrap();
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn gui_prompt_indicator_only_does_not_require_line_of_sight() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+        let ws = d.workspace().unwrap();
+        let camera = d.find_child(ws, "Camera").unwrap();
+        d.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(camera));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [800.0, 600.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local player = game:GetService("Players").LocalPlayer
+            local character = Instance.new("Model", workspace)
+            local root = Instance.new("Part", character)
+            root.Name = "HumanoidRootPart"
+            root.CFrame = CFrame.new(0, 0, 0)
+            player.Character = character
+            workspace.CurrentCamera.CFrame = CFrame.new(0, 0, 0)
+
+            -- The prompt is outside activation range but inside indicator range.
+            -- This part occludes it; an indicator-only candidate must not be
+            -- discarded by ProximityPrompt.RequiresLineOfSight.
+            local blocker = Instance.new("Part", workspace)
+            blocker.Anchored = true
+            blocker.Size = Vector3.new(4, 4, 1)
+            blocker.CFrame = CFrame.new(0, 0, -10)
+            local holder = Instance.new("Part", workspace)
+            holder.Anchored = true
+            holder.CFrame = CFrame.new(0, 0, -20)
+            prompt = Instance.new("ProximityPrompt", holder)
+            prompt.RequiresLineOfSight = true
+            prompt.MaxActivationDistance = 5
+            prompt.MaxIndicatorDistance = 30
+
+            local pps = game:GetService("ProximityPromptService")
+            pps.Enabled = true
+            indicator_events = {}
+            shown_events = 0
+            pps.IndicatorShown:Connect(function() table.insert(indicator_events, "service") end)
+            pps.IndicatorHidden:Connect(function() table.insert(indicator_events, "service-hidden") end)
+            pps.PromptShown:Connect(function() shown_events += 1 end)
+            prompt.IndicatorShown:Connect(function() table.insert(indicator_events, "prompt") end)
+            prompt.IndicatorHidden:Connect(function() table.insert(indicator_events, "prompt-hidden") end)
+        "#).exec().unwrap();
+        for _ in 0..4 { rt.step(1.0 / 60.0); }
+        assert_eq!(rt.lua.load("return table.concat(indicator_events, ',')").eval::<String>().unwrap(), "service,prompt");
+        assert_eq!(rt.lua.load("return shown_events").eval::<u32>().unwrap(), 0);
+        rt.lua.load("prompt:Destroy()").exec().unwrap();
+        for _ in 0..2 { rt.step(1.0 / 60.0); }
+        assert_eq!(rt.lua.load("return table.concat(indicator_events, ',')").eval::<String>().unwrap(), "service,prompt,service-hidden,prompt-hidden");
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn gui_prompt_destroy_ends_hold_before_hidden_events() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+        let ws = d.workspace().unwrap();
+        let camera = d.find_child(ws, "Camera").unwrap();
+        d.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(camera));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [800.0, 600.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local player = game:GetService("Players").LocalPlayer
+            local character = Instance.new("Model", workspace)
+            local root = Instance.new("Part", character)
+            root.Name = "HumanoidRootPart"
+            root.Anchored = true
+            root.CFrame = CFrame.new(0, 0, 0)
+            player.Character = character
+            workspace.CurrentCamera.CFrame = CFrame.new(0, 0, 0)
+
+            events = {}
+            local function record(name) table.insert(events, name) end
+            local pps = game:GetService("ProximityPromptService")
+            pps.Enabled = true
+            pps.PromptShown:Connect(function() record("shown") end)
+            pps.PromptTriggered:Connect(function() record("service-triggered") end)
+            pps.PromptTriggerEnded:Connect(function() record("service-ended") end)
+            pps.PromptHidden:Connect(function() record("service-hidden") end)
+
+            holder = Instance.new("Part", workspace)
+            holder.Anchored = true
+            holder.CFrame = CFrame.new(0, 0, -5)
+            prompt = Instance.new("ProximityPrompt", holder)
+            prompt.RequiresLineOfSight = false
+            prompt.MaxActivationDistance = 10
+            prompt.HoldDuration = 0
+            prompt.Triggered:Connect(function() record("prompt-triggered") end)
+            prompt.TriggerEnded:Connect(function() record("prompt-ended") end)
+            prompt.PromptHidden:Connect(function() record("prompt-hidden") end)
+        "#).exec().unwrap();
+        for _ in 0..3 { rt.step(1.0 / 60.0); }
+        assert_eq!(rt.lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "shown");
+
+        rt.lua.load("events = {}; prompt:InputHoldBegin()").exec().unwrap();
+        rt.dispatch();
+        rt.lua.load("events = {}; prompt:Destroy()").exec().unwrap();
+        for _ in 0..2 { rt.step(1.0 / 60.0); }
+        rt.dispatch();
+        assert_eq!(
+            rt.lua.load("return table.concat(events, ',')").eval::<String>().unwrap(),
+            "prompt-ended,service-ended,service-hidden,prompt-hidden"
+        );
         let out = rt.leave().output;
         assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
     }

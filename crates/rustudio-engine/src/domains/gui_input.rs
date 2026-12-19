@@ -824,6 +824,7 @@ struct PromptEntry {
     ancestry: Vec<Ref>,
     pos: glam::Vec3,
     max_dist: f32,
+    max_indicator_dist: f32,
     enabled: bool,
 }
 
@@ -845,9 +846,23 @@ struct PromptGrid {
     ///   spatial grid or entering Luau for out-of-range prompts.
     last_candidates: Vec<Ref>,
     /// Last set of prompts that passed the Rust-side range/enabled pre-filter,
-    /// so entering or leaving activation range within the same 32-stud cell
-    /// always signals a change to Luau selection.
+    /// so entering or leaving either range within the same 32-stud cell
+    /// always signals a change to Luau selection. The two category lists are
+    /// needed as well as the union: moving from activation range to
+    /// indicator-only range must invalidate the cached Luau records even
+    /// though the union of candidates did not change.
     last_in_range: Vec<Ref>,
+    last_activation: Vec<Ref>,
+    last_indicators: Vec<Ref>,
+}
+
+/// The native range pre-filter's three views of the same candidates. Luau
+/// needs the union to evaluate both properties, while the category lists let
+/// the cache distinguish activation from indicator-only eligibility.
+struct PromptRanges {
+    all: Vec<Ref>,
+    activation: Vec<Ref>,
+    indicators: Vec<Ref>,
 }
 
 impl PromptGrid {
@@ -910,8 +925,14 @@ impl PromptGrid {
         }
         let range = rustudio_render::scene::f32_of(d.prop(r, "MaxActivationDistance"));
         let max_dist = range.unwrap_or(10.0);
+        let indicator_range = rustudio_render::scene::f32_of(d.prop(r, "MaxIndicatorDistance"));
+        let max_indicator_dist = indicator_range.unwrap_or(0.0);
         let enabled = !matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false)));
-        let cell = (pos.is_finite() && max_dist <= rustudio_core::mech::PROMPT_CELL_STUDS)
+        // Cell membership must cover the larger of the two ranges. Otherwise
+        // an indicator-only prompt can be assigned to a cell that `nearby`
+        // never visits when the character moves.
+        let max_range = max_dist.max(max_indicator_dist);
+        let cell = (pos.is_finite() && max_range <= rustudio_core::mech::PROMPT_CELL_STUDS)
             .then(|| Self::cell(pos));
         if let Some(cell) = cell {
             self.cells.entry(cell).or_default().insert(r);
@@ -928,6 +949,7 @@ impl PromptGrid {
                 ancestry,
                 pos,
                 max_dist,
+                max_indicator_dist,
                 enabled,
             },
         );
@@ -1054,25 +1076,40 @@ impl PromptGrid {
         out
     }
 
-    /// Filters cell-neighborhood candidates in Rust by `Enabled` and exact
-    /// `MaxActivationDistance` so out-of-range or disabled prompts never enter
-    /// Luau `__index` / `WorldToViewportPoint` loops.
-    fn filter_in_range(&self, candidates: &[Ref], origin: glam::Vec3) -> Vec<Ref> {
+    /// Filters cell-neighborhood candidates in Rust by `Enabled` and the two
+    /// Roblox range checks. Activation uses the reference's strict `<` test;
+    /// an indicator uses `<=`. The union is what Luau receives, while the
+    /// category lists make range transitions visible to its cache.
+    fn filter_ranges(&self, candidates: &[Ref], origin: glam::Vec3) -> PromptRanges {
+        let mut ranges = PromptRanges {
+            all: Vec::new(),
+            activation: Vec::new(),
+            indicators: Vec::new(),
+        };
         if !origin.is_finite() || candidates.is_empty() {
-            return Vec::new();
+            return ranges;
         }
-        candidates
-            .iter()
-            .copied()
-            .filter(|r| {
-                self.entries.get(r).is_some_and(|e| {
-                    e.enabled
-                        && e.pos.is_finite()
-                        && e.max_dist >= 0.0
-                        && (e.pos - origin).length_squared() <= e.max_dist * e.max_dist + 1e-3
-                })
-            })
-            .collect()
+        for &r in candidates {
+            let Some(e) = self.entries.get(&r) else { continue };
+            if !e.enabled || !e.pos.is_finite() {
+                continue;
+            }
+            let distance_squared = (e.pos - origin).length_squared();
+            let in_activation = e.max_dist > 0.0
+                && distance_squared < e.max_dist * e.max_dist;
+            let in_indicator = e.max_indicator_dist > 0.0
+                && distance_squared <= e.max_indicator_dist * e.max_indicator_dist;
+            if in_activation || in_indicator {
+                ranges.all.push(r);
+            }
+            if in_activation {
+                ranges.activation.push(r);
+            }
+            if in_indicator {
+                ranges.indicators.push(r);
+            }
+        }
+        ranges
     }
 }
 
@@ -1440,13 +1477,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "prompt_candidates",
         lua.create_function(move |lua, (workspace, origin): (Value, LVector3)| -> mlua::Result<(Value, bool)> {
-            // Return `nil` whenever zero enabled prompts are within
-            // `MaxActivationDistance` of `origin` (skipping Luau table creation
-            // and per-prompt `__index` / `WorldToViewportPoint` loops completely).
-            // When `last_cell == cell` and no prompt mark fired, we reuse
-            // `grid.last_candidates` and only run the O(candidates) Rust range
-            // check so walking into or out of range inside the same 32-stud cell
-            // always updates immediately.
+            // Return `nil` whenever zero enabled prompts are within either
+            // `MaxActivationDistance` or `MaxIndicatorDistance` of `origin`
+            // (skipping Luau table creation and per-prompt `__index` /
+            // `WorldToViewportPoint` loops completely). When `last_cell == cell`
+            // and no prompt mark fired, reuse `grid.last_candidates` and only
+            // run the O(candidates) Rust range checks. The category lists are
+            // compared too: activation -> indicator-only is a visible change
+            // even when the union of candidates stays identical.
             let finite = origin.0.is_finite();
             let cell = finite.then(|| PromptGrid::cell(origin.0));
             let (found, changed) = {
@@ -1456,31 +1494,42 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 if !sync_changed && cell.is_some() && grid.last_cell == cell {
                     rustudio_core::bench::add("prompt_grid_skips", 1.0, 1);
                     if grid.last_candidates.is_empty() {
+                        let changed = !grid.last_in_range.is_empty()
+                            || !grid.last_activation.is_empty()
+                            || !grid.last_indicators.is_empty();
                         grid.last_in_range.clear();
-                        return Ok((Value::Nil, false));
+                        grid.last_activation.clear();
+                        grid.last_indicators.clear();
+                        return Ok((Value::Nil, changed));
                     }
-                    let in_range = grid.filter_in_range(&grid.last_candidates, origin.0);
-                    if in_range.is_empty() {
-                        let was_non_empty = !grid.last_in_range.is_empty();
+                    let ranges = grid.filter_ranges(&grid.last_candidates, origin.0);
+                    let set_changed = ranges.all != grid.last_in_range
+                        || ranges.activation != grid.last_activation
+                        || ranges.indicators != grid.last_indicators;
+                    if ranges.all.is_empty() {
                         grid.last_in_range.clear();
-                        return Ok((Value::Nil, was_non_empty));
+                        grid.last_activation.clear();
+                        grid.last_indicators.clear();
+                        return Ok((Value::Nil, set_changed));
                     }
-                    let set_changed = in_range != grid.last_in_range;
                     if set_changed {
-                        grid.last_in_range = in_range.clone();
+                        grid.last_in_range = ranges.all.clone();
+                        grid.last_activation = ranges.activation.clone();
+                        grid.last_indicators = ranges.indicators.clone();
                     }
-                    (in_range, set_changed)
+                    (ranges.all, set_changed)
                 } else {
                     grid.last_cell = cell;
                     let near = grid.nearby(origin.0);
                     grid.last_candidates = near;
-                    let in_range = grid.filter_in_range(&grid.last_candidates, origin.0);
-                    if in_range.is_empty() {
-                        grid.last_in_range.clear();
+                    let ranges = grid.filter_ranges(&grid.last_candidates, origin.0);
+                    grid.last_in_range = ranges.all.clone();
+                    grid.last_activation = ranges.activation.clone();
+                    grid.last_indicators = ranges.indicators.clone();
+                    if ranges.all.is_empty() {
                         return Ok((Value::Nil, true));
                     }
-                    grid.last_in_range = in_range.clone();
-                    (in_range, true)
+                    (ranges.all, true)
                 }
             };
             let out = lua.create_table_with_capacity(found.len(), 0)?;
@@ -2517,6 +2566,47 @@ mod prompt_grid_tests {
         d.set_prop_live(model_part, ustr("CFrame"), Variant::CFrame(at(0.0, 0.0, 0.0)));
         grid.sync(&mut d, Some(ws));
         assert_eq!(grid.nearby(Vec3::ZERO), [pivot]);
+    }
+
+    #[test]
+    fn gui_prompt_grid_tracks_indicator_ranges_and_category_changes() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(5.0, 0.0, 0.0)));
+        let prompt = d.dom.insert(part, InstanceBuilder::new("ProximityPrompt")
+            .with_property("MaxActivationDistance", 5.0f32)
+            .with_property("MaxIndicatorDistance", 10.0f32));
+        let mut grid = PromptGrid::default();
+        grid.sync(&mut d, Some(ws));
+
+        // At the activation boundary the reference admits only the indicator:
+        // activation is strict, while a positive indicator range is inclusive.
+        let boundary = grid.filter_ranges(&[prompt], Vec3::ZERO);
+        assert_eq!(boundary.all, [prompt]);
+        assert!(boundary.activation.is_empty());
+        assert_eq!(boundary.indicators, [prompt]);
+
+        // The union stays unchanged when the same prompt becomes an activation
+        // candidate. The category lists are what make that transition visible
+        // to the Luau selection cache.
+        let inside = grid.filter_ranges(&[prompt], Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(inside.all, boundary.all);
+        assert_eq!(inside.activation, [prompt]);
+        assert_ne!(inside.activation, boundary.activation);
+        assert_eq!(inside.indicators, boundary.indicators);
+
+        // An indicator range larger than one grid cell must keep the prompt in
+        // the fallback set until both ranges shrink back into that cell.
+        let far_part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(96.0, 0.0, 0.0)));
+        let far = d.dom.insert(far_part, InstanceBuilder::new("ProximityPrompt")
+            .with_property("MaxActivationDistance", 1.0f32)
+            .with_property("MaxIndicatorDistance", 50.0f32));
+        d.mark_tree(far);
+        grid.sync(&mut d, Some(ws));
+        assert!(grid.nearby(Vec3::ZERO).contains(&far));
+        d.set_prop_live(far, ustr("MaxIndicatorDistance"), Variant::Float32(1.0));
+        grid.sync(&mut d, Some(ws));
+        assert!(!grid.nearby(Vec3::ZERO).contains(&far));
     }
 }
 
