@@ -44,44 +44,51 @@ impl Backend {
     }
 }
 
+/// 32-bit ARM builds run Luaur exclusively: the mlua C++ Luau backend
+/// does not support arm32, and the pure-Rust Luaur does. Every backend
+/// selection point below honours this over the env var and callers.
+pub const FORCE_LUAUR: bool = cfg!(target_arch = "arm");
+
 /// Default backend when `RUSTUDIO_VM` is unset (build-time selectable).
-pub const COMPILE_TIME_DEFAULT: Backend = if cfg!(feature = "default-luaur") {
+pub const COMPILE_TIME_DEFAULT: Backend = if FORCE_LUAUR || cfg!(feature = "default-luaur") {
     Backend::Luaur
 } else {
     Backend::Mlua
 };
+
+fn env_or_compile_default() -> Backend {
+    if FORCE_LUAUR {
+        Backend::Luaur
+    } else {
+        std::env::var("RUSTUDIO_VM")
+            .ok()
+            .and_then(|v| Backend::parse(&v))
+            .unwrap_or(COMPILE_TIME_DEFAULT)
+    }
+}
 
 /// Process-wide default backend, initialized once from `RUSTUDIO_VM`
 /// (`luaur` | `mlua`) and overridable before the first VM is created (UI toggle).
 static DEFAULT_BACKEND: OnceLock<Mutex<Backend>> = OnceLock::new();
 
 pub fn default_backend() -> Backend {
-    let lock = DEFAULT_BACKEND.get_or_init(|| {
-        let b = std::env::var("RUSTUDIO_VM")
-            .ok()
-            .and_then(|v| Backend::parse(&v))
-            .unwrap_or(COMPILE_TIME_DEFAULT);
-        Mutex::new(b)
-    });
+    let lock = DEFAULT_BACKEND.get_or_init(|| Mutex::new(env_or_compile_default()));
     *lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Overrides the process-wide default backend for VMs created afterwards.
 /// Existing `Lua` instances keep the backend they were created with.
 pub fn set_default_backend(backend: Backend) {
-    let lock = DEFAULT_BACKEND.get_or_init(|| {
-        let b = std::env::var("RUSTUDIO_VM")
-            .ok()
-            .and_then(|v| Backend::parse(&v))
-            .unwrap_or(COMPILE_TIME_DEFAULT);
-        Mutex::new(b)
-    });
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = backend;
+    let lock = DEFAULT_BACKEND.get_or_init(|| Mutex::new(env_or_compile_default()));
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = if FORCE_LUAUR { Backend::Luaur } else { backend };
 }
 
 /// Re-reads `RUSTUDIO_VM` (e.g. after Studio's `debug.rustudio.env` settings
 /// are applied) into the default backend used for newly created VMs.
 pub fn refresh_default_backend_from_env() {
+    if FORCE_LUAUR {
+        return;
+    }
     if let Some(b) = std::env::var("RUSTUDIO_VM").ok().and_then(|v| Backend::parse(&v)) {
         set_default_backend(b);
     }
@@ -153,6 +160,7 @@ impl Lua {
     }
 
     pub fn new_with_backend(backend: Backend) -> Lua {
+        let backend = if FORCE_LUAUR { Backend::Luaur } else { backend };
         let _guard = BackendGuard::enter(backend);
         match backend {
             Backend::Mlua => Lua::Mlua(mlua_c::Lua::new()),
