@@ -500,6 +500,17 @@ pub fn check_method_identity(lua: &Lua, class: &str, name: &str) -> mlua::Result
     Ok(())
 }
 
+/// Gate by a dump security tag directly. For members whose class the
+/// pinned dump does not have (the Full dump's tags drive those instead):
+/// the same legacy-bit decision `rule()` would have produced.
+pub fn check_security_tag(lua: &Lua, verb: &str, name: &str, tag: &str) -> mlua::Result<()> {
+    let bit = legacy_of(tag);
+    if bit != 0 {
+        check_identity(lua, verb, name, Req { legacy: bit, sandbox: 0 })?;
+    }
+    Ok(())
+}
+
 /// A global that wants a legacy capability (settings, PluginManager).
 /// rustudio's own Lua never calls either.
 pub fn check_global(lua: &Lua, name: &str) -> mlua::Result<()> {

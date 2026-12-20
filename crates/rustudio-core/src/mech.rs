@@ -91,6 +91,17 @@ pub const ALWAYS_SERVICES: &[&str] = &[
     "VoiceChatInternal",
     "ExperienceNotificationService",
     "AppStorageService",
+    // Third hidden-services batch (0.735 Full API dump): classes the
+    // pinned dump does not have at all, so GetService would error
+    // "not a valid Service name" without a DataModel child to find.
+    // Members dispatch through services_gated (Full-dump tags).
+    "AuroraScriptService",
+    "AuroraService",
+    "BulkImportService",
+    "DataModelPatchService",
+    "InternalSyncService",
+    "SnippetService",
+    "WrapDeformMeshProvider",
 ];
 pub const NEAR: f32 = 0.1;
 pub const FAR: f32 = 10_000.0;

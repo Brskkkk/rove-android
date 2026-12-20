@@ -92,6 +92,7 @@ pub fn canonical(key: &str) -> Option<&'static str> {
         "takeDamage" => "TakeDamage",
         "loadAnimation" => "LoadAnimation",
         "addItem" => "AddItem",
+        "loadAsset" => "LoadAsset",
         "service" | "getService" => "GetService",
         "findPartOnRay" => "FindPartOnRay",
         "findPartsInRegion3" => "FindPartsInRegion3",

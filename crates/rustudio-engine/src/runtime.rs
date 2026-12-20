@@ -11665,6 +11665,44 @@ mod tests {
     }
 
     #[test]
+    fn batch3_full_dump_services_gating() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Client));
+        rt.bind_globals().unwrap();
+        security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua.load(r#"
+            for _, cn in ipairs({"AuroraScriptService", "AuroraService", "BulkImportService", "DataModelPatchService", "InternalSyncService", "SnippetService", "WrapDeformMeshProvider"}) do
+                assert(game:GetService(cn) ~= nil, cn)
+            end
+            assert(game:GetService("DataModelPatchService"):GetLuaVersion() == "")
+            game:GetService("BulkImportService"):LaunchBulkImport()
+            assert(type(game:GetService("AccountService"):GetDeviceAccessToken()) == "string")
+            assert(type(game.Workspace:GetDebugId()) == "string")
+        "#).exec()
+        }).unwrap();
+        security::with_main_identity(&rt.lua, security::PLUGIN_IDENT, || {
+            rt.lua.load(r#"
+            local id = game.Workspace:GetDebugId()
+            assert(type(id) == "string" and #id > 0, id)
+            assert(game.Workspace:GetDebugId() == id)
+        "#).exec()
+        }).unwrap();
+        security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua.load(r#"
+            local ok, e = pcall(function() game:GetService("BulkImportService"):LaunchBulkImport() end)
+            assert(not ok and string.find(tostring(e), "RobloxScript", 1, true), e)
+            local ok2, e2 = pcall(function() return game:GetService("AccountService"):GetDeviceAccessToken() end)
+            assert(not ok2 and string.find(tostring(e2), "RobloxScript", 1, true), e2)
+            local ok3, e3 = pcall(function() return game.Workspace:GetDebugId() end)
+            assert(not ok3 and string.find(tostring(e3), "Plugin", 1, true), e3)
+            -- AuroraService's own members are ungated in the Full dump:
+            -- a game script gets the inert typed answer, not an error.
+            game:GetService("AuroraService"):StepPhysics()
+        "#).exec()
+        }).unwrap();
+    }
+
+    #[test]
     fn core_dialog_lookup_finds_nearest_workspace_part() {
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(Document::new_place(), RunMode::Client));
