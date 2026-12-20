@@ -407,7 +407,7 @@ impl ClientJoints {
                         .unwrap_or_else(|| "?".to_string());
                     let mut extra = String::new();
                     for k in ["C0", "Transform", "CFrame0"] {
-                        if let Some(x) = cframe(cd, r, ukey!(k)) {
+                        if let Some(x) = cframe(cd, r, rbx_dom_weak::ustr(k)) {
                             extra += &format!(" {k}=({:.2},{:.2},{:.2})", x.pos.x, x.pos.y, x.pos.z);
                         }
                     }
