@@ -2133,22 +2133,24 @@ mod tests {
         );
         d.mark_all();
 
+        fn pos(d: &Document, p: Ref) -> Vec3 {
+            cframe(d, p, ukey!("CFrame")).unwrap().pos
+        }
         let mut cj = ClientJoints::default();
         cj.solve_live_local(&mut d);
-        let pos = |p| cframe(&d, p, ukey!("CFrame")).unwrap().pos;
         // The values the cutscene script composes its camera from.
-        assert!((pos(anchor) - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-4, "anchor {:?}", pos(anchor));
-        assert!((pos(hrp) - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-4, "hrp {:?}", pos(hrp));
-        assert!((pos(cam) - Vec3::new(10.0, 25.0, 30.0)).length() < 1e-4, "cam {:?}", pos(cam));
+        assert!((pos(&d, anchor) - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-4, "anchor {:?}", pos(&d, anchor));
+        assert!((pos(&d, hrp) - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-4, "hrp {:?}", pos(&d, hrp));
+        assert!((pos(&d, cam) - Vec3::new(10.0, 25.0, 30.0)).length() < 1e-4, "cam {:?}", pos(&d, cam));
 
         // Per-step C0 write, as the recorded-frames cutscene does.
         d.dom.get_by_ref_mut(m6d).unwrap().properties.insert(ustr("C0"), Variant::CFrame(at(1.0, 5.0, 0.0)));
         d.mark_prop(m6d, ustr("C0"));
         cj.solve_live_local(&mut d);
-        assert!((pos(cam) - Vec3::new(11.0, 25.0, 30.0)).length() < 1e-4, "cam after C0 write {:?}", pos(cam));
+        assert!((pos(&d, cam) - Vec3::new(11.0, 25.0, 30.0)).length() < 1e-4, "cam after C0 write {:?}", pos(&d, cam));
         // The DOM reads themselves are untouched by the solve.
         let c0 = cframe(&d, m6d, ukey!("C0")).unwrap();
         assert!((c0.pos - Vec3::new(1.0, 5.0, 0.0)).length() < 1e-4, "C0 {:?}", c0.pos);
-        assert!((pos(anchor) - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-4, "anchor after {:?}", pos(anchor));
+        assert!((pos(&d, anchor) - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-4, "anchor after {:?}", pos(&d, anchor));
     }
 }
