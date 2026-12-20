@@ -141,6 +141,31 @@ M["LocalStorageService.WhenLoaded"] = function(self, fn)
 	task.spawn(fn)
 end
 
+------------------------------------------------------------ CookiesService
+-- The hidden per-DataModel cookie store (Studio CookiesService, a
+-- file-backed string map there; session-scoped here, like
+-- LocalStorageService above). The dump publishes no members for it, so
+-- the gate is the identity itself: game scripts (2) never see it.
+local cookies_identity = __rs_identity
+local cookies = {}
+local function cookies_check(name)
+	if cookies_identity() == 2 then
+		fail("The current thread cannot call '" .. name .. "' (lacking capability RobloxScript)")
+	end
+end
+M["CookiesService.GetValue"] = function(_, key)
+	cookies_check("GetValue")
+	return cookies[str_arg(key, 1)] or ""
+end
+M["CookiesService.SetValue"] = function(_, key, value)
+	cookies_check("SetValue")
+	cookies[str_arg(key, 1)] = tostring(value)
+end
+M["CookiesService.DeleteValue"] = function(_, key)
+	cookies_check("DeleteValue")
+	cookies[str_arg(key, 1)] = nil
+end
+
 ------------------------------------------------------------ StarterGui SetCore/GetCore registry
 -- name -> handler, and the identity of the CoreScript that registered it:
 -- a handler function runs on a thread at that identity (Roblox runs it in

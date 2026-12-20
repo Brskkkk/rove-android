@@ -68,6 +68,57 @@ pub const METHODS: &[(&str, &str)] = &[
     ("setTheme", "SystemThemeService"),
     ("setClassicThemeActive", "SystemThemeService"),
     ("setAppIcon", "SystemThemeService"),
+    // The hidden input-injection services (all members void; gated in the
+    // dump, inert here — see the dispatch arm).
+    ("Dump", "VirtualInputManager"),
+    ("HandleGamepadAxisInput", "VirtualInputManager"),
+    ("HandleGamepadButtonInput", "VirtualInputManager"),
+    ("HandleGamepadConnect", "VirtualInputManager"),
+    ("HandleGamepadDisconnect", "VirtualInputManager"),
+    ("SendAccelerometerEvent", "VirtualInputManager"),
+    ("SendGravityEvent", "VirtualInputManager"),
+    ("SendGyroscopeEvent", "VirtualInputManager"),
+    ("SendKeyEvent", "VirtualInputManager"),
+    ("SendMouseButtonEvent", "VirtualInputManager"),
+    ("SendMouseMoveDeltaEvent", "VirtualInputManager"),
+    ("SendMouseMoveEvent", "VirtualInputManager"),
+    ("SendMouseWheelEvent", "VirtualInputManager"),
+    ("SendScroll", "VirtualInputManager"),
+    ("SendTextInputCharacterEvent", "VirtualInputManager"),
+    ("SendTouchEvent", "VirtualInputManager"),
+    ("SetInputTypesToIgnore", "VirtualInputManager"),
+    ("StartPlaying", "VirtualInputManager"),
+    ("StartPlayingJSON", "VirtualInputManager"),
+    ("StartRecording", "VirtualInputManager"),
+    ("StopPlaying", "VirtualInputManager"),
+    ("StopRecording", "VirtualInputManager"),
+    ("sendRobloxEvent", "VirtualInputManager"),
+    ("sendThemeChangeEvent", "VirtualInputManager"),
+    ("WaitForInputEventsProcessed", "VirtualInputManager"),
+    ("Button1Down", "VirtualUser"),
+    ("Button1Up", "VirtualUser"),
+    ("Button2Down", "VirtualUser"),
+    ("Button2Up", "VirtualUser"),
+    ("CaptureController", "VirtualUser"),
+    ("ClickButton1", "VirtualUser"),
+    ("ClickButton2", "VirtualUser"),
+    ("MoveMouse", "VirtualUser"),
+    ("SetKeyDown", "VirtualUser"),
+    ("SetKeyUp", "VirtualUser"),
+    ("StartRecording", "VirtualUser"),
+    ("StopRecording", "VirtualUser"),
+    ("TypeKey", "VirtualUser"),
+    // ChangeHistoryService: wired to doc_history's chs_* engine.
+    ("FinishRecording", "ChangeHistoryService"),
+    ("GetCanRedo", "ChangeHistoryService"),
+    ("GetCanUndo", "ChangeHistoryService"),
+    ("IsRecordingInProgress", "ChangeHistoryService"),
+    ("Redo", "ChangeHistoryService"),
+    ("ResetWaypoints", "ChangeHistoryService"),
+    ("SetEnabled", "ChangeHistoryService"),
+    ("SetWaypoint", "ChangeHistoryService"),
+    ("TryBeginRecording", "ChangeHistoryService"),
+    ("Undo", "ChangeHistoryService"),
     ("RegisterSetCore", "StarterGui"),
     ("RegisterGetCore", "StarterGui"),
     ("GetRobloxVersion", "RunService"),
@@ -455,6 +506,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetItem", "LocalStorageService"),
     ("Flush", "LocalStorageService"),
     ("WhenLoaded", "LocalStorageService"),
+    ("GetValue", "CookiesService"),
+    ("SetValue", "CookiesService"),
+    ("DeleteValue", "CookiesService"),
     ("BindToSimulation", "RunService"),
     ("BindToAnimation", "RunService"),
     ("GetPredictionStatus", "RunService"),
@@ -601,6 +655,14 @@ pub const EVENTS: &[(&str, &str)] = &[
     // Connectable for CoreScripts even without a native theme provider; it
     // does not fire until such a provider is implemented.
     ("OnLuaThemeUpdated", "SystemThemeService"),
+    // ChangeHistoryService notifications (fired by chs_pump).
+    ("OnUndo", "ChangeHistoryService"),
+    ("OnRedo", "ChangeHistoryService"),
+    ("OnRecordingStarted", "ChangeHistoryService"),
+    ("OnRecordingFinished", "ChangeHistoryService"),
+    // VirtualInputManager completed operations (never fired: no recorder).
+    ("PlaybackCompleted", "VirtualInputManager"),
+    ("RecordingCompleted", "VirtualInputManager"),
     ("OnUserLayerLoadingStatusChanged", "IXPService"),
     ("OnBrowserTrackerLayerLoadingStatusChanged", "IXPService"),
     ("OnCreatorLayerLoadingStatusChanged", "IXPService"),
@@ -962,6 +1024,17 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             arg_str(args, 1, "string")?;
             Ok(MultiValue::new())
         }
+        ("ScriptContext", "CompressLuaApp" | "ReportLuaRequireCount" | "EnableCoverage") => {
+            security::check_method_identity(lua, owner, name)?;
+            Ok(MultiValue::new())
+        }
+        ("ScriptContext", "GetLuauHeapInstanceReferenceReport" | "GetLuauHeapMemoryReport" | "GetCoverageStats") => {
+            security::check_method_identity(lua, owner, name)?;
+            if name != "GetCoverageStats" {
+                let _ = arg_str(args, 1, "string")?;
+            }
+            ok(lua.create_table()?)
+        }
         ("DataModel", "DefineFastFlag" | "DefineFastInt" | "DefineFastString" | "GetFastFlag" | "GetFastInt" | "GetFastString" | "GetEngineFeature" | "SetFlagVersion" | "GetPlaySessionId")
         | ("ScriptContext", "AddCoreScriptLocal")
         | ("InsertService", "LoadLocalAsset" | "GetLocalFileContents")
@@ -969,7 +1042,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         | ("GuiService", "GetNotificationTypeList")
         | ("StarterGui", "RegisterSetCore" | "RegisterGetCore")
         | ("RunService", "GetRobloxVersion" | "GetCoreScriptVersion" | "SetRobloxGuiFocused" | "GetRobloxGuiFocused")
-        | ("MessageBusService" | "MessageBusConnection" | "LocalStorageService"
+        | ("MessageBusService" | "MessageBusConnection" | "LocalStorageService" | "CookiesService"
             | "IXPService" | "MemStorageService" | "MemStorageConnection"
             | "RbxAnalyticsService" | "SessionService" | "ExperienceService" | "AppUpdateService"
             | "PolicyService" | "SafetyService" | "PermissionsService"
@@ -1272,6 +1345,95 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("ExplorerServiceVisibilityService", _) => {
             let r = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
             ok(Value::Boolean(true))
+        }
+        // ------------------------------------------------ ChangeHistoryService
+        ("ChangeHistoryService", "Undo" | "Redo") => {
+            security::check_method_identity(lua, owner, name)?;
+            {
+                let mut w = world(lua)?;
+                if name == "Undo" {
+                    let _ = w.dm().undo();
+                } else {
+                    let _ = w.dm().redo();
+                }
+            }
+            chs_pump(lua)?;
+            Ok(MultiValue::new())
+        }
+        ("ChangeHistoryService", "GetCanUndo" | "GetCanRedo") => {
+            security::check_method_identity(lua, owner, name)?;
+            let v = {
+                let w = world(lua)?;
+                if name == "GetCanUndo" { w.d().chs_can_undo() } else { w.d().chs_can_redo() }
+            };
+            match v {
+                Some(n) => Ok(MultiValue::from_iter([Value::Boolean(true), s(lua, &n)?])),
+                None => Ok(MultiValue::from_iter([Value::Boolean(false), Value::Nil])),
+            }
+        }
+        ("ChangeHistoryService", "SetWaypoint") => {
+            security::check_method_identity(lua, owner, name)?;
+            let n = arg_str(args, 1, "string")?;
+            world(lua)?.dm().chs_set_waypoint(&n);
+            Ok(MultiValue::new())
+        }
+        ("ChangeHistoryService", "ResetWaypoints") => {
+            security::check_method_identity(lua, owner, name)?;
+            world(lua)?.dm().chs_reset();
+            Ok(MultiValue::new())
+        }
+        ("ChangeHistoryService", "SetEnabled") => {
+            security::check_method_identity(lua, owner, name)?;
+            let on = match arg(args, 1) {
+                Value::Boolean(b) => b,
+                _ => return Err(rt_err("Argument 1 must be a boolean")),
+            };
+            world(lua)?.dm().chs_set_enabled(on);
+            Ok(MultiValue::new())
+        }
+        ("ChangeHistoryService", "IsRecordingInProgress") => {
+            security::check_method_identity(lua, owner, name)?;
+            let id = match arg(args, 1) {
+                Value::String(v) => Some(v.to_str()?.to_string()),
+                _ => None,
+            };
+            ok(Value::Boolean(world(lua)?.d().chs_recording_in_progress(id.as_deref())))
+        }
+        ("ChangeHistoryService", "TryBeginRecording") => {
+            security::check_method_identity(lua, owner, name)?;
+            let n = arg_str(args, 1, "string")?;
+            let display = match arg(args, 2) {
+                Value::String(v) => Some(v.to_str()?.to_string()),
+                _ => None,
+            };
+            let id = world(lua)?.dm().chs_begin_recording(&n, display.as_deref());
+            chs_pump(lua)?;
+            match id {
+                Some(id) => ok(s(lua, &id)?),
+                None => ok(Value::Nil),
+            }
+        }
+        ("ChangeHistoryService", "FinishRecording") => {
+            security::check_method_identity(lua, owner, name)?;
+            let id = arg_str(args, 1, "string")?;
+            let op = match enum_arg(args, 2, "FinishRecordingOperation")? {
+                0 => rustudio_core::doc::FinishOp::Cancel,
+                1 => rustudio_core::doc::FinishOp::Commit,
+                _ => rustudio_core::doc::FinishOp::Append,
+            };
+            if let Err(e) = world(lua)?.dm().chs_finish_recording(&id, op) {
+                return Err(rt_err(e));
+            }
+            chs_pump(lua)?;
+            Ok(MultiValue::new())
+        }
+        // ------------------------------------------------ VirtualInputManager / VirtualUser
+        // Hidden input injection: every member is void in the dump and no
+        // synthetic input is wired yet, so for the identities the dump's
+        // gates admit (RobloxScript / LocalUser) these are inert no-ops.
+        ("VirtualInputManager" | "VirtualUser", _) => {
+            security::check_method_identity(lua, owner, name)?;
+            Ok(MultiValue::new())
         }
         ("NetworkReplicator", "GetPlayer") => ok(Value::Nil),
         ("NetworkServer", _) => Err(capability("call", name, "RobloxScript")),
@@ -1910,6 +2072,9 @@ M.RequestAsync = function(self, opts, priority, ct)
 	local okk, status, msg, headers, body = wait_for(id)
 	if not okk then fail(status) end
 	return { Success = status >= 200 and status < 300, StatusCode = status, StatusMessage = msg, Headers = headers, Body = body }
+end
+M.RequestLimitedAsync = function(self, opts)
+	return M.RequestAsync(self, opts)
 end
 "#;
 
@@ -3039,6 +3204,54 @@ fn deserialize(lua: &Lua, v: Value) -> mlua::Result<Table> {
         t.set(i + 1, inst_value(lua, r)?)?;
     }
     Ok(t)
+}
+
+/// The ChangeHistoryService instance, made on demand like GetService does:
+/// queued history events need a Ref to fire on, and an offline DataModel
+/// may not carry one.
+fn chs_instance(w: &mut World) -> Ref {
+    let root = w.d().dom.root_ref();
+    if let Some(r) = w.d().find_child(root, "ChangeHistoryService") {
+        return r;
+    }
+    let r = w
+        .dm()
+        .dom
+        .insert(root, rbx_dom_weak::InstanceBuilder::new("ChangeHistoryService").with_name("ChangeHistoryService"));
+    w.dm().mark_tree(r);
+    w.structure_changed = true;
+    r
+}
+
+/// Fires the CHS events doc_history queued (OnUndo / OnRedo / the recording
+/// pair), in order. Studio's plugin host pumps them after the calling code
+/// yields; the Lua CHS calls pump them here instead.
+fn chs_pump(lua: &Lua) -> mlua::Result<()> {
+    use rustudio_core::doc::HistoryEvent;
+    let mut w = world(lua)?;
+    let events = w.dm().take_history_events();
+    if events.is_empty() {
+        return Ok(());
+    }
+    let r = chs_instance(&mut w);
+    for ev in events {
+        match ev {
+            HistoryEvent::Undo(label) => w.fire(r, "OnUndo", vec![s(lua, &label)?]),
+            HistoryEvent::Redo(label) => w.fire(r, "OnRedo", vec![s(lua, &label)?]),
+            HistoryEvent::RecordingStarted { name, display } => {
+                let d = match display {
+                    Some(d) => s(lua, &d)?,
+                    None => Value::Nil,
+                };
+                w.fire(r, "OnRecordingStarted", vec![s(lua, &name)?, d]);
+            }
+            HistoryEvent::RecordingFinished { name, display, id, op } => {
+                let opv = enum_val(lua, "FinishRecordingOperation", op as u32)?;
+                w.fire(r, "OnRecordingFinished", vec![s(lua, &name)?, s(lua, &display)?, s(lua, &id)?, opv, Value::Nil]);
+            }
+        }
+    }
+    Ok(())
 }
 
 const SER_LUA: &str = r#"

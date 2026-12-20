@@ -74,6 +74,13 @@ pub const ALWAYS_SERVICES: &[&str] = &[
     // like SystemThemeService: the shipped reflection database may not
     // know it, and GetService must still find it.
     "SerializationService",
+    // The hidden input-injection services (Studio 0.735 decompile:
+    // DescribedCreatable<ServiceInstance> each): every member void and
+    // RobloxScriptSecurity / LocalUserSecurity gated in the dump, used by
+    // CoreScripts and test harnesses. Synthetic input is not wired yet;
+    // the services exist so GetService finds them, inert.
+    "VirtualInputManager",
+    "VirtualUser",
 ];
 pub const NEAR: f32 = 0.1;
 pub const FAR: f32 = 10_000.0;

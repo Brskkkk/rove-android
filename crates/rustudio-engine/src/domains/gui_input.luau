@@ -2949,6 +2949,17 @@ end
 methods["GamepadService.DisableGamepadCursor"] = function(self)
     if self.GamepadCursorEnabled then __rs_set_raw(self, "GamepadCursorEnabled", false) end
 end
+local gamepad_cursor_position = Vector2.zero
+methods["GamepadService.GetGamepadCursorPosition"] = function(self)
+    return gamepad_cursor_position
+end
+methods["GamepadService.SetGamepadCursorPosition"] = function(self, position)
+    if typeof(position) ~= "Vector2" then error("Unable to cast value to Vector2", 0) end
+    gamepad_cursor_position = position
+end
+methods["GamepadService.AutoSelectGui"] = function(self)
+    -- Selection stays with GuiService; a headless cursor selects nothing.
+end
 do
 local function pad_index(t)
     if typeof(t) ~= "EnumItem" then return nil end

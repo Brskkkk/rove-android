@@ -274,6 +274,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         "MessageBusService"
             | "MessageBusConnection"
             | "LocalStorageService"
+            | "CookiesService"
             | "StarterGui"
             | "RunService"
             | "IXPService"

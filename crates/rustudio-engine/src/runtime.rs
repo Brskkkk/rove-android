@@ -11459,6 +11459,94 @@ mod tests {
     }
 
     #[test]
+    fn virtual_services_and_cookies_hidden_from_game_scripts() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Client));
+        rt.bind_globals().unwrap();
+        security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua
+                .load(r#"
+            local vim = game:GetService("VirtualInputManager")
+            local vu = game:GetService("VirtualUser")
+            assert(vim ~= nil and vu ~= nil, "hidden input services must exist in every DataModel")
+            vim:SendKeyEvent(true, Enum.KeyCode.A, false, nil)
+            vim:SendMouseMoveEvent(10, 20, nil)
+            vim:WaitForInputEventsProcessed()
+            vu:Button1Down(Vector2.zero)
+            vu:SetKeyDown(Enum.KeyCode.W)
+            local sc = game:GetService("ScriptContext")
+            assert(type(sc:GetLuauHeapMemoryReport("x")) == "table")
+            sc:CompressLuaApp()
+            local cookies = game:GetService("CookiesService")
+            assert(cookies ~= nil)
+            assert(cookies:GetValue("missing") == "")
+            cookies:SetValue("k", "v")
+            assert(cookies:GetValue("k") == "v")
+            cookies:DeleteValue("k")
+            assert(cookies:GetValue("k") == "")
+            virtual_probe_vim = vim
+            virtual_probe_vu = vu
+            cookies_probe = cookies
+        "#)
+                .exec()
+        })
+        .unwrap();
+        // Game scripts see the services but every member is gated: the
+        // cached references confer nothing.
+        security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua
+                .load(r#"
+            assert(game:GetService("VirtualInputManager") ~= nil)
+            local ok, e = pcall(function() return virtual_probe_vim:SendKeyEvent(true, Enum.KeyCode.A, false, nil) end)
+            assert(not ok and string.find(tostring(e), "lacking capability RobloxScript", 1, true), e)
+            local ok2, e2 = pcall(function() return virtual_probe_vu:Button1Down(Vector2.zero) end)
+            assert(not ok2 and string.find(tostring(e2), "lacking capability LocalUser", 1, true), e2)
+            local ok3, e3 = pcall(function() return cookies_probe:GetValue("k") end)
+            assert(not ok3 and string.find(tostring(e3), "lacking capability RobloxScript", 1, true), e3)
+        "#)
+                .exec()
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn change_history_service_lua_wiring() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Client));
+        rt.bind_globals().unwrap();
+        security::with_main_identity(&rt.lua, security::PLUGIN_IDENT, || {
+            rt.lua
+                .load(r#"
+            local chs = game:GetService("ChangeHistoryService")
+            local log = {}
+            chs.OnRecordingStarted:Connect(function(name) table.insert(log, "started:" .. tostring(name)) end)
+            chs.OnRecordingFinished:Connect(function(name, display, id, op) table.insert(log, "finished:" .. tostring(name) .. ":" .. tostring(op)) end)
+            local id = chs:TryBeginRecording("Rec", "Display Rec")
+            assert(type(id) == "string", id)
+            assert(chs:TryBeginRecording("Again") == nil, "one recording at a time")
+            assert(chs:IsRecordingInProgress() == true)
+            assert(chs:IsRecordingInProgress(id) == true)
+            assert(chs:IsRecordingInProgress("bogus") == false)
+            chs:FinishRecording(id, Enum.FinishRecordingOperation.Commit)
+            assert(#log == 2 and log[1] == "started:Rec" and log[2]:sub(1, 17) == "finished:Rec:Enum", table.concat(log, ","))
+            local ok, e = pcall(function() chs:FinishRecording(id, Enum.FinishRecordingOperation.Cancel) end)
+            assert(not ok and string.find(tostring(e), "No recording in progress", 1, true), e)
+            local can_do, do_name = chs:GetCanUndo()
+            assert(type(can_do) == "boolean" and (do_name == nil or type(do_name) == "string"))
+            local can_re, re_name = chs:GetCanRedo()
+            assert(type(can_re) == "boolean" and (re_name == nil or type(re_name) == "string"))
+            chs:SetEnabled(false)
+            assert(chs:GetCanUndo() == false, "SetEnabled(false) clears the history")
+            chs:SetEnabled(true)
+            chs:Undo()
+            chs:Redo()
+        "#)
+                .exec()
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn core_dialog_lookup_finds_nearest_workspace_part() {
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(Document::new_place(), RunMode::Client));

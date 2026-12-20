@@ -337,6 +337,9 @@ pub const METHODS: &[(&str, &str)] = &[
     // Gamepad / haptics / VR
     ("DisableGamepadCursor", "GamepadService"),
     ("EnableGamepadCursor", "GamepadService"),
+    ("AutoSelectGui", "GamepadService"),
+    ("GetGamepadCursorPosition", "GamepadService"),
+    ("SetGamepadCursorPosition", "GamepadService"),
     ("GetMotor", "HapticService"),
     ("IsMotorSupported", "HapticService"),
     ("IsVibrationSupported", "HapticService"),
@@ -372,6 +375,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
 /// Events this domain fires (the rest of its classes' events were already
 /// known to runtime_ext.rs; gui_input.luau fires many of those too).
 pub const EVENTS: &[(&str, &str)] = &[
+    ("GamepadThumbstick1Changed", "GamepadService"),
     ("DeviceAccelerationChanged", "UserInputService"),
     ("DeviceGravityChanged", "UserInputService"),
     ("TouchDrag", "UserInputService"),
