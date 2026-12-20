@@ -20,9 +20,9 @@
 //!   single-storage simplification, as Diagonal/MaxAxisFieldOfView do).
 //! - GetRoll / SetRoll (Studio 0.735 Camera::getRoll/setRoll): a roll
 //!   float stored on the camera; SetRoll outside Scriptable logs and
-//!   stores 0. Reported back, not yet applied to the render camera
-//!   (that application is play-side). GetRenderCFrame reads the stored
-//!   CFrame, which the play loop keeps equal to the rendered frame.
+//!   stores 0. The play loop applies it (roll_for) to the render camera
+//!   for Scriptable cameras. GetRenderCFrame reads the stored CFrame,
+//!   which the play loop keeps equal to the rendered frame.
 //! - ProjectionType / OrthographicMode / OrthographicSize / ViewStretch:
 //!   kept and read back (defaults Perspective, Vertical, 35, 1 — 35 as
 //!   Instance.new reads in Studio 0.748, doc::constructor_default;
@@ -59,6 +59,13 @@ struct Interp {
 thread_local! {
     static INTERP: RefCell<HashMap<(u64, Ref), Interp>> = RefCell::new(HashMap::new());
     static ROLL: RefCell<HashMap<(u64, Ref), f32>> = RefCell::new(HashMap::new());
+}
+
+/// The roll `SetRoll` stored for this camera in this document (0 if none).
+/// The play loop applies it to the render camera for Scriptable cameras
+/// (Studio applies Camera's roll in its render prep).
+pub fn roll_for(doc_id: u64, cam: Ref) -> f32 {
+    ROLL.with(|m| m.borrow().get(&(doc_id, cam)).copied().unwrap_or(0.0))
 }
 
 fn aspect(lua: &Lua, cam: Ref) -> mlua::Result<f32> {

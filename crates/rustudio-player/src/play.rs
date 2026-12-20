@@ -8333,14 +8333,22 @@ impl Game {
                 )
             });
             let stretch = f32_of(cd.prop(cam, "ViewStretch")).unwrap_or(1.0);
-            Some((xf, fov, ortho, stretch))
+            let roll = (rustudio_render::scene::enum_u32(cd.prop(cam, "CameraType")) == Some(6))
+                .then(|| rustudio_engine::runtime::domains::world::camera::roll_for(cd.id, cam))
+                .unwrap_or(0.0);
+            Some((xf, fov, ortho, stretch, roll))
         });
-        if let Some((xf, fov, ortho, stretch)) = client_cam {
+        if let Some((xf, fov, ortho, stretch, roll)) = client_cam {
             self.cam.ortho = ortho;
             self.cam.stretch = stretch;
             let look = -xf.rot.z_axis;
             self.cam.pos = xf.pos;
-            self.cam.set_rotation(xf.rot);
+            let rot = if roll != 0.0 {
+                xf.rot * glam::Mat3::from_quat(glam::Quat::from_axis_angle(glam::Vec3::Z, roll))
+            } else {
+                xf.rot
+            };
+            self.cam.set_rotation(rot);
             self.cam.focus = xf.pos + look * 10.0;
             self.cam.fov_deg = fov;
             self.cam.mode = CameraMode::Fly;

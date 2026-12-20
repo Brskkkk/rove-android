@@ -63,6 +63,10 @@ pub const ALWAYS_SERVICES: &[&str] = &[
     "Teams",
     "SoundService",
     "TextChatService",
+    // The hidden theme service: a ServiceInstance in every DataModel (Studio
+    // 0.735 decompile), read by CoreGui and the app shell. It is absent from
+    // the public API dump, so it must be made here like Workspace is.
+    "SystemThemeService",
 ];
 pub const NEAR: f32 = 0.1;
 pub const FAR: f32 = 10_000.0;

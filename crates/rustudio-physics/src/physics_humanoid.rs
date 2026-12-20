@@ -2382,8 +2382,12 @@ impl Physics {
                 let Some(ctl) = hb.ctl.as_mut() else { continue };
                 let step = ctl.step;
                 if let Some(v) = ctl.swim {
+                    // The measured swim velocity write replaces the move
+                    // force, but Studio's orientation PD still applies.
+                    let tau = ctl.hum.swim_orientation_torque(&body, lvl as u32, h);
                     if let Some(b) = self.world.bodies.get_mut(handle) {
                         b.set_linvel(rv(v), true);
+                        b.add_torque(rv(tau), true);
                         if b.gravity_scale() != 0.0 {
                             b.set_gravity_scale(0.0, true);
                         }
@@ -2504,8 +2508,16 @@ impl Physics {
             let Some(ctl) = hb.ctl.as_mut() else { continue };
             let step = ctl.step;
             if let Some(v) = ctl.swim {
+                // See the level path above: velocity write plus the
+                // orientation PD torque, scaled like the force path.
+                let (tau, scale) = if two {
+                    (ctl.hum.swim_orientation_torque(&body, 2, h), 2.0)
+                } else {
+                    (ctl.hum.swim_orientation_torque(&body, 1, h), 1.0)
+                };
                 if let Some(b) = self.world.bodies.get_mut(handle) {
                     b.set_linvel(rv(v), true);
+                    b.add_torque(rv(tau * scale), true);
                     if b.gravity_scale() != 0.0 {
                         b.set_gravity_scale(0.0, true);
                     }

@@ -1087,6 +1087,17 @@ impl Humanoid {
         Force { force: self.jump_dir * -b.fext.y, torque: Vec3::ZERO, floor, dv: self.jump_dir * need }
     }
 
+    /// Swimming's orientation PD torque (Studio Swimming::onComputeForceImpl,
+    /// see SWIM_BAL_*): the gains follow |vDes|² and run through Balancing;
+    /// enter() resets both gains on the next state change. The player's
+    /// measured swim path (physics_humanoid.rs) applies the same torque.
+    pub fn swim_orientation_torque(&mut self, b: &Body, n: u32, hs: f32) -> Vec3 {
+        let moving = self.v_target.length_squared() >= 5.0;
+        self.bal_p = if moving { SWIM_BAL_P_MOVE } else { SWIM_BAL_P_STILL };
+        self.bal_d = if moving { SWIM_BAL_D_MOVE } else { SWIM_BAL_D_STILL };
+        self.balancing(b, n, hs)
+    }
+
     /// Swimming's force: 35·m·(vDes − v), per-axis limits; a jump press
     /// adds the unclamped +500·m upward force (Studio: a second
     /// accumulateForceAtBranchCofm, and the press is consumed so the
@@ -1102,12 +1113,8 @@ impl Humanoid {
             f.y += SWIM_JUMP_FORCE * b.mass;
         }
         // Studio also accumulates an orientation PD torque so the swimmer
-        // stays upright (see SWIM_BAL_*); enter() resets the gains on the
-        // next state change.
-        let moving = self.v_target.length_squared() >= 5.0;
-        self.bal_p = if moving { SWIM_BAL_P_MOVE } else { SWIM_BAL_P_STILL };
-        self.bal_d = if moving { SWIM_BAL_D_MOVE } else { SWIM_BAL_D_STILL };
-        let torque = self.balancing(b, n, hs);
+        // stays upright (see SWIM_BAL_*).
+        let torque = self.swim_orientation_torque(b, n, hs);
         Force { force: f, torque, ..Default::default() }
     }
 }
