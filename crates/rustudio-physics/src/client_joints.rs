@@ -372,6 +372,50 @@ impl ClientJoints {
         self.solve_remote_physics_assemblies(doc, &marks, local_model);
         self.solve_rest(doc, |d, r| d.replicated_peer.contains_key(&r), marks);
         doc.discard_marks_for(doc::Reader::ClientJoints);
+        self.diagnostic_camera_rig(doc);
+    }
+
+    /// TEMPORARY DIAGNOSTIC (remove after the cutscene investigation):
+    /// every 30th solve, dump the DOM poses of any rig whose model name
+    /// contains "Camera" — its parts' CFrames and its joints' frames — so a
+    /// log captured during a broken cutscene shows which value Lua is
+    /// composing its camera from.
+    fn diagnostic_camera_rig(&self, cd: &Document) {
+        if self.frame % 30 != 0 {
+            return;
+        }
+        let pos = |r: Ref| match cframe(cd, r, ukey!("CFrame")) {
+            Some(x) => format!("({:.2},{:.2},{:.2})", x.pos.x, x.pos.y, x.pos.z),
+            None => "?".to_string(),
+        };
+        for &(model, _root) in &self.rigs {
+            let Some(mi) = cd.dom.get_by_ref(model) else { continue };
+            if !mi.name.as_str().to_lowercase().contains("camera") {
+                continue;
+            }
+            eprintln!("CAMDIAG rig {} root={}", mi.name, pos(_root));
+            for i in cd.dom.descendants_of(model) {
+                let r = i.referent();
+                let cls = i.class.as_str();
+                if doc::is_a(cls, "BasePart") {
+                    eprintln!("CAMDIAG part {} {} at={} anchored={}", cls, i.name, pos(r),
+                        matches!(cd.prop_key(r, ukey!("Anchored")), Some(Variant::Bool(true))));
+                } else if matches!(cls, "Motor6D" | "Motor" | "WeldConstraint" | "Weld") {
+                    let ends = rustudio_core::body::joint_parts(cd, r)
+                        .map(|(a, b)| format!("{}@{} -> {}@{}", cd.dom.get_by_ref(a).map(|x| x.name.clone()).unwrap_or_default(), pos(a),
+                            cd.dom.get_by_ref(b).map(|x| x.name.clone()).unwrap_or_default(), pos(b)))
+                        .unwrap_or_else(|| "?".to_string());
+                    let mut extra = String::new();
+                    for k in ["C0", "Transform", "CFrame0"] {
+                        if let Some(x) = cframe(cd, r, ukey!(k)) {
+                            extra += &format!(" {k}=({:.2},{:.2},{:.2})", x.pos.x, x.pos.y, x.pos.z);
+                        }
+                    }
+                    eprintln!("CAMDIAG joint {} {} {} enabled={}{}", cls, i.name, ends,
+                        rustudio_core::body::joint_enabled(cd, r), extra);
+                }
+            }
+        }
     }
 
     /// Server-side rigs that physics / NPC humanoids do not pose themselves
