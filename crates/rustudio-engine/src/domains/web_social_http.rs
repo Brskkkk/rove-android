@@ -68,6 +68,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("CanSendCallInviteAsync", "SocialService"),
     ("CanPromptOptInAsync", "ExperienceNotificationService"),
     ("PromptOptIn", "ExperienceNotificationService"),
+    ("InvokeOptInPromptClosed", "ExperienceNotificationService"),
     ("CanViewBrandProjectAsync", "PolicyService"),
     ("GetUsersPriceLevelsAsync", "MarketplaceService"),
     ("GetUserSubscriptionDetailsAsync", "MarketplaceService"),
@@ -116,6 +117,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetUserInfosByUserIdsAsync", "UserService"),
     ("GetUserFromGlobalUserIdAsync", "UserService"),
     ("InternalRequestReviewableContentReviewAsync", "ModerationService"),
+    ("CreateReviewableContentAsync", "ModerationService"),
 ];
 fn id(a: &mlua::Table, k: usize) -> mlua::Result<u64> {
     let n = a.get::<f64>(k)?;

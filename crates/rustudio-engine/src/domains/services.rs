@@ -509,6 +509,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetValue", "CookiesService"),
     ("SetValue", "CookiesService"),
     ("DeleteValue", "CookiesService"),
+    ("GetContentMemoryData", "MeshContentProvider"),
+    ("OnNotificationUpdateFromPlugin", "RibbonNotificationService"),
+    ("HideNotification", "ToastNotificationService"),
+    ("ShowNotification", "ToastNotificationService"),
     ("BindToSimulation", "RunService"),
     ("BindToAnimation", "RunService"),
     ("GetPredictionStatus", "RunService"),
@@ -663,6 +667,13 @@ pub const EVENTS: &[(&str, &str)] = &[
     // VirtualInputManager completed operations (never fired: no recorder).
     ("PlaybackCompleted", "VirtualInputManager"),
     ("RecordingCompleted", "VirtualInputManager"),
+    ("AllNotificationsReadFromRibbon", "RibbonNotificationService"),
+    ("NewNotificationFromRibbon", "RibbonNotificationService"),
+    ("NotificationReadFromRibbon", "RibbonNotificationService"),
+    ("ToggleNotificationTray", "RibbonNotificationService"),
+    ("ConnectionAccepted", "NetworkClient"),
+    ("ConnectionFailed", "NetworkClient"),
+    ("StoreWasCleared", "LocalStorageService"),
     ("OnUserLayerLoadingStatusChanged", "IXPService"),
     ("OnBrowserTrackerLayerLoadingStatusChanged", "IXPService"),
     ("OnCreatorLayerLoadingStatusChanged", "IXPService"),
@@ -1434,6 +1445,41 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("VirtualInputManager" | "VirtualUser", _) => {
             security::check_method_identity(lua, owner, name)?;
             Ok(MultiValue::new())
+        }
+        // ------------------------------------------------ second hidden batch
+        ("MeshContentProvider", "GetContentMemoryData") => {
+            security::check_method_identity(lua, owner, name)?;
+            // No mesh cache accounting offline: an empty report.
+            ok(lua.create_table()?)
+        }
+        ("RibbonNotificationService", "OnNotificationUpdateFromPlugin") => {
+            security::check_method_identity(lua, owner, name)?;
+            let _ = arg_str(args, 1, "string")?;
+            let _ = arg_str(args, 2, "string")?;
+            Ok(MultiValue::new())
+        }
+        ("ToastNotificationService", "HideNotification" | "ShowNotification") => {
+            security::check_method_identity(lua, owner, name)?;
+            // Toasts are app-shell UI; there is no renderer in-game.
+            let _ = arg_str(args, 1, "string")?;
+            if name == "ShowNotification" {
+                let _ = arg_str(args, 2, "string")?;
+            }
+            Ok(MultiValue::new())
+        }
+        ("NetworkServer", "EncryptStringForPlayerId") => {
+            let plain = arg_str(args, 1, "string")?;
+            let pid = match arg(args, 2) {
+                Value::Integer(n) => n,
+                Value::Number(n) => n as i64,
+                _ => return Err(rt_err("Argument 2 missing or nil")),
+            };
+            // No per-player session key exists here: a deterministic
+            // stand-in (playerId-keyed XOR, base64) for Studio's
+            // server-side ciphertext.
+            let key = pid.to_le_bytes();
+            let enc: Vec<u8> = plain.bytes().enumerate().map(|(i, b)| b ^ key[i % 8]).collect();
+            ok(s(lua, &encoding::base64_encode(&enc))?)
         }
         ("NetworkReplicator", "GetPlayer") => ok(Value::Nil),
         ("NetworkServer", _) => Err(capability("call", name, "RobloxScript")),

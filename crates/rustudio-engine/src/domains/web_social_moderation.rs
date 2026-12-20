@@ -16,11 +16,27 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let method: mlua::Function = lua
         .load(REVIEW)
         .set_name("=rustudio.web_social.moderation")
+        .call(ctx.clone())?;
+    // Traced like REVIEW above: a fresh key is returned, nothing is
+    // created or uploaded.
+    let create: mlua::Function = lua
+        .load(CREATE)
+        .set_name("=rustudio.web_social.moderation_create")
         .call(ctx)?;
-    lua.globals()
-        .get::<Table>("__rs_lua_methods")?
-        .set("InternalRequestReviewableContentReviewAsync", method)
+    let methods: Table = lua.globals().get("__rs_lua_methods")?;
+    methods.set("InternalRequestReviewableContentReviewAsync", method)?;
+    methods.set("CreateReviewableContentAsync", create)
 }
+const CREATE: &str = r#"
+local ctx=...
+return function(service,config)
+    if type(config)~='table'then error('Argument 1 missing or nil',0)end
+    local server=ctx.server and ctx.server()or(not ctx.server and game:GetService('RunService'):IsServer())
+    if not server then error('CreateReviewableContentAsync() can only be called on the server',0)end
+    local key=ctx.guid and ctx.guid()or game:GetService('HttpService'):GenerateGUID(false)
+    return key
+end
+"#;
 const REVIEW: &str = r#"
 local ctx=...
 return function(service,config)

@@ -132,6 +132,9 @@ end
 local function fail(service,message)
     ctx.log(message);ctx.emit(service,'OptInPromptClosed')
 end
+module.methods.InvokeOptInPromptClosed=function(service)
+    if active then module.close(active.token) end
+end
 module.methods.PromptOptIn=function(service)
     if not ctx.client() then error('ExperienceNotificationService:PromptOptIn can only be executed by a local script',0) end
     local id=universe()

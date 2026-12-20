@@ -11547,6 +11547,43 @@ mod tests {
     }
 
     #[test]
+    fn batch2_hidden_services_gating() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Client));
+        rt.bind_globals().unwrap();
+        security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua.load(r#"
+            assert(game:GetService("MeshContentProvider") ~= nil)
+            assert(game:GetService("RibbonNotificationService") ~= nil)
+            assert(game:GetService("ToastNotificationService") ~= nil)
+            assert(game:GetService("VoiceChatInternal") ~= nil)
+            assert(game:GetService("ExperienceNotificationService") ~= nil)
+            assert(game:GetService("AppStorageService") ~= nil)
+            assert(type(game:GetService("MeshContentProvider"):GetContentMemoryData()) == "table")
+            game:GetService("ToastNotificationService"):ShowNotification("hi", "id1")
+            game:GetService("ToastNotificationService"):HideNotification("id1")
+            game:GetService("RibbonNotificationService"):OnNotificationUpdateFromPlugin("a", "b")
+            assert(game:GetService("VoiceChatService"):getInternalSessionId() == "")
+            assert(game:GetService("VoiceChatInternal"):GetChannelId() == "")
+            mesh_probe = game:GetService("MeshContentProvider")
+            toast_probe = game:GetService("ToastNotificationService")
+        "#).exec()
+        }).unwrap();
+        security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua.load(r#"
+            local ok, e = pcall(function() return mesh_probe:GetContentMemoryData() end)
+            assert(not ok and string.find(tostring(e), "lacking capability RobloxScript", 1, true), e)
+            local ok2, e2 = pcall(function() toast_probe:ShowNotification("hi", "id1") end)
+            assert(not ok2 and string.find(tostring(e2), "lacking capability RobloxScript", 1, true), e2)
+            -- EncryptStringForPlayerId is ungated in Studio's dump: a game
+            -- script gets its (stand-in) ciphertext string.
+            local s = game:GetService("NetworkServer"):EncryptStringForPlayerId("secret", 12345)
+            assert(type(s) == "string" and #s > 0 and s ~= "secret")
+        "#).exec()
+        }).unwrap();
+    }
+
+    #[test]
     fn core_dialog_lookup_finds_nearest_workspace_part() {
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(Document::new_place(), RunMode::Client));

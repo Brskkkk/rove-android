@@ -81,6 +81,16 @@ pub const ALWAYS_SERVICES: &[&str] = &[
     // the services exist so GetService finds them, inert.
     "VirtualInputManager",
     "VirtualUser",
+    // Second hidden-services batch (0.735 decompiles): per-DataModel
+    // services behind RobloxScriptSecurity members, used by CoreScript
+    // diagnostics / notification UI. Present so GetService finds them in
+    // the shipped app too; members are gated stubs or no-ops.
+    "MeshContentProvider",
+    "RibbonNotificationService",
+    "ToastNotificationService",
+    "VoiceChatInternal",
+    "ExperienceNotificationService",
+    "AppStorageService",
 ];
 pub const NEAR: f32 = 0.1;
 pub const FAR: f32 = 10_000.0;
