@@ -111,6 +111,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     return Ok((true,inst_value(lua,r)?,None));
                 }
                 let mut tmp=rustudio_core::doc::Document::decode(load::model_bytes(&bytes)).map_err(|e|rt_err(format!("Asset {id} could not be decoded: {e}")))?;
+                // Sterilize (Studio InsertService): scripts are stripped from a
+                // loaded asset so catalog models arrive as inert instances.
+                let scripts:Vec<_>=tmp.dom.descendants_of(tmp.root()).filter(|i|i.class=="Script"||i.class=="LocalScript"||i.class=="ModuleScript").map(|i|i.referent()).collect();
+                if !scripts.is_empty(){tmp.remove(&scripts);}
                 let r=crate::runtime::ext::create_any(lua,"Model")?;
                 let mut w=world(lua)?;
                 for child in tmp.root().children().to_vec(){tmp.transfer(child,&mut w.dm().dom,r);}

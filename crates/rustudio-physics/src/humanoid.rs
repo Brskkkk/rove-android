@@ -65,8 +65,9 @@ pub const SOLID_FLOOR_MASS_MULT: f32 = 5.0;
 /// Yaw servo prediction clamp (.rdata Studio):
 /// only the substep prediction reads it; the torque uses the raw value.
 pub const YAW_ALPHA_MAX: f32 = 5000.0;
-/// Freefall yaw clamp (.rdata Studio).
-pub const AIR_YAW_ALPHA_MAX: f32 = 160_000.0;
+/// Freefall yaw torque clamp (.rdata Studio): on the torque, after the
+/// inertia is applied (Freefall::onComputeForceImpl).
+pub const AIR_YAW_TORQUE_MAX: f32 = 160_000.0;
 /// Balancing: Balancing ctor Studio P 7000 / D 100 (Running, Climbing
 /// inherit it), Landed ctor Studio 7500 / 50, Freefall ctor Studio P
 /// 5000, GettingUp ctor Studio 2250 / 50 (its Balancing(5000, 300) base
@@ -732,7 +733,22 @@ impl Humanoid {
                 f.torque += tau;
                 f
             }
-            State::GettingUp => Force { torque: self.balancing(b, n, hs), ..Default::default() },
+            State::GettingUp => {
+                // Studio GettingUp::onSimulatorStepImpl: with the state
+                // timer in (−4.5, −3.5) s it runs
+                // Balancing::getContactRepelForceInBalancing and schedules
+                // the force threadsafe — the push that frees a character
+                // stuck tipped against geometry, which the balancing torque
+                // alone never does. Rove's timer counts down from 0 on
+                // entry, so the window is literal; the step runs before
+                // the force, so the repel (and its S) come first.
+                let repel = if self.timer > -4.5 && self.timer < -3.5 {
+                    self.unstick(b)
+                } else {
+                    Vec3::ZERO
+                };
+                Force { force: repel, torque: self.balancing(b, n, hs), ..Default::default() }
+            }
             State::Freefall => self.freefall_force(b, n, hs),
             // Jumping divides by the solve's dt (Studio: h·k), not the substep.
             State::Jumping => self.jumping_force(b, inp, hs * n.max(1) as f32),
@@ -975,9 +991,10 @@ impl Humanoid {
         Force { force, torque, floor: floor_force, dv: Vec3::ZERO }
     }
 
-    /// Only Freefall's unstick force inspects the contact points.
+    /// Only the unstick force (Freefall's every force, GettingUp's
+    /// windowed step) inspects the contact points.
     pub(crate) fn needs_force_contacts(&self, body_y: f32) -> bool {
-        self.state == State::Freefall
+        matches!(self.state, State::Freefall | State::GettingUp)
             && self.unstick_y - body_y <= UNSTICK_MIN_FALL
             && (self.timer - self.unstick_t).abs() > UNSTICK_MAX_TIME
     }
@@ -988,9 +1005,11 @@ impl Humanoid {
     /// growing 0.1 a call to MaximumUnstickForceInGs (4); falling resets the
     /// mark and decays Gs × UnstickForceDecayInTenths (9) / 10 to 0 under
     /// UnstickForceEpsilonInHundredths (1) / 100. Also leaves the contacts'
-    /// average normal in S.
+    /// average normal in S, kept across calls until contacts are gathered
+    /// again (Studio writes S only then; enter() zeroes it, the ctor).
     fn unstick(&mut self, b: &Body) -> Vec3 {
-        self.contact_n = Vec3::ZERO;
+        // S is not cleared here: Studio overwrites it only when contacts
+        // are gathered, so the last average normal stands (see above).
         let y = b.pos.y;
         if self.unstick_y - y <= UNSTICK_MIN_FALL {
             self.unstick_gs = (self.unstick_gs + UNSTICK_GROWTH).min(UNSTICK_MAX_GS);
@@ -1029,14 +1048,20 @@ impl Humanoid {
     fn freefall_force(&mut self, b: &Body, n: u32, hs: f32) -> Force {
         let tau_bal = self.balancing(b, n, hs);
         let up = b.rot.y_axis;
-        let alpha = ((self.w_air - b.w).dot(up) * YAW_GAIN).clamp(-AIR_YAW_ALPHA_MAX, AIR_YAW_ALPHA_MAX);
-        let tau = b.inertia * (up * alpha);
+        // Studio: ((I·(wAir − w))·up × YAW_GAIN) clamped at ±160000 — the
+        // clamp is on the torque with the inertia (cross terms included)
+        // already applied, not on the angular acceleration.
+        let tau = up
+            * ((b.inertia * (self.w_air - b.w)).dot(up) * YAW_GAIN)
+                .clamp(-AIR_YAW_TORQUE_MAX, AIR_YAW_TORQUE_MAX);
         let push = self.unstick(b);
         let nh = Vec3::new(self.contact_n.x, 0.0, self.contact_n.z);
         self.v_air -= nh * self.v_air.dot(nh);
         let mut ax = (self.v_air.x - b.v.x) * VEL_GAIN;
         let mut az = (self.v_air.z - b.v.z) * VEL_GAIN;
-        let cap = AIR_ACCEL * 1.0;
+        // Studio caps at 143 × the model scale float; Rove does not plumb
+        // character scale (accel_scale is 1.0 at every call site).
+        let cap = AIR_ACCEL;
         let a2 = ax * ax + az * az;
         if cap * cap < a2 {
             let l = a2.sqrt();
