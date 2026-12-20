@@ -689,6 +689,9 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("Camera" | "ViewportCamera", "HeadScale") => Some(Variant::Float32(1.0)),
         ("Camera" | "ViewportCamera", "NearPlaneZ") => Some(Variant::Float32(-0.5)),
         ("Camera" | "ViewportCamera", "HeadLocked") => Some(Variant::Bool(true)),
+        // DebrisService's ctor (Studio 0.735 decompile): the field behind
+        // MaxItems starts at 1000 (the stub's "0" is the reflection placeholder).
+        ("Debris", "MaxItems") => Some(Variant::Int32(1000)),
         ("ViewportCamera", "ViewStretch") => Some(Variant::Float32(1.0)),
         // An asset number, not a content id.
         ("CharacterMesh", "MeshId" | "BaseTextureId" | "OverlayTextureId") => Some(Variant::Int64(0)),
