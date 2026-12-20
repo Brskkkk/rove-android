@@ -3823,9 +3823,17 @@ fn log_weld_offset(d: &Document, j: Ref, source: &str, rel: &Xform) {
             (state, cf0)
         })
         .unwrap_or_else(|| ("?".to_string(), "?"));
+    // Where the parts actually were when the offset was taken: a capture
+    // from a stale or not-yet-placed pose reads sane as an offset but locks
+    // the weld to where the parts fell/were built, which is the cutscene
+    // camera-rig failure these lines are used to chase.
+    let at = |r: Ref| match d.prop(r, "CFrame") {
+        Some(Variant::CFrame(c)) => format!("({:.2},{:.2},{:.2})", c.position.x, c.position.y, c.position.z),
+        _ => "?".to_string(),
+    };
     log::info!(
-        "Live: weld offset taken by {source}: {} -> {} offset=({:.3},{:.3},{:.3}) rot={:.1}deg state={state} cframe0={cf0}",
-        name(a), name(b), rel.pos.x, rel.pos.y, rel.pos.z, angle
+        "Live: weld offset taken by {source}: {} -> {} offset=({:.3},{:.3},{:.3}) rot={:.1}deg state={state} cframe0={cf0} part0_at={} part1_at={}",
+        name(a), name(b), rel.pos.x, rel.pos.y, rel.pos.z, angle, at(a), at(b)
     );
 }
 
