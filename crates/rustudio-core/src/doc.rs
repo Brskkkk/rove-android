@@ -148,9 +148,12 @@ pub enum Reader {
     /// Dialog instances under Workspace (crates/rustudio-engine/src/runtime_ext.rs
     /// `GuiService:GetClosestDialogToPosition`).
     Dialogs = 31,
+    /// Models whose rig-ness (`is_rig_model`) gates per-part presentation
+    /// caches (live_physics_presentation / client_joints).
+    LiveRig = 32,
 }
 
-const JOURNAL_READERS: usize = Reader::Dialogs as usize + 1;
+const JOURNAL_READERS: usize = Reader::LiveRig as usize + 1;
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {
@@ -174,6 +177,10 @@ struct Journal {
     /// Tree marks for `GuiService:GetClosestDialogToPosition` so per-frame
     /// CoreScript Heartbeat queries never walk the whole DataModel.
     dialogs: Option<Vec<Mark>>,
+    /// Marks that can change whether a Model is a rig (`is_rig_model`):
+    /// Tree changes, plus the `Anchored` flips that move a part into or out
+    /// of the movable side of an assembly.
+    live_rig: Option<Vec<Mark>>,
     /// Next sequence number each reader wants; None = hasn't read yet.
     read: [Option<u64>; JOURNAL_READERS],
     /// The joint graph's position (crates/rustudio-engine/src/domains/world_part.rs), read through
@@ -1172,6 +1179,7 @@ impl Document {
                 prompts: None,
                 tags: None,
                 dialogs: None,
+                live_rig: None,
                 read: [None; JOURNAL_READERS],
                 graph_pos: std::sync::atomic::AtomicU64::new(0),
             },
@@ -1302,6 +1310,7 @@ impl Document {
         self.journal.prompts = None;
         self.journal.tags = None;
         self.journal.dialogs = None;
+        self.journal.live_rig = None;
         self.style_revision += 1;
         self.reset_general_marks();
     }
@@ -1367,10 +1376,15 @@ impl Document {
             ),
         };
         let dialogs = matches!(m, Mark::Tree(_));
+        let live_rig = match m {
+            Mark::Tree(_) => true,
+            Mark::Prop(_, name) => name.as_str() == "Anchored",
+        };
         for queue in [
             prompts.then_some(&mut j.prompts),
             tags.then_some(&mut j.tags),
             dialogs.then_some(&mut j.dialogs),
+            live_rig.then_some(&mut j.live_rig),
         ]
         .into_iter()
         .flatten()
@@ -1397,6 +1411,7 @@ impl Document {
             Reader::Prompts => Some(&mut j.prompts),
             Reader::Tags => Some(&mut j.tags),
             Reader::Dialogs => Some(&mut j.dialogs),
+            Reader::LiveRig => Some(&mut j.live_rig),
             _ => None,
         };
         let out = if let Some(marks) = dedicated {
@@ -2166,6 +2181,18 @@ impl Document {
                 return a;
             }
         }
+        // An explicit `NetworkOwnerV3` stamp on `root` itself identifies the
+        // part this client (or the server) simulates the assembly from — the
+        // preference the component walk below has always had. It must outrank
+        // `PhysicsRepRootPart`: that property only says whose CFrame the
+        // server replicates for the assembly, and returning an unstamped rep
+        // part here breaks every ownership check that reads the stamp back
+        // off the returned root (`Owner::owns`, `live_character_owned`), so a
+        // locally owned character starts being treated as a remote one and
+        // its HumanoidRootPart is posed from the wrong part.
+        if peer_of(self.prop(root, "NetworkOwnerV3")).is_some() {
+            return root;
+        }
         if let Some(rep_root) = self.physics_rep_root(root) {
             if self.is_ancestor(model, rep_root)
                 || self.workspace().is_some_and(|ws| self.is_ancestor(ws, rep_root))
@@ -2447,6 +2474,30 @@ impl Document {
     /// position every frame; this resolves the actual part the server moves.
     pub fn rig_live_root(&self, model: Ref) -> Option<Ref> {
         let nominal = self.rig_nominal_root(model);
+        // The local character is posed by this client from its nominal root;
+        // never re-root it onto the server's `PhysicsRepRootPart`. Posing
+        // from the rep part reads ownership and CFrames off the wrong part
+        // and makes the camera subject (bound to the nominal root) chase a
+        // character that no longer moves. Remote rigs keep the rep root.
+        // Only in a replicated session, and only for the model
+        // `LocalPlayer.Character` actually names. Indexed child lookup +
+        // two prop reads — deliberately not `owner()`, whose assembly
+        // resolution walks the character subtree and would run per rig
+        // per frame here.
+        if !self.replicated_peer.is_empty() {
+            let local_char = self.find_child(self.dom.root_ref(), "Players")
+                .and_then(|players| match self.prop(players, "LocalPlayer") {
+                    Some(Variant::Ref(player)) if self.exists(player) => Some(player),
+                    _ => None,
+                })
+                .and_then(|player| match self.prop(player, "Character") {
+                    Some(Variant::Ref(c)) if self.exists(c) => Some(c),
+                    _ => None,
+                });
+            if local_char == Some(model) {
+                return nominal;
+            }
+        }
         if let Some(nom) = nominal {
             if let Some(rep_root) = self.physics_rep_root(nom) {
                 if self.is_ancestor(model, rep_root) {
@@ -4562,6 +4613,94 @@ mod implied_default_tests {
         assert_eq!(doc.physics_rep_root(hrp), Some(body));
         assert_eq!(doc.rig_live_root(model), Some(body));
         assert_eq!(doc.character_assembly_root(model, hrp), body);
+    }
+
+    /// An explicit owner stamp on the nominal root outranks the rep root:
+    /// `PhysicsRepRootPart` is where the server took the assembly's CFrame
+    /// from, not who simulates it. Returning the rep part instead would
+    /// make `Owner::owns` read a stamp off an unstamped part and treat a
+    /// locally owned character as remote.
+    #[test]
+    fn explicit_owner_stamp_outranks_physics_rep_root() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Dragon"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let hrp = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let body = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("DragonBody"));
+        doc.dom
+            .get_by_ref_mut(hrp)
+            .unwrap()
+            .properties
+            .insert(ustr("PhysicsRepRootPart"), Variant::Ref(body));
+        doc.dom
+            .get_by_ref_mut(hrp)
+            .unwrap()
+            .properties
+            .insert(ustr("NetworkOwnerV3"), Variant::Int64(5));
+        assert_eq!(doc.physics_rep_root(hrp), Some(body));
+        assert_eq!(doc.character_assembly_root(model, hrp), hrp);
+        // The stamp belongs to the nominal root only: without one the rep
+        // root still resolves, as before.
+        let bare = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Bare"));
+        doc.dom
+            .get_by_ref_mut(bare)
+            .unwrap()
+            .properties
+            .insert(ustr("PhysicsRepRootPart"), Variant::Ref(body));
+        assert_eq!(doc.character_assembly_root(model, bare), body);
+    }
+
+    /// The local character is posed from its nominal root even when the
+    /// server named a `PhysicsRepRootPart`; every other rig keeps using it.
+    #[test]
+    fn rig_live_root_stays_nominal_for_the_local_character() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let players = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Players"));
+        let player = doc.dom.insert(players, InstanceBuilder::new("Player"));
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Hero"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let hrp = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let body = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HeroBody"));
+        doc.dom
+            .get_by_ref_mut(hrp)
+            .unwrap()
+            .properties
+            .insert(ustr("PhysicsRepRootPart"), Variant::Ref(body));
+        doc.dom
+            .get_by_ref_mut(player)
+            .unwrap()
+            .properties
+            .insert(ustr("Character"), Variant::Ref(model));
+        doc.dom
+            .get_by_ref_mut(players)
+            .unwrap()
+            .properties
+            .insert(ustr("LocalPlayer"), Variant::Ref(player));
+        doc.self_peer = Some(5);
+        // Replicated session marker so `owner()` resolves (Terrain under
+        // Workspace with a peer stamp).
+        let terrain = doc.dom.insert(ws, InstanceBuilder::new("Terrain"));
+        doc.replicated_peer.insert(terrain, 5);
+        doc.dom
+            .get_by_ref_mut(terrain)
+            .unwrap()
+            .properties
+            .insert(ustr("NetworkOwnerV3"), Variant::Int64(5));
+        assert!(doc.owner().is_some());
+        assert_eq!(doc.rig_live_root(model), Some(hrp));
+        // A remote character model still resolves to its rep root.
+        let remote = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Other"));
+        doc.dom.insert(remote, InstanceBuilder::new("Humanoid"));
+        let other_hrp = doc.dom.insert(remote, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let other_body = doc.dom.insert(remote, InstanceBuilder::new("Part").with_name("OtherBody"));
+        doc.dom
+            .get_by_ref_mut(other_hrp)
+            .unwrap()
+            .properties
+            .insert(ustr("PhysicsRepRootPart"), Variant::Ref(other_body));
+        assert_eq!(doc.rig_live_root(remote), Some(other_body));
     }
 
     /// RUSTUDIO_TEST_PLACE=<a .rbxl>: the same check over a real place

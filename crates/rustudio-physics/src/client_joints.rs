@@ -2081,4 +2081,74 @@ mod tests {
             limb_xf.pos
         );
     }
+
+    /// A cutscene-style camera rig built entirely by client script (the
+    /// recorded-frames path: no Animator tracks, the script writes
+    /// `Motor6D.C0` every step and composes the camera itself from the DOM
+    /// values `anchor.CFrame`, `Motor6D.C0` and `Motor6D.Transform`).
+    /// `solve_live_local` must not disturb those DOM reads, and the Camera
+    /// part must follow the C0 the script wrote — not a stale or
+    /// ISR-derived motion.
+    #[test]
+    fn local_camera_rig_dom_reads_survive_c0_spam() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let vfx = d.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Vfx"));
+        let rig = d.dom.insert(vfx, InstanceBuilder::new("Model").with_name("CameraRig"));
+        d.dom.insert(rig, InstanceBuilder::new("AnimationController"));
+        let anchor = d.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("Anchor")
+                .with_property("Anchored", true)
+                .with_property("CFrame", at(10.0, 20.0, 30.0)),
+        );
+        let hrp = d.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("CFrame", at(10.0, 20.0, 30.0)),
+        );
+        let cam = d.dom.insert(
+            rig,
+            InstanceBuilder::new("Part")
+                .with_name("Camera")
+                .with_property("CFrame", at(0.0, 0.0, 0.0)),
+        );
+        d.dom.insert(
+            rig,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", anchor)
+                .with_property("Part1", hrp)
+                .with_property("CFrame0", at(0.0, 0.0, 0.0))
+                .with_property("State", 3i32),
+        );
+        let m6d = d.dom.insert(
+            rig,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", hrp)
+                .with_property("Part1", cam)
+                .with_property("C0", at(0.0, 5.0, 0.0))
+                .with_property("C1", at(0.0, 0.0, 0.0)),
+        );
+        d.mark_all();
+
+        let mut cj = ClientJoints::default();
+        cj.solve_live_local(&mut d);
+        let pos = |p| cframe(&d, p, ukey!("CFrame")).unwrap().pos;
+        // The values the cutscene script composes its camera from.
+        assert!((pos(anchor) - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-4, "anchor {:?}", pos(anchor));
+        assert!((pos(hrp) - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-4, "hrp {:?}", pos(hrp));
+        assert!((pos(cam) - Vec3::new(10.0, 25.0, 30.0)).length() < 1e-4, "cam {:?}", pos(cam));
+
+        // Per-step C0 write, as the recorded-frames cutscene does.
+        d.dom.get_by_ref_mut(m6d).unwrap().properties.insert(ustr("C0"), Variant::CFrame(at(1.0, 5.0, 0.0)));
+        d.mark_prop(m6d, ustr("C0"));
+        cj.solve_live_local(&mut d);
+        assert!((pos(cam) - Vec3::new(11.0, 25.0, 30.0)).length() < 1e-4, "cam after C0 write {:?}", pos(cam));
+        // The DOM reads themselves are untouched by the solve.
+        let c0 = cframe(&d, m6d, ukey!("C0")).unwrap();
+        assert!((c0.pos - Vec3::new(1.0, 5.0, 0.0)).length() < 1e-4, "C0 {:?}", c0.pos);
+        assert!((pos(anchor) - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-4, "anchor after {:?}", pos(anchor));
+    }
 }

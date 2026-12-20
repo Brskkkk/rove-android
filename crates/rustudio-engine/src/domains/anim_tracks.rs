@@ -489,27 +489,6 @@ fn uses_default_loader(lua: &Lua) -> bool {
         && same("__rs_asset_ready", "rs_default_asset_ready")
 }
 
-fn warn_failed_animation(lua: &Lua, id: &str, aid: Option<u64>) {
-    let msg = if let Some(n) = aid {
-        let place_id = world(lua)
-            .ok()
-            .and_then(|w| match w.d().prop(w.d().dom.root_ref(), "PlaceId") {
-                Some(Variant::Int64(p)) => Some(p),
-                Some(Variant::Int32(p)) => Some(p as i64),
-                _ => None,
-            })
-            .unwrap_or(0);
-        format!(
-            "Failed to load animation with sanitized ID rbxassetid://{n}: Animation failed to load, assetId: https://assetdelivery.roblox.com/v1/asset?id={n}&serverplaceid={place_id}"
-        )
-    } else {
-        format!("Failed to load animation - sanitized ID: {id}")
-    };
-    if let Ok(warn_fn) = lua.globals().get::<Function>("warn") {
-        let _ = warn_fn.call::<()>(msg);
-    }
-}
-
 /// The sequence for an id: (Some, _) loaded, (None, true) still
 /// downloading, (None, false) unavailable.
 fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
@@ -539,10 +518,10 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
             false
         };
         if !is_registered {
+            // An id with no asset number is the Luau loader's to refuse (it
+            // warns in Studio's format and caches the failure there).
             let Some(aid) = parse_asset_id(id) else {
-                tracks(lua).failed.insert(id.to_string());
-                warn_failed_animation(lua, id, None);
-                return Ok((None, false));
+                return load_via_luau(lua, id);
             };
             let mut poll = super::poll_native_clip(lua, aid);
             if rbx_dom_weak::deterministic() {
@@ -567,13 +546,32 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
                     super::stash_curve_dom(lua, aid, dom);
                 }
                 super::NativeClipPoll::Ready(DecodedClip::Failed) | super::NativeClipPoll::Unavailable => {
-                    tracks(lua).failed.insert(id.to_string());
-                    warn_failed_animation(lua, id, Some(aid));
-                    return Ok((None, false));
+                    // The worker decode could not produce a clip (the public
+                    // fetch failed, the bytes did not decode, or no
+                    // KeyframeSequence/CurveAnimation was in them). Do not
+                    // cache a permanent failure here: the Luau loader below
+                    // is the pre-native path (its own pending/failure rules,
+                    // its own single warning), and anything it can still
+                    // produce — a CurveAnimation nested where the worker scan
+                    // stopped, a clip whose bytes arrive a frame later —
+                    // must not be lost to a native-only verdict. Falling
+                    // through costs one Luau call per such clip: the loader
+                    // caches its failures, and the tail below mirrors that
+                    // into `failed`.
+                    return load_via_luau(lua, id);
                 }
             }
         }
     }
+    load_via_luau(lua, id)
+}
+
+/// The Luau clip loader (`__rs_anim_load`, library.luau): the path every
+/// clip took before the worker-thread decode existed, kept as the fallback
+/// for registered clips, CurveAnimations and anything the native decode
+/// could not produce. Its failure warning and caching are Studio's, so a
+/// clip that fails here fails exactly as it did before the native path.
+fn load_via_luau(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
     let f: Function = lua.globals().get("__rs_anim_load")?;
     let (mut seq, mut still): (Value, bool) = f.call(id)?;
     // RUSTUDIO_DETERMINISTIC=1 (test runs): wait for the asset (it arrives on a background
