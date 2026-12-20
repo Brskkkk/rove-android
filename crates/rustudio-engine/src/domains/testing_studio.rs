@@ -253,7 +253,7 @@ pub fn call(
         // The signed-in user's id (0 signed out), as plugin:GetStudioUserId.
         "GetUserId" if class == "StudioService" => ret1(Value::Number(crate::runtime::domains::plugin_api::user_id() as f64)),
         "GetClassIcon" if class == "StudioService" => (|| {
-            crate::security::check_method_identity(lua, "StudioService", "GetClassIcon")?;
+            crate::runtime::security::check_method_identity(lua, "StudioService", "GetClassIcon")?;
             let t = lua.create_table()?;
             t.set("Image", "")?;
             t.set("ImageRectOffset", Value::UserData(lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::ZERO))?))?;

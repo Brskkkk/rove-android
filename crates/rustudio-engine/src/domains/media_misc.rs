@@ -297,9 +297,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             voice_enabled(lua, uid).map(|b| one(Value::Boolean(b))).map_err(rt_err)
         })(),
         ("VideoSampler", "GetSamplesAtTimesAsync") => samples(lua, this, args),
-        ("VoiceChatInternal", "GetAndClearCallFailureMessage" | "GetChannelId" | "GetGroupId" | "GetSessionId" | "GetVoiceExperienceId") => Ok(one(Value::String(lua.create_string("")?))),
+        ("VoiceChatInternal", "GetAndClearCallFailureMessage" | "GetChannelId" | "GetGroupId" | "GetSessionId" | "GetVoiceExperienceId") => lua.create_string("").map(|s| one(Value::String(s))),
         ("VoiceChatInternal", "IsContextVoiceEnabled" | "LogPublisherWebRTCStats" | "LogSubscriptionWebRTCStats" | "SubscribeBlock" | "SubscribeRetry" | "SubscribeUnblock") => Ok(one(Value::Boolean(false))),
-        ("VoiceChatService", "getInternalChannelId" | "getInternalGroupId" | "getInternalSessionId") => Ok(one(Value::String(lua.create_string("")?))),
+        ("VoiceChatService", "getInternalChannelId" | "getInternalGroupId" | "getInternalSessionId") => lua.create_string("").map(|s| one(Value::String(s))),
         ("VoiceChatService", "getInternalPublishPause" | "getInternalSubscribePause" | "getInternalSubscribePauseAll" | "isInternalPublishPaused") => Ok(one(Value::Boolean(false))),
         ("VoiceChatService", "getInternalVoiceChatApiVersion") => Ok(one(Value::Integer(0))),
         ("VoiceChatService", "joinVoice" | "leaveVoice" | "notifyServerACSCleanup" | "rejoinVoice") => none(),

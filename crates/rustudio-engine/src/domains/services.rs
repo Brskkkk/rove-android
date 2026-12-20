@@ -2437,7 +2437,7 @@ fn edit_from_table(t: &Table) -> Option<(i64, i64, i64, i64, String)> {
         .iter()
         .find_map(|k| t.get::<Value>(*k).ok())
         .and_then(|v| match v {
-            Value::String(s) => s.to_str().ok().map(|c| c.into_owned()),
+            Value::String(s) => s.to_str().ok().map(|c| c.to_string()),
             _ => None,
         })?;
     let gi = |tab: &Table, a: &str, b: &str| tab.get::<Value>(a).ok().or_else(|| tab.get::<Value>(b).ok()).map(|v| int_val(&v));
@@ -2540,7 +2540,7 @@ fn editor_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Res
             };
             let newv: Value = cb.call(old)?;
             let new_text = match newv {
-                Value::String(s) => s.to_str()?.into_owned(),
+                Value::String(s) => s.to_str()?.to_string(),
                 _ => return Err(rt_err("UpdateSourceAsync callback must return a string")),
             };
             let mut w = world(lua)?;
@@ -2759,7 +2759,7 @@ fn script_doc_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua:
                 for i in 1..=t.raw_len() {
                     if let Ok(Value::String(v)) = t.raw_get::<Value>(i) {
                         if let Ok(v) = v.to_str() {
-                            incoming.push(v.into_owned());
+                            incoming.push(v.to_string());
                         }
                     }
                 }
@@ -3103,7 +3103,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             if name != "GetCoverageStats" {
                 let _ = arg_str(args, 1, "string")?;
             }
-            ok(lua.create_table()?)
+            ok(Value::Table(lua.create_table()?))
         }
         ("DataModel", "DefineFastFlag" | "DefineFastInt" | "DefineFastString" | "GetFastFlag" | "GetFastInt" | "GetFastString" | "GetEngineFeature" | "SetFlagVersion" | "GetPlaySessionId")
         | ("ScriptContext", "AddCoreScriptLocal")
@@ -3523,7 +3523,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("MeshContentProvider", "GetContentMemoryData") => {
             security::check_method_identity(lua, owner, name)?;
             // No mesh cache accounting offline: an empty report.
-            ok(lua.create_table()?)
+            ok(Value::Table(lua.create_table()?))
         }
         ("RibbonNotificationService", "OnNotificationUpdateFromPlugin") => {
             security::check_method_identity(lua, owner, name)?;

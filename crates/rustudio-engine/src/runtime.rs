@@ -746,7 +746,7 @@ struct Budget {
 }
 
 pub(crate) fn set_script_timeout(lua: &Lua, seconds: f64) {
-    if let Ok(mut b) = lua.app_data_mut::<Budget>() {
+    if let Some(mut b) = lua.app_data_mut::<Budget>() {
         b.timeout = Some(seconds);
     }
 }

@@ -152,7 +152,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         })(),
         "GetRenderCFrame" => (|| {
             let x = xf(world(lua)?.d(), this, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-            one(Value::UserData(lua.create_userdata(LCFrame(x))?))
+            one(mlua::IntoLua::into_lua(LCFrame(x), lua)?)
         })(),
         "Interpolate" => (|| {
             let to = ud::<LCFrame>(&arg(args, 1)).ok_or_else(|| missing(1))?.0;
