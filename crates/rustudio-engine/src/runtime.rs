@@ -11436,8 +11436,7 @@ mod tests {
             rt.lua
                 .load(r#"
             -- The wrappers task.wait() to honour the members' Yields tag;
-            -- in this synchronous probe the wait is stubbed out.
-            task.wait = function() return 0 end
+            -- the main thread cannot yield, so they skip it there.
             local svc = game:GetService("SerializationService")
             assert(svc ~= nil, "SerializationService must exist in every DataModel")
             local part = Instance.new("Part")
@@ -15317,8 +15316,9 @@ mod weld_offset_tests {
                 for _, c in game:GetChildren() do
                     assert(c.ClassName ~= "CoreGui" and c.ClassName ~= "CorePackages", "GetChildren hidden")
                 end
+                -- (the Folder named Packages inside CorePackages; the Packages service itself is a visible child)
                 for _, d in game:GetDescendants() do
-                    assert(d.Name ~= "RobloxGui" and d.Name ~= "Packages" and d.ClassName ~= "CoreGui" and d.ClassName ~= "CorePackages", "GetDescendants hidden")
+                    assert(d.Name ~= "RobloxGui" and not (d.Name == "Packages" and d.ClassName == "Folder") and d.ClassName ~= "CoreGui" and d.ClassName ~= "CorePackages", "GetDescendants hidden")
                 end
                 print("CORE_HIDDEN", "ok")
             "#,

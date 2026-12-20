@@ -2414,10 +2414,12 @@ fn activate_doc(lua: &Lua, svc: Ref, doc: Ref, fire_open: bool) -> mlua::Result<
         p
     };
     if fire_open {
-        world(lua)?.fire(svc, "TextDocumentDidOpen", vec![inst_value(lua, doc)?]);
+        let v = inst_value(lua, doc)?;
+        world(lua)?.fire(svc, "TextDocumentDidOpen", vec![v]);
     }
     if prev != Some(doc) {
-        world(lua)?.fire(svc, "ActiveScriptDocumentChanged", vec![inst_value(lua, doc)?]);
+        let v = inst_value(lua, doc)?;
+        world(lua)?.fire(svc, "ActiveScriptDocumentChanged", vec![v]);
     }
     Ok(())
 }
@@ -2426,7 +2428,9 @@ fn doc_changed(lua: &Lua, doc: Ref, text: &str) -> mlua::Result<()> {
     let svc = state(lua)?.editor.service;
     if let Some(svc) = svc {
         if !svc.is_none() {
-            world(lua)?.fire(svc, "TextDocumentDidChange", vec![inst_value(lua, doc)?, s(lua, text)?]);
+            let v = inst_value(lua, doc)?;
+            let txt = s(lua, text)?;
+            world(lua)?.fire(svc, "TextDocumentDidChange", vec![v, txt]);
         }
     }
     Ok(())
@@ -2590,10 +2594,13 @@ fn editor_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Res
             }
             ok(Value::Table(t))
         }
-        "GetActiveScriptDocument" => match state(lua)?.editor.active {
-            Some(doc) if !doc.is_none() => ok(inst_value(lua, doc)?),
-            _ => ok(Value::Nil),
-        },
+        "GetActiveScriptDocument" => {
+            let active = state(lua)?.editor.active;
+            match active {
+                Some(doc) if !doc.is_none() => ok(inst_value(lua, doc)?),
+                _ => ok(Value::Nil),
+            }
+        }
         "SetUriScript" => {
             let uri = arg_str(args, 1, "string")?;
             let source = arg_str(args, 2, "string")?;
@@ -2820,7 +2827,8 @@ fn script_doc_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua:
             };
             if let Some(svc) = svc {
                 if !svc.is_none() {
-                    world(lua)?.fire(svc, "TextDocumentDidClose", vec![inst_value(lua, this)?]);
+                    let v = inst_value(lua, this)?;
+                    world(lua)?.fire(svc, "TextDocumentDidClose", vec![v]);
                 }
             }
             Ok(MultiValue::new())
@@ -5385,16 +5393,20 @@ local function call(f, ...)
 	if not ok then error(clean(r), 0) end
 	return r
 end
+local function wait()
+	local co, ismain = coroutine.running()
+	if co and not ismain then task.wait() end
+end
 M.SerializeInstancesAsync = function(self, list)
 	if type(list) ~= "table" then error("Argument 1 missing or nil", 0) end
 	local b = call(ser, list)
-	task.wait()
+	wait()
 	return b
 end
 M.DeserializeInstancesAsync = function(self, b)
 	if typeof(b) ~= "buffer" then error("Argument 1 missing or nil", 0) end
 	local r = call(deser, b)
-	task.wait()
+	wait()
 	return r
 end
 "#;

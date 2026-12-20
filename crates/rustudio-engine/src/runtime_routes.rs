@@ -183,7 +183,20 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
     // has IsA, FindFirstChild, … [Roblox docs: Instance].
     let known = rustudio_core::doc::db().classes.contains_key(class.as_str())
         || rustudio_core::api::get().is_some_and(|a| a.classes.contains_key(class.as_str()));
-    let class = if known { class } else { ustr("Instance") };
+    // A class the dump doesn't list still routes by its own name when a
+    // domain or the extension layer declares this member on it (the
+    // Full-dump-only services): rewriting it to Instance here would make
+    // disp() miss the declaration and the stub answer instead.
+    let claimed = !known && {
+        let m = ext::canonical(key).unwrap_or(key);
+        METHODS
+            .iter()
+            .chain(ext::METHODS.iter())
+            .chain(editable::METHODS.iter())
+            .chain(domains::methods())
+            .any(|(mm, b)| *mm == m && doc::is_a(class.as_str(), b))
+    };
+    let class = if known || claimed { class } else { ustr("Instance") };
     let c = class.as_str();
     let special = match key {
         "Name" | "name" => Special::Name,

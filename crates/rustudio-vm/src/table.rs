@@ -113,7 +113,7 @@ impl Table {
 
     pub fn len(&self) -> Result<Integer> {
         match self {
-            Table::Mlua(t) => t.len().map_err(Error::from),
+            Table::Mlua(t) => t.len().map(|n| n as Integer).map_err(Error::from),
             Table::Luaur(t) => t.len().map(|n| n as Integer).map_err(Error::from),
         }
     }
@@ -165,7 +165,7 @@ impl Table {
         let lua = self.lua();
         let v = value.into_lua(&lua)?;
         match self {
-            Table::Mlua(t) => t.raw_insert(idx, v.into_mlua()?).map_err(Error::from),
+            Table::Mlua(t) => t.raw_insert(idx as mlua_c::Integer, v.into_mlua()?).map_err(Error::from),
             Table::Luaur(t) => t.raw_insert(idx, v.into_luaur()?).map_err(Error::from),
         }
     }
