@@ -470,6 +470,25 @@ fn camera_subject_delta(
     let auth = scene.get(part)?.xf.pos;
     let shown = drawn.get(&part)?.pos;
     let delta = shown - auth;
+    // TEMPORARY DIAGNOSTIC (remove after the cutscene investigation): a
+    // large shift under a non-Custom (e.g. Scriptable) camera displaces a
+    // script-authored camera by the subject's smoothing lag.
+    if delta.is_finite() && delta.length_squared() > 1.0 {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOGGED: AtomicUsize = AtomicUsize::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 200 {
+            let ws = doc.workspace();
+            let cam = ws.and_then(|ws| match doc.prop(ws, "CurrentCamera") {
+                Some(Variant::Ref(r)) if doc.exists(r) => Some(r),
+                _ => doc.find_child(ws, "Camera"),
+            });
+            let ctype = cam.and_then(|c| rustudio_render::scene::enum_u32(doc.prop(c, "CameraType")));
+            let subj = doc.dom.get_by_ref(part).map(|i| format!("{}:{}", i.class, i.name)).unwrap_or_default();
+            log::info!(
+                "CAMDIAG delta={delta:?} subject={subj} auth={auth:?} shown={shown:?} camera_type={ctype:?}"
+            );
+        }
+    }
     (delta.is_finite() && delta.length_squared() > 1e-8).then_some(delta)
 }
 
