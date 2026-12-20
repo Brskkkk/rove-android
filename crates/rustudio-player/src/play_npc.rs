@@ -508,6 +508,7 @@ impl Game {
                 has_seat: false,
                 platform_stand: platform,
                 dead: false,
+                lost_neck: false,
                 anchored: false,
                 floor: floor.map(|f| f.0),
                 full_hip,
@@ -559,7 +560,7 @@ impl Game {
                     });
                 }
             }
-            let step = StepIn { floor: floor.map(|f| f.0), full_hip, cos_max_slope: inp.cos_max_slope, ladder: false, jump_velocity, accel_scale: 1.0, ceiling: false };
+            let step = StepIn { floor: floor.map(|f| f.0), full_hip, cos_max_slope: inp.cos_max_slope, ladder: false, jump_velocity, accel_scale: 1.0, ceiling: false, jump };
             let ctl = HumCtl { hum: n.hum.clone(), step, floor_part: n.floor_part, hrp: root, last: Default::default(), level, swim: None };
             let freefall = n.hum.state == State::Freefall;
             s.npcs.events.extend(ev);

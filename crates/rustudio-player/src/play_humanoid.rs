@@ -549,7 +549,8 @@ impl Game {
         self.hum_client_writes(model);
         // The client's Humanoid values (it owns the character).
         let speed = self.owned_humanoid_f32(humanoid, "WalkSpeed", mech::WALK_SPEED);
-        let use_power = matches!(self.owned_humanoid_prop(humanoid, "UseJumpPower"), Some(Variant::Bool(true)));
+        // UseJumpPower defaults true (HumanoidProp ctor Studio: byte +288 = 1).
+        let use_power = !matches!(self.owned_humanoid_prop(humanoid, "UseJumpPower"), Some(Variant::Bool(false)));
         let gravity = self.play.as_ref().map(|s| s.physics.gravity).unwrap_or(mech::GRAVITY);
         // GetJumpVelocity.
         let jump_velocity = if use_power {
@@ -620,6 +621,11 @@ impl Game {
             || matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
         let platform = matches!(self.doc.prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)))
             || matches!(self.owned_humanoid_prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)));
+        // RequiresNeck (default true, HumanoidProp ctor Studio) with the
+        // neck gone kills: Humanoid::getLostNeck (transition event 1).
+        let requires_neck = !matches!(self.doc.prop(humanoid, "RequiresNeck"), Some(Variant::Bool(false)))
+            && !matches!(self.owned_humanoid_prop(humanoid, "RequiresNeck"), Some(Variant::Bool(false)));
+        let lost_neck = requires_neck && self.doc.find_named(model, "Neck").is_none();
         // The owner's Health (a LocalScript setting Health = 0 kills its
         // character, as in Studio's T14 probe).
         let health = self.owned_humanoid_f32(humanoid, "Health", 100.0).min(self.humanoid_f32(humanoid, "Health", 100.0));
@@ -745,6 +751,7 @@ impl Game {
             has_seat: had_seat || seat_root.is_some(),
             platform_stand: platform,
             dead: health <= 0.0,
+            lost_neck,
             anchored,
             floor: floor.map(|f| f.0),
             full_hip,
@@ -869,6 +876,7 @@ impl Game {
             jump_velocity,
             accel_scale: 1.0,
             ceiling,
+            jump: jump_req,
         };
         // Swimming: round 26's measured swim law (SWIM_* in mech.rs, Studio
         // movement_probe water) on the body; rustudio's water has no

@@ -6010,6 +6010,7 @@ mod tests {
                 jump_velocity: 50.0,
                 accel_scale: 1.0,
                 ceiling: false,
+                jump: false,
             };
             let ctl = hum_body::HumCtl { hum: hum.clone(), step, floor_part: floor.and_then(|f| f.1), hrp: root, last: Default::default(), level: 1, swim: None };
             p.set_humanoid_ctl(model, Some(ctl));

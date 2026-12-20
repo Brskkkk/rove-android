@@ -5750,18 +5750,29 @@ impl Game {
             }
             return;
         }
-        let motors: Vec<Ref> = self
-            .doc
-            .dom
-            .descendants_of(model)
-            .filter(|i| rustudio_engine::rig::is_animated_joint(&i.class))
-            .map(|i| i.referent())
-            .collect();
+        // BreakJointsOnDeath (default true, HumanoidProp ctor Studio):
+        // off, the corpse stays assembled (Dead::breakJoints Studio).
+        let break_joints = self
+            .play
+            .as_ref()
+            .and_then(|s| s.character.as_ref())
+            .is_some_and(|ch| !matches!(self.doc.prop(ch.humanoid, "BreakJointsOnDeath"), Some(Variant::Bool(false))));
+        let motors: Vec<Ref> = if break_joints {
+            self.doc
+                .dom
+                .descendants_of(model)
+                .filter(|i| rustudio_engine::rig::is_animated_joint(&i.class))
+                .map(|i| i.referent())
+                .collect()
+        } else {
+            Vec::new()
+        };
         for m in &motors {
             self.doc.dom.transfer_within(*m, Ref::none());
             self.doc.mark_tree(*m);
         }
         // An upgraded R15 body's ball sockets are disabled with it (Studio).
+        if break_joints {
         for b in rustudio_engine::rig::ball_sockets(&self.doc, model) {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(b) {
                 inst.properties.insert(ustr("Enabled"), Variant::Bool(false));
@@ -5769,6 +5780,8 @@ impl Game {
             self.doc.mark_prop(b, ustr("Enabled"));
             self.record(RepOp::Prop(b, "Enabled".into()));
         }
+        }
+        if break_joints {
         for r in &parts {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
                 inst.properties
@@ -5779,10 +5792,16 @@ impl Game {
             // CanCollide true in the frame the joints go.)
             self.record(RepOp::Prop(*r, "CanCollide".into()));
         }
+        }
         if let Some(s) = self.play.as_mut() {
+            if !break_joints {
+                // BreakJointsOnDeath off: the body stays assembled; only
+                // the humanoid driving stops.
+                s.physics.remove_humanoid(model);
+            }
             // The character's assembly splits (BreakJointsOnDeath): each part
             // its own body, keeping the velocity the assembly had.
-            {
+            if break_joints {
                 let v = s.physics.humanoid_root(model).map(|(_, v, _)| v);
                 s.physics.remove_humanoid(model);
                 if let Some(v) = v {
@@ -5790,7 +5809,6 @@ impl Game {
                         s.physics.set_velocity(*r, v);
                     }
                 }
-            }
             s.physics.skip.retain(|x| !parts.contains(x));
             s.physics.dead_parts.extend(parts.iter().copied());
             // The server takes the loose parts over; the client shows its copy through
@@ -5802,6 +5820,7 @@ impl Game {
                 }
             }
             s.physics.refresh(parts.iter().copied());
+            }
         }
         for m in motors {
             self.record(RepOp::Parent(m));

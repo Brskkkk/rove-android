@@ -67,14 +67,17 @@ pub const SOLID_FLOOR_MASS_MULT: f32 = 5.0;
 pub const YAW_ALPHA_MAX: f32 = 5000.0;
 /// Freefall yaw clamp (.rdata Studio).
 pub const AIR_YAW_ALPHA_MAX: f32 = 160_000.0;
-/// Balancing: Balancing ctor Studio P 7000 / D 100 (Running, Climbing,
-/// GettingUp inherit it), Landed ctor Studio 7500 / 50, Freefall ctor
-/// Studio P 5000.
+/// Balancing: Balancing ctor Studio P 7000 / D 100 (Running, Climbing
+/// inherit it), Landed ctor Studio 7500 / 50, Freefall ctor Studio P
+/// 5000, GettingUp ctor Studio 2250 / 50 (its Balancing(5000, 300) base
+/// is overwritten by the derived ctor).
 pub const BAL_P: f32 = 7000.0;
 pub const BAL_D: f32 = 100.0;
 pub const BAL_P_LANDED: f32 = 7500.0;
 pub const BAL_D_LANDED: f32 = 50.0;
 pub const BAL_P_FREEFALL: f32 = 5000.0;
+pub const BAL_P_GETTINGUP: f32 = 2250.0;
+pub const BAL_D_GETTINGUP: f32 = 50.0;
 /// Studio: below this |ω| (.rdata Studio) and upside down (up.y <
 /// −0.9, .rdata Studio) the axis is −0.25 × X (.rdata Studio).
 pub const BAL_W_MIN: f32 = 0.01;
@@ -133,10 +136,13 @@ pub const RAGDOLL_S: f32 = 5.0;
 pub const RAGDOLL_EARLY_S: f32 = 2.0;
 pub const RAGDOLL_SLOW: f32 = 1.0;
 /// Swimming: 35 × m × (vDes − v), per-axis limits ±10000 /
-/// +1000 up (.rdata Studio, .data Studio).
+/// +1000 up (.rdata Studio, .data Studio); a jump press while submerged
+/// adds a separate +500 × m upward force (Swimming::onComputeForceImpl
+/// Studio).
 pub const SWIM_GAIN: f32 = 35.0;
 pub const SWIM_FORCE_MAX: f32 = 10_000.0;
 pub const SWIM_FORCE_UP_MAX: f32 = 1000.0;
+pub const SWIM_JUMP_FORCE: f32 = 500.0;
 
 /// Unstick (Studio; FInts MinimumFreefallMoveDistanceInTenths 5,
 /// MaximumFreefallMoveTimeInTenths 1, UnstickForceDecayInTenths 9,
@@ -228,6 +234,9 @@ pub struct FrameIn {
     pub has_seat: bool,
     pub platform_stand: bool,
     pub dead: bool,
+    /// RequiresNeck and the neck is gone (Humanoid::getLostNeck Studio:
+    /// event 1 in every row).
+    pub lost_neck: bool,
     pub anchored: bool,
     pub floor: Option<Floor>,
     /// The full hip: ½ root.Size.Y (+ R6 legs) + HipHeight.
@@ -439,6 +448,10 @@ impl Humanoid {
         self.unstick_gs = 0.0;
         self.contact_n = Vec3::ZERO;
         self.jump_done = false;
+        // Each Studio state object is fresh: Jumping's no-tip flag (byte
+        // +10) starts clear and only a Jumping built out of Swimming
+        // sets it (Jumping ctor Studio).
+        self.no_tip = false;
         self.bal_p = BAL_P;
         self.bal_d = BAL_D;
         match to {
@@ -471,6 +484,10 @@ impl Humanoid {
             }
             State::FallingDown => self.timer = FALLING_DOWN_S,
             State::Ragdoll => self.timer = RAGDOLL_S,
+            State::GettingUp => {
+                self.bal_p = BAL_P_GETTINGUP;
+                self.bal_d = BAL_D_GETTINGUP;
+            }
             _ => {}
         }
         if matches!(to, State::Running | State::Landed | State::Climbing) {
@@ -490,7 +507,7 @@ impl Humanoid {
     fn holds(&self, e: Ev, inp: &FrameIn) -> bool {
         match e {
             Ev::Dead => inp.dead,
-            Ev::NoNeck => false,
+            Ev::NoNeck => inp.lost_neck,
             Ev::Jump => {
                 if inp.anchored {
                     return false;
@@ -711,7 +728,7 @@ impl Humanoid {
             State::Freefall => self.freefall_force(b, n, hs),
             // Jumping divides by the solve's dt (Studio: h·k), not the substep.
             State::Jumping => self.jumping_force(b, inp, hs * n.max(1) as f32),
-            State::Swimming => self.swimming_force(b),
+            State::Swimming => self.swimming_force(b, inp),
             // FallingDown, Physics, Ragdoll, Seated, PlatformStanding, Dead:
             // the null function Studio.
             _ => Force::default(),
@@ -1062,14 +1079,20 @@ impl Humanoid {
         Force { force: self.jump_dir * -b.fext.y, torque: Vec3::ZERO, floor, dv: self.jump_dir * need }
     }
 
-    /// Swimming's force: 35·m·(vDes − v), per-axis limits.
-    fn swimming_force(&mut self, b: &Body) -> Force {
+    /// Swimming's force: 35·m·(vDes − v), per-axis limits; a jump press
+    /// adds the unclamped +500·m upward force (Studio: a second
+    /// accumulateForceAtBranchCofm, and the press is consumed so the
+    /// Jump event stays blocked while submerged).
+    fn swimming_force(&mut self, b: &Body, inp: &StepIn) -> Force {
         let f = (self.v_target - b.v) * (SWIM_GAIN * b.mass);
-        let f = Vec3::new(
+        let mut f = Vec3::new(
             f.x.clamp(-SWIM_FORCE_MAX, SWIM_FORCE_MAX),
             f.y.clamp(-SWIM_FORCE_MAX, SWIM_FORCE_UP_MAX),
             f.z.clamp(-SWIM_FORCE_MAX, SWIM_FORCE_MAX),
         );
+        if inp.jump {
+            f.y += SWIM_JUMP_FORCE * b.mass;
+        }
         Force { force: f, ..Default::default() }
     }
 }
@@ -1086,6 +1109,9 @@ pub struct StepIn {
     pub accel_scale: f32,
     /// Jumping's ceiling rays found something overhead.
     pub ceiling: bool,
+    /// Jump is pressed this frame (Swimming's +500·m force; the Jump
+    /// event itself stays blocked while submerged).
+    pub jump: bool,
 }
 
 /// Studio: the floor's downhill direction, normalize(n × (n̂ × Y)).
@@ -1186,7 +1212,7 @@ mod tests {
     #[test]
     fn walk_velocity_steps_match_studio() {
         let mut hum = Humanoid { state: State::Running, v_des: Vec3::new(0.0, 0.0, -16.0), floor_target_y: 3.19, ..Default::default() };
-        let inp = StepIn { floor: Some(floor(mix(0.05, 100.0))), full_hip: 3.19, cos_max_slope: 89f32.to_radians().cos(), ladder: false, jump_velocity: 50.0, accel_scale: 1.0, ceiling: false };
+        let inp = StepIn { floor: Some(floor(mix(0.05, 100.0))), full_hip: 3.19, cos_max_slope: 89f32.to_radians().cos(), ladder: false, jump_velocity: 50.0, accel_scale: 1.0, ceiling: false, jump: false };
         let mut v = Vec3::ZERO;
         let mut at = Vec::new();
         for _ in 0..18 {
@@ -1209,7 +1235,7 @@ mod tests {
     fn altitude_pd_matches_studio_sink() {
         let hip = 3.192423;
         let mut hum = Humanoid { state: State::Running, floor_target_y: hip, ..Default::default() };
-        let inp = StepIn { floor: Some(floor(0.3)), full_hip: hip, cos_max_slope: 0.0175, ladder: false, jump_velocity: 50.0, accel_scale: 1.0, ceiling: false };
+        let inp = StepIn { floor: Some(floor(0.3)), full_hip: hip, cos_max_slope: 0.0175, ladder: false, jump_velocity: 50.0, accel_scale: 1.0, ceiling: false, jump: false };
         let mut y = hip - 0.3;
         let mut vy = 0.0;
         for _ in 0..16 {
@@ -1228,7 +1254,7 @@ mod tests {
     fn altitude_pd_matches_studio_drop() {
         let hip = 3.192423;
         let mut hum = Humanoid { state: State::Running, floor_target_y: hip, ..Default::default() };
-        let inp = StepIn { floor: Some(floor(0.3)), full_hip: hip, cos_max_slope: 0.0175, ladder: false, jump_velocity: 50.0, accel_scale: 1.0, ceiling: false };
+        let inp = StepIn { floor: Some(floor(0.3)), full_hip: hip, cos_max_slope: 0.0175, ladder: false, jump_velocity: 50.0, accel_scale: 1.0, ceiling: false, jump: false };
         let mut y = hip + 1.0;
         let mut vy = 0.0;
         let mut min = f32::MAX;
