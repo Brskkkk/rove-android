@@ -868,6 +868,16 @@ impl Game {
             let head = doc.find_named(model, "Head").and_then(|h| rustudio_render::scene::vec3_of(doc.prop(h, "Size"))).map(|v| v.y);
             s.physics.jump_ceiling(root_xf.pos, rot, shape.root_size, head, &own)
         };
+        // AutoJump (Studio HumanoidState::preStepSimulatorSide ->
+        // doAutoJump): AutoJumpEnabled (default true), a state whose
+        // enableAutoJump is true, no ladder sensed, a nonzero desired
+        // velocity, and the probes blocked low / clear high — the step
+        // then reads as a jump press (Studio's luaSetJump).
+        let auto_jump = !matches!(hd.hum.state, State::Freefall | State::Swimming | State::GettingUp | State::FallingDown)
+            && !matches!(doc.find_named(model, "Humanoid").and_then(|h| doc.prop(h, "AutoJumpEnabled")), Some(Variant::Bool(false)))
+            && !ladder
+            && hd.hum.v_target.length_squared() > 1e-5
+            && s.physics.auto_jump_probe(root_xf.pos, rot, shape.root_size, &own);
         let step = StepIn {
             floor: floor.map(|f| f.0),
             full_hip,
@@ -876,7 +886,7 @@ impl Game {
             jump_velocity,
             accel_scale: 1.0,
             ceiling,
-            jump: jump_req,
+            jump: jump_req || auto_jump,
         };
         // Swimming: round 26's measured swim law (SWIM_* in mech.rs, Studio
         // movement_probe water) on the body; rustudio's water has no

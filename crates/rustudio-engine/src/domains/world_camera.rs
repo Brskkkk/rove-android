@@ -15,6 +15,14 @@
 //!   fires InterpolationFinished; a new Interpolate replaces a running one
 //!   without firing. (Studio's path curves about the focus and its final
 //!   Focus differs; rustudio's is straight.)
+//! - VerticalFieldOfView: reads/writes FieldOfView (the FieldOfViewMode
+//!   Vertical case, the default; the other modes keep rustudio's
+//!   single-storage simplification, as Diagonal/MaxAxisFieldOfView do).
+//! - GetRoll / SetRoll (Studio 0.735 Camera::getRoll/setRoll): a roll
+//!   float stored on the camera; SetRoll outside Scriptable logs and
+//!   stores 0. Reported back, not yet applied to the render camera
+//!   (that application is play-side). GetRenderCFrame reads the stored
+//!   CFrame, which the play loop keeps equal to the rendered frame.
 //! - ProjectionType / OrthographicMode / OrthographicSize / ViewStretch:
 //!   kept and read back (defaults Perspective, Vertical, 35, 1 — 35 as
 //!   Instance.new reads in Studio 0.748, doc::constructor_default;
@@ -50,6 +58,7 @@ struct Interp {
 
 thread_local! {
     static INTERP: RefCell<HashMap<(u64, Ref), Interp>> = RefCell::new(HashMap::new());
+    static ROLL: RefCell<HashMap<(u64, Ref), f32>> = RefCell::new(HashMap::new());
 }
 
 fn aspect(lua: &Lua, cam: Ref) -> mlua::Result<f32> {
@@ -122,6 +131,22 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 none()
             }
         })(),
+        "GetRoll" => (|| {
+            let doc_id = world(lua)?.d().id;
+            one(Value::Number(ROLL.with(|m| m.borrow().get(&(doc_id, this)).copied().unwrap_or(0.0)) as f64))
+        })(),
+        "SetRoll" => (|| {
+            let roll = num_arg(args, 1).ok_or_else(|| missing(1))? as f32;
+            let w = world(lua)?;
+            let d = w.d();
+            let roll = if rustudio_render::scene::enum_u32(d.prop(this, "CameraType")) == Some(6) { roll } else { 0.0 };
+            ROLL.with(|m| m.borrow_mut().insert((d.id, this), roll));
+            none()
+        })(),
+        "GetRenderCFrame" => (|| {
+            let x = xf(world(lua)?.d(), this, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+            one(Value::UserData(lua.create_userdata(LCFrame(x))?))
+        })(),
         "Interpolate" => (|| {
             let to = ud::<LCFrame>(&arg(args, 1)).ok_or_else(|| missing(1))?.0;
             let focus = ud::<LCFrame>(&arg(args, 2)).ok_or_else(|| missing(2))?.0;
@@ -174,6 +199,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             let a = aspect(lua, r)?;
             Value::Number(if a >= 1.0 { from_half_tan(half_tan(v) * a) } else { v } as f64)
         }
+        "VerticalFieldOfView" => Value::Number(fov(lua, r)? as f64),
         "ProjectionType" | "OrthographicMode" => {
             let (ty, def) = if key == "ProjectionType" {
                 ("ProjectionType", "Perspective")
@@ -211,6 +237,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             let m = number()?;
             let a = aspect(lua, r)?;
             set_fov(lua, r, if a >= 1.0 { from_half_tan(half_tan(m) / a) } else { m })?;
+        }
+        "VerticalFieldOfView" => {
+            set_fov(lua, r, number()?)?;
         }
         // Studio clamps OrthographicSize to [0.001, 100000].
         "OrthographicSize" => {
@@ -273,7 +302,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(class: &str, key: &str) -> bool {
     // The bundled PlayerModule consumes CameraOffset in both humanoid follow paths.
     (class == "Humanoid" && key == "CameraOffset")
-        || (class == "Camera" && matches!(key, "CameraSubject" | "DiagonalFieldOfView" | "MaxAxisFieldOfView"))
+        || (class == "Camera" && matches!(key, "CameraSubject" | "DiagonalFieldOfView" | "MaxAxisFieldOfView" | "VerticalFieldOfView"))
 }
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {

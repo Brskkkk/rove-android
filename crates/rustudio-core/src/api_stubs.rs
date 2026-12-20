@@ -15,7 +15,7 @@ pub struct Stub {
     pub default: &'static str,
 }
 
-pub static STUBS: [Stub; 4723] = [
+pub static STUBS: [Stub; 4724] = [
     Stub { class: "Object", member: "ClassName", kind: Kind::Property, read_only: true, default: "\"\"" },
     Stub { class: "Object", member: "className", kind: Kind::Property, read_only: true, default: "\"\"" },
     Stub { class: "Object", member: "GetPropertyChangedSignal", kind: Kind::Function, read_only: false, default: "@signal" },
@@ -3116,6 +3116,7 @@ pub static STUBS: [Stub; 4723] = [
     Stub { class: "Camera", member: "OrthographicSize", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "Camera", member: "ProjectionType", kind: Kind::Property, read_only: false, default: "Enum.ProjectionType.Perspective" },
     Stub { class: "Camera", member: "VRTiltAndRollEnabled", kind: Kind::Property, read_only: false, default: "false" },
+    Stub { class: "Camera", member: "VerticalFieldOfView", kind: Kind::Property, read_only: false, default: "70" },
     Stub { class: "Camera", member: "ViewStretch", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "Camera", member: "ViewportSize", kind: Kind::Property, read_only: true, default: "Vector2.new()" },
     Stub { class: "Camera", member: "focus", kind: Kind::Property, read_only: false, default: "CFrame.new()" },

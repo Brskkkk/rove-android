@@ -685,6 +685,10 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("Player", "CameraMinZoomDistance") => Some(Variant::Float32(crate::mech::PLAYER_CAMERA_MIN_ZOOM_DEFAULT)),
         ("Player", "CameraMaxZoomDistance") => Some(Variant::Float32(crate::mech::PLAYER_CAMERA_MAX_ZOOM_DEFAULT)),
         ("Camera" | "ViewportCamera", "OrthographicSize") => Some(Variant::Float32(35.0)),
+        ("Camera" | "ViewportCamera", "FieldOfView") => Some(Variant::Float32(70.0)),
+        ("Camera" | "ViewportCamera", "HeadScale") => Some(Variant::Float32(1.0)),
+        ("Camera" | "ViewportCamera", "NearPlaneZ") => Some(Variant::Float32(-0.5)),
+        ("Camera" | "ViewportCamera", "HeadLocked") => Some(Variant::Bool(true)),
         ("ViewportCamera", "ViewStretch") => Some(Variant::Float32(1.0)),
         // An asset number, not a content id.
         ("CharacterMesh", "MeshId" | "BaseTextureId" | "OverlayTextureId") => Some(Variant::Int64(0)),

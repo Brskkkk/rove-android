@@ -470,6 +470,7 @@ impl Game {
             let sit = b(rustudio_core::ukey!("Sit"), false);
             let platform = b(rustudio_core::ukey!("PlatformStand"), false);
             let jump_prop = b(rustudio_core::ukey!("Jump"), false);
+            let auto_jump_on = b(rustudio_core::ukey!("AutoJumpEnabled"), true);
             let move_dir = match self.doc.prop_key(humanoid, rustudio_core::ukey!("MoveDirection")) {
                 Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
                 _ => Vec3::ZERO,
@@ -560,7 +561,15 @@ impl Game {
                     });
                 }
             }
-            let step = StepIn { floor: floor.map(|f| f.0), full_hip, cos_max_slope: inp.cos_max_slope, ladder: false, jump_velocity, accel_scale: 1.0, ceiling: false, jump };
+            // AutoJump (Studio HumanoidState::doAutoJump; see play_humanoid):
+            // the cheap gates first, the physics probes last.
+            let auto_jump = auto_jump_on
+                && !matches!(n.hum.state, State::Freefall | State::Swimming | State::GettingUp | State::FallingDown)
+                && n.hum.v_target.length_squared() > 1e-5
+                && n.view.as_ref().is_some_and(|view| {
+                    s.physics.auto_jump_probe(root_xf.pos, glam::Quat::from_mat3(&root_xf.rot), n.shape.root_size, &view.own)
+                });
+            let step = StepIn { floor: floor.map(|f| f.0), full_hip, cos_max_slope: inp.cos_max_slope, ladder: false, jump_velocity, accel_scale: 1.0, ceiling: false, jump: jump || auto_jump };
             let ctl = HumCtl { hum: n.hum.clone(), step, floor_part: n.floor_part, hrp: root, last: Default::default(), level, swim: None };
             let freefall = n.hum.state == State::Freefall;
             s.npcs.events.extend(ev);

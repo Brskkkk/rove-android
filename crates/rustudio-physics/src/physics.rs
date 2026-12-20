@@ -5006,6 +5006,42 @@ impl Physics {
             || [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].iter().any(|(i, j)| hit(Vec3::new(i * s.x, -s.y, j * s.z)))
     }
 
+    /// Studio HumanoidState::doAutoJump's probes: jump iff the low probe
+    /// (torso bottom, 1.5 studs forward) hits something the character
+    /// collides with AND the high probe (7 - torso height above the low
+    /// one) hits nothing — a step obstacle clear at jump height. Caller
+    /// checks Studio's other gates (AutoJumpEnabled, the state's
+    /// enableAutoJump, no ladder, a nonzero desired velocity). Origins
+    /// ride world Y (the decompile packs pos.y - size.y/2 and
+    /// + (7 - size.y) into the segment ends); direction is the frame's
+    /// forward, as jump_ceiling's rays are the frame's up.
+    pub fn auto_jump_probe<S: std::hash::BuildHasher>(
+        &self,
+        root: Vec3,
+        rot: Quat,
+        root_size: Vec3,
+        own: &std::collections::HashSet<Ref, S>,
+    ) -> bool {
+        let size = root_size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
+        let fwd = rot * Vec3::new(0.0, 0.0, -1.0);
+        let groups = self.interaction(&self.char_group);
+        let by_collider = &self.by_collider;
+        let link = &self.link;
+        let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
+            by_collider.get(&h).is_none_or(|r| !own.contains(r))
+                && !link.hides_from(h, by_collider, own)
+                && !self.no_collide_with_own(h, own)
+        };
+        let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep));
+        let hit = |o: Vec3| {
+            let ray = rp::Ray::new(rv(o), rp::Vector::new(fwd.x, fwd.y, fwd.z));
+            qp.cast_ray(&ray, 1.5, true).is_some()
+        };
+        let low = root + Vec3::new(0.0, -0.5 * size.y, 0.0);
+        let high = low + Vec3::new(0.0, 7.0 - size.y, 0.0);
+        hit(low) && !hit(high)
+    }
+
     pub fn find_floor<S: std::hash::BuildHasher>(&self, root: Vec3, rot: Quat, sh: &HumShape, had_floor: bool, own: &std::collections::HashSet<Ref, S>) -> Option<HumFloor> {
         let size = sh.root_size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
         let s = size * mech::FLOOR_RAY_SPREAD;

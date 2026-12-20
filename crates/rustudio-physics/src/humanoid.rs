@@ -143,6 +143,14 @@ pub const SWIM_GAIN: f32 = 35.0;
 pub const SWIM_FORCE_MAX: f32 = 10_000.0;
 pub const SWIM_FORCE_UP_MAX: f32 = 1000.0;
 pub const SWIM_JUMP_FORCE: f32 = 500.0;
+/// Swimming's orientation PD (Studio Swimming::onComputeForceImpl):
+/// |vDes|² >= 5 takes (1000, 500), below it (500, 0); a third
+/// velocity-aligned gain (75 / 50) has no scalar analogue in
+/// Balancing's shape and the still branch folds its 50 in as damping.
+pub const SWIM_BAL_P_MOVE: f32 = 1000.0;
+pub const SWIM_BAL_D_MOVE: f32 = 500.0;
+pub const SWIM_BAL_P_STILL: f32 = 500.0;
+pub const SWIM_BAL_D_STILL: f32 = 50.0;
 
 /// Unstick (Studio; FInts MinimumFreefallMoveDistanceInTenths 5,
 /// MaximumFreefallMoveTimeInTenths 1, UnstickForceDecayInTenths 9,
@@ -728,7 +736,7 @@ impl Humanoid {
             State::Freefall => self.freefall_force(b, n, hs),
             // Jumping divides by the solve's dt (Studio: h·k), not the substep.
             State::Jumping => self.jumping_force(b, inp, hs * n.max(1) as f32),
-            State::Swimming => self.swimming_force(b, inp),
+            State::Swimming => self.swimming_force(b, inp, n, hs),
             // FallingDown, Physics, Ragdoll, Seated, PlatformStanding, Dead:
             // the null function Studio.
             _ => Force::default(),
@@ -1083,7 +1091,7 @@ impl Humanoid {
     /// adds the unclamped +500·m upward force (Studio: a second
     /// accumulateForceAtBranchCofm, and the press is consumed so the
     /// Jump event stays blocked while submerged).
-    fn swimming_force(&mut self, b: &Body, inp: &StepIn) -> Force {
+    fn swimming_force(&mut self, b: &Body, inp: &StepIn, n: u32, hs: f32) -> Force {
         let f = (self.v_target - b.v) * (SWIM_GAIN * b.mass);
         let mut f = Vec3::new(
             f.x.clamp(-SWIM_FORCE_MAX, SWIM_FORCE_MAX),
@@ -1093,7 +1101,14 @@ impl Humanoid {
         if inp.jump {
             f.y += SWIM_JUMP_FORCE * b.mass;
         }
-        Force { force: f, ..Default::default() }
+        // Studio also accumulates an orientation PD torque so the swimmer
+        // stays upright (see SWIM_BAL_*); enter() resets the gains on the
+        // next state change.
+        let moving = self.v_target.length_squared() >= 5.0;
+        self.bal_p = if moving { SWIM_BAL_P_MOVE } else { SWIM_BAL_P_STILL };
+        self.bal_d = if moving { SWIM_BAL_D_MOVE } else { SWIM_BAL_D_STILL };
+        let torque = self.balancing(b, n, hs);
+        Force { force: f, torque, ..Default::default() }
     }
 }
 
