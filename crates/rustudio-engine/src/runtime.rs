@@ -11665,6 +11665,30 @@ mod tests {
     }
 
     #[test]
+    fn batch4_boot_services_present() {
+        // The measured DataModel service set is born with the place, as on
+        // the official client (0.735 dispatch map: create specializations
+        // for these classes; parenting registers them with the provider).
+        // `Document::new_place` runs ensure_services, so presence here is
+        // the boot state, before any GetService.
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Client));
+        rt.bind_globals().unwrap();
+        security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua.load(r#"
+            assert(game:FindFirstChild("Stats") ~= nil, "Stats child")
+            assert(game:FindFirstChild("HttpService") ~= nil, "HttpService child")
+            local seen = {}
+            for _, c in ipairs(game:GetChildren()) do seen[c.ClassName] = true end
+            assert(seen["Stats"] and seen["Chat"] and seen["Debris"], "boot services in GetChildren")
+            assert(game:GetService("AnalyticsService") ~= nil)
+            local w = game.Workspace
+            assert(w ~= nil and w:IsA("Workspace"), "workspace intact")
+        "#).exec()
+        }).unwrap();
+    }
+
+    #[test]
     fn batch3_full_dump_services_gating() {
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(Document::new_place(), RunMode::Client));

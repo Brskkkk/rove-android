@@ -1750,6 +1750,23 @@ impl Document {
                 added.push(*svc);
             }
         }
+        // The rest of the services a real DataModel is born with
+        // (mech::DATAMODEL_SERVICES, measured from Studio's own output):
+        // Stats, HttpService, Chat, Debris and the like. They were only ever
+        // created on first GetService, so `game:GetChildren()` and
+        // `game:FindFirstChild("Stats")` disagreed with a real place, and
+        // live sync had to bind the server's singleton to one made on
+        // demand. Inserting them here matches the official boot path (the
+        // 0.735 dispatch map shows create/createDangerous_DEPRECATED
+        // specializations for nearly all of them) and is idempotent, so a
+        // file that already carries them never grows a duplicate.
+        for svc in mech::DATAMODEL_SERVICES {
+            if self.find_child(root, svc).is_none() {
+                self.dom
+                    .insert(root, InstanceBuilder::new(*svc).with_name(*svc));
+                added.push(*svc);
+            }
+        }
         if let Some(sp) = self.find_child(root, "StarterPlayer") {
             for svc in ["StarterPlayerScripts", "StarterCharacterScripts"] {
                 if self.find_child(sp, svc).is_none() {
