@@ -741,6 +741,14 @@ struct Budget {
     /// catches the timeout can't keep the thread spinning: the next edge
     /// outside it errors again and the thread unwinds.
     timed_out: bool,
+    /// ScriptContext:SetTimeout override (seconds); None = the setting.
+    timeout: Option<f64>,
+}
+
+pub(crate) fn set_script_timeout(lua: &Lua, seconds: f64) {
+    if let Ok(mut b) = lua.app_data_mut::<Budget>() {
+        b.timeout = Some(seconds);
+    }
 }
 
 /// Runs blocking work (a download a Roblox call would yield for, e.g.
@@ -7166,7 +7174,7 @@ impl Runtime {
         sig_mt.raw_set("__mode", "vs").map_err(|e| e.to_string())?;
         sigs.set_metatable(Some(sig_mt)).map_err(|e| e.to_string())?;
         lua.set_app_data(Cache { weak: Some(weak), sigs: Some(sigs), ..Default::default() });
-        lua.set_app_data(Budget { start: None, timed_out: false });
+        lua.set_app_data(Budget { start: None, timed_out: false, timeout: None });
         lua.set_app_data(ProfileDepth::default());
         security::install_thread_hook(&lua).map_err(|e| e.to_string())?;
         let callbacks = lua.interrupt_slot_ptr() as usize;
@@ -7182,11 +7190,16 @@ impl Runtime {
                 if let Some(s) = start {
                     // Studio Settings > Debugger > Script Timeout Length
                     // (0 or less: no limit; the default without the store).
-                    let limit = domains::settings_host::num(
-                        "Studio",
-                        "ScriptTimeoutLength",
-                        mech::SCRIPT_TIMEOUT_S as f64,
-                    );
+                    let limit = lua
+                        .app_data_ref::<Budget>()
+                        .and_then(|b| b.timeout)
+                        .unwrap_or_else(|| {
+                            domains::settings_host::num(
+                                "Studio",
+                                "ScriptTimeoutLength",
+                                mech::SCRIPT_TIMEOUT_S as f64,
+                            )
+                        });
                     if limit > 0.0 && s.elapsed() > Duration::from_secs_f64(limit.min(1e9)) {
                         // Name the script and line that ran too long.
                         let at = (0..32)
@@ -11581,6 +11594,74 @@ mod tests {
             assert(type(s) == "string" and #s > 0 and s ~= "secret")
         "#).exec()
         }).unwrap();
+    }
+
+    #[test]
+    fn script_editor_selection_and_virtual_input() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let holder = d.dom.insert(root, InstanceBuilder::new("Folder").with_name("Holder"));
+        let _script = d.dom.insert(
+            holder,
+            InstanceBuilder::new("Script")
+                .with_name("TestScript")
+                .with_property("Source", "local x = 1\n-- note\nprint(x)"),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Edit));
+        rt.bind_globals().unwrap();
+        security::with_main_identity(&rt.lua, security::PLUGIN_IDENT, || {
+            rt.lua.load(r#"
+            local ses = game:GetService("ScriptEditorService")
+            assert(ses ~= nil, "ScriptEditorService missing")
+            local src = ses:GetEditorSource(game.Holder.TestScript)
+            assert(src == "local x = 1\n-- note\nprint(x)", src)
+            local doc = ses:OpenScriptDocumentAsync(game.Holder.TestScript)
+            assert(doc ~= nil and doc:IsA("ScriptDocument"), tostring(doc))
+            assert(doc:GetText() == src)
+            assert(doc:GetLineCount() == 3, doc:GetLineCount())
+            assert(doc:GetLine(1) == "-- note", doc:GetLine(1))
+            assert(ses:FindScriptDocument(game.Holder.TestScript) == doc)
+            ses:UpdateSourceAsync(game.Holder.TestScript, function(old) return old .. "\n-- tail" end)
+            assert(doc:GetText():sub(-7) == "-- tail", doc:GetText())
+            local sel = game:GetService("Selection")
+            local fired = 0
+            sel.SelectionChanged:Connect(function() fired += 1 end)
+            sel:Set({game.Holder.TestScript})
+            assert(sel:Get()[1] == game.Holder.TestScript)
+            assert(fired == 1, fired)
+            sel:Add({game.Holder})
+            assert(#sel:Get() == 2)
+            sel:Remove({game.Holder})
+            assert(#sel:Get() == 1)
+            game:GetService("ScriptContext"):SetTimeout(30)
+        "#).exec()
+        }).unwrap();
+        security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua.load(r#"
+            local ses = game:GetService("ScriptEditorService")
+            assert(ses:StripComments("a--x\nb") == "a   \nb", ses:StripComments("a--x\nb"))
+            assert(
+                ses:StripComments('s = "--not" -- real') == 's = "--not" ' .. string.rep(" ", 7),
+                ses:StripComments('s = "--not" -- real')
+            )
+            assert(ses:GetActiveScriptDocument() ~= nil)
+            local vu = game:GetService("VirtualUser")
+            vu:MoveMouse(Vector2.new(10, 20))
+            vu:ClickButton1(Vector2.new(30, 40))
+        "#).exec()
+        }).unwrap();
+        security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua.load(r#"
+            local ok = pcall(function() return game:GetService("ScriptEditorService"):GetEditorSource(game.Holder.TestScript) end)
+            assert(not ok, "plugin-gated member callable from a game script")
+            local ok2 = pcall(function() game:GetService("ScriptContext"):SetTimeout(1) end)
+            assert(not ok2, "SetTimeout callable from a game script")
+        "#).exec()
+        }).unwrap();
+        assert_eq!(world(&rt.lua).unwrap().input.mouse_xy, [30.0, 40.0]);
+        let edges = crate::gui::share().mouse_edges.len();
+        assert!(edges >= 2, "virtual click edges: {edges}");
     }
 
     #[test]

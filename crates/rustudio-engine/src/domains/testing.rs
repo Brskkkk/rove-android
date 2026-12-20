@@ -154,6 +154,7 @@ pub const METHODS: &[(&str, &str)] = &[
     // Studio side
     ("GetSyncState", "LiveSyncService"),
     ("GetUserId", "StudioService"),
+    ("GetClassIcon", "StudioService"),
     ("BindToClose", "PluginGui"),
 ];
 

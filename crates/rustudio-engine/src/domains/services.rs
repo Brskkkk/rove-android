@@ -513,6 +513,56 @@ pub const METHODS: &[(&str, &str)] = &[
     ("OnNotificationUpdateFromPlugin", "RibbonNotificationService"),
     ("HideNotification", "ToastNotificationService"),
     ("ShowNotification", "ToastNotificationService"),
+    ("ClearUriScript", "ScriptEditorService"),
+    ("DeregisterAutocompleteCallback", "ScriptEditorService"),
+    ("DeregisterScriptAnalysisCallback", "ScriptEditorService"),
+    ("FindScriptDocument", "ScriptEditorService"),
+    ("ForceReloadSource", "ScriptEditorService"),
+    ("GetActiveScriptDocument", "ScriptEditorService"),
+    ("GetEditorSource", "ScriptEditorService"),
+    ("GetScriptDocuments", "ScriptEditorService"),
+    ("IsAutocompleteCallbackRegistered", "ScriptEditorService"),
+    ("IsScriptAnalysisCallbackRegistered", "ScriptEditorService"),
+    ("RegisterAutocompleteCallback", "ScriptEditorService"),
+    ("RegisterScriptAnalysisCallback", "ScriptEditorService"),
+    ("SetUriScript", "ScriptEditorService"),
+    ("StripComments", "ScriptEditorService"),
+    ("EditSourceAsyncWithRanges", "ScriptEditorService"),
+    ("OpenScriptDocumentAsync", "ScriptEditorService"),
+    ("OpenStringValueDocumentAsync", "ScriptEditorService"),
+    ("OpenTemporaryDocumentAsync", "ScriptEditorService"),
+    ("OpenTextDocumentAsync", "ScriptEditorService"),
+    ("UpdateSourceAsync", "ScriptEditorService"),
+    ("GetInternalUri", "ScriptDocument"),
+    ("GetLine", "ScriptDocument"),
+    ("GetLineCount", "ScriptDocument"),
+    ("GetReadOnlyReasons", "ScriptDocument"),
+    ("GetScript", "ScriptDocument"),
+    ("GetSelectedText", "ScriptDocument"),
+    ("GetSelection", "ScriptDocument"),
+    ("GetSelectionEnd", "ScriptDocument"),
+    ("GetSelectionStart", "ScriptDocument"),
+    ("GetText", "ScriptDocument"),
+    ("GetViewport", "ScriptDocument"),
+    ("HasSelectedText", "ScriptDocument"),
+    ("IsCommandBar", "ScriptDocument"),
+    ("IsReadOnly", "ScriptDocument"),
+    ("AddReadOnlyReasonsAsync", "ScriptDocument"),
+    ("CloseAsync", "ScriptDocument"),
+    ("EditTextAsync", "ScriptDocument"),
+    ("ForceSetSelectionAsync", "ScriptDocument"),
+    ("MultiEditTextAsync", "ScriptDocument"),
+    ("RemoveReadOnlyReasonsAsync", "ScriptDocument"),
+    ("RequestSetSelectionAsync", "ScriptDocument"),
+    ("ReviewableTextEditsAsync", "ScriptDocument"),
+    ("Add", "Selection"),
+    ("AddFocusCallback", "Selection"),
+    ("ClearTerrainSelectionHack", "Selection"),
+    ("Get", "Selection"),
+    ("Remove", "Selection"),
+    ("Set", "Selection"),
+    ("SetTerrainSelectionHack", "Selection"),
+    ("SetTimeout", "ScriptContext"),
     ("BindToSimulation", "RunService"),
     ("BindToAnimation", "RunService"),
     ("GetPredictionStatus", "RunService"),
@@ -674,6 +724,14 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("ConnectionAccepted", "NetworkClient"),
     ("ConnectionFailed", "NetworkClient"),
     ("StoreWasCleared", "LocalStorageService"),
+    ("ActiveScriptDocumentChanged", "ScriptEditorService"),
+    ("TextDocumentDidChange", "ScriptEditorService"),
+    ("TextDocumentDidClose", "ScriptEditorService"),
+    ("TextDocumentDidOpen", "ScriptEditorService"),
+    ("SelectionChanged", "ScriptDocument"),
+    ("ViewportChanged", "ScriptDocument"),
+    ("SelectionChanged", "Selection"),
+    ("SelectionChangedThisFrame", "Selection"),
     ("OnUserLayerLoadingStatusChanged", "IXPService"),
     ("OnBrowserTrackerLayerLoadingStatusChanged", "IXPService"),
     ("OnCreatorLayerLoadingStatusChanged", "IXPService"),
@@ -866,6 +924,12 @@ struct State {
     streams: Streams,
     /// DataModel:DefineFastFlag and friends (services_core.rs).
     fast_flags: core_members::FastFlags,
+    /// ScriptEditorService documents (editor_docs below).
+    editor: EditorSvc,
+    /// Selection service's current selection.
+    selection: Vec<Ref>,
+    /// Selection:AddFocusCallback registrations (never fired headless).
+    focus_callbacks: Vec<Value>,
 }
 
 /// A WebStreamClient: its connection (`stream` module) and state.
@@ -987,6 +1051,877 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         .find(|(m, b)| *m == name && rustudio_core::doc::is_a(&class, b))
         .map(|(_, b)| *b)?;
     Some(call_inner(lua, name, owner, &class, this, args))
+}
+
+
+// ------------------------------------------------------- ScriptEditorService
+// The editor-document services plugins drive (OpenScript and friends):
+// documents are ScriptDocument instances (parentless, like Studio's);
+// a script's document mirrors its Source, a StringValue document its
+// Value, a TextDocument document its TextContent, and a temporary
+// document its own buffer. Selections are (cursorLine, cursorChar,
+// anchorLine, anchorChar), 0-based like Studio's Position.
+
+#[derive(Default)]
+struct EditorSvc {
+    docs: Vec<Ref>,
+    kind: HashMap<Ref, DocKind>,
+    buffers: HashMap<Ref, String>,
+    uris: HashMap<String, String>,
+    doc_uri: HashMap<Ref, String>,
+    service: Option<Ref>,
+    active: Option<Ref>,
+    command_bar: HashSet<Ref>,
+    autocomplete: HashMap<String, Value>,
+    analysis: HashMap<String, Value>,
+    sel: HashMap<Ref, (i64, i64, i64, i64)>,
+    reasons: HashMap<Ref, Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+enum DocKind {
+    Script(Ref),
+    StringValue(Ref),
+    TextDocument(Ref),
+    Temp,
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut v = vec![0usize];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            v.push(i + 1);
+        }
+    }
+    v
+}
+
+fn pos_to_offset(text: &str, line: i64, ch: i64) -> usize {
+    let starts = line_starts(text);
+    let li = (line.max(0) as usize).min(starts.len() - 1);
+    let start = starts[li];
+    let line_end = if li + 1 < starts.len() { starts[li + 1] } else { text.len() };
+    let content_end = if line_end > start && text.as_bytes()[line_end - 1] == b'\n' { line_end - 1 } else { line_end };
+    let mut off = start + (ch.max(0) as usize).min(content_end - start);
+    while off < content_end && !text.is_char_boundary(off) {
+        off += 1;
+    }
+    off
+}
+
+fn replace_range(text: &str, sl: i64, sc: i64, el: i64, ec: i64, new: &str) -> String {
+    let a = pos_to_offset(text, sl, sc);
+    let b = pos_to_offset(text, el, ec);
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    let mut out = String::with_capacity(text.len() + new.len());
+    out.push_str(&text[..a]);
+    out.push_str(new);
+    out.push_str(&text[b..]);
+    out
+}
+
+fn get_line_text(text: &str, line: i64) -> String {
+    let starts = line_starts(text);
+    let li = line.max(0) as usize;
+    if li >= starts.len() {
+        return String::new();
+    }
+    let start = starts[li];
+    let end = if li + 1 < starts.len() { starts[li + 1] } else { text.len() };
+    let mut s = &text[start..end];
+    if s.ends_with('\n') {
+        s = &s[..s.len() - 1];
+    }
+    if s.ends_with('\r') {
+        s = &s[..s.len() - 1];
+    }
+    s.to_string()
+}
+
+fn long_bracket_level(b: &[u8], at: usize) -> Option<usize> {
+    if at >= b.len() || b[at] != b'[' {
+        return None;
+    }
+    let mut j = at + 1;
+    let mut level = 0usize;
+    while j < b.len() && b[j] == b'=' {
+        level += 1;
+        j += 1;
+    }
+    if j < b.len() && b[j] == b'[' {
+        Some(level)
+    } else {
+        None
+    }
+}
+
+fn long_close(level: usize) -> Vec<u8> {
+    let mut v = vec![b']'];
+    v.extend(std::iter::repeat(b'=').take(level));
+    v.push(b']');
+    v
+}
+
+/// ScriptEditorService:StripComments: comments become spaces (newlines
+/// kept, so line numbers survive); strings are left alone.
+fn strip_comments(code: &str) -> String {
+    let b = code.as_bytes();
+    let n = b.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'-' && i + 1 < n && b[i + 1] == b'-' {
+            if let Some(level) = long_bracket_level(b, i + 2) {
+                let close = long_close(level);
+                let open_len = 2 + 1 + level + 1;
+                out.extend(std::iter::repeat(b' ').take(open_len));
+                i += open_len;
+                while i < n {
+                    if b[i..].starts_with(&close) {
+                        out.extend(std::iter::repeat(b' ').take(close.len()));
+                        i += close.len();
+                        break;
+                    }
+                    out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+            } else {
+                while i < n && b[i] != b'\n' {
+                    out.push(b' ');
+                    i += 1;
+                }
+            }
+        } else if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            out.push(b[i]);
+            i += 1;
+            while i < n {
+                out.push(b[i]);
+                let c = b[i];
+                i += 1;
+                if c == b'\\' && i < n {
+                    out.push(b[i]);
+                    i += 1;
+                } else if c == q {
+                    break;
+                }
+            }
+        } else if b[i] == b'[' {
+            if let Some(level) = long_bracket_level(b, i) {
+                let close = long_close(level);
+                let open_len = 1 + level + 1;
+                out.extend_from_slice(&b[i..i + open_len]);
+                i += open_len;
+                while i < n {
+                    if b[i..].starts_with(&close) {
+                        out.extend_from_slice(&close);
+                        i += close.len();
+                        break;
+                    }
+                    out.push(b[i]);
+                    i += 1;
+                }
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn int_val(v: &Value) -> i64 {
+    match v {
+        Value::Integer(n) => *n,
+        Value::Number(n) => *n as i64,
+        _ => 0,
+    }
+}
+
+fn int_arg(args: &MultiValue, i: usize) -> i64 {
+    int_val(&arg(args, i))
+}
+
+fn backing_of(kind: DocKind) -> Option<(Ref, &'static str)> {
+    match kind {
+        DocKind::Script(r) => Some((r, "Source")),
+        DocKind::StringValue(r) => Some((r, "Value")),
+        DocKind::TextDocument(r) => Some((r, "TextContent")),
+        DocKind::Temp => None,
+    }
+}
+
+fn doc_text(lua: &Lua, doc: Ref) -> mlua::Result<String> {
+    let kind = state(lua)?.editor.kind.get(&doc).copied();
+    Ok(match kind {
+        Some(DocKind::Temp) => state(lua)?.editor.buffers.get(&doc).cloned().unwrap_or_default(),
+        Some(k) => {
+            let (backing, prop) = backing_of(k).unwrap();
+            let w = world(lua)?;
+            match w.d().prop(backing, prop) {
+                Some(Variant::String(s)) => s.to_string(),
+                _ => String::new(),
+            }
+        }
+        None => String::new(),
+    })
+}
+
+fn set_doc_text(lua: &Lua, doc: Ref, text: &str) -> mlua::Result<()> {
+    let kind = state(lua)?.editor.kind.get(&doc).copied();
+    match kind {
+        Some(DocKind::Temp) => {
+            state(lua)?.editor.buffers.insert(doc, text.to_string());
+        }
+        Some(k) => {
+            let (backing, prop) = backing_of(k).unwrap();
+            let mut w = world(lua)?;
+            let d = w.dm();
+            d.set_prop_live(backing, rbx_dom_weak::ustr(prop), Variant::String(text.into()));
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+fn find_doc_for_backing(lua: &Lua, backing: Ref) -> mlua::Result<Option<Ref>> {
+    let st = state(lua)?;
+    Ok(st
+        .editor
+        .kind
+        .iter()
+        .find(|(_, k)| matches!(k, DocKind::Script(r) | DocKind::StringValue(r) | DocKind::TextDocument(r) if *r == backing))
+        .map(|(d, _)| *d))
+}
+
+fn create_script_doc(lua: &Lua, kind: DocKind) -> mlua::Result<Ref> {
+    let doc = crate::runtime::ext::create_any(lua, "ScriptDocument")?;
+    {
+        let mut st = state(lua)?;
+        st.editor.kind.insert(doc, kind);
+        st.editor.docs.push(doc);
+    }
+    Ok(doc)
+}
+
+fn activate_doc(lua: &Lua, svc: Ref, doc: Ref, fire_open: bool) -> mlua::Result<()> {
+    let prev = {
+        let mut st = state(lua)?;
+        st.editor.service = Some(svc);
+        let p = st.editor.active;
+        st.editor.active = Some(doc);
+        p
+    };
+    if fire_open {
+        world(lua)?.fire(svc, "TextDocumentDidOpen", vec![inst_value(lua, doc)?]);
+    }
+    if prev != Some(doc) {
+        world(lua)?.fire(svc, "ActiveScriptDocumentChanged", vec![inst_value(lua, doc)?]);
+    }
+    Ok(())
+}
+
+fn doc_changed(lua: &Lua, doc: Ref, text: &str) -> mlua::Result<()> {
+    let svc = state(lua)?.editor.service;
+    if let Some(svc) = svc {
+        if !svc.is_none() {
+            world(lua)?.fire(svc, "TextDocumentDidChange", vec![inst_value(lua, doc)?, s(lua, text)?]);
+        }
+    }
+    Ok(())
+}
+
+fn edit_from_table(t: &Table) -> Option<(i64, i64, i64, i64, String)> {
+    let text = ["NewText", "newText", "Text", "text"]
+        .iter()
+        .find_map(|k| t.get::<Value>(*k).ok())
+        .and_then(|v| match v {
+            Value::String(s) => s.to_str().ok().map(|c| c.into_owned()),
+            _ => None,
+        })?;
+    let gi = |tab: &Table, a: &str, b: &str| tab.get::<Value>(a).ok().or_else(|| tab.get::<Value>(b).ok()).map(|v| int_val(&v));
+    if let (Some(sl), Some(sc), Some(el), Some(ec)) = (
+        gi(t, "StartLine", "startLine"),
+        gi(t, "StartCharacter", "startCharacter"),
+        gi(t, "EndLine", "endLine"),
+        gi(t, "EndCharacter", "endCharacter"),
+    ) {
+        return Some((sl, sc, el, ec, text));
+    }
+    let range = t.get::<Value>("Range").or_else(|_| t.get::<Value>("range")).ok();
+    if let Some(Value::Table(r)) = range {
+        let start = r.get::<Value>("Start").or_else(|_| r.get::<Value>("start")).ok();
+        let end = r.get::<Value>("End").or_else(|_| r.get::<Value>("end")).ok();
+        if let (Some(Value::Table(st)), Some(Value::Table(en))) = (start, end) {
+            if let (Some(sl), Some(sc), Some(el), Some(ec)) = (
+                gi(&st, "Line", "line"),
+                gi(&st, "Character", "character"),
+                gi(&en, "Line", "line"),
+                gi(&en, "Character", "character"),
+            ) {
+                return Some((sl, sc, el, ec, text));
+            }
+        }
+        if let (Some(sl), Some(sc), Some(el), Some(ec)) = (
+            gi(&r, "StartLine", "startLine"),
+            gi(&r, "StartCharacter", "startCharacter"),
+            gi(&r, "EndLine", "endLine"),
+            gi(&r, "EndCharacter", "endCharacter"),
+        ) {
+            return Some((sl, sc, el, ec, text));
+        }
+    }
+    None
+}
+
+fn apply_edits(lua: &Lua, doc: Ref, edits: &Value) -> mlua::Result<()> {
+    let Value::Table(t) = edits else { return Ok(()) };
+    let mut list: Vec<(i64, i64, i64, i64, String)> = Vec::new();
+    for i in 1..=t.raw_len() {
+        if let Ok(Value::Table(e)) = t.raw_get::<Value>(i) {
+            if let Some(edit) = edit_from_table(&e) {
+                list.push(edit);
+            }
+        }
+    }
+    if list.is_empty() {
+        return Ok(());
+    }
+    list.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    let mut text = doc_text(lua, doc)?;
+    for (sl, sc, el, ec, new) in &list {
+        text = replace_range(&text, *sl, *sc, *el, *ec, new);
+    }
+    set_doc_text(lua, doc, &text)?;
+    doc_changed(lua, doc, &text)
+}
+
+fn open_backing_doc(lua: &Lua, svc: Ref, kind: DocKind, backing: Ref) -> mlua::Result<Value> {
+    match find_doc_for_backing(lua, backing)? {
+        Some(doc) => {
+            activate_doc(lua, svc, doc, false)?;
+            inst_value(lua, doc)
+        }
+        None => {
+            let doc = create_script_doc(lua, kind)?;
+            activate_doc(lua, svc, doc, true)?;
+            inst_value(lua, doc)
+        }
+    }
+}
+
+fn editor_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    security::check_method_identity(lua, "ScriptEditorService", name)?;
+    match name {
+        "GetEditorSource" => {
+            let script = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let text = {
+                let w = world(lua)?;
+                match w.d().prop(script, "Source") {
+                    Some(Variant::String(s)) => s.to_string(),
+                    _ => String::new(),
+                }
+            };
+            ok(s(lua, &text)?)
+        }
+        "UpdateSourceAsync" => {
+            let script = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let cb = match arg(args, 2) {
+                Value::Function(f) => f,
+                _ => return Err(rt_err("Argument 2 missing or nil")),
+            };
+            let old = {
+                let w = world(lua)?;
+                match w.d().prop(script, "Source") {
+                    Some(Variant::String(s)) => s.to_string(),
+                    _ => String::new(),
+                }
+            };
+            let newv: Value = cb.call(old)?;
+            let new_text = match newv {
+                Value::String(s) => s.to_str()?.into_owned(),
+                _ => return Err(rt_err("UpdateSourceAsync callback must return a string")),
+            };
+            let mut w = world(lua)?;
+            let d = w.dm();
+            d.set_prop_live(script, rbx_dom_weak::ustr("Source"), Variant::String(new_text.into()));
+            Ok(MultiValue::new())
+        }
+        "OpenScriptDocumentAsync" => {
+            let script = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            ok(open_backing_doc(lua, this, DocKind::Script(script), script)?)
+        }
+        "OpenStringValueDocumentAsync" => {
+            let sv = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            ok(open_backing_doc(lua, this, DocKind::StringValue(sv), sv)?)
+        }
+        "OpenTextDocumentAsync" => {
+            let td = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            ok(open_backing_doc(lua, this, DocKind::TextDocument(td), td)?)
+        }
+        "OpenTemporaryDocumentAsync" => {
+            let id = arg_str(args, 1, "string").unwrap_or_default();
+            let content = arg_str(args, 2, "string").unwrap_or_default();
+            let doc = create_script_doc(lua, DocKind::Temp)?;
+            {
+                let mut st = state(lua)?;
+                st.editor.buffers.insert(doc, content);
+                st.editor.doc_uri.insert(doc, id.clone());
+                if id == "CommandBar" {
+                    st.editor.command_bar.insert(doc);
+                }
+            }
+            activate_doc(lua, this, doc, true)?;
+            ok(inst_value(lua, doc)?)
+        }
+        "FindScriptDocument" => {
+            let script = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            match find_doc_for_backing(lua, script)? {
+                Some(doc) => ok(inst_value(lua, doc)?),
+                None => ok(Value::Nil),
+            }
+        }
+        "GetScriptDocuments" => {
+            let docs = state(lua)?.editor.docs.clone();
+            let t = lua.create_table()?;
+            for (i, doc) in docs.iter().enumerate() {
+                t.raw_set(i + 1, inst_value(lua, *doc)?)?;
+            }
+            ok(Value::Table(t))
+        }
+        "GetActiveScriptDocument" => match state(lua)?.editor.active {
+            Some(doc) if !doc.is_none() => ok(inst_value(lua, doc)?),
+            _ => ok(Value::Nil),
+        },
+        "SetUriScript" => {
+            let uri = arg_str(args, 1, "string")?;
+            let source = arg_str(args, 2, "string")?;
+            state(lua)?.editor.uris.insert(uri, source);
+            Ok(MultiValue::new())
+        }
+        "ClearUriScript" => {
+            let uri = arg_str(args, 1, "string")?;
+            state(lua)?.editor.uris.remove(&uri);
+            Ok(MultiValue::new())
+        }
+        "ForceReloadSource" => {
+            let uri = arg_str(args, 1, "string")?;
+            let newsrc = arg_str(args, 2, "string")?;
+            let targets: Vec<Ref> = {
+                let mut st = state(lua)?;
+                st.editor.uris.insert(uri.clone(), newsrc.clone());
+                st.editor
+                    .doc_uri
+                    .iter()
+                    .filter(|(_, u)| *u == &uri)
+                    .map(|(d, _)| *d)
+                    .collect()
+            };
+            for doc in targets {
+                set_doc_text(lua, doc, &newsrc)?;
+                doc_changed(lua, doc, &newsrc)?;
+            }
+            Ok(MultiValue::new())
+        }
+        "StripComments" => {
+            let code = arg_str(args, 1, "string")?;
+            ok(s(lua, &strip_comments(&code))?)
+        }
+        "EditSourceAsyncWithRanges" => {
+            let script = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let new_text = arg_str(args, 2, "string")?;
+            let old = {
+                let w = world(lua)?;
+                match w.d().prop(script, "Source") {
+                    Some(Variant::String(s)) => s.to_string(),
+                    _ => String::new(),
+                }
+            };
+            let updated = replace_range(&old, int_arg(args, 3), int_arg(args, 4), int_arg(args, 5), int_arg(args, 6), &new_text);
+            {
+                let mut w = world(lua)?;
+                let d = w.dm();
+                d.set_prop_live(script, rbx_dom_weak::ustr("Source"), Variant::String(updated.clone().into()));
+            }
+            ok(s(lua, &updated)?)
+        }
+        "RegisterAutocompleteCallback" | "RegisterScriptAnalysisCallback" => {
+            let cname = arg_str(args, 1, "string")?;
+            let cb = arg(args, 3);
+            let mut st = state(lua)?;
+            if name.starts_with("RegisterAuto") {
+                st.editor.autocomplete.insert(cname, cb);
+            } else {
+                st.editor.analysis.insert(cname, cb);
+            }
+            Ok(MultiValue::new())
+        }
+        "DeregisterAutocompleteCallback" | "DeregisterScriptAnalysisCallback" => {
+            let cname = arg_str(args, 1, "string")?;
+            let mut st = state(lua)?;
+            if name.starts_with("DeregisterAuto") {
+                st.editor.autocomplete.remove(&cname);
+            } else {
+                st.editor.analysis.remove(&cname);
+            }
+            Ok(MultiValue::new())
+        }
+        "IsAutocompleteCallbackRegistered" | "IsScriptAnalysisCallbackRegistered" => {
+            let cname = arg_str(args, 1, "string")?;
+            let st = state(lua)?;
+            let has = if name.starts_with("IsAuto") {
+                st.editor.autocomplete.contains_key(&cname)
+            } else {
+                st.editor.analysis.contains_key(&cname)
+            };
+            ok(Value::Boolean(has))
+        }
+        _ => Err(rt_err(format!("{name} is not a valid member of ScriptEditorService"))),
+    }
+}
+
+fn script_doc_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    security::check_method_identity(lua, "ScriptDocument", name)?;
+    match name {
+        "GetText" => {
+            let text = doc_text(lua, this)?;
+            if matches!(arg(args, 1), Value::Nil) {
+                return ok(s(lua, &text)?);
+            }
+            let sl = int_arg(args, 1);
+            let sc = if matches!(arg(args, 2), Value::Nil) { 0 } else { int_arg(args, 2) };
+            let starts = line_starts(&text);
+            let last = starts.len() as i64 - 1;
+            let el = if matches!(arg(args, 3), Value::Nil) { last } else { int_arg(args, 3) };
+            let ec = if matches!(arg(args, 4), Value::Nil) { i64::MAX } else { int_arg(args, 4) };
+            let a = pos_to_offset(&text, sl, sc);
+            let b = pos_to_offset(&text, el, ec);
+            ok(s(lua, &text[a.min(b)..a.max(b)])?)
+        }
+        "GetLine" => {
+            let line = if matches!(arg(args, 1), Value::Nil) { 0 } else { int_arg(args, 1) };
+            ok(s(lua, &get_line_text(&doc_text(lua, this)?, line))?)
+        }
+        "GetLineCount" => ok(Value::Integer(line_starts(&doc_text(lua, this)?).len() as i64)),
+        "GetScript" => {
+            let kind = state(lua)?.editor.kind.get(&this).copied();
+            match kind.and_then(backing_of) {
+                Some((script, _)) => ok(inst_value(lua, script)?),
+                None => ok(Value::Nil),
+            }
+        }
+        "GetSelection" => {
+            let (cl, cc, al, ac) = state(lua)?.editor.sel.get(&this).copied().unwrap_or((0, 0, 0, 0));
+            Ok(MultiValue::from_iter([
+                Value::Integer(cl),
+                Value::Integer(cc),
+                Value::Integer(al),
+                Value::Integer(ac),
+            ]))
+        }
+        "GetSelectionStart" | "GetSelectionEnd" => {
+            let (cl, cc, al, ac) = state(lua)?.editor.sel.get(&this).copied().unwrap_or((0, 0, 0, 0));
+            let (mut l, mut c) = (cl, cc);
+            if (al, ac) < (cl, cc) {
+                l = al;
+                c = ac;
+            }
+            if name == "GetSelectionEnd" {
+                l = if (al, ac) < (cl, cc) { cl } else { al };
+                c = if (al, ac) < (cl, cc) { cc } else { ac };
+            }
+            Ok(MultiValue::from_iter([Value::Integer(l), Value::Integer(c)]))
+        }
+        "HasSelectedText" => {
+            let (cl, cc, al, ac) = state(lua)?.editor.sel.get(&this).copied().unwrap_or((0, 0, 0, 0));
+            ok(Value::Boolean((cl, cc) != (al, ac)))
+        }
+        "GetSelectedText" => {
+            let (cl, cc, al, ac) = state(lua)?.editor.sel.get(&this).copied().unwrap_or((0, 0, 0, 0));
+            let text = doc_text(lua, this)?;
+            let a = pos_to_offset(&text, cl, cc);
+            let b = pos_to_offset(&text, al, ac);
+            ok(s(lua, &text[a.min(b)..a.max(b)])?)
+        }
+        "IsReadOnly" => ok(Value::Boolean(!state(lua)?.editor.reasons.get(&this).is_none_or(|r| r.is_empty()))),
+        "GetReadOnlyReasons" => {
+            let reasons = state(lua)?.editor.reasons.get(&this).cloned().unwrap_or_default();
+            let t = lua.create_table()?;
+            for (i, r) in reasons.iter().enumerate() {
+                t.raw_set(i + 1, s(lua, r)?)?;
+            }
+            ok(Value::Table(t))
+        }
+        "AddReadOnlyReasonsAsync" | "RemoveReadOnlyReasonsAsync" => {
+            let mut incoming: Vec<String> = Vec::new();
+            if let Value::Table(t) = arg(args, 1) {
+                for i in 1..=t.raw_len() {
+                    if let Ok(Value::String(v)) = t.raw_get::<Value>(i) {
+                        if let Ok(v) = v.to_str() {
+                            incoming.push(v.into_owned());
+                        }
+                    }
+                }
+            }
+            let mut st = state(lua)?;
+            let entry = st.editor.reasons.entry(this).or_default();
+            if name.starts_with("Add") {
+                for r in incoming {
+                    if !entry.contains(&r) {
+                        entry.push(r);
+                    }
+                }
+            } else {
+                entry.retain(|r| !incoming.contains(r));
+            }
+            Ok(MultiValue::new())
+        }
+        "ForceSetSelectionAsync" | "RequestSetSelectionAsync" => {
+            let cl = int_arg(args, 1);
+            let cc = int_arg(args, 2);
+            let al = if matches!(arg(args, 3), Value::Nil) { cl } else { int_arg(args, 3) };
+            let ac = if matches!(arg(args, 4), Value::Nil) { cc } else { int_arg(args, 4) };
+            state(lua)?.editor.sel.insert(this, (cl, cc, al, ac));
+            world(lua)?.fire(
+                this,
+                "SelectionChanged",
+                vec![Value::Integer(cl), Value::Integer(cc), Value::Integer(al), Value::Integer(ac)],
+            );
+            Ok(MultiValue::new())
+        }
+        "EditTextAsync" => {
+            let new_text = arg_str(args, 1, "string")?;
+            let text = doc_text(lua, this)?;
+            let updated = replace_range(&text, int_arg(args, 2), int_arg(args, 3), int_arg(args, 4), int_arg(args, 5), &new_text);
+            set_doc_text(lua, this, &updated)?;
+            doc_changed(lua, this, &updated)?;
+            Ok(MultiValue::new())
+        }
+        "MultiEditTextAsync" | "ReviewableTextEditsAsync" => {
+            apply_edits(lua, this, &arg(args, 1))?;
+            Ok(MultiValue::new())
+        }
+        "CloseAsync" => {
+            let svc = {
+                let mut st = state(lua)?;
+                let svc = st.editor.service;
+                st.editor.docs.retain(|d| *d != this);
+                st.editor.kind.remove(&this);
+                st.editor.buffers.remove(&this);
+                st.editor.sel.remove(&this);
+                st.editor.reasons.remove(&this);
+                st.editor.doc_uri.remove(&this);
+                st.editor.command_bar.remove(&this);
+                if st.editor.active == Some(this) {
+                    st.editor.active = None;
+                }
+                svc
+            };
+            if let Some(svc) = svc {
+                if !svc.is_none() {
+                    world(lua)?.fire(svc, "TextDocumentDidClose", vec![inst_value(lua, this)?]);
+                }
+            }
+            Ok(MultiValue::new())
+        }
+        "IsCommandBar" => ok(Value::Boolean(state(lua)?.editor.command_bar.contains(&this))),
+        "GetInternalUri" => {
+            let uri = state(lua)?.editor.doc_uri.get(&this).cloned().unwrap_or_default();
+            ok(s(lua, &uri)?)
+        }
+        "GetViewport" => Ok(MultiValue::from_iter([Value::Integer(0), Value::Integer(0)])),
+        _ => Err(rt_err(format!("{name} is not a valid member of ScriptDocument"))),
+    }
+}
+
+fn selection_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    security::check_method_identity(lua, "Selection", name)?;
+    let parse = |args: &MultiValue| -> mlua::Result<Vec<Ref>> {
+        match arg(args, 1) {
+            Value::Table(t) => {
+                let mut v = Vec::new();
+                for i in 1..=t.raw_len() {
+                    if let Ok(val) = t.raw_get::<Value>(i) {
+                        if let Some(r) = opt_inst(&val) {
+                            v.push(r);
+                        }
+                    }
+                }
+                Ok(v)
+            }
+            _ => Err(rt_err("Argument 1 missing or nil")),
+        }
+    };
+    match name {
+        "Get" => {
+            let sel = state(lua)?.selection.clone();
+            let t = lua.create_table()?;
+            for (i, r) in sel.iter().enumerate() {
+                t.raw_set(i + 1, inst_value(lua, *r)?)?;
+            }
+            ok(Value::Table(t))
+        }
+        "Set" | "Add" | "Remove" => {
+            let list = parse(args)?;
+            {
+                let mut st = state(lua)?;
+                match name {
+                    "Set" => st.selection = list,
+                    "Add" => {
+                        for r in list {
+                            if !st.selection.contains(&r) {
+                                st.selection.push(r);
+                            }
+                        }
+                    }
+                    _ => st.selection.retain(|r| !list.contains(r)),
+                }
+            }
+            world(lua)?.fire(this, "SelectionChanged", vec![]);
+            Ok(MultiValue::new())
+        }
+        "AddFocusCallback" => {
+            state(lua)?.focus_callbacks.push(arg(args, 2));
+            ok(Value::Nil)
+        }
+        // ClearTerrainSelectionHack / SetTerrainSelectionHack: the editor's
+        // terrain selection, which a headless VM has no handle on.
+        _ => Ok(MultiValue::new()),
+    }
+}
+
+// ------------------------------------------------- VirtualInputManager /
+// VirtualUser. Synthetic input: gated first (RobloxScript / LocalUser in
+// the dump), then the mouse position / button state the real cursor
+// maintains (World.input + the GUI share queues the Luau input step
+// drains). Firing GuiButton.Activated / UIS InputBegan for synthetic
+// events is the player crate's GuiEvent path (egui hit-testing), so
+// those stay unwired here; keyboard events have no engine queue.
+fn virt_num(args: &MultiValue, i: usize) -> f64 {
+    match arg(args, i) {
+        Value::Integer(n) => n as f64,
+        Value::Number(n) => n,
+        _ => 0.0,
+    }
+}
+
+fn virt_vec2(args: &MultiValue, i: usize) -> Option<(f32, f32)> {
+    match arg(args, i) {
+        v @ Value::UserData(_) => opt_ud::<crate::ltypes::LVector2>(&v).map(|v| (v.0.x, v.0.y)),
+        _ => None,
+    }
+}
+
+fn virt_edge(button: u8, down: bool) {
+    let mut sh = crate::gui::share();
+    if (1..=3).contains(&button) {
+        sh.buttons[(button - 1) as usize] = down;
+    }
+    sh.mouse_edges.push((button, down, false));
+    if sh.mouse_edges.len() > 64 {
+        sh.mouse_edges.remove(0);
+    }
+}
+
+fn virtual_input_call(lua: &Lua, name: &str, owner: &str, _this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    security::check_method_identity(lua, owner, name)?;
+    let set_xy = |lua: &Lua, x: f32, y: f32| {
+        if let Ok(mut w) = world(lua) {
+            w.input.mouse_xy = [x, y];
+        }
+    };
+    match (owner, name) {
+        ("VirtualInputManager", "SendMouseMoveEvent") => {
+            set_xy(lua, virt_num(args, 1) as f32, virt_num(args, 2) as f32);
+        }
+        ("VirtualInputManager", "SendMouseMoveDeltaEvent") => {
+            let cur = world(lua).map(|w| w.input.mouse_xy).unwrap_or([0.0, 0.0]);
+            set_xy(lua, cur[0] + virt_num(args, 1) as f32, cur[1] + virt_num(args, 2) as f32);
+        }
+        ("VirtualInputManager", "SendMouseButtonEvent") => {
+            set_xy(lua, virt_num(args, 1) as f32, virt_num(args, 2) as f32);
+            // VIM's mouseButton is 0-based (0 left, 1 right, 2 middle);
+            // the GUI share's buttons are 1-based.
+            let button = match virt_num(args, 3) as i64 {
+                0 => 1,
+                1 => 2,
+                2 => 3,
+                n => (n.max(1).min(3)) as u8,
+            };
+            let down = matches!(arg(args, 4), Value::Boolean(true));
+            virt_edge(button, down);
+        }
+        ("VirtualUser", "MoveMouse") => {
+            if let Some((x, y)) = virt_vec2(args, 1) {
+                set_xy(lua, x, y);
+            }
+        }
+        ("VirtualUser", "Button1Down" | "Button2Down" | "Button1Up" | "Button2Up") => {
+            if let Some((x, y)) = virt_vec2(args, 1) {
+                set_xy(lua, x, y);
+            }
+            let button = if name.ends_with("Button2Down") || name.ends_with("Button2Up") { 2 } else { 1 };
+            virt_edge(button, name.ends_with("Down"));
+        }
+        ("VirtualUser", "ClickButton1" | "ClickButton2") => {
+            if let Some((x, y)) = virt_vec2(args, 1) {
+                set_xy(lua, x, y);
+            }
+            let button = if name == "ClickButton2" { 2 } else { 1 };
+            virt_edge(button, true);
+            virt_edge(button, false);
+        }
+        ("VirtualUser", "TypeKey") => {
+            let key = arg_str(args, 1, "string")?;
+            // A press-and-release into the focused TextBox (the path the
+            // soft keyboard's edits take); named keys do nothing here.
+            if key.chars().count() == 1 {
+                let focused = crate::gui::share().focus;
+                if let Some(r) = focused.filter(|r| !r.is_none()) {
+                    let is_box = {
+                        let w = world(lua)?;
+                        w.d().class_of(r).is_some_and(|c| doc::is_a(&c.to_string(), "TextBox"))
+                    };
+                    if is_box {
+                        let (text, cur) = {
+                            let w = world(lua)?;
+                            let d = w.d();
+                            let text = match d.prop(r, "Text") {
+                                Some(Variant::String(s)) => s.to_string(),
+                                _ => String::new(),
+                            };
+                            let cur = match d.prop(r, "CursorPosition") {
+                                Some(Variant::Int32(n)) => n as i64,
+                                Some(Variant::Int64(n)) => n,
+                                Some(Variant::Float64(n)) => n as i64,
+                                _ => 1,
+                            };
+                            (text, cur)
+                        };
+                        let mut at = (cur - 1).max(0) as usize;
+                        if at > text.len() {
+                            at = text.len();
+                        }
+                        while at < text.len() && !text.is_char_boundary(at) {
+                            at += 1;
+                        }
+                        let mut new_text = String::with_capacity(text.len() + key.len());
+                        new_text.push_str(&text[..at]);
+                        new_text.push_str(&key);
+                        new_text.push_str(&text[at..]);
+                        let new_cur = (at + key.len() + 1) as i32;
+                        super::gui_input::apply_textbox_edit(lua, r, Some(new_text), Some(new_cur), Some(new_cur));
+                    }
+                }
+            }
+        }
+        ("VirtualUser", "StopRecording") => return ok(s(lua, "")?),
+        _ => {}
+    }
+    Ok(MultiValue::new())
 }
 
 fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
@@ -1136,6 +2071,16 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
 
         // ---------------------------------------------------- ScriptContext
+        ("ScriptContext", "SetTimeout") => {
+            security::check_method_identity(lua, owner, name)?;
+            let secs = match arg(args, 1) {
+                Value::Integer(n) => n as f64,
+                Value::Number(n) => n,
+                _ => return Err(rt_err("Argument 1 missing or nil")),
+            };
+            crate::runtime::set_script_timeout(lua, secs);
+            Ok(MultiValue::new())
+        }
         ("ScriptContext", _) => Err(capability("call", name, "PluginOrOpenCloud")),
 
         // ---------------------------------------------------- Stats
@@ -1442,10 +2387,14 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         // Hidden input injection: every member is void in the dump and no
         // synthetic input is wired yet, so for the identities the dump's
         // gates admit (RobloxScript / LocalUser) these are inert no-ops.
-        ("VirtualInputManager" | "VirtualUser", _) => {
-            security::check_method_identity(lua, owner, name)?;
-            Ok(MultiValue::new())
-        }
+        ("VirtualInputManager" | "VirtualUser", _) => virtual_input_call(lua, name, owner, this, args),
+        ("ScriptEditorService", _) => editor_call(lua, name, this, args),
+        ("ScriptDocument", _) => script_doc_call(lua, name, this, args),
+        (
+            "Selection",
+            "Get" | "Set" | "Add" | "Remove" | "AddFocusCallback" | "ClearTerrainSelectionHack"
+            | "SetTerrainSelectionHack",
+        ) => selection_call(lua, name, this, args),
         // ------------------------------------------------ second hidden batch
         ("MeshContentProvider", "GetContentMemoryData") => {
             security::check_method_identity(lua, owner, name)?;

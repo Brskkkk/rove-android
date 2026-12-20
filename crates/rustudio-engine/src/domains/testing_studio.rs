@@ -252,6 +252,14 @@ pub fn call(
         })(),
         // The signed-in user's id (0 signed out), as plugin:GetStudioUserId.
         "GetUserId" if class == "StudioService" => ret1(Value::Number(crate::runtime::domains::plugin_api::user_id() as f64)),
+        "GetClassIcon" if class == "StudioService" => (|| {
+            crate::security::check_method_identity(lua, "StudioService", "GetClassIcon")?;
+            let t = lua.create_table()?;
+            t.set("Image", "")?;
+            t.set("ImageRectOffset", Value::UserData(lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::ZERO))?))?;
+            t.set("ImageRectSize", Value::UserData(lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::ZERO))?))?;
+            ret1(Value::Table(t))
+        })(),
         // The widget's close callback (called when the widget closes; no
         // plugin widget ever closes in rustudio's play session).
         "BindToClose" if rustudio_core::doc::is_a(class, "PluginGui") => (|| {
