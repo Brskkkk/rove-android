@@ -2355,7 +2355,7 @@ impl Physics {
                     if let (Some((cx, _)), Some((sx, _))) = (part_sig(client, c), part_sig(server, s)) {
                         let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-3;
                         if !(near(cx.pos, sx.pos) && cx.rot.abs_diff_eq(sx.rot, 1e-4)) {
-                            self.teleport(s, &cx);
+                            self.teleport(s, &cx, false);
                         }
                     }
                 }
@@ -2389,14 +2389,14 @@ impl Physics {
                 self.client_over.insert(s, (cx, csig.size));
                 if near(had, csig.size) {
                     self.set_followed(s, true);
-                    self.teleport(s, &cx);
+                    self.teleport(s, &cx, false);
                 } else {
                     resized.insert(s);
                 }
             } else if self.client_over.remove(&s).is_some() {
                 if near(had, ssig.size) {
                     self.set_followed(s, false);
-                    self.teleport(s, &sx);
+                    self.teleport(s, &sx, false);
                 } else {
                     resized.insert(s);
                 }
@@ -2709,7 +2709,7 @@ impl Physics {
                 continue;
             }
             let Some(xf) = xform_of(doc, r) else { continue };
-            self.teleport(r, &xf);
+            self.teleport(r, &xf, true);
         }
     }
 
@@ -3430,7 +3430,13 @@ impl Physics {
     }
 
     /// A script set a part's CFrame: move its collider, or its whole assembly.
-    fn teleport(&mut self, r: Ref, xf: &Xform) {
+    /// `authored` (a write on this document, not a follow-the-other-document
+    /// copy): the pose is script-owned this frame, so the assembly body's
+    /// velocity goes too — otherwise a body left moving by an earlier
+    /// contact (a dash into a welded camera rig) keeps drifting from every
+    /// per-frame script teleport and the published pose sinks away from the
+    /// pose the script keeps writing.
+    fn teleport(&mut self, r: Ref, xf: &Xform, authored: bool) {
         let Some(pb) = self.parts.get(&r) else { return };
         let target = pose(xf);
         match pb.asm.and_then(|id| self.asms.get(&id)) {
@@ -3464,9 +3470,14 @@ impl Physics {
                 if let Some(b) = self.world.bodies.get(body) {
                     let cur = xform(b.position());
                     let want = xform(&body_pose);
+                    let b = self.world.bodies.get_mut(body).unwrap();
                     if (cur.pos - want.pos).length() > 1e-4 || !cur.rot.abs_diff_eq(want.rot, 1e-4)
                     {
-                        self.world.bodies.get_mut(body).unwrap().set_position(body_pose, true);
+                        b.set_position(body_pose, true);
+                    }
+                    if authored {
+                        b.set_linvel(rv(Vec3::ZERO), true);
+                        b.set_angvel(rv(Vec3::ZERO), true);
                     }
                 }
             }
