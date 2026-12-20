@@ -384,8 +384,18 @@ impl ClientJoints {
         if self.frame % 30 != 0 {
             return;
         }
+        // Position AND orientation: a dash can leave the position right
+        // while the yaw/pitch the cutscene composes from is stale.
+        let pose = |x: &Xform| {
+            format!(
+                "at=({:.2},{:.2},{:.2}) look=({:.2},{:.2},{:.2}) up=({:.2},{:.2},{:.2})",
+                x.pos.x, x.pos.y, x.pos.z,
+                -x.rot.z_axis.x, -x.rot.z_axis.y, -x.rot.z_axis.z,
+                x.rot.y_axis.x, x.rot.y_axis.y, x.rot.y_axis.z
+            )
+        };
         let pos = |r: Ref| match cframe(cd, r, ukey!("CFrame")) {
-            Some(x) => format!("({:.2},{:.2},{:.2})", x.pos.x, x.pos.y, x.pos.z),
+            Some(x) => pose(&x),
             None => "?".to_string(),
         };
         for &(model, _root) in &self.rigs {
@@ -394,11 +404,29 @@ impl ClientJoints {
                 continue;
             }
             eprintln!("CAMDIAG rig {} root={}", mi.name, pos(_root));
+            // The render camera Lua is driving this frame.
+            if let Some(ws) = cd.find_child(cd.dom.root_ref(), "Workspace") {
+                let cam = match cd.prop(ws, "CurrentCamera") {
+                    Some(Variant::Ref(r)) if cd.dom.get_by_ref(r).is_some() => Some(r),
+                    _ => cd.find_child(ws, "Camera"),
+                };
+                if let Some(cam) = cam {
+                    let ctype = doc::enum_u32(cd.prop(cam, "CameraType"));
+                    let subj = match cd.prop(cam, "CameraSubject") {
+                        Some(Variant::Ref(r)) => cd.dom.get_by_ref(r)
+                            .map(|i| format!("{}:{}", i.class, i.name))
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    let cf = cframe(cd, cam, ukey!("CFrame")).map(|x| pose(&x)).unwrap_or_default();
+                    eprintln!("CAMDIAG camera type={ctype:?} subject={subj} {cf}");
+                }
+            }
             for i in cd.dom.descendants_of(model) {
                 let r = i.referent();
                 let cls = i.class.as_str();
                 if doc::is_a(cls, "BasePart") {
-                    eprintln!("CAMDIAG part {} {} at={} anchored={}", cls, i.name, pos(r),
+                    eprintln!("CAMDIAG part {} {} {} anchored={}", cls, i.name, pos(r),
                         matches!(cd.prop_key(r, ukey!("Anchored")), Some(Variant::Bool(true))));
                 } else if matches!(cls, "Motor6D" | "Motor" | "WeldConstraint" | "Weld") {
                     let ends = rustudio_core::body::joint_parts(cd, r)
@@ -408,7 +436,7 @@ impl ClientJoints {
                     let mut extra = String::new();
                     for k in ["C0", "Transform", "CFrame0"] {
                         if let Some(x) = cframe(cd, r, rbx_dom_weak::ustr(k)) {
-                            extra += &format!(" {k}=({:.2},{:.2},{:.2})", x.pos.x, x.pos.y, x.pos.z);
+                            extra += &format!(" {k}={}", pose(&x));
                         }
                     }
                     eprintln!("CAMDIAG joint {} {} {} enabled={}{}", cls, i.name, ends,

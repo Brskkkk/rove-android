@@ -466,6 +466,23 @@ fn camera_subject_delta(
     drawn: &HashMap<Ref, Xform>,
     local_root: Option<Ref>,
 ) -> Option<Vec3> {
+    // A script-owned camera (Scriptable cutscenes above all) must never be
+    // translated by the subject's smoothing lag: Lua authors its CFrame
+    // from the authoritative poses, and adding `shown - auth` here sinks
+    // or flings the drawn camera while its rotation stays script-fixed.
+    if let Some(ws) = doc.workspace() {
+        let cam = match doc.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(r)) if doc.exists(r) => Some(r),
+            _ => doc.find_child(ws, "Camera"),
+        };
+        if let Some(cam) = cam {
+            if let Some(t) = rustudio_render::scene::enum_u32(doc.prop(cam, "CameraType")) {
+                if t != rustudio_core::mech::CAMERA_TYPE_CUSTOM {
+                    return None;
+                }
+            }
+        }
+    }
     let part = camera_subject_part(doc, local_root)?;
     let auth = scene.get(part)?.xf.pos;
     let shown = drawn.get(&part)?.pos;

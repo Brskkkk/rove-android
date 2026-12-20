@@ -627,7 +627,11 @@ impl Game {
             let s = self.play.as_ref().expect("playing");
             s.camera_relative.then(|| {
                 let look = self.cam.forward();
-                rustudio_physics::humanoid::yaw_of_look(look)
+                if look.x.abs() + look.z.abs() < 1e-4 {
+                    self.cam.yaw
+                } else {
+                    rustudio_physics::humanoid::yaw_of_look(look)
+                }
             })
         };
         // The character collides as its HumanoidRootPart's CollisionGroup.
