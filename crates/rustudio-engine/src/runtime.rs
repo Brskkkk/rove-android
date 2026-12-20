@@ -11415,6 +11415,50 @@ mod tests {
     }
 
     #[test]
+    fn serialization_service_hidden_from_game_scripts() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Client));
+        rt.bind_globals().unwrap();
+        security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua
+                .load(r#"
+            -- The wrappers task.wait() to honour the members' Yields tag;
+            -- in this synchronous probe the wait is stubbed out.
+            task.wait = function() return 0 end
+            local svc = game:GetService("SerializationService")
+            assert(svc ~= nil, "SerializationService must exist in every DataModel")
+            local part = Instance.new("Part")
+            part.Name = "Probe"
+            local buffer = svc:SerializeInstancesAsync({part})
+            assert(typeof(buffer) == "buffer")
+            local made = svc:DeserializeInstancesAsync(buffer)
+            assert(#made == 1 and made[1]:IsA("Part") and made[1].Name == "Probe")
+            local ok, e = pcall(function() svc:SerializeInstancesAsync({}) end)
+            assert(not ok and string.find(tostring(e), "No instances provided for serialization", 1, true), e)
+            serialization_probe_service = svc
+            serialization_probe_part = part
+        "#)
+                .exec()
+        })
+        .unwrap();
+        // The service exists for game scripts, but identity 2 lacks the
+        // PluginOrOpenCloud capability its members carry (Studio's dump):
+        // a cached reference confers nothing, on either method pair.
+        security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua
+                .load(r#"
+            assert(game:GetService("SerializationService") ~= nil)
+            local ok, e = pcall(function() return serialization_probe_service:SerializeInstancesAsync({serialization_probe_part}) end)
+            assert(not ok and string.find(tostring(e), "lacking capability PluginOrOpenCloud", 1, true), e)
+            local ok2, e2 = pcall(function() return serialization_probe_service:SerializeValue(1) end)
+            assert(not ok2 and string.find(tostring(e2), "lacking capability PluginOrOpenCloud", 1, true), e2)
+        "#)
+                .exec()
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn core_dialog_lookup_finds_nearest_workspace_part() {
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(Document::new_place(), RunMode::Client));

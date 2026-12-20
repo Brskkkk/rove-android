@@ -2994,6 +2994,24 @@ fn serialize(lua: &Lua, list: Table) -> mlua::Result<Value> {
     if refs.is_empty() {
         return Err(rt_err("No instances provided for serialization"));
     }
+    {
+        // Studio serializeInstancesAsync pre-validates the instances' class
+        // descriptors (canSaveOrPublishClassDescriptors) and answers the
+        // error callback synchronously. Rove has no per-class save flag, so
+        // a class neither the reflection database nor the API dump knows
+        // stands in for a descriptor that cannot save or publish.
+        let w = world(lua)?;
+        let d = w.d();
+        for r in &refs {
+            let known = d
+                .dom
+                .get_by_ref(*r)
+                .is_some_and(|i| rustudio_core::doc::class_known(&i.class));
+            if !known {
+                return Err(rt_err("Provided instances can't be serialized"));
+            }
+        }
+    }
     let mut out = Vec::new();
     {
         let w = world(lua)?;

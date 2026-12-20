@@ -67,6 +67,13 @@ pub const ALWAYS_SERVICES: &[&str] = &[
     // 0.735 decompile), read by CoreGui and the app shell. It is absent from
     // the public API dump, so it must be made here like Workspace is.
     "SystemThemeService",
+    // The hidden rbxm <-> instances service (Studio 0.735 decompile): a
+    // per-DataModel service (DescribedCreatable<ServiceInstance>) whose
+    // members carry the PluginOrOpenCloud capability, used by CoreScript
+    // catalog/avatar code to turn model bytes into instances. Made here
+    // like SystemThemeService: the shipped reflection database may not
+    // know it, and GetService must still find it.
+    "SerializationService",
 ];
 pub const NEAR: f32 = 0.1;
 pub const FAR: f32 = 10_000.0;
