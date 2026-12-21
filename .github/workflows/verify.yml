@@ -32,8 +32,12 @@ jobs:
       - name: Install prerequisites
         run: |
           sudo apt-get update -qq
-          # bubblewrap + darcs: opam refuses to operate without bwrap sandboxing
-          sudo apt-get install -y -qq libgmp-dev rsync pkg-config bubblewrap darcs
+          # darcs lives in universe; opam only needs the binary present
+          sudo add-apt-repository -y universe >/dev/null 2>&1 || true
+          sudo apt-get update -qq
+          # bubblewrap: opam refuses to operate without bwrap sandboxing
+          sudo apt-get install -y -qq libgmp-dev rsync pkg-config bubblewrap
+          sudo apt-get install -y -qq darcs || true
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -42,7 +46,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: tools/cargo-antt
-          key: cargo-antt-e9223cce2a0d986cec6e8a02da6cd13910db81fb-v2
+          key: cargo-antt-e9223cce2a0d986cec6e8a02da6cd13910db81fb-v3
 
       - name: Install verification toolchain (first run)
         if: steps.cache.outputs.cache-hit != 'true'
