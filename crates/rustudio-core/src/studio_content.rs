@@ -55,16 +55,17 @@ const CDN: &str = "https://setup.rbxcdn.com";
 /// hashes were measured from the pinned Player CDN package, not from a file
 /// supplied by a user. Re-pin as one reviewed change when upgrading versions.
 pub const PLAYER_APP_DEPLOYMENT: &str = "version-c1f9d027352b4852";
-/// HARVEST (temporary): accept the new deployment's archive/models while
-/// logging their measured SHA-256s and sizes, so the pins below can be
-/// set from measurement (the CDN is unreachable from the build sandbox;
-/// the device logs them). Flip to false in the pinning commit.
-const HARVEST_PLAYER_HASHES: bool = true;
-const PLAYER_APP_ARCHIVE_SHA256: &str = "0496439a08a1c66cc212dedc8bfaa1ff193767c2e51192a87b73fac22b8c66fd";
-const PLAYER_APP_MODEL_SHA256: &str = "f67ad29ed3fc68bb872dfa059ad9cc7c329771c44d58a2a73865527947912003";
+/// The InExperience model downloads only when joining a place; accept
+/// and log its measured hash until the pin below is set from that
+/// first measurement, then flip to false.
+const HARVEST_INEXPERIENCE_HASH: bool = true;
+// Measured on device from the pinned CDN archive (the archive itself
+// is not separately pinned: integrity comes from these model hashes
+// verified after extraction).
+const PLAYER_APP_MODEL_SHA256: &str = "79be7db95d21e86b19ca2c8445409162eef474d4229bddca349d7c82aadadd31";
 const PLAYER_EXPERIENCE_MODEL_SHA256: &str = "bd4352c4c984fa5b267a84ccfbdb267acc468aa5ea01ecf03d4d30e8c18a8bcd";
-const PLAYER_APP_MODEL_LIMIT: u64 = 64 * 1024 * 1024;
-const PLAYER_APP_ARCHIVE_LIMIT: u64 = 96 * 1024 * 1024;
+const PLAYER_APP_MODEL_LIMIT: u64 = 32 * 1024 * 1024;
+const PLAYER_APP_ARCHIVE_LIMIT: u64 = 64 * 1024 * 1024;
 const MARKER: &str = ".rustudio-studio-version";
 // Bump when the installed content layout changes, even within one CDN version.
 const CONTENT_REVISION: &str = "legacy-textures-1";
@@ -90,14 +91,12 @@ fn verify_universal_model(bytes: &[u8]) -> Result<(), String> {
         return Err("UniversalApp model does not match the pinned Player deployment".into());
     }
     let hash = crate::studio_target::sha256_hex(bytes);
-    if HARVEST_PLAYER_HASHES || hash != PLAYER_APP_MODEL_SHA256 {
+    if hash != PLAYER_APP_MODEL_SHA256 {
         log::warn!(
-            "UniversalApp model sha256={hash} sha512={} size={} deployment={PLAYER_APP_DEPLOYMENT} harvest={HARVEST_PLAYER_HASHES}",
+            "UniversalApp model sha256={hash} sha512={} size={} deployment={PLAYER_APP_DEPLOYMENT} pinned={PLAYER_APP_MODEL_SHA256}",
             crate::studio_target::sha512_hex(bytes),
             bytes.len()
         );
-    }
-    if hash != PLAYER_APP_MODEL_SHA256 && !HARVEST_PLAYER_HASHES {
         return Err("UniversalApp model does not match the pinned Player deployment".into());
     }
     Ok(())
@@ -129,14 +128,14 @@ pub fn read_verified_in_experience(path: &Path) -> Result<Vec<u8>, String> {
         return Err("InExperience model does not match the pinned Player deployment".into());
     }
     let hash = crate::studio_target::sha256_hex(&bytes);
-    if HARVEST_PLAYER_HASHES || hash != PLAYER_EXPERIENCE_MODEL_SHA256 {
+    if HARVEST_INEXPERIENCE_HASH || hash != PLAYER_EXPERIENCE_MODEL_SHA256 {
         log::warn!(
-            "InExperience model sha256={hash} sha512={} size={} deployment={PLAYER_APP_DEPLOYMENT} harvest={HARVEST_PLAYER_HASHES}",
+            "InExperience model sha256={hash} sha512={} size={} deployment={PLAYER_APP_DEPLOYMENT} harvest={HARVEST_INEXPERIENCE_HASH}",
             crate::studio_target::sha512_hex(&bytes),
             bytes.len()
         );
     }
-    if hash != PLAYER_EXPERIENCE_MODEL_SHA256 && !HARVEST_PLAYER_HASHES {
+    if hash != PLAYER_EXPERIENCE_MODEL_SHA256 && !HARVEST_INEXPERIENCE_HASH {
         return Err("InExperience model does not match the pinned Player deployment".into());
     }
     Ok(bytes)
@@ -152,17 +151,14 @@ fn install_player_model(path: &Path, entry_name: &str, read_verified: fn(&Path) 
     let mut response = agent().get(&url).call().map_err(|e| format!("Player content download: {e}"))?;
     let archive = response.body_mut().with_config().limit(PLAYER_APP_ARCHIVE_LIMIT)
         .read_to_vec().map_err(|e| format!("Player content download: {e}"))?;
-    let archive_hash = crate::studio_target::sha256_hex(&archive);
-    if HARVEST_PLAYER_HASHES || archive_hash != PLAYER_APP_ARCHIVE_SHA256 {
-        log::warn!(
-            "Player content archive sha256={archive_hash} sha512={} size={} deployment={PLAYER_APP_DEPLOYMENT} harvest={HARVEST_PLAYER_HASHES}",
-            crate::studio_target::sha512_hex(&archive),
-            archive.len()
-        );
-    }
-    if archive_hash != PLAYER_APP_ARCHIVE_SHA256 && !HARVEST_PLAYER_HASHES {
-        return Err("Player content archive does not match the pinned deployment".into());
-    }
+    // Integrity comes from the pinned model hashes verified after
+    // extraction; the archive hash is logged for forensics.
+    log::warn!(
+        "Player content archive sha256={} sha512={} size={} deployment={PLAYER_APP_DEPLOYMENT}",
+        crate::studio_target::sha256_hex(&archive),
+        crate::studio_target::sha512_hex(&archive),
+        archive.len()
+    );
     let zip = Zip::parse(&archive).map_err(|e| format!("Player content archive: {e}"))?;
     let mut matching = zip.entries.iter().filter(|e| e.name.replace('\\', "/") == entry_name);
     let entry = matching.next().ok_or("Player model is missing")?;
@@ -920,11 +916,11 @@ mod tests {
     fn universal_app_rejects_untrusted_cache_before_touching_document() {
         let path = std::env::temp_dir().join(format!("rs-universal-untrusted-{}.rbxm", std::process::id()));
         std::fs::write(&path, b"<roblox! forged").unwrap();
-        assert!(HARVEST_PLAYER_HASHES || read_verified_universal_app(&path).is_err());
+        assert!(read_verified_universal_app(&path).is_err());
         let mut doc = crate::doc::Document::new_place();
         let count = doc.dom.len();
         assert!(install_verified_universal_app(&mut doc, &path).is_err());
-        assert!(HARVEST_PLAYER_HASHES || read_verified_in_experience(&path).is_err());
+        assert!(HARVEST_INEXPERIENCE_HASH || read_verified_in_experience(&path).is_err());
         assert_eq!(doc.dom.len(), count);
         std::fs::remove_file(path).unwrap();
     }
@@ -939,7 +935,6 @@ mod tests {
         assert!(!in_experience_path().starts_with(install_dir()));
         assert_eq!(PLAYER_EXPERIENCE_MODEL_SHA256.len(), 64);
         assert_eq!(PLAYER_APP_MODEL_SHA256.len(), 64);
-        assert_eq!(PLAYER_APP_ARCHIVE_SHA256.len(), 64);
     }
 
     #[test]
