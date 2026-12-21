@@ -17,8 +17,8 @@ enum Tier {
 }
 
 #[spec]
-fn tier_of(android: bool, ptr32: bool, ram: Option<Nat>, low: bool) -> Tier {
-    match (low, ptr32, android, ram) {
+fn tier_of(android: bool, ptr32: bool, ram: Option<Nat>, lowram: bool) -> Tier {
+    match (lowram, ptr32, android, ram) {
         (true, _, _, _) => UltraLow,
         (false, true, _, _) => UltraLow,
         (false, false, true, Some(mb)) => {

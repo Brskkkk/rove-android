@@ -53,14 +53,14 @@ impl MemoryTier {
     /// (`.github/workflows/verify.yml`, ghost model in
     /// `src/verification/model.rs`). Erased in normal builds.
     #[cfg_attr(antt, antt::verify)]
-    #[cfg_attr(antt, antt::ensures(tier_view(result) == tier_of(android, ptr32, ram, low)))]
+    #[cfg_attr(antt, antt::ensures(tier_view(result) == tier_of(android, ptr32, ram, lowram)))]
     fn classify_signals(
         android: bool,
         ptr32: bool,
         ram: Option<u64>,
-        low: bool,
+        lowram: bool,
     ) -> Self {
-        if low || ptr32 {
+        if lowram || ptr32 {
             return Self::UltraLow;
         }
         if android {
