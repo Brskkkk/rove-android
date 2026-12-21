@@ -483,14 +483,38 @@ impl AppWorld {
 
     /// One frame of script time.
     pub fn step(&self, dt: f64) {
-        self.rt.step(dt);
+        // The frame signals a play session's host dispatches around
+        // Runtime::step (rustudio-player's loop). This UI world has no
+        // play loop, and undriven Heartbeat froze every Heartbeat-bound
+        // system: Rodux's Store flushes on Heartbeat, so store.changed
+        // never fired and RoactRodux pages stayed at their mount props
+        // (Home sat on LoadingStatePage with Home=Done already in the
+        // store). PreAnimation/Stepped before the step,
+        // Heartbeat/RenderStepped after, as in play; no physics phases
+        // (Pre/PostSimulation) exist here.
         let age = self.age.get() + dt;
         self.age.set(age);
+        if let Some(rs) = self.run_service() {
+            self.rt.fire(rs, "PreAnimation", vec![mlua::Value::Number(dt)]);
+            self.rt
+                .fire(rs, "Stepped", vec![mlua::Value::Number(age), mlua::Value::Number(dt)]);
+        }
+        self.rt.step(dt);
+        if let Some(rs) = self.run_service() {
+            self.rt.fire(rs, "Heartbeat", vec![mlua::Value::Number(dt)]);
+            self.rt.fire(rs, "RenderStepped", vec![mlua::Value::Number(dt)]);
+        }
         let dumps = self.tree_dumps.get();
         if (dumps == 0 && age >= 5.0) || (dumps == 1 && age >= 20.0) {
             self.tree_dumps.set(dumps + 1);
             self.dump_coregui_tree();
         }
+    }
+
+    fn run_service(&self) -> Option<Ref> {
+        let w = self.rt.world_mut()?;
+        let d = w.d();
+        d.find_child(d.dom.root_ref(), "RunService")
     }
 
     pub fn dispatch(&self) {
