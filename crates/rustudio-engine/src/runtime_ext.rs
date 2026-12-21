@@ -16,7 +16,7 @@ use super::*;
 fn warn_stack(lua: &Lua, msg: &str) -> mlua::Result<()> {
     let f: mlua::Function = lua.globals().get("rs_output")?;
     let debug: mlua::Table = lua.globals().get("debug")?;
-    let tb: Value = debug.get::<_, mlua::Function>("traceback")?.call((Value::Nil, 2))?;
+    let tb: Value = debug.get::<mlua::Function>("traceback")?.call((Value::Nil, 2))?;
     f.call::<()>(("warn_stack", msg.to_string(), tb, 0))
 }
 
