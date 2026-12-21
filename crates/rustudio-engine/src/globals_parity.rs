@@ -219,7 +219,10 @@ unsafe extern "C-unwind" fn caller_script(l: *mut ffi::lua_State) -> c_int {
             let lua_fn = !ar.what.is_null()
                 && CStr::from_ptr(ar.what).to_bytes() != b"C"
                 && !ar.source.is_null()
-                && !is_engine_source(CStr::from_ptr(ar.source).to_bytes());
+                && {
+                    let src = CStr::from_ptr(ar.source).to_bytes();
+                    !is_engine_source(src) || is_core_entry_source(src)
+                };
             if lua_fn {
                 ffi::lua_getfenv(l, -1);
                 if ffi::lua_istable(l, -1) != 0 {
@@ -276,6 +279,17 @@ fn extends(c: char) -> bool {
 #[inline]
 fn is_engine_source(src: &[u8]) -> bool {
     crate::runtime::security::internal_chunk(src)
+}
+
+/// Roblox's own entry CoreScripts (from the data-model patch) are
+/// trusted like engine chunks for identity, but for require-by-string
+/// they ARE the calling script: their environment's `script` must be
+/// found, not skipped past. (LuaAppStarterScript requires the bundled
+/// LuauForge chunk directly; skipping its frames lost the context:
+/// "could not get requiring context".)
+fn is_core_entry_source(src: &[u8]) -> bool {
+    let s = src.strip_prefix(b"=").unwrap_or(src);
+    matches!(s, b"StarterScript" | b"LoadingScript" | b"LuaAppStarterScript")
 }
 
 #[inline]

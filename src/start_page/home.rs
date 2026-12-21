@@ -394,8 +394,26 @@ impl Editor {
             };
             app.step(1.0 / 60.0);
             let ctx = ui.ctx().clone();
-            let rect = ui.available_rect_before_wrap();
+            let full = ui.available_rect_before_wrap();
             let painter = ui.painter().clone();
+            // Roblox phones run LuaApp portrait even when the device
+            // (and this window) is landscape; tablets (smallest width
+            // >= 600dp, Android's sw600dp line) get the landscape
+            // shell full-window. Points here are dp at zoom 1.
+            let rect = if full.width() > full.height()
+                && full.width().min(full.height()) * ctx.zoom_factor() < 600.0
+            {
+                let w = (full.height() * 0.5).min(full.width());
+                let x = full.center().x - w / 2.0;
+                let surface = egui::Rect::from_min_max(
+                    egui::pos2(x, full.top()),
+                    egui::pos2(x + w, full.bottom()),
+                );
+                painter.rect_filled(full, egui::CornerRadius::ZERO, theme::BG);
+                surface
+            } else {
+                full
+            };
             app.draw(&ctx, &painter, rect, &mut self.game.assets, self.game.render_state.as_ref());
             // 3D only where LuaApp itself draws it (Catalog/avatar
             // ViewportFrame previews): render_vfs is a no-op on
