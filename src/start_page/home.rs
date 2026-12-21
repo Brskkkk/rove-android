@@ -396,26 +396,15 @@ impl Editor {
             let ctx = ui.ctx().clone();
             let full = ui.available_rect_before_wrap();
             let painter = ui.painter().clone();
-            // Roblox phones run LuaApp portrait even when the device
-            // (and this window) is landscape; tablets (smallest width
-            // >= 600dp, Android's sw600dp line) get the landscape
-            // shell full-window. Points are dp already (physical
-            // pixels / pixels_per_point), so the smallest side
-            // compares against 600 directly.
-            let rect = if full.width() > full.height()
-                && full.width().min(full.height()) < 600.0
-            {
-                let w = (full.height() * 0.5).min(full.width());
-                let x = full.center().x - w / 2.0;
-                let surface = egui::Rect::from_min_max(
-                    egui::pos2(x, full.top()),
-                    egui::pos2(x + w, full.bottom()),
-                );
-                painter.rect_filled(full, egui::CornerRadius::ZERO, theme::BG);
-                surface
-            } else {
-                full
-            };
+            // Full-window in both orientations: a rotated phone gets
+            // the landscape shell (ViewportManager adapts to whatever
+            // viewport it is given), not a centered portrait strip —
+            // the strip (height/2 wide) cut the GUI in half on device
+            // (2026-12-21 landscape report). The system bars are
+            // hidden immersive-mode while this runs
+            // (android::system_bars), so the zero bar sizes
+            // device_prop answers match the drawn window.
+            let rect = full;
             app.draw(&ctx, &painter, rect, &mut self.game.assets, self.game.render_state.as_ref());
             // 3D only where LuaApp itself draws it (Catalog/avatar
             // ViewportFrame previews): render_vfs is a no-op on
