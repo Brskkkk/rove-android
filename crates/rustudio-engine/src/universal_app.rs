@@ -284,9 +284,8 @@ impl AppWorld {
                     local function diag(err)
                         if type(err) == "string" and not seen[err] then
                             seen[err] = true
-                            _pcall(function()
-                                warn("[LuaAppDiag] " .. err .. "\n" .. debug.traceback("", 1))
-                            end)
+                            _pcall(function() warn("[LuaAppDiag] " .. err) end)
+                            _pcall(function() warn("[LuaAppDiag] " .. debug.traceback(err, 1)) end)
                         end
                         return err
                     end
@@ -310,12 +309,26 @@ impl AppWorld {
                 .map_err(|e| crate::runtime::describe_error(&e))?;
             let wp: mlua::Function = wrappers.get("pcall").map_err(|e| e.to_string())?;
             let wx: mlua::Function = wrappers.get("xpcall").map_err(|e| e.to_string())?;
-            let _ = rt.lua.globals().set("pcall", wp.clone());
-            let _ = rt.lua.globals().set("xpcall", wx.clone());
-            if let Ok(public) = rt.lua.named_registry_value::<mlua::Table>("rustudio_shared") {
-                let _ = public.set("pcall", wp);
-                let _ = public.set("xpcall", wx);
-            }
+            // raw_set bypasses any locking metatable on the tables.
+            let g_p = rt.lua.globals().raw_set("pcall", wp.clone()).is_ok();
+            let g_x = rt.lua.globals().raw_set("xpcall", wx.clone()).is_ok();
+            let (s_p, s_x) = match rt.lua.named_registry_value::<mlua::Table>("rustudio_shared") {
+                Ok(public) => (
+                    public.raw_set("pcall", wp).is_ok(),
+                    public.raw_set("xpcall", wx).is_ok(),
+                ),
+                Err(_) => (false, false),
+            };
+            log::info!(
+                "LuaAppDiag wrappers: globals pcall={g_p} xpcall={g_x} shared pcall={s_p} xpcall={s_x}"
+            );
+            // Self-test through the wrapped global: the diag handler
+            // warns "[LuaAppDiag] [LuaAppDiag] self-test" (+ stack) iff
+            // the interception path works.
+            let _ = rt
+                .lua
+                .load("pcall(function() error('[LuaAppDiag] self-test') end)")
+                .exec();
         }
         crate::runtime::start_core_script(&rt.lua, "LuaAppStarterScript", Ref::none())
             .map_err(|e| crate::runtime::describe_error(&e))?
