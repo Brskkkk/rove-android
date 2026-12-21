@@ -1,0 +1,364 @@
+//! The Player UniversalApp (Roblox's LuaApp home) as a live world.
+//!
+//! The model is fetched from the pinned Player deployment
+//! (`studio_content::install_universal_app`, SHA-256 checked), every
+//! script is signature-checked and opcode-normalized off the render
+//! thread ([`start`]/[`status`], like the InExperience preparation in
+//! player_experience.rs), and [`AppWorld`] then boots
+//! `LuaAppStarterScript` in its own Runtime/Document: the entry waits
+//! for `Players.LocalPlayer`, mounts `CoreGui.App` with Roact, and from
+//! there the home is Roblox's own server-driven UI (its HTTP goes
+//! through the signed-in session, services_http's internal path).
+//!
+//! The editor owns one AppWorld while the player's home is up: it
+//! steps it per frame, draws its CoreGui with a dedicated engine Gui,
+//! forwards the Gui events, and polls the two host requests the app
+//! cannot do itself — ExperienceService.LaunchExperience (join a
+//! place) and AccountService.MagicLogin (open sign-in).
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::{ustr, InstanceBuilder};
+
+use rustudio_core::assets::AssetStore;
+use rustudio_core::core_scripts::{Bytecode, Patch};
+use rustudio_core::doc::Document;
+use rustudio_core::mech;
+use rustudio_core::log::Level;
+use rustudio_render::camera::Camera;
+
+use crate::gui::{DrawIn, Gui, Roots};
+use crate::runtime::{Runtime, RunMode, Side, World};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    NotStarted,
+    Preparing,
+    Ready,
+    Failed(String),
+}
+
+enum State {
+    NotStarted,
+    Preparing,
+    Ready(Arc<Patch>),
+    Failed(String),
+}
+
+static STATE: Mutex<State> = Mutex::new(State::NotStarted);
+
+/// Starts (or retries, after [`retry`]) preparation of the pinned
+/// UniversalApp model on a worker thread. Calling while preparing or
+/// ready is harmless.
+pub fn start() {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*state, State::Preparing | State::Ready(_)) {
+        return;
+    }
+    *state = State::Preparing;
+    let spawn = std::thread::Builder::new().name("universal-app".into()).spawn(|| {
+        let result = std::panic::catch_unwind(|| {
+            let path = rustudio_core::studio_content::install_universal_app()?;
+            prepare_verified(&path)
+        })
+        .unwrap_or_else(|_| Err("UniversalApp preparation panicked".into()));
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        *state = match result {
+            Ok(patch) => {
+                log::info!("UniversalApp verified and prepared");
+                State::Ready(Arc::new(patch))
+            }
+            Err(e) => {
+                log::warn!("UniversalApp unavailable: {e}");
+                State::Failed(e)
+            }
+        };
+    });
+    if let Err(e) = spawn {
+        *state = State::Failed(format!("could not start UniversalApp worker: {e}"));
+    }
+}
+
+/// Resets a failed preparation so the next [`start`] retries (the
+/// editor calls this when connectivity returns).
+pub fn retry() {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*state, State::Failed(_)) {
+        *state = State::NotStarted;
+    }
+}
+
+pub fn status() -> Status {
+    match &*STATE.lock().unwrap_or_else(|e| e.into_inner()) {
+        State::NotStarted => Status::NotStarted,
+        State::Preparing => Status::Preparing,
+        State::Ready(_) => Status::Ready,
+        State::Failed(e) => Status::Failed(e.clone()),
+    }
+}
+
+fn prepared_patch() -> Result<Arc<Patch>, String> {
+    match &*STATE.lock().unwrap_or_else(|e| e.into_inner()) {
+        State::Ready(patch) => Ok(patch.clone()),
+        State::Failed(e) => Err(e.clone()),
+        State::Preparing => Err("UniversalApp is still preparing".into()),
+        State::NotStarted => Err("UniversalApp preparation was not started".into()),
+    }
+}
+
+/// Prepare only the model matching the built-in hash: decode it, check
+/// it carries the LuaApp entry, then signature-check and normalize
+/// every script's bytecode (the probe's treatment, generalized: the
+/// entry and the LuauForge chunks alike).
+fn prepare_verified(path: &Path) -> Result<Patch, String> {
+    let bytes = rustudio_core::studio_content::read_verified_universal_app(path)?;
+    let mut patch = rustudio_core::core_scripts::decode(&bytes)?;
+    fn named_child(patch: &Patch, parent: Ref, name: &str) -> Option<Ref> {
+        patch
+            .dom
+            .get_by_ref(parent)?
+            .children()
+            .iter()
+            .copied()
+            .find(|r| patch.dom.get_by_ref(*r).is_some_and(|i| i.name == name))
+    }
+    let root = named_child(&patch, patch.dom.root_ref(), "PatchRoot")
+        .ok_or("UniversalApp has no PatchRoot")?;
+    let scripts = named_child(&patch, root, "CoreScripts")
+        .ok_or("UniversalApp has no CoreScripts")?;
+    let has_entry = patch
+        .dom
+        .get_by_ref(scripts)
+        .map(|s| {
+            s.children()
+                .iter()
+                .any(|r| {
+                    patch.dom.get_by_ref(*r).is_some_and(|i| i.name == "LuaAppStarterScript")
+                        && patch.bytecode.contains_key(r)
+                })
+        })
+        .unwrap_or(false);
+    if !has_entry {
+        return Err("UniversalApp has no LuaAppStarterScript bytecode".into());
+    }
+    let trust =
+        rustudio_join::program_check::PublicTrust::embedded().map_err(|e| e.to_string())?;
+    let mut prepared: HashMap<Bytecode, Bytecode> = HashMap::new();
+    for source in patch.bytecode.values_mut() {
+        if let Some(existing) = prepared.get(source) {
+            *source = existing.clone();
+            continue;
+        }
+        let body = source
+            .strip_prefix(&[0x52, 0x7a, 0x10, 0x4a, 0x5b, 0x32, 0x09, 0xe0])
+            .ok_or("UniversalApp script has an unexpected wrapper")?;
+        trust
+            .verify_player_app_probe(body)
+            .map_err(|e| format!("UniversalApp signature: {e}"))?;
+        let normalized = rustudio_join::bytecode_format::normalize_player_app_probe(body)
+            .map_err(|e| format!("UniversalApp bytecode: {e}"))?;
+        let m = &normalized.metadata;
+        if m["bytecode_version"] != 14
+            || m["type_version"] != 3
+            || m["trailer_bytes"] != 24
+            || m["prototype_extension_bytes"] != 0
+        {
+            return Err("UniversalApp has unsupported bytecode metadata".into());
+        }
+        let normalized: Bytecode = Arc::from(normalized.bytes);
+        prepared.insert(source.clone(), normalized.clone());
+        *source = normalized;
+    }
+    log::info!(
+        "UniversalApp: prepared {} scripts ({} distinct)",
+        patch.bytecode.len(),
+        prepared.len()
+    );
+    Ok(patch)
+}
+
+/// The signed-in identity the app world boots for (`user_id` 0 and a
+/// plain name when signed out: LuaApp then shows its sign-in flow).
+pub struct Identity {
+    pub user_id: u64,
+    pub name: String,
+    pub display_name: String,
+}
+
+/// One running UniversalApp: its own Runtime entered with its own
+/// Document, stepped and drawn by the editor while the home is up.
+pub struct AppWorld {
+    rt: Runtime,
+    gui: Gui,
+    cam: Camera,
+}
+
+impl AppWorld {
+    /// Installs the prepared model in a fresh document, seeds the
+    /// fixture LocalPlayer the entry script waits for, and starts
+    /// `LuaAppStarterScript` at CoreScript identity.
+    pub fn new(identity: &Identity) -> Result<Self, String> {
+        let patch = prepared_patch()?;
+        let mut doc = Document::new_place();
+        // The services LuaApp resolves that a place is not born with:
+        // pre-create them so the doc matches the client's app DataModel
+        // (GetService would create them lazily anyway).
+        {
+            let root = doc.dom.root_ref();
+            for svc in mech::UNIVERSAL_APP_SERVICES {
+                if doc.find_child(root, svc).is_none() {
+                    doc.dom.insert(root, InstanceBuilder::new(*svc).with_name(*svc));
+                }
+            }
+        }
+        let installed = rustudio_core::core_scripts::install_cloned(&mut doc, &patch)?;
+        if !installed.scripts.contains_key("LuaAppStarterScript") || installed.modules.is_empty() {
+            return Err("UniversalApp patch is missing its entry or modules".into());
+        }
+        // LUAUWEAVE_MAIN waits for Players.LocalPlayer before mounting,
+        // so the fixture player goes in before the entry starts.
+        let players = doc
+            .find_child(doc.dom.root_ref(), "Players")
+            .ok_or("UniversalApp document has no Players")?;
+        let name = if identity.name.is_empty() { "Player".to_string() } else { identity.name.clone() };
+        let player = doc
+            .dom
+            .insert(players, InstanceBuilder::new("Player").with_name(name.clone()));
+        if let Some(p) = doc.dom.get_by_ref_mut(player) {
+            p.properties
+                .insert(ustr("UserId"), Variant::Int64(identity.user_id as i64));
+            let disp = if identity.display_name.is_empty() {
+                name.clone()
+            } else {
+                identity.display_name.clone()
+            };
+            p.properties.insert(ustr("DisplayName"), Variant::String(ustr(&disp)));
+        }
+        doc.dom
+            .get_by_ref_mut(players)
+            .unwrap()
+            .properties
+            .insert(ustr("LocalPlayer"), Variant::Ref(player));
+
+        let rt = Runtime::new().map_err(|e| e.to_string())?;
+        let mut world = World::new(doc, RunMode::Client);
+        world.side = Side::Client;
+        world.core_scripts = installed;
+        rt.enter(world);
+        rt.bind_globals().map_err(|e| e.to_string())?;
+        // The entry's error reporter does arithmetic on these flags at
+        // module load; a real client receives them from its flag
+        // service. Placeholder positives as in the boot probe.
+        crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
+            rt.lua
+                .load(
+                    r#"
+                    game:DefineFastInt("LuaAppErrorReporterRateLimitThreshold", 3)
+                    game:DefineFastInt("LuaAppErrorReporterRateLimitIntervalInSec", 600)
+                    "#,
+                )
+                .exec()
+        })
+        .map_err(|e| crate::runtime::describe_error(&e))?;
+        crate::runtime::start_core_script(&rt.lua, "LuaAppStarterScript", Ref::none())
+            .map_err(|e| crate::runtime::describe_error(&e))?
+            .ok_or("UniversalApp has no LuaAppStarterScript entry")?;
+        rt.dispatch();
+        let mut gui = Gui::default();
+        // GUI coordinates are the panel's, with no top-bar inset: the
+        // app fills the window like the real client's home.
+        gui.input_inset = Some(0.0);
+        Ok(Self { rt, gui, cam: Camera::default() })
+    }
+
+    /// The app's Runtime (the editor fires GUI events on it).
+    pub fn runtime(&self) -> &Runtime {
+        &self.rt
+    }
+
+    /// One frame of script time.
+    pub fn step(&self, dt: f64) {
+        self.rt.step(dt);
+    }
+
+    pub fn dispatch(&self) {
+        self.rt.dispatch();
+    }
+
+    /// Drains the app world's Output lines (diagnostics for the editor).
+    pub fn take_output(&self) -> Vec<(Level, String)> {
+        match self.rt.world_mut() {
+            Some(mut w) => std::mem::take(&mut w.output),
+            None => Vec::new(),
+        }
+    }
+
+    /// Place ids LuaApp asked ExperienceService to launch since the
+    /// last take (its play button).
+    pub fn take_exp_launches(&self) -> Vec<u64> {
+        crate::runtime::domains::services::take_exp_launches(&self.rt.lua)
+    }
+
+    /// Whether LuaApp called AccountService.MagicLogin since the last take.
+    pub fn take_magic_login(&self) -> bool {
+        crate::runtime::domains::services::take_magic_login(&self.rt.lua)
+    }
+
+    /// The app document's GuiService (GUI event replies address it).
+    pub fn gui_service_ref(&self) -> Option<Ref> {
+        let w = self.rt.world_mut()?;
+        let d = w.d();
+        d.find_child(d.dom.root_ref(), "GuiService")
+    }
+
+    /// Draws the app's CoreGui (Roots::CoreGui) into `rect`.
+    pub fn draw(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        store: &mut AssetStore,
+    ) {
+        let Some(mut w) = self.rt.world_mut() else { return };
+        self.gui.sync_roots(w.dm());
+        self.gui.draw(
+            ctx,
+            painter,
+            DrawIn {
+                render_state: None,
+                doc: w.d(),
+                cam: &self.cam,
+                rect,
+                store,
+                doc_dir: None,
+                playing: true,
+                fixed_step: false,
+                roots: Roots::CoreGui,
+            },
+        );
+    }
+
+    /// Feeds the pointer/keyboard over `rect` to the drawn GUI and
+    /// returns the events to fire on the app runtime. Call after
+    /// [`Self::draw`] (hit shapes come from the last walk).
+    pub fn input(&mut self, ctx: &egui::Context, resp: &egui::Response, rect: egui::Rect) -> Vec<crate::gui::GuiEvent> {
+        self.gui.input(ctx, resp, rect);
+        std::mem::take(&mut self.gui.events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_untrusted_file_before_decoding() {
+        let path = std::env::temp_dir().join(format!("rs-universal-untrusted-{}.rbxm", std::process::id()));
+        std::fs::write(&path, b"<roblox! forged").unwrap();
+        assert!(prepare_verified(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+}

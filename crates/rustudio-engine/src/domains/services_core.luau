@@ -448,9 +448,18 @@ M["ExperienceService.GetQueuePosition"] = function() return 0 end
 M["ExperienceService.GetFollowUserId"] = function() return 0 end
 M["ExperienceService.GetPendingJoinAttempt"] = function() return {} end
 M["ExperienceService.ConsumePendingExperienceLeaveWithReason"] = function() return {} end
-M["ExperienceService.LaunchExperience"] = function() return "" end
-M["ExperienceService.LaunchExperienceFromSource"] = function() return "" end
-M["ExperienceService.LaunchExperienceFromSourceWithCallback"] = function() end
+M["ExperienceService.LaunchExperience"] = function(_, attempt)
+	rs.exp_launch(attempt)
+	return ""
+end
+M["ExperienceService.LaunchExperienceFromSource"] = function(_, attempt)
+	rs.exp_launch(attempt)
+	return ""
+end
+M["ExperienceService.LaunchExperienceFromSourceWithCallback"] = function(_, attempt, _source, callback)
+	rs.exp_launch(attempt)
+	if type(callback) == "function" then task.spawn(callback) end
+end
 M["ExperienceService.LeaveExperienceWithReason"] = function() end
 M["ExperienceService.ExecuteCrossExperienceCall"] = function() end
 M["ExperienceService.StartCrossExperience"] = function() end

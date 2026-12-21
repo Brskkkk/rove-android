@@ -345,7 +345,84 @@ impl Editor {
         if self.start.player_app_loading.show(ui) {
             return true;
         }
+        // The Roblox home itself: once the pinned UniversalApp is
+        // verified and prepared, LuaApp draws here and the native
+        // page below is only its fallback.
+        if self.universal_app_home(ui) {
+            return true;
+        }
         self.player_home_ui(ui);
+        true
+    }
+
+    /// Runs the verified UniversalApp (LuaApp) as the home page: steps
+    /// its world, draws its CoreGui full-window, forwards GUI events,
+    /// and acts on its two host requests (launch a place, sign in).
+    /// False when the app is unavailable, so the native page shows.
+    fn universal_app_home(&mut self, ui: &mut egui::Ui) -> bool {
+        use rustudio_engine::universal_app::{Identity, Status};
+        if matches!(self.start.player_app_loading.app_status(), Status::Preparing) {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.30).max(20.0));
+                        ui.heading(RichText::new("Preparing Roblox Home").color(theme::TEXT));
+                        ui.add_space(12.0);
+                        ui.spinner();
+                    });
+                });
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+            return true;
+        }
+        if !matches!(self.start.player_app_loading.app_status(), Status::Ready) {
+            return false;
+        }
+        let (user_id, name, display_name) = {
+            let account = &self.game.account;
+            let names = account.names();
+            (
+                account.user_id().unwrap_or(0),
+                names.clone().map(|n| n.0).unwrap_or_default(),
+                names.map(|n| n.1).unwrap_or_default(),
+            )
+        };
+        let identity = Identity { user_id, name, display_name };
+        let outcome = {
+            let Some(app) = self.start.player_app_loading.take_app(&identity) else {
+                return false;
+            };
+            app.step(1.0 / 60.0);
+            let ctx = ui.ctx().clone();
+            let rect = ui.available_rect_before_wrap();
+            let painter = ui.painter().clone();
+            app.draw(&ctx, &painter, rect, &mut self.game.assets);
+            let resp = ui.interact(rect, ui.id().with("lua_app_home"), egui::Sense::all());
+            let events = app.input(&ctx, &resp, rect);
+            let gui_service = app.gui_service_ref();
+            crate::play::game::fire_gui_events(app.runtime(), events, gui_service);
+            app.dispatch();
+            let launches = app.take_exp_launches();
+            let magic_login = app.take_magic_login();
+            for (level, text) in app.take_output() {
+                match level {
+                    rustudio_core::log::Level::Error => log::error!("LuaApp: {text}"),
+                    rustudio_core::log::Level::Warn => log::warn!("LuaApp: {text}"),
+                    _ => {}
+                }
+            }
+            Some((launches, magic_login))
+        };
+        let Some(outcome) = outcome else { return false };
+        let (launches, magic_login) = outcome;
+        if let Some(place) = launches.first().copied().filter(|id| *id > 0) {
+            self.join_place(place);
+        }
+        if magic_login {
+            self.game.account.open = true;
+            self.game.account.browser_sign_in();
+        }
+        ui.ctx().request_repaint();
         true
     }
 }

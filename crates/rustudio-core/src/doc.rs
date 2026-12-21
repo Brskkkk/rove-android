@@ -985,6 +985,12 @@ pub fn is_service(class: &str) -> bool {
     db().classes
         .get(class)
         .is_some_and(|c| c.tags.contains(&ClassTag::Service))
+        // Classes newer than the bundled reflection database: the pinned
+        // dump's Service tag decides (its `service` flag), so GetService
+        // still creates them instead of answering nil.
+        || crate::api::get()
+            .is_some_and(|a| a.classes.get(class).is_some_and(|c| c.service))
+        || crate::mech::UNIVERSAL_APP_SERVICES.contains(&class)
 }
 
 /// Whether the reflection database (or the API dump beyond it) knows this

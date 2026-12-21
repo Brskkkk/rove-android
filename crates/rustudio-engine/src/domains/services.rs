@@ -571,6 +571,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("BindToAnimation", "RunService"),
     ("GetPredictionStatus", "RunService"),
     ("IsResimulating", "RunService"),
+    ("IsTeamCreateViewer", "RunService"),
+    ("GetRobloxClientIxpEnrolledExperiments", "RunService"),
     ("SetPredictionMode", "RunService"),
     ("ClearOutput", "LogService"),
     ("ExecuteScript", "LogService"),
@@ -678,6 +680,14 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetDeviceIntegrityToken", "AccountService"),
     ("GetDeviceIntegrityTokenYield", "AccountService"),
     ("MagicLogin", "AccountService"),
+    ("BeginPlatformStorePurchase", "PlatformService"),
+    ("Upper", "PlatformService"),
+    ("AnswerCall", "FriendsCallingService"),
+    ("EndCall", "FriendsCallingService"),
+    ("ReceiveCall", "FriendsCallingService"),
+    ("SetMuted", "FriendsCallingService"),
+    ("SetVolume", "FriendsCallingService"),
+    ("StartCall", "FriendsCallingService"),
     ("RegisterDisclosureButton", "AdService"),
     ("ShowRewardedVideoAdAtClientAsync", "AdService"),
     ("GetAnimationClip", "AnimationClipProvider"),
@@ -1203,6 +1213,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetTutorialCompletionStatus", "TutorialService"),
     ("ShouldLaunchTutorial", "TutorialService"),
     ("ShowWidgets", "TutorialService"),
+    ("AreInstanceTreesEquivalent", "UGCValidationService"),
     ("CalculateAverageEditableCageMeshDistance", "UGCValidationService"),
     ("CalculateBodyMaxCageDistance", "UGCValidationService"),
     ("CalculateEditableMeshInsideMeshPercentage", "UGCValidationService"),
@@ -1357,6 +1368,10 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("UploadAssetFromPathAsync", "AssetImportService"),
     ("UploadVersionedAssetFromContentAsync", "AssetImportService"),
     ("UploadVersionedAssetFromPathAsync", "AssetImportService"),
+    ("GetLayeredClothingPostDeformationSizeAsync", "UGCValidationService"),
+    ("GetSerializedSizeExcludingCollisionAsync", "UGCValidationService"),
+    ("FetchAssetQualitySummaryFromJobIdV2Async", "AssetQualityService"),
+    ("FetchAssetQualitySummaryFromUrlAsync", "AssetQualityService"),
 ];
 
 pub const EVENTS: &[(&str, &str)] = &[
@@ -1564,6 +1579,7 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("Misprediction", "RunService"),
     ("Rollback", "RunService"),
     ("MagicLoginEvent", "AccountService"),
+    ("Suspended", "PlatformService"),
     ("WriteActivityHistoryEventFromStudio", "ActivityHistoryEventService"),
     ("CampaignEligibilityResponseFailureSignalFromClient", "AdService"),
     ("CampaignEligibilityResponseSuccessSignalFromClient", "AdService"),
@@ -2029,6 +2045,11 @@ struct State {
     wv_open: bool,
     wv_url: String,
     wv_visible: bool,
+    /// ExperienceService.LaunchExperience attempts (place ids) the
+    /// UniversalApp asked for; the host polls and joins (universal_app.rs).
+    exp_launches: Vec<u64>,
+    /// AccountService.MagicLogin was called: the host opens sign-in.
+    magic_login: bool,
 }
 
 /// The host-provided system WebView behind WebViewService (the Android
@@ -2051,6 +2072,23 @@ static WEBVIEW_HOST: std::sync::Mutex<Option<std::sync::Arc<dyn WebViewHost>>> =
 pub fn set_webview_host(host: std::sync::Arc<dyn WebViewHost>) {
     if let Ok(mut h) = WEBVIEW_HOST.lock() {
         *h = Some(host);
+    }
+}
+
+/// Drains the place ids ExperienceService.LaunchExperience recorded
+/// (the UniversalApp home's play button; the editor joins them).
+pub fn take_exp_launches(lua: &Lua) -> Vec<u64> {
+    match state(lua) {
+        Ok(mut st) => std::mem::take(&mut st.exp_launches),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Whether AccountService.MagicLogin was called since the last take.
+pub fn take_magic_login(lua: &Lua) -> bool {
+    match state(lua) {
+        Ok(mut st) => std::mem::take(&mut st.magic_login),
+        Err(_) => false,
     }
 }
 
@@ -2222,6 +2260,31 @@ fn binary_arg(args: &MultiValue, i: usize) -> mlua::Result<Vec<u8>> {
 }
 
 /// An EditableMesh argument and its triangle soup (UGCValidationService).
+/// UGCValidationService.AreInstanceTreesEquivalent: same class, name,
+/// properties and children recursively (bounded; the LuaApp's avatar
+/// validation compares freshly built rigs, so structure is the signal).
+fn trees_equivalent(d: &rustudio_core::doc::Document, a: Ref, b: Ref, budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let (ia, ib) = match (d.dom.get_by_ref(a), d.dom.get_by_ref(b)) {
+        (Some(x), Some(y)) => (x, y),
+        _ => return false,
+    };
+    if ia.class != ib.class || ia.name != ib.name || ia.properties.len() != ib.properties.len() {
+        return false;
+    }
+    for (k, v) in ia.properties.iter() {
+        match ib.properties.get(k) {
+            Some(w) if format!("{v:?}") == format!("{w:?}") => {}
+            _ => return false,
+        }
+    }
+    let (ca, cb) = (ia.children().to_vec(), ib.children().to_vec());
+    ca.len() == cb.len() && ca.iter().zip(cb.iter()).all(|(x, y)| trees_equivalent(d, *x, *y, budget))
+}
+
 fn editable_mesh_arg(args: &MultiValue, i: usize) -> mlua::Result<(Ref, rustudio_core::mesh::MeshData)> {
     let r = opt_inst(&arg(args, i)).ok_or_else(|| rt_err(format!("Argument {i} missing or nil")))?;
     let data = crate::runtime::editable::editable_mesh_data(r)
@@ -3193,7 +3256,7 @@ fn virtual_input_call(lua: &Lua, name: &str, owner: &str, _this: Ref, args: &Mul
 }
 
 
-fn gated_inert_call(lua: &Lua, owner: &str, name: &str) -> mlua::Result<MultiValue> {
+pub(crate) fn gated_inert_call(lua: &Lua, owner: &str, name: &str) -> mlua::Result<MultiValue> {
     let row = gated::GATED_INERT.iter().find(|(c, m, _, _)| *c == owner && *m == name).unwrap();
     if security::rule(owner, name).is_some() {
         security::check_method_identity(lua, owner, name)?;
@@ -3314,6 +3377,14 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             ok(enum_val(lua, "PredictionStatus", v)?)
         }
         ("RunService", "IsResimulating") => ok(Value::Boolean(false)),
+        ("RunService", "IsTeamCreateViewer") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Boolean(false))
+        }
+        ("RunService", "GetRobloxClientIxpEnrolledExperiments") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(s(lua, "")?)
+        }
         ("RunService", "SetPredictionMode") => {
             if opt_inst(&arg(args, 1)).is_none() {
                 return Err(rt_err("Argument 1 missing or nil"));
@@ -4558,6 +4629,63 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
                 data.positions.len() / 3
             };
             ok(Value::Integer(n as i64))
+        }
+        ("PlatformService", "Upper") => {
+            // LuaApp's shell uppercases platform strings through here.
+            let value = str_arg(args, 1)?;
+            ok(s(lua, &value.to_uppercase())?)
+        }
+        ("PlatformService", "BeginPlatformStorePurchase") => {
+            // The platform store is not this client's storefront; the
+            // Marketplace prompts cover purchases. Validate and no-op.
+            str_arg(args, 1)?;
+            nothing()
+        }
+        ("AccountService", "MagicLogin") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            // The native client performs the magic login and hands the
+            // session back; here the host (universal_app.rs) opens the
+            // editor's sign-in when it sees the flag.
+            state(lua)?.magic_login = true;
+            nothing()
+        }
+        ("FriendsCallingService", "AnswerCall" | "ReceiveCall") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            nothing()
+        }
+        ("FriendsCallingService", "EndCall") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            str_arg(args, 2)?;
+            nothing()
+        }
+        ("FriendsCallingService", "StartCall") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::Table(_) => {}
+                v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
+            }
+            nothing()
+        }
+        ("FriendsCallingService", "SetMuted") => {
+            security::check_method_identity(lua, owner, name)?;
+            bool_arg(args, 1)?;
+            nothing()
+        }
+        ("FriendsCallingService", "SetVolume") => {
+            security::check_method_identity(lua, owner, name)?;
+            float_arg(args, 1)?;
+            nothing()
+        }
+        ("UGCValidationService", "AreInstanceTreesEquivalent") => {
+            security::check_method_identity(lua, owner, name)?;
+            let a = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let b = opt_inst(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
+            let w = world(lua)?;
+            let mut budget = 10_000usize;
+            ok(Value::Boolean(trees_equivalent(w.d(), a, b, &mut budget)))
         }
         ("UGCValidationService", "CanLoadAsset") => {
             security::check_method_identity(lua, owner, name)?;
@@ -6556,6 +6684,43 @@ M.ExecuteRunModeAsync = function(self, args)
     task.wait()
     return nil
 end
+-- UGCValidationService layered-clothing size: the deformed cage size is
+-- the EditableMesh's own bounds (no deformation pass runs here).
+M.GetLayeredClothingPostDeformationSizeAsync = function(self, accessory, mesh, size)
+    if accessory == nil then error('Argument 1 missing or nil', 2) end
+    if typeof(accessory) ~= 'Instance' or not accessory:IsA('Accessory') then error('Unable to cast value to Accessory', 2) end
+    if mesh == nil then error('Argument 2 missing or nil', 2) end
+    if typeof(mesh) ~= 'Instance' or not mesh:IsA('EditableMesh') then error('Unable to cast value to EditableMesh', 2) end
+    if typeof(size) ~= 'Vector3' then error('Unable to cast value to Vector3', 2) end
+    task.wait()
+    local bounds = __svc_editable_mesh_bounds(mesh)
+    if bounds == nil then return size end
+    return Vector3.new(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY, bounds.maxZ - bounds.minZ)
+end
+M.GetSerializedSizeExcludingCollisionAsync = function(self, instances)
+    if instances == nil then error('Argument 1 missing or nil', 2) end
+    if type(instances) ~= 'table' then error('Unable to cast value to Instances', 2) end
+    task.wait()
+    return 0
+end
+-- AssetQualityService summaries: no quality backend in this client, so
+-- the (yielding) answer is the empty dictionary.
+M.FetchAssetQualitySummaryFromJobIdV2Async = function(self, jobId, options)
+    if jobId == nil then error('Argument 1 missing or nil', 2) end
+    if type(jobId) ~= 'string' then error('Unable to cast value to string', 2) end
+    if options ~= nil and type(options) ~= 'table' then error('Unable to cast value to Array', 2) end
+    task.wait()
+    return {}
+end
+M.FetchAssetQualitySummaryFromUrlAsync = function(self, url, format, options)
+    if url == nil then error('Argument 1 missing or nil', 2) end
+    if type(url) ~= 'string' then error('Unable to cast value to string', 2) end
+    if format == nil then error('Argument 2 missing or nil', 2) end
+    if type(format) ~= 'string' then error('Unable to cast value to string', 2) end
+    if options ~= nil and type(options) ~= 'table' then error('Unable to cast value to Array', 2) end
+    task.wait()
+    return {}
+end
 -- GenerationService.ExportInstanceToGlbAsync: export the first MeshPart
 -- in the subtree (multi-part instances export their first mesh only;
 -- there is no multi-node GLB writer in this client yet).
@@ -7322,6 +7487,30 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             let ft = state(lua)?.frame_time;
             Ok(if ft > 0.0 { ft.min(1.0 / 15.0) } else { 1.0 / 60.0 })
+        })?,
+    )?;
+    rs.set(
+        "exp_launch",
+        lua.create_function(|lua, attempt: Value| {
+            // ExperienceService.LaunchExperience(attempt): LuaApp's play
+            // button. Record the place id for the host to join; the
+            // attempt table also carries joinAttemptId etc. we do not use.
+            if let Value::Table(t) = &attempt {
+                for key in ["placeId", "PlaceId"] {
+                    let v: Value = t.get(key).unwrap_or(Value::Nil);
+                    let id = match &v {
+                        Value::Number(n) => Some(*n as u64),
+                        Value::Integer(i) => Some(*i as u64),
+                        Value::String(s) => s.to_str().ok().and_then(|s| s.parse::<u64>().ok()),
+                        _ => None,
+                    };
+                    if let Some(id) = id.filter(|id| *id > 0) {
+                        state(lua)?.exp_launches.push(id);
+                        break;
+                    }
+                }
+            }
+            Ok(())
         })?,
     )?;
     let start = lua.create_function(http_start)?;

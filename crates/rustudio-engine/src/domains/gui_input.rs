@@ -272,6 +272,8 @@ pub const METHODS: &[(&str, &str)] = &[
     // LayerCollector / PlayerGui
     ("GetGuiObjectsAtPosition", "LayerCollector"),
     ("GetGuiObjectsAtPosition", "BasePlayerGui"),
+    ("GetGuiObjectsInCircle", "LayerCollector"),
+    ("GetGuiObjectsInCircle", "BasePlayerGui"),
     ("GetLayoutNodeTree", "LayerCollector"),
     ("GetTopbarTransparency", "PlayerGui"),
     ("SetTopbarTransparency", "PlayerGui"),

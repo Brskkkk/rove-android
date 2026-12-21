@@ -668,6 +668,95 @@ pub const DATAMODEL_SERVICES: &[&str] = &[
     "VoiceChatService",
 ];
 
+/// Services the Player UniversalApp (LuaApp) resolves with
+/// `game:GetService` but a place DataModel is not born with (measured
+/// from the decompiled v751 LuaApp: every distinct GetService name it
+/// uses that neither ALWAYS_SERVICES nor DATAMODEL_SERVICES carries).
+/// They are created lazily by GetService (and pre-created in the
+/// UniversalApp's own document, universal_app.rs); members dispatch
+/// through the usual domain/gated paths.
+pub const UNIVERSAL_APP_SERVICES: &[&str] = &[
+    "AccountService",
+    "AchievementService",
+    "AppAgeSignalsService",
+    "AppLifecycleObserverService",
+    "AppRatingPromptService",
+    "AppUpdateService",
+    "AssetQualityService",
+    "AudioFocusService",
+    "AvatarChatService",
+    "BugReporterService",
+    "CallingService",
+    "CloudClientService",
+    "CoreGui",
+    "CorePackages",
+    "CoreScriptSyncService",
+    "CreatorStoreService",
+    "DataStoreService",
+    "DeferredAssetManagerService",
+    "DesignFoundationsService",
+    "DeviceDisplayService",
+    "DeviceIdService",
+    "EncodingService",
+    "EventIngestService",
+    "ExperienceAuthService",
+    "ExperienceNotificationService",
+    "ExperienceService",
+    "ExperienceStateCaptureService",
+    "FacialAgeEstimationService",
+    "FilePickerService",
+    "FriendsCallingService",
+    "GamepadService",
+    "GenericChallengeService",
+    "IXPService",
+    "LinkingService",
+    "LoadedFileService",
+    "LogReporterService",
+    "MemStorageService",
+    "MessageBusService",
+    "MessagingService",
+    "MomentsService",
+    "NotificationService",
+    "PermissionsService",
+    "PerformanceControlService",
+    "PinShortcutService",
+    "PlatformCloudStorageService",
+    "PlatformFriendsService",
+    "PlatformService",
+    "PopLatencyService",
+    "ProcessService",
+    "RbxAnalyticsService",
+    "ReflectionService",
+    "RobloxReplicatedStorage",
+    "SafetyService",
+    "ScriptContext",
+    "SessionService",
+    "SocialService",
+    "StudioService",
+    "SystemThemeService",
+    "TelemetryService",
+    "TeleportService",
+    "ThirdPartyUserService",
+    "TracerService",
+    "UGCValidationService",
+    "UserGameSettings",
+    "UserService",
+    "VideoCaptureService",
+    "VirtualInputManager",
+    "WebSocketService",
+    "WebViewService",
+    "WindowProtocolService",
+];
+
+/// Whether `name` is a service the live client (place or UniversalApp)
+/// creates on `game:GetService`, even when this build's reflection
+/// database and pinned dump predate the class.
+pub fn is_client_service(name: &str) -> bool {
+    ALWAYS_SERVICES.contains(&name)
+        || DATAMODEL_SERVICES.contains(&name)
+        || UNIVERSAL_APP_SERVICES.contains(&name)
+}
+
 /// A service's class from the Name its instance has in Roblox's DataModel.
 /// Covers both Roblox's spaced service names (`game["Run Service"]`,
 /// `game["Teleport Service"]`, `game["Script Context"]`) and the services
@@ -683,7 +772,13 @@ pub fn service_class_for_name(name: &str) -> Option<&'static str> {
         "Script Context" => Some("ScriptContext"),
         _ => {
             static SERVICES: std::sync::LazyLock<rustc_hash::FxHashSet<&'static str>> =
-                std::sync::LazyLock::new(|| DATAMODEL_SERVICES.iter().copied().collect());
+                std::sync::LazyLock::new(|| {
+                    DATAMODEL_SERVICES
+                        .iter()
+                        .copied()
+                        .chain(UNIVERSAL_APP_SERVICES.iter().copied())
+                        .collect()
+                });
             SERVICES.get(name).copied()
         }
     }

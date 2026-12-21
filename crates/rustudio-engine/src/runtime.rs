@@ -5645,7 +5645,7 @@ fn get_service(lua: &Lua, class: &str, create: bool) -> mlua::Result<Option<Ref>
     // valid Service name (FeatureMatchingService, measured), whatever the
     // reflection database (another version) says.
     let api_class = rustudio_core::api::get().map(|a| a.classes.get(class));
-    if matches!(api_class, Some(None)) {
+    if matches!(api_class, Some(None)) && !rustudio_core::mech::is_client_service(class) {
         return Err(rt_err(format!("'{class}' is not a valid Service name")));
     }
     if !doc::is_service(class) {

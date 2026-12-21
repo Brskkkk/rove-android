@@ -808,6 +808,52 @@ methods["LayerCollector.GetGuiObjectsAtPosition"] = function(self, x, y)
     if not self.Enabled then return {} end
     return objects_at({ self }, x, y)
 end
+-- GetGuiObjectsInCircle(center, radius): every GuiObject whose centre
+-- is within radius of the point (GUI coordinates), top-most first in
+-- the same order GetGuiObjectsAtPosition uses.
+local function objects_in_circle(guis, cx, cy, radius)
+    local out = {}
+    local function walk(o)
+        for _, c in o:GetChildren() do
+            if c:IsA("GuiObject") and c.Visible then
+                local p, s = c.AbsolutePosition, c.AbsoluteSize
+                local dx = (p.X + s.X * 0.5) - cx
+                local dy = (p.Y + s.Y * 0.5) - cy
+                if dx * dx + dy * dy <= radius * radius then
+                    table.insert(out, c)
+                end
+            end
+            walk(c)
+        end
+    end
+    for _, g in guis do
+        if g:IsA("GuiObject") and g.Visible then
+            local p, s = g.AbsolutePosition, g.AbsoluteSize
+            local dx = (p.X + s.X * 0.5) - cx
+            local dy = (p.Y + s.Y * 0.5) - cy
+            if dx * dx + dy * dy <= radius * radius then
+                table.insert(out, g)
+            end
+        end
+        walk(g)
+    end
+    return out
+end
+local function check_circle(center, radius)
+    if typeof(center) ~= "Vector2" then error("Unable to cast " .. typeof(center) .. " to Vector2", 0) end
+    if tonumber(radius) == nil then error("Unable to cast " .. typeof(radius) .. " to float", 0) end
+    return center.X, center.Y, math.abs(radius)
+end
+methods["BasePlayerGui.GetGuiObjectsInCircle"] = function(self, center, radius)
+    local cx, cy, r = check_circle(center, radius)
+    return objects_in_circle(screen_guis(self), cx, cy, r)
+end
+methods["LayerCollector.GetGuiObjectsInCircle"] = function(self, center, radius)
+    local cx, cy, r = check_circle(center, radius)
+    if self:IsA("ScreenGui") and self:FindFirstAncestorWhichIsA("BasePlayerGui") then return {} end
+    if not self.Enabled then return {} end
+    return objects_in_circle({ self }, cx, cy, r)
+end
 methods["LayerCollector.GetLayoutNodeTree"] = function(self)
     local function node(o)
         local t = { Instance = o, Children = {} }

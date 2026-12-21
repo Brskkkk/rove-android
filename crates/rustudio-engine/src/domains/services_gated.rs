@@ -16,7 +16,6 @@ pub static GATED_INERT: &[(&str, &str, &str, &str)] = &[
     ("AccountService", "GetDeviceAccessToken", "RobloxScriptSecurity", "s"),
     ("AccountService", "GetDeviceIntegrityToken", "RobloxScriptSecurity", "s"),
     ("AccountService", "GetDeviceIntegrityTokenYield", "RobloxScriptSecurity", "s"),
-    ("AccountService", "MagicLogin", "RobloxScriptSecurity", "v"),
     ("AnimationFromVideoCreatorService", "CreateJob", "RobloxScriptSecurity", "s"),
     ("AnimationFromVideoCreatorService", "DownloadJobResult", "RobloxScriptSecurity", "s"),
     ("AnimationFromVideoCreatorService", "FullProcess", "RobloxScriptSecurity", "s"),

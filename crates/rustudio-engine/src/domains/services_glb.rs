@@ -53,6 +53,21 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             Err(e) => (Value::Nil, Some(e)),
         })
     })?)?;
+    lua.globals().set("__svc_editable_mesh_bounds", lua.create_function(|lua, inst: mlua::Value| {
+        let bounds = (|| -> Option<Value> {
+            let r = crate::runtime::opt_inst(&inst)?;
+            let data = crate::runtime::editable::editable_mesh_data(r)?;
+            let t = lua.create_table().ok()?;
+            for (k, v) in [
+                ("minX", data.min.x as f64), ("minY", data.min.y as f64), ("minZ", data.min.z as f64),
+                ("maxX", data.max.x as f64), ("maxY", data.max.y as f64), ("maxZ", data.max.z as f64),
+            ] {
+                t.set(k, v).ok()?;
+            }
+            Some(Value::Table(t))
+        })();
+        Ok(bounds.unwrap_or(Value::Nil))
+    })?)?;
     lua.globals().set("__svc_mesh_glb_bytes", lua.create_function(|lua, inst: mlua::Value| {
         let result = (|| -> Result<Value, String> {
             let part = crate::runtime::opt_inst(&inst).ok_or_else(|| "Instance expected".to_string())?;

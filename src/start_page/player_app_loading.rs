@@ -11,6 +11,11 @@ use rustudio_engine::theme;
 pub(super) struct PlayerAppLoading {
     state: State,
     rx: Option<Receiver<Result<(), String>>>,
+    /// The running UniversalApp world, once the verified model is
+    /// prepared (universal_app.rs). Built with the editor's identity.
+    app: Option<rustudio_engine::universal_app::AppWorld>,
+    /// Building the app world failed; the native home shows instead.
+    app_failed: bool,
 }
 
 #[derive(Default)]
@@ -27,6 +32,8 @@ enum State {
 
 impl PlayerAppLoading {
     fn begin(&mut self, ctx: &egui::Context) {
+        self.app = None;
+        self.app_failed = false;
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         match std::thread::Builder::new().name("player-app-content".into()).spawn(move || {
@@ -52,7 +59,13 @@ impl PlayerAppLoading {
     fn poll(&mut self) {
         let result = self.rx.as_ref().map(|rx| rx.try_recv());
         match result {
-            Some(Ok(Ok(()))) => { self.rx = None; self.state = State::Prepared; }
+            Some(Ok(Ok(()))) => {
+                self.rx = None;
+                self.state = State::Prepared;
+                // The model is verified; prepare the runnable copy
+                // (signature + opcode normalization) off-thread.
+                rustudio_engine::universal_app::start();
+            }
             Some(Ok(Err(e))) => { self.rx = None; self.state = State::Failed(e); }
             Some(Err(TryRecvError::Disconnected)) => {
                 self.rx = None;
@@ -103,6 +116,33 @@ impl PlayerAppLoading {
         if skip { self.continue_to_fallback(); }
         else if retry { self.begin(ui.ctx()); }
         true
+    }
+
+    pub(super) fn app_status(&self) -> rustudio_engine::universal_app::Status {
+        rustudio_engine::universal_app::status()
+    }
+
+    /// The running LuaApp world, built on first use after preparation.
+    /// None while preparing, after the user skipped preparation, or
+    /// when building it failed (the native home then shows).
+    pub(super) fn take_app(
+        &mut self,
+        identity: &rustudio_engine::universal_app::Identity,
+    ) -> Option<&mut rustudio_engine::universal_app::AppWorld> {
+        if !matches!(self.state, State::Prepared) || self.app_failed {
+            return None;
+        }
+        if self.app.is_none() {
+            match rustudio_engine::universal_app::AppWorld::new(identity) {
+                Ok(app) => self.app = Some(app),
+                Err(e) => {
+                    self.app_failed = true;
+                    log::warn!("UniversalApp world failed to start: {e}");
+                    return None;
+                }
+            }
+        }
+        self.app.as_mut()
     }
 
     /// Resets a failed preparation so the next frame retries once connectivity returns.
