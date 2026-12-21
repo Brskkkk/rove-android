@@ -2782,11 +2782,24 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
     // Nothing to fire or record for the change history: the value goes
     // into its slot in place (store_prop_in_world's changed path with no
     // listener, outside Edit; ScreenGui's twinned inset properties excepted).
+    let camwrite_old = if canon == "CFrame" && class_u == "Camera" {
+        match instance.properties.get(&info.canon) {
+            Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(cf).pos),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut w = w;
     if quiet && w.mode != RunMode::Edit && class_u != "ScreenGui"
         && canon != "CanvasPosition"
         && !joint_pose_property(class, canon) && store_in_place(&mut w, r, info.canon, &value)
     {
+        if canon == "CFrame" && class_u == "Camera" {
+            if let Variant::CFrame(cf) = &value {
+                camwrite_diag(lua, w.d(), r, camwrite_old, Xform::from_cframe(cf).pos, false);
+            }
+        }
         if carry.is_some() {
             drop(w);
             return Some(carry_assembly(lua, r, carry).map(|_| true));
@@ -4228,6 +4241,41 @@ fn store_prop_key(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: Variant) -> mlu
     Ok(())
 }
 
+/// TEMPORARY DIAGNOSTIC (remove after the cutscene investigation): sampled
+/// log of writes to a Camera's CFrame — the writing script, whether the
+/// write arrived on the wire, and old->new positions. Distinguishes
+/// "the script writes falling values" from "something overwrites the
+/// script's value between the write and the next CAMDIAG dump".
+fn camwrite_diag(
+    lua: &Lua,
+    doc: &Document,
+    r: Ref,
+    old: Option<glam::Vec3>,
+    new: glam::Vec3,
+    wire: bool,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n % 15 != 0 || n >= 9000 {
+        return;
+    }
+    let writer = running_script(lua)
+        .and_then(|sr| doc.dom.get_by_ref(sr))
+        .map(|i| i.name.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let fmt = |p: glam::Vec3| format!("({:.2},{:.2},{:.2})", p.x, p.y, p.z);
+    log::info!(
+        "CAMWRITE n={} writer={} wire={} old={} new={}",
+        n,
+        writer,
+        wire,
+        old.map(fmt).unwrap_or_else(|| "?".to_string()),
+        fmt(new),
+    );
+    let _ = r;
+}
+
 fn store_prop_in_world(
     lua: &Lua,
     mut w: mlua::AppDataRefMut<'_, World>,
@@ -4240,6 +4288,15 @@ fn store_prop_in_world(
     let name = key.as_str();
     if name == "Contents" {
         domains::players_chat::loc::bump_contents_gen();
+    }
+    if name == "CFrame" && w.d().class_of(r).is_some_and(|c| c == "Camera") {
+        let old = match w.d().prop_key(r, key) {
+            Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf).pos),
+            _ => None,
+        };
+        if let Variant::CFrame(cf) = &v {
+            camwrite_diag(lua, w.d(), r, old, Xform::from_cframe(cf).pos, wire);
+        }
     }
     // A plugin's change of the edit DataModel goes into ChangeHistoryService
     // (doc_history.rs; Source is the script editor's own undo, as Studio's).

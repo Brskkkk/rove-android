@@ -426,8 +426,17 @@ impl ClientJoints {
                 let r = i.referent();
                 let cls = i.class.as_str();
                 if doc::is_a(cls, "BasePart") {
-                    eprintln!("CAMDIAG part {} {} {} anchored={}", cls, i.name, pos(r),
-                        matches!(cd.prop_key(r, ukey!("Anchored")), Some(Variant::Bool(true))));
+                    let vel = ["Velocity", "AssemblyLinearVelocity"]
+                        .iter()
+                        .filter_map(|k| match cd.prop(r, *k) {
+                            Some(Variant::Vector3(v)) => {
+                                Some(format!(" {k}=({:.2},{:.2},{:.2})", v.x, v.y, v.z))
+                            }
+                            _ => None,
+                        })
+                        .collect::<String>();
+                    eprintln!("CAMDIAG part {} {} {} anchored={}{}", cls, i.name, pos(r),
+                        matches!(cd.prop_key(r, ukey!("Anchored")), Some(Variant::Bool(true))), vel);
                 } else if matches!(cls, "Motor6D" | "Motor" | "WeldConstraint" | "Weld") {
                     let ends = rustudio_core::body::joint_parts(cd, r)
                         .map(|(a, b)| format!("{}@{} -> {}@{}", cd.dom.get_by_ref(a).map(|x| x.name.clone()).unwrap_or_default(), pos(a),
