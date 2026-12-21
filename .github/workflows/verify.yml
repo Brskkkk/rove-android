@@ -42,7 +42,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: tools/cargo-antt
-          key: cargo-antt-e9223cce2a0d986cec6e8a02da6cd13910db81fb-v1
+          key: cargo-antt-e9223cce2a0d986cec6e8a02da6cd13910db81fb-v2
 
       - name: Install verification toolchain (first run)
         if: steps.cache.outputs.cache-hit != 'true'
