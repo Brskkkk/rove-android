@@ -174,6 +174,10 @@ pub fn run(app: AndroidApp) {
         return;
     }
     init_dirs(&app);
+    // Crash reports before anything that can take the process down: the
+    // JNI installs below (ime, webview) run before eframe, and a fatal
+    // signal there must still leave a report.
+    rustudio_core::crash::install();
     export_env();
     // The session log file (logcat.rs): the lines logged so far go in first.
     logcat::open_session();
@@ -215,9 +219,6 @@ pub fn run(app: AndroidApp) {
         data_dir().display(),
         cache_dir().display()
     );
-    // A panic or fatal signal leaves a report in the cache folder, listed
-    // in Output at the next start (and logcat gets the panic message).
-    rustudio_core::crash::install();
     // Studio's installations of the engine's start-up hooks (src/studio_hooks.rs).
     crate::studio_hooks::install();
     // The Turnip (Mesa) Vulkan driver in place of the Adreno driver on
