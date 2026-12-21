@@ -396,7 +396,16 @@ impl Editor {
             let ctx = ui.ctx().clone();
             let rect = ui.available_rect_before_wrap();
             let painter = ui.painter().clone();
-            app.draw(&ctx, &painter, rect, &mut self.game.assets);
+            app.draw(&ctx, &painter, rect, &mut self.game.assets, self.game.render_state.as_ref());
+            // 3D only where LuaApp itself draws it (Catalog/avatar
+            // ViewportFrame previews): render_vfs is a no-op on
+            // every other frame, and the editor viewport behind the
+            // home is never drawn at all (app.rs's start-page return).
+            if let (Some(renderer), Some(rs)) =
+                (self.game.renderer.as_mut(), self.game.render_state.as_ref())
+            {
+                app.render_vfs(renderer, rs);
+            }
             let resp = ui.interact(rect, ui.id().with("lua_app_home"), egui::Sense::all());
             let events = app.input(&ctx, &resp, rect);
             let gui_service = app.gui_service_ref();

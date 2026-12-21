@@ -194,6 +194,10 @@ pub struct AppWorld {
     rt: Runtime,
     gui: Gui,
     cam: Camera,
+    /// Whether the last [`AppWorld::render_vfs`] rendered any
+    /// ViewportFrame (Catalog/avatar 3D previews): the only 3D the
+    /// home draws. Frames without one do no 3D GPU work at all.
+    vf_active: bool,
 }
 
 impl AppWorld {
@@ -271,7 +275,7 @@ impl AppWorld {
         // GUI coordinates are the panel's, with no top-bar inset: the
         // app fills the window like the real client's home.
         gui.input_inset = Some(0.0);
-        Ok(Self { rt, gui, cam: Camera::default() })
+        Ok(Self { rt, gui, cam: Camera::default(), vf_active: false })
     }
 
     /// The app's Runtime (the editor fires GUI events on it).
@@ -314,13 +318,16 @@ impl AppWorld {
         d.find_child(d.dom.root_ref(), "GuiService")
     }
 
-    /// Draws the app's CoreGui (Roots::CoreGui) into `rect`.
+    /// Draws the app's CoreGui (Roots::CoreGui) into `rect`. A
+    /// `render_state` lets the walk register ViewportFrames (Catalog
+    /// previews); their 3D is rendered by [`AppWorld::render_vfs`].
     pub fn draw(
         &mut self,
         ctx: &egui::Context,
         painter: &egui::Painter,
         rect: egui::Rect,
         store: &mut AssetStore,
+        render_state: Option<&egui_wgpu::RenderState>,
     ) {
         let Some(mut w) = self.rt.world_mut() else { return };
         self.gui.sync_roots(w.dm());
@@ -328,7 +335,7 @@ impl AppWorld {
             ctx,
             painter,
             DrawIn {
-                render_state: None,
+                render_state,
                 doc: w.d(),
                 cam: &self.cam,
                 rect,
@@ -339,6 +346,36 @@ impl AppWorld {
                 roots: Roots::CoreGui,
             },
         );
+    }
+
+    /// Renders the ViewportFrames the last draw walked (LuaApp's
+    /// Catalog/avatar 3D previews) through the shared renderer.
+    /// Returns false — with no GPU work — when the frame contained
+    /// none, so the 3D pipeline stays idle everywhere else in the
+    /// app. Textures composite on the next draw, as in game_view.
+    pub fn render_vfs(
+        &mut self,
+        renderer: &mut rustudio_render::render::Renderer,
+        rs: &egui_wgpu::RenderState,
+    ) -> bool {
+        let Some(w) = self.rt.world_mut() else {
+            self.vf_active = false;
+            return false;
+        };
+        let reqs = self.gui.vf_requests(w.d());
+        if reqs.is_empty() {
+            self.vf_active = false;
+            return false;
+        }
+        renderer.render_viewport_frames(rs, &reqs);
+        self.gui.set_vf_textures(|vf| renderer.vf_texture(vf));
+        self.vf_active = true;
+        true
+    }
+
+    /// Whether the last [`AppWorld::render_vfs`] rendered any 3D.
+    pub fn uses_3d(&self) -> bool {
+        self.vf_active
     }
 
     /// Feeds the pointer/keyboard over `rect` to the drawn GUI and
