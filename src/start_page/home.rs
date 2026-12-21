@@ -399,9 +399,11 @@ impl Editor {
             // Roblox phones run LuaApp portrait even when the device
             // (and this window) is landscape; tablets (smallest width
             // >= 600dp, Android's sw600dp line) get the landscape
-            // shell full-window. Points here are dp at zoom 1.
+            // shell full-window. Points are dp already (physical
+            // pixels / pixels_per_point), so the smallest side
+            // compares against 600 directly.
             let rect = if full.width() > full.height()
-                && full.width().min(full.height()) * ctx.zoom_factor() < 600.0
+                && full.width().min(full.height()) < 600.0
             {
                 let w = (full.height() * 0.5).min(full.width());
                 let x = full.center().x - w / 2.0;

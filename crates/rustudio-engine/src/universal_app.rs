@@ -380,6 +380,13 @@ impl AppWorld {
         render_state: Option<&egui_wgpu::RenderState>,
     ) {
         let Some(mut w) = self.rt.world_mut() else { return };
+        // The camera's ViewportSize (and GetScreenResolution) read the
+        // input's view_size: without this the app world reports the
+        // default landscape buffer whatever rect we draw into, and
+        // LuaApp lays out its wide shell. Physical pixels, as a real
+        // client's ViewportSize.
+        let ppp = ctx.pixels_per_point();
+        w.input.view_size = [rect.width() * ppp, rect.height() * ppp];
         self.gui.sync_roots(w.dm());
         self.gui.draw(
             ctx,
