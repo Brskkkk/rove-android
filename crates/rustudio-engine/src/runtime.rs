@@ -15889,6 +15889,8 @@ mod weld_offset_tests {
                     else
                         assert(string.find(tostring(err), "read only", 1, true), tostring(err))
                     end
+                    assert(type(game:GetService("GuiService"):GetUIScaleOptions()) == "table")
+                    assert(uis:CreateVirtualInputForPluginGuiId("plugin") ~= nil)
                     print("UIS_BARS_OK")
                 "#
                 .to_string(),

@@ -65,6 +65,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetLocalFileContents", "InsertService"),
     ("GetPlatform", "UserInputService"),
     ("GetNotificationTypeList", "GuiService"),
+    ("GetUIScaleOptions", "GuiService"),
     // No native system-theme bridge yet; let CoreScripts choose their fallback.
     ("isSystemThemeAvailable", "SystemThemeService"),
     ("getSystemTheme", "SystemThemeService"),
@@ -3343,7 +3344,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         | ("ScriptContext", "AddCoreScriptLocal")
         | ("InsertService", "LoadLocalAsset" | "GetLocalFileContents")
         | ("UserInputService", "GetPlatform")
-        | ("GuiService", "GetNotificationTypeList")
+        | ("GuiService", "GetNotificationTypeList" | "GetUIScaleOptions")
         | ("StarterGui", "RegisterSetCore" | "RegisterGetCore")
         | ("RunService", "GetRobloxVersion" | "GetCoreScriptVersion" | "SetRobloxGuiFocused" | "GetRobloxGuiFocused")
         | ("MessageBusService" | "MessageBusConnection" | "LocalStorageService" | "CookiesService"

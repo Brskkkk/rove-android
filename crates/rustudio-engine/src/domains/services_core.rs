@@ -552,6 +552,10 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             t.set("RESTART_APP", 41)?;
             Ok(MultiValue::from_iter([Value::Table(t)]))
         }
+        // RobloxScriptSecurity (CoreGui scaling settings). The dump
+        // records no return shape: typed-empty table (the stub
+        // convention) rather than "not a valid member" if called.
+        "GetUIScaleOptions" => Ok(MultiValue::from_iter([Value::Table(lua.create_table()?) ])),
         // "GetEngineFeature"
         _ => {
             let feat = name_arg(args, name)?;

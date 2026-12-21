@@ -671,6 +671,11 @@ end
 methods["UserInputService.CreateVirtualInput"] = function()
     return G.make_object("VirtualInput", vi_methods)
 end
+-- RobloxScriptSecurity sibling for plugin dock widgets: no plugin Guis
+-- here, so the same inert VirtualInput is the whole answer.
+methods["UserInputService.CreateVirtualInputForPluginGuiId"] = function()
+    return G.make_object("VirtualInput", vi_methods)
+end
 
 --------------------------------------------------------- ContextActionService
 methods["ContextActionService.BindActionToInputTypes"] = function(self, name, fn, touch, ...)

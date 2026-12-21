@@ -248,6 +248,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("InspectPlayerFromUserIdWithCtx", "GuiService"),
     // UserInputService
     ("CreateVirtualInput", "UserInputService"),
+    ("CreateVirtualInputForPluginGuiId", "UserInputService"),
     ("GetDeviceAcceleration", "UserInputService"),
     ("GetMouseButtonsPressed", "UserInputService"),
     ("GetUserCFrame", "UserInputService"),
