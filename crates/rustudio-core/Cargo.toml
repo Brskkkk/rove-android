@@ -9,6 +9,9 @@ license.workspace = true
 test-support = []
 public-release = []
 
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(antt)'] }
+
 [dependencies]
 log = "0.4"
 rustudio-account = { path = "../rustudio-account" }

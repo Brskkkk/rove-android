@@ -1,20 +1,31 @@
 name: Verify (cargo-antt)
 
-# Formal verification of the pure helpers in crates/rustudio-verify with
-# cargo-antt (Charon + Aeneas + Anthropic's AnTT kernel, ported from
-# rattle): kernel-checked proofs of the #[cfg_attr(antt, ...)] contracts,
-# erased in normal builds. The scan itself takes seconds; the first run
-# builds the pinned toolchain (OCaml/Aeneas) via cargo-antt's install.sh
-# and caches the whole cargo-antt checkout (keyed by the pinned
-# upstream commit) so later runs go straight to the scan.
+# Formal verification of pure helpers with cargo-antt (Charon + Aeneas +
+# Anthropic's AnTT kernel, ported from rattle): kernel-checked proofs of
+# the #[cfg_attr(antt, ...)] contracts, erased in normal builds. The scan
+# itself takes seconds per crate; the first run builds the pinned
+# toolchain (OCaml/Aeneas) via cargo-antt's install.sh and caches the
+# whole cargo-antt checkout (keyed by the pinned upstream commit) so
+# later runs go straight to the scans.
+#
+# Coverage is the pure subset the pinned toolchain proves: unsigned
+# arithmetic (+, -, comparisons, min, saturating, checked_sub), Vec push,
+# slice len/index, Option, loops with explicit fuel. Floats, signed
+# ints, bitwise/shift/mul/div, strings, iterators and FFI are refused
+# fail-closed. A crate joins the scan list below once it carries at
+# least one #[antt::verify] function and compiles with no unsafe under
+# --cfg=antt (see the cfg(antt) stubs in rustudio-core's bench, crash,
+# platform, heap and profiler::alloc).
 on:
   push:
     paths:
       - 'crates/rustudio-verify/**'
+      - 'crates/rustudio-core/**'
       - '.github/workflows/verify.yml'
   pull_request:
     paths:
       - 'crates/rustudio-verify/**'
+      - 'crates/rustudio-core/**'
       - '.github/workflows/verify.yml'
   workflow_dispatch:
 
@@ -67,7 +78,12 @@ jobs:
         working-directory: ${{ runner.temp }}/cargo-antt
         run: |
           export PATH="$PWD:$PATH"
-          cargo antt --crate "$GITHUB_WORKSPACE/crates/rustudio-verify"
-          echo "--- verified.json ---"
-          cat "$GITHUB_WORKSPACE/crates/rustudio-verify/target/antt/verified.json" 2>/dev/null \
-            || find "$GITHUB_WORKSPACE/crates/rustudio-verify" -name verified.json -exec cat {} +
+          # Every crate here must carry >= 1 #[antt::verify] function: an
+          # empty scan is refused ("no verified entry points").
+          for crate in crates/rustudio-verify crates/rustudio-core; do
+            echo "=== cargo antt: $crate ==="
+            cargo antt --crate "$GITHUB_WORKSPACE/$crate"
+            echo "--- $crate verified.json ---"
+            cat "$GITHUB_WORKSPACE/$crate/target/antt/verified.json" 2>/dev/null \
+              || find "$GITHUB_WORKSPACE/$crate" -name verified.json -exec cat {} +
+          done

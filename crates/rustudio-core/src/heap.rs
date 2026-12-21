@@ -45,6 +45,21 @@ impl MemoryTier {
                 _ => {}
             }
         }
+        Self::classify_signals(android, ptr_width_32, total_ram_mb, low_ram_flag)
+    }
+
+    /// The threshold decision under the env override (which is text
+    /// handling, above): pure, and verified by the cargo-antt scan
+    /// (`.github/workflows/verify.yml`, ghost model in
+    /// `src/verification/model.rs`). Erased in normal builds.
+    #[cfg_attr(antt, antt::verify)]
+    #[cfg_attr(antt, antt::ensures(result == tier_of(android, ptr_width_32, total_ram_mb, low_ram_flag)))]
+    fn classify_signals(
+        android: bool,
+        ptr_width_32: bool,
+        total_ram_mb: Option<u64>,
+        low_ram_flag: bool,
+    ) -> Self {
         if low_ram_flag || ptr_width_32 {
             return Self::UltraLow;
         }
@@ -62,6 +77,8 @@ impl MemoryTier {
         }
     }
 
+    #[cfg_attr(antt, antt::verify)]
+    #[cfg_attr(antt, antt::ensures(result == constrained(self)))]
     pub fn is_constrained(self) -> bool {
         matches!(self, Self::UltraLow | Self::Low)
     }
@@ -112,14 +129,14 @@ pub fn memory_pressure_epoch() -> u64 {
 /// Returns free heap pages to the system (glibc, and bionic on Android;
 /// nothing elsewhere, where the allocator does it by itself).
 pub fn trim() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(antt)))]
     {
         // SAFETY: malloc_trim only releases memory the allocator holds free.
         unsafe {
             libc::malloc_trim(0);
         }
     }
-    #[cfg(target_os = "android")]
+    #[cfg(all(target_os = "android", not(antt)))]
     {
         // bionic's allocators (scudo, jemalloc) keep freed pages for a
         // while too; `mallopt(M_PURGE, 0)` (malloc.h, API 28+) returns

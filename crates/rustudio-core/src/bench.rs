@@ -45,7 +45,7 @@ fn instr_on() -> bool {
 
 /// This thread's user-space instructions retired so far (perf_event_open
 /// on itself; 0 if unavailable).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(antt)))]
 pub fn instructions() -> u64 {
     thread_local! {
         static FD: i32 = unsafe {
@@ -69,17 +69,30 @@ pub fn instructions() -> u64 {
     })
 }
 
+/// Under the verification scan (`--cfg=antt`, the Verify workflow) the
+/// counters are stubs: the scan fits no `unsafe`, and nothing it proves
+/// reads them.
+#[cfg(all(target_os = "linux", antt))]
+pub fn instructions() -> u64 {
+    0
+}
+
 /// Windows has no per-thread instruction counter without admin-only
 /// profilers: this thread's CPU cycles instead (QueryThreadCycleTime), which
 /// like instructions don't stretch while the thread waits for a core. The
 /// report says so (`work_unit`): cycles, not instructions.
-#[cfg(windows)]
+#[cfg(all(windows, not(antt)))]
 pub fn instructions() -> u64 {
     use windows_sys::Win32::System::{Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime};
     let mut cycles = 0u64;
     // SAFETY: the current thread's pseudo-handle and a u64 out-pointer.
     unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
     cycles
+}
+
+#[cfg(all(windows, antt))]
+pub fn instructions() -> u64 {
+    0
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -409,7 +422,7 @@ pub fn take_sections() -> Vec<(&'static str, f64, u64)> {
 /// on a busy machine frame times stretch, this much less so). Returns zero or
 /// NaN when unavailable; callers taking deltas must treat that as unknown.
 pub fn thread_cpu_ms() -> f64 {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(antt)))]
     {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: a valid timespec out-pointer and a clock id the OS defines.
@@ -419,7 +432,7 @@ pub fn thread_cpu_ms() -> f64 {
     }
     // (kernel + user time in 100 ns units, advanced at the scheduler's tick:
     // fine for a bench's total, not for one frame)
-    #[cfg(windows)]
+    #[cfg(all(windows, not(antt)))]
     {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};

@@ -49,6 +49,7 @@ impl CountingAlloc {
 // SAFETY: every call forwards to `System` with the same arguments; the
 // counting only touches a const-initialised thread-local Cell (no allocation,
 // no destructor), so it can't recurse into the allocator.
+#[cfg(not(antt))]
 unsafe impl GlobalAlloc for CountingAlloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {

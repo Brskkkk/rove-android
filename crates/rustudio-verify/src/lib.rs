@@ -12,12 +12,14 @@
 //! Int32 conversion waits until the subset grows or it is rephrased
 //! over biased unsigned values.
 //!
-//! Pilot scope: `clamp_u64` is slated to back an engine conversion once
-//! the scan is green in CI (folding this crate into the workspace needs
-//! a Cargo.lock update from a real cargo run; mainline builds with
-//! --locked). `tick` is the pipeline canary: a checked increment whose
-//! contract a one-character mutation (`<` → `<=`) must make the kernel
-//! reject.
+//! The scan is green in CI. `clamp_u64` is slated to back an engine
+//! conversion (folding this crate into the workspace needs a Cargo.lock
+//! update from a real cargo run; mainline builds with --locked), and
+//! `tick` stays the pipeline canary: a checked increment whose contract
+//! a one-character mutation (`<` → `<=`) must make the kernel reject.
+//! Real code is covered where it lives now: the Verify workflow scans
+//! every crate on its list (this pilot and rustudio-core's memory-tier
+//! classifier so far; see the workflow header for the subset limits).
 
 /// Clamp `x` into the inclusive range `[lo, hi]`; callers pass `lo <= hi`.
 #[cfg_attr(antt, antt::verify)]

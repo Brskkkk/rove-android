@@ -5,14 +5,14 @@ use std::path::Path;
 
 /// This process's resident memory in bytes, where the system tells it.
 pub fn resident_bytes() -> Option<u64> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(antt)))]
     {
         let pages: u64 = std::fs::read_to_string("/proc/self/statm").ok()?.split_whitespace().nth(1)?.parse().ok()?;
         // SAFETY: sysconf has no preconditions.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         Some(pages * u64::try_from(page).ok()?)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(antt)))]
     {
         // SAFETY: task_info on our own task, into a buffer of the size given.
         unsafe {
@@ -25,7 +25,7 @@ pub fn resident_bytes() -> Option<u64> {
             (r == libc::KERN_SUCCESS).then_some(info.resident_size)
         }
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, not(antt)))]
     {
         #[repr(C)]
         struct ProcessMemoryCounters {
@@ -58,7 +58,15 @@ pub fn resident_bytes() -> Option<u64> {
                 .then_some(pmc.working_set_size as u64)
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
+    #[cfg(any(
+        not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            windows
+        )),
+        antt
+    ))]
     {
         None
     }
@@ -107,7 +115,7 @@ pub fn available_ram_mb() -> Option<u64> {
 
 /// Whether the host is under physical memory pressure.
 pub fn low_memory() -> bool {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(antt)))]
     {
         use windows_sys::Win32::{
             Foundation::CloseHandle,
@@ -133,7 +141,7 @@ pub fn low_memory() -> bool {
         // MemAvailable includes reclaimable caches and is reported in KiB.
         available_ram_mb().is_some_and(|available_mb| available_mb < 256)
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+    #[cfg(any(not(any(windows, target_os = "linux", target_os = "android")), antt))]
     {
         false
     }
@@ -142,7 +150,7 @@ pub fn low_memory() -> bool {
 /// The 1-minute load average as text, "?" where unknown.
 pub fn load_average() -> String {
     // (Bionic only has getloadavg from API 29, so Android reads nothing.)
-    #[cfg(all(unix, not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "android"), not(antt)))]
     {
         let mut l = [0f64; 1];
         // SAFETY: getloadavg writes at most the one entry asked for.
@@ -198,7 +206,7 @@ pub fn native_trash(path: &Path) -> Option<Result<(), String>> {
 /// drive has no Recycle Bin (some network and removable drives) the shell
 /// would delete it outright, so it asks first (FOF_WANTNUKEWARNING), and
 /// answering No leaves the item where it is.
-#[cfg(windows)]
+#[cfg(all(windows, not(antt)))]
 fn recycle(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{
@@ -223,6 +231,11 @@ fn recycle(path: &Path) -> Result<(), String> {
         return Err("cancelled".into());
     }
     Ok(())
+}
+
+#[cfg(all(windows, antt))]
+fn recycle(_path: &Path) -> Result<(), String> {
+    Err("unavailable under verification".into())
 }
 
 /// NSFileManager's trash: where the item ended up.

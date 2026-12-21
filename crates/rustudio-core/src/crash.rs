@@ -171,7 +171,7 @@ pub fn install() {
     let _ = std::fs::create_dir_all(dir());
     // SAFETY: plain sigaction setup; the handler below only uses
     // async-signal-safe calls until it has written the basic note.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(antt)))]
     unsafe {
         // An alternate stack, so a stack overflow can still run the handler.
         let size = 64 * 1024;
@@ -206,7 +206,7 @@ pub fn install() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(antt)))]
 static mut OLD: [libc::sigaction; 6] = unsafe { std::mem::zeroed() };
 
 #[cfg(unix)]
@@ -233,7 +233,7 @@ fn sig_name(sig: libc::c_int) -> &'static [u8] {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(antt)))]
 extern "C" fn on_signal(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
     // SAFETY: async-signal-safe calls (open/write/close/alarm/sigaction) for
     // the note; the backtrace after it is best effort under a 5 s alarm, so
