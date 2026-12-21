@@ -494,14 +494,14 @@ impl AppWorld {
                 let d = w.d();
                 let Some(inst) = d.dom.get_by_ref(r) else { return };
                 (
-                    d.class_of(r).unwrap_or("?").to_string(),
+                    d.class_of(r).as_deref().unwrap_or("?").to_string(),
                     inst.name.clone(),
                     inst.children().to_vec(),
                 )
             };
             let mut line = format!("{}{} \"{}\"", "  ".repeat(depth), class, name);
             if rustudio_core::doc::is_a(&class, "GuiObject") || class == "ScreenGui" {
-                let b = crate::runtime_ext::abs_now(w, r);
+                let b = crate::runtime::ext::abs_now(w, r);
                 line += &format!(" abs=({:.0},{:.0})@({:.0},{:.0})", b.size[0], b.size[1], b.pos[0], b.pos[1]);
                 if matches!(w.d().prop(r, "Visible"), Some(Variant::Bool(false))) {
                     line += " hidden";
