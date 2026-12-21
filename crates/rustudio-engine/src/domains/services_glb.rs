@@ -53,6 +53,16 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             Err(e) => (Value::Nil, Some(e)),
         })
     })?)?;
+    lua.globals().set("__svc_mesh_glb_bytes", lua.create_function(|lua, inst: mlua::Value| {
+        let result = (|| -> Result<Value, String> {
+            let part = crate::runtime::opt_inst(&inst).ok_or_else(|| "Instance expected".to_string())?;
+            mesh_glb_bytes(lua, part).map_err(|e| crate::runtime::describe_error(&e))
+        })();
+        Ok(match result {
+            Ok(v) => (v, None::<String>),
+            Err(e) => (Value::Nil, Some(e)),
+        })
+    })?)?;
     lua.globals().set("__svc_image_from_bytes", lua.create_function(|lua, bytes: mlua::String| {
         let result = rustudio_core::texture::decode(&bytes.as_bytes())
             .map_err(|e| e)
@@ -96,6 +106,17 @@ pub(super) fn export_mesh_part(lua: &Lua, part: Ref) -> mlua::Result<Value> {
     std::fs::write(&path, &bytes).map_err(|e| rt_err(format!("ExportMeshToGlbAsync: {e}")))?;
     rustudio_core::assets::register_generated(&format!("rbxtemp://rustudio/export/{n}.glb"), bytes);
     Ok(Value::String(lua.create_string(path.to_string_lossy().into_owned())?))
+}
+
+/// GenerationService.ExportMeshToGlbAsync / ExportInstanceToGlbAsync:
+/// the mesh's GLB 2.0 bytes as a binary Lua string (the API's string
+/// result), unlike export_mesh_part which files the bytes and answers
+/// with the temp path.
+pub(super) fn mesh_glb_bytes(lua: &Lua, part: Ref) -> mlua::Result<Value> {
+    let data = crate::runtime::editable::part_mesh_data(lua, part)
+        .filter(|d| !d.positions.is_empty())
+        .ok_or_else(|| rt_err("the MeshPart has no mesh"))?;
+    Ok(Value::String(lua.create_string(write_glb(&data))?))
 }
 
 fn flat_normals(p: &[Vec3]) -> Vec<Vec3> {

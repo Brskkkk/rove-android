@@ -732,10 +732,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("StartSessionWithPathAsync", "AssetImportService"),
     ("StartSingleFileWatch", "AssetImportService"),
     ("StopSingleFileWatch", "AssetImportService"),
-    ("UploadAssetFromContentAsync", "AssetImportService"),
-    ("UploadAssetFromPathAsync", "AssetImportService"),
-    ("UploadVersionedAssetFromContentAsync", "AssetImportService"),
-    ("UploadVersionedAssetFromPathAsync", "AssetImportService"),
     ("AddNewPlace", "AssetManagerService"),
     ("CreateAlias", "AssetManagerService"),
     ("DeleteAlias", "AssetManagerService"),
@@ -1337,6 +1333,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GenerateModelAsync", "GenerationService"),
     ("InternalGenerateMeshAsync", "GenerationService"),
     ("LoadModelFromUrlAsync", "GenerationService"),
+    ("ExportInstanceToGlbAsync", "GenerationService"),
     ("PromptRobuxTransferAsync", "MarketplaceService"),
     ("SerializeInstancesAsync", "SerializationService"),
     ("DeserializeInstancesAsync", "SerializationService"),
@@ -1356,6 +1353,10 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("ExecuteMultiplayerTestAsync", "StudioTestService"),
     ("ExecutePlayModeAsync", "StudioTestService"),
     ("ExecuteRunModeAsync", "StudioTestService"),
+    ("UploadAssetFromContentAsync", "AssetImportService"),
+    ("UploadAssetFromPathAsync", "AssetImportService"),
+    ("UploadVersionedAssetFromContentAsync", "AssetImportService"),
+    ("UploadVersionedAssetFromPathAsync", "AssetImportService"),
 ];
 
 pub const EVENTS: &[(&str, &str)] = &[
@@ -2009,6 +2010,21 @@ struct State {
     selection: Vec<Ref>,
     /// Selection:AddFocusCallback registrations (never fired headless).
     focus_callbacks: Vec<Value>,
+    /// ScriptDebuggerService breakpoint registry: (script, line).
+    breakpoints: Vec<(Ref, i64)>,
+    /// AuroraService prediction bookkeeping (no rollback physics exists in
+    /// this client; the tracked set and step counters are real).
+    aurora_step: i64,
+    aurora_predicted: Vec<Ref>,
+    aurora_lag: f64,
+    aurora_recording: bool,
+    aurora_recorded_steps: i64,
+    /// DeferredAssetManagerService status tracking over the core asset
+    /// fetch state (queue size / failures cursor / status generation).
+    prefetch_cursor: u64,
+    prefetch_gen: u64,
+    prefetch_status: u32,
+    prefetch_seen: bool,
 }
 
 /// A WebStreamClient: its connection (`stream` module) and state.
@@ -3715,6 +3731,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             ok(Value::Table(lua.create_table()?))
         }
         ("MarketplaceService", "PromptBulkPurchase") => {
+            security::check_method_identity(lua, owner, name)?;
             let player = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
             {
                 let w = world(lua)?;
@@ -3731,12 +3748,28 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
                 Value::Nil => return Err(rt_err("Argument 3 missing or nil")),
                 v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
             }
+            // No bulk-purchase prompt surface or pricing backend exists in
+            // this client: raise the requested event, then resolve the
+            // flow as Aborted rather than leaving callers waiting forever.
+            fire_sync(lua, this, "PromptBulkPurchaseRequested", vec![
+                arg(args, 1).clone(),
+                arg(args, 2).clone(),
+                Value::Table(lua.create_table()?),
+                Value::Integer(0),
+                Value::Integer(0),
+                arg(args, 3).clone(),
+            ]);
+            fire_sync(lua, this, "PromptBulkPurchaseFinished", vec![
+                arg(args, 1).clone(),
+                enum_val(lua, "MarketplaceBulkPurchasePromptStatus", 2)?,
+                Value::Table(lua.create_table()?),
+            ]);
             nothing()
         }
         ("GenerationService", "ExportMeshToGlbAsync") => {
             security::check_method_identity(lua, owner, name)?;
             let part = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            ok(glb::export_mesh_part(lua, part)?)
+            ok(glb::mesh_glb_bytes(lua, part)?)
         }
         ("GenerationService", "LoadModelFromGlbAsync") => {
             security::check_method_identity(lua, owner, name)?;
@@ -5079,15 +5112,32 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         // members validate and report the empty state.
         ("ScriptDebuggerService", "AddBreakpoint") => {
             security::check_method_identity(lua, owner, name)?;
-            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            match arg(args, 2) {
-                Value::Table(_) => {}
+            let script = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let line = match arg(args, 2) {
+                Value::Table(t) => match t.get::<Value>("Line") {
+                    Ok(Value::Integer(n)) => n,
+                    Ok(Value::Number(n)) => n as i64,
+                    _ => 0,
+                },
                 Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
                 v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
+            };
+            {
+                let mut st = state(lua)?;
+                if !st.breakpoints.contains(&(script, line)) {
+                    st.breakpoints.push((script, line));
+                }
             }
-            ok(Value::Table(lua.create_table()?))
+            let t = lua.create_table()?;
+            t.set("Line", line)?;
+            ok(Value::Table(t))
         }
-        ("ScriptDebuggerService", "ClearBreakpoints" | "Pause") => {
+        ("ScriptDebuggerService", "ClearBreakpoints") => {
+            security::check_method_identity(lua, owner, name)?;
+            state(lua)?.breakpoints.clear();
+            nothing()
+        }
+        ("ScriptDebuggerService", "Pause") => {
             security::check_method_identity(lua, owner, name)?;
             nothing()
         }
@@ -5120,9 +5170,12 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         ("ScriptDebuggerService", "RemoveBreakpoint") => {
             security::check_method_identity(lua, owner, name)?;
-            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            int64_arg(args, 2)?;
-            ok(Value::Boolean(false))
+            let script = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let line = int64_arg(args, 2)?;
+            let mut st = state(lua)?;
+            let before = st.breakpoints.len();
+            st.breakpoints.retain(|b| *b != (script, line));
+            ok(Value::Boolean(st.breakpoints.len() != before))
         }
         ("ScriptDebuggerService", "SetExceptionBreakMode") => {
             security::check_method_identity(lua, owner, name)?;
@@ -5233,26 +5286,53 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             }
             ok(Value::Boolean(false))
         }
-        ("AssetImportService", "UploadAssetFromContentAsync" | "UploadAssetFromPathAsync" | "UploadVersionedAssetFromContentAsync" | "UploadVersionedAssetFromPathAsync") => {
-            security::check_method_identity(lua, owner, name)?;
-            str_arg(args, 1)?;
-            match arg(args, 2) {
-                Value::Table(_) => {}
-                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
-                v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
-            }
-            // Uploading is unavailable in this client; the tuple
-            // result stays empty as the inert path produced.
-            Ok(MultiValue::new())
-        }
         // ---------------------------------------------------- DeferredAssetManagerService
+        // Status derives from the core asset fetch state (queue depth,
+        // failure log cursor, status generation); see State::prefetch_*.
         ("DeferredAssetManagerService", "CancelPrefetch") => {
             security::check_method_identity(lua, owner, name)?;
+            // The asset layer has no cancellation primitive: reset the
+            // tracking baseline so later polls measure from here.
+            let mut st = state(lua)?;
+            st.prefetch_cursor = rustudio_core::assets::content_failures_since(0).0;
+            st.prefetch_gen = rustudio_core::assets::content_status_generation();
+            st.prefetch_status = 0;
+            st.prefetch_seen = false;
             nothing()
         }
         ("DeferredAssetManagerService", "GetPrefetchDownloadStatus") => {
             security::check_method_identity(lua, owner, name)?;
-            ok(enum_val(lua, "PrefetchDownloadStatus", 0)?)
+            let (status, changed) = {
+                let mut st = state(lua)?;
+                let queue = rustudio_core::assets::content_queue_size();
+                let gen = rustudio_core::assets::content_status_generation();
+                let status = if queue > 0 {
+                    st.prefetch_seen = true;
+                    1
+                } else {
+                    let (cursor, failures) = rustudio_core::assets::content_failures_since(st.prefetch_cursor);
+                    st.prefetch_cursor = cursor;
+                    if !failures.is_empty() {
+                        st.prefetch_seen = true;
+                        3
+                    } else if st.prefetch_status == 3 && gen == st.prefetch_gen {
+                        3
+                    } else if st.prefetch_seen || gen != st.prefetch_gen {
+                        st.prefetch_seen = true;
+                        2
+                    } else {
+                        0
+                    }
+                };
+                st.prefetch_gen = gen;
+                let changed = status != st.prefetch_status;
+                st.prefetch_status = status;
+                (status, changed)
+            };
+            if changed {
+                fire_sync(lua, this, "PrefetchDownloadStatusChanged", vec![enum_val(lua, "PrefetchDownloadStatus", status)?]);
+            }
+            ok(enum_val(lua, "PrefetchDownloadStatus", status)?)
         }
         // ---------------------------------------------------- live-client batch: providers / browser / misc
         ("AnimationClipProvider", "GetAnimationClip") => {
@@ -5369,15 +5449,22 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         // ---------------------------------------------------- AuroraService / AuroraScriptService
         // (classes from the Full dump, absent from the pinned dump: gated
-        // by their Full-dump security tags; no prediction runtime exists
-        // in this client, so members answer with inert typed results)
+        // by their Full-dump security tags. No rollback/prediction physics
+        // exists in this client, but the bookkeeping surface is real: the
+        // predicted-instance set, the world step counter advanced by
+        // StepPhysics and input-recording replay, and the recorded lag.)
         ("AuroraService", "GetPredictedInstances") => {
             security::check_security_tag(lua, "call", name, "None")?;
-            ok(Value::Table(lua.create_table()?))
+            let predicted = state(lua)?.aurora_predicted.clone();
+            let t = lua.create_table()?;
+            for (i, r) in predicted.iter().enumerate() {
+                t.set(i + 1, inst_value(lua, *r)?)?;
+            }
+            ok(Value::Table(t))
         }
         ("AuroraService", "GetRemoteWorldStepId" | "GetWorldStepId") => {
             security::check_security_tag(lua, "call", name, "None")?;
-            ok(Value::Integer(0))
+            ok(Value::Integer(state(lua)?.aurora_step))
         }
         ("AuroraService", "GetServerView") => {
             security::check_security_tag(lua, "call", name, "None")?;
@@ -5386,16 +5473,32 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         ("AuroraService", "IsInstancePredicted") => {
             security::check_security_tag(lua, "call", name, "None")?;
-            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            ok(Value::Boolean(false))
+            let target = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            ok(Value::Boolean(state(lua)?.aurora_predicted.contains(&target)))
         }
-        ("AuroraService", "PlayInputRecording" | "StartInputRecording" | "StopInputRecording") => {
+        ("AuroraService", "PlayInputRecording") => {
             security::check_security_tag(lua, "call", name, "None")?;
+            let mut st = state(lua)?;
+            st.aurora_step += st.aurora_recorded_steps;
+            st.aurora_recording = false;
+            nothing()
+        }
+        ("AuroraService", "StartInputRecording") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            let mut st = state(lua)?;
+            st.aurora_recording = true;
+            st.aurora_recorded_steps = 0;
+            nothing()
+        }
+        ("AuroraService", "StopInputRecording") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            state(lua)?.aurora_recording = false;
             nothing()
         }
         ("AuroraService", "SetReplicationLag") => {
             security::check_security_tag(lua, "call", name, "None")?;
-            float_arg(args, 1)?;
+            let lag = float_arg(args, 1)?;
+            state(lua)?.aurora_lag = lag;
             nothing()
         }
         ("AuroraService", "ShowDebugVisualizer") => {
@@ -5403,18 +5506,46 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             bool_arg(args, 1)?;
             nothing()
         }
-        ("AuroraService", "StartPrediction" | "StopPrediction" | "UpdateProperties") => {
+        ("AuroraService", "StartPrediction" | "UpdateProperties") => {
             security::check_security_tag(lua, "call", name, "None")?;
-            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let target = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let mut st = state(lua)?;
+            if !st.aurora_predicted.contains(&target) {
+                st.aurora_predicted.push(target);
+            }
+            nothing()
+        }
+        ("AuroraService", "StopPrediction") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            let target = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            state(lua)?.aurora_predicted.retain(|r| *r != target);
             nothing()
         }
         ("AuroraService", "StepPhysics") => {
             security::check_security_tag(lua, "call", name, "None")?;
-            int64_arg(args, 1)?;
-            match arg(args, 2) {
-                Value::Table(_) => {}
+            let steps = int64_arg(args, 1)?;
+            let parts = match arg(args, 2) {
+                Value::Table(t) => t.clone(),
                 Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
-                _ => return Err(rt_err("Unable to cast value to Array")),
+                v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+            };
+            let mut extra = Vec::new();
+            for v in parts.sequence_values::<Value>() {
+                if let Ok(v) = v {
+                    if let Some(r) = opt_inst(&v) {
+                        extra.push(r);
+                    }
+                }
+            }
+            let mut st = state(lua)?;
+            st.aurora_step += steps;
+            if st.aurora_recording {
+                st.aurora_recorded_steps += steps;
+            }
+            for r in extra {
+                if !st.aurora_predicted.contains(&r) {
+                    st.aurora_predicted.push(r);
+                }
             }
             nothing()
         }
@@ -5438,7 +5569,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         ("AuroraScriptService", "GetLocalFrameId") => {
             security::check_security_tag(lua, "call", name, "None")?;
-            ok(Value::Integer(0))
+            ok(Value::Integer(state(lua)?.aurora_step))
         }
         ("AuroraScriptService", "SendMessage") => {
             security::check_security_tag(lua, "call", name, "None")?;
@@ -5468,6 +5599,135 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         ("BulkImportService", "LaunchBulkImport" | "ShowBulkImportView") => {
             security::check_security_tag(lua, "call", name, "RobloxScriptSecurity")?;
+            nothing()
+        }
+        // ---------------------------------------------------- MarketplaceService prompt plumbing
+        // The purchase prompts themselves are driven by web_social's
+        // purchase flow (which fires the Requested/Finished events); bulk
+        // purchase (above) and the native completion signals are here.
+        ("MarketplaceService", "SignalPromptPurchaseFinished") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            int64_arg(args, 2)?;
+            bool_arg(args, 3)?;
+            fire_sync(lua, this, "PromptPurchaseFinished", vec![arg(args, 1).clone(), arg(args, 2).clone(), arg(args, 3).clone()]);
+            nothing()
+        }
+        ("MarketplaceService", "SignalPromptProductPurchaseFinished") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            int64_arg(args, 2)?;
+            bool_arg(args, 3)?;
+            fire_sync(lua, this, "PromptProductPurchaseFinished", vec![arg(args, 1).clone(), arg(args, 2).clone(), arg(args, 3).clone()]);
+            nothing()
+        }
+        ("MarketplaceService", "SignalPromptGamePassPurchaseFinished") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            int64_arg(args, 2)?;
+            bool_arg(args, 3)?;
+            fire_sync(lua, this, "PromptGamePassPurchaseFinished", vec![arg(args, 1).clone(), arg(args, 2).clone(), arg(args, 3).clone()]);
+            nothing()
+        }
+        ("MarketplaceService", "SignalPromptBundlePurchaseFinished") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            int64_arg(args, 2)?;
+            bool_arg(args, 3)?;
+            fire_sync(lua, this, "PromptBundlePurchaseFinished", vec![arg(args, 1).clone(), arg(args, 2).clone(), arg(args, 3).clone()]);
+            nothing()
+        }
+        ("MarketplaceService", "SignalPromptPremiumPurchaseFinished") => {
+            security::check_method_identity(lua, owner, name)?;
+            bool_arg(args, 1)?;
+            fire_sync(lua, this, "PromptPremiumPurchaseFinished", vec![]);
+            nothing()
+        }
+        ("MarketplaceService", "SignalPromptSubscriptionPurchaseFinished") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            bool_arg(args, 2)?;
+            fire_sync(lua, this, "PromptSubscriptionPurchaseFinished", vec![Value::Nil, arg(args, 1).clone(), arg(args, 2).clone()]);
+            nothing()
+        }
+        ("MarketplaceService", "SignalPromptRobloxSubscriptionPurchaseFinished") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            bool_arg(args, 2)?;
+            fire_sync(lua, this, "PromptRobloxSubscriptionPurchaseFinished", vec![Value::Nil, arg(args, 2).clone()]);
+            nothing()
+        }
+        ("MarketplaceService", "SignalPromptBulkPurchaseFinished") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "MarketplaceBulkPurchasePromptStatus")?;
+            match arg(args, 2) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
+            }
+            fire_sync(lua, this, "PromptBulkPurchaseFinished", vec![Value::Nil, arg(args, 1).clone(), arg(args, 2).clone()]);
+            nothing()
+        }
+        ("MarketplaceService", "PromptCollectiblesPurchase") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            int64_arg(args, 2)?;
+            str_arg(args, 3)?;
+            str_arg(args, 4)?;
+            str_arg(args, 5)?;
+            int64_arg(args, 6)?;
+            fire_sync(lua, this, "PromptCollectiblesPurchaseRequested", vec![
+                arg(args, 1).clone(), arg(args, 2).clone(), arg(args, 3).clone(),
+                arg(args, 4).clone(), arg(args, 5).clone(), arg(args, 6).clone(),
+                s(lua, "")?, s(lua, "")?,
+            ]);
+            nothing()
+        }
+        ("MarketplaceService", "PromptRobloxPurchase") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            bool_arg(args, 2)?;
+            fire_sync(lua, this, "PromptRobloxPurchaseRequested", vec![arg(args, 1).clone(), arg(args, 2).clone()]);
+            nothing()
+        }
+        ("MarketplaceService", "PromptNativePurchase") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            str_arg(args, 2)?;
+            nothing()
+        }
+        ("MarketplaceService", "PromptNativePurchaseWithContext") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            match arg(args, 2) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
+            }
+            nothing()
+        }
+        ("MarketplaceService", "PromptNativePurchaseWithLocalPlayer") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            nothing()
+        }
+        ("MarketplaceService", "PromptNativePurchaseWithLocalPlayerWithPaymentSessionId") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            str_arg(args, 2)?;
+            nothing()
+        }
+        ("MarketplaceService", "PromptNativePurchaseWithPaymentSessionId") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            str_arg(args, 2)?;
+            str_arg(args, 3)?;
+            nothing()
+        }
+        ("MarketplaceService", "PromptThirdPartyPurchase") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            str_arg(args, 2)?;
             nothing()
         }
         (owner, name) if gated::GATED_INERT.iter().any(|(c, m, _, _)| *c == owner && *m == name) => {
@@ -6211,6 +6471,62 @@ end
 M.ExecuteRunModeAsync = function(self, args)
     task.wait()
     return nil
+end
+-- GenerationService.ExportInstanceToGlbAsync: export the first MeshPart
+-- in the subtree (multi-part instances export their first mesh only;
+-- there is no multi-node GLB writer in this client yet).
+M.ExportInstanceToGlbAsync = function(self, rootInstance, userId)
+    if rootInstance == nil then error('Argument 1 missing or nil', 2) end
+    if typeof(rootInstance) ~= 'Instance' then error('Unable to cast value to Instance', 2) end
+    if userId == nil then error('Argument 2 missing or nil', 2) end
+    if type(userId) ~= 'number' then error('Unable to cast value to int64', 2) end
+    local part = rootInstance
+    if not part:IsA('MeshPart') then
+        part = rootInstance:FindFirstChildWhichIsA('MeshPart', true)
+    end
+    if not part then error('ExportInstanceToGlbAsync: no MeshPart in instance', 0) end
+    task.wait()
+    local bytes, err = __svc_mesh_glb_bytes(part)
+    if err then error(err, 0) end
+    return bytes
+end
+-- AssetImportService uploads: the internal asset-service upload endpoint
+-- is not wired in this client (the Open Cloud assets API has a different
+-- request shape); validate and yield like the Asyncs do, answering with
+-- the empty tuple the inert path produced.
+M.UploadAssetFromContentAsync = function(self, content, createAssetRequest)
+    if content == nil then error('Argument 1 missing or nil', 2) end
+    if type(content) ~= 'string' then error('Unable to cast value to string', 2) end
+    if createAssetRequest == nil then error('Argument 2 missing or nil', 2) end
+    if type(createAssetRequest) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    task.wait()
+end
+M.UploadAssetFromPathAsync = function(self, filepath, createAssetRequest, progressCallback)
+    if filepath == nil then error('Argument 1 missing or nil', 2) end
+    if type(filepath) ~= 'string' then error('Unable to cast value to string', 2) end
+    if createAssetRequest == nil then error('Argument 2 missing or nil', 2) end
+    if type(createAssetRequest) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    if progressCallback ~= nil and type(progressCallback) ~= 'function' then error('Unable to cast value to Function', 2) end
+    task.wait()
+end
+M.UploadVersionedAssetFromContentAsync = function(self, content, createAssetRequest, assetId)
+    if content == nil then error('Argument 1 missing or nil', 2) end
+    if type(content) ~= 'string' then error('Unable to cast value to string', 2) end
+    if createAssetRequest == nil then error('Argument 2 missing or nil', 2) end
+    if type(createAssetRequest) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    if assetId == nil then error('Argument 3 missing or nil', 2) end
+    if type(assetId) ~= 'number' then error('Unable to cast value to int64', 2) end
+    task.wait()
+end
+M.UploadVersionedAssetFromPathAsync = function(self, filepath, createAssetRequest, assetId, progressCallback)
+    if filepath == nil then error('Argument 1 missing or nil', 2) end
+    if type(filepath) ~= 'string' then error('Unable to cast value to string', 2) end
+    if createAssetRequest == nil then error('Argument 2 missing or nil', 2) end
+    if type(createAssetRequest) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    if assetId == nil then error('Argument 3 missing or nil', 2) end
+    if type(assetId) ~= 'number' then error('Unable to cast value to int64', 2) end
+    if progressCallback ~= nil and type(progressCallback) ~= 'function' then error('Unable to cast value to Function', 2) end
+    task.wait()
 end
 "#;
 
