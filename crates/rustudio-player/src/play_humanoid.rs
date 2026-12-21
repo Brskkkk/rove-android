@@ -622,10 +622,14 @@ impl Game {
         let platform = matches!(self.doc.prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)))
             || matches!(self.owned_humanoid_prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)));
         // RequiresNeck (default true, HumanoidProp ctor Studio) with the
-        // neck gone kills: Humanoid::getLostNeck (transition event 1).
+        // neck gone kills: Humanoid::getLostNeck (transition event 1). Not
+        // for a server-owned live character we do not simulate: its rig
+        // streams in part by part, and a locally fabricated death must not
+        // stop us driving it (live_confirmed_menu_reset_*).
         let requires_neck = !matches!(self.doc.prop(humanoid, "RequiresNeck"), Some(Variant::Bool(false)))
             && !matches!(self.owned_humanoid_prop(humanoid, "RequiresNeck"), Some(Variant::Bool(false)));
-        let lost_neck = requires_neck && self.doc.find_named(model, "Neck").is_none();
+        let live_unowned = self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) && !self.live_character_owned();
+        let lost_neck = requires_neck && !live_unowned && self.doc.find_named(model, "Neck").is_none();
         // The owner's Health (a LocalScript setting Health = 0 kills its
         // character, as in Studio's T14 probe).
         let health = self.owned_humanoid_f32(humanoid, "Health", 100.0).min(self.humanoid_f32(humanoid, "Health", 100.0));
