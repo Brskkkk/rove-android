@@ -310,7 +310,7 @@ impl AppWorld {
                             if ok and Promise and Promise.onUnhandledRejection then
                                 Promise.onUnhandledRejection(function(...)
                                     local parts = {}
-                                    for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+                                    for i = 1, select('#', ...) do parts[i] = tostring((select(i, ...))) end
                                     warn("[UA-PROMISE-UNHANDLED] " .. table.concat(parts, " | "))
                                 end)
                                 warn("[UA-PROMISE] unhandled-rejection hook installed")
