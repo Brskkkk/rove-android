@@ -7572,7 +7572,7 @@ impl Runtime {
                 Ok(())
             })?;
         let rs_output = lua.create_function(
-            |lua, (kind, msg, src, line): (String, mlua::BString, Option<mlua::BString>, Option<i64>)| {
+            |lua, (kind, msg, src, line): (String, mlua::LuaString, Option<mlua::LuaString>, Option<i64>)| {
                 // Display text crosses here: a script may print/warn
                 // binary (buffer output, a hash), and strict UTF-8
                 // conversion at this sink failed whole callers with
