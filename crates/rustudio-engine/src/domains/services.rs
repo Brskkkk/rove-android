@@ -1372,6 +1372,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetSerializedSizeExcludingCollisionAsync", "UGCValidationService"),
     ("FetchAssetQualitySummaryFromJobIdV2Async", "AssetQualityService"),
     ("FetchAssetQualitySummaryFromUrlAsync", "AssetQualityService"),
+    ("CompressImageAsync", "LoadedFileService"),
 ];
 
 pub const EVENTS: &[(&str, &str)] = &[
@@ -6683,6 +6684,18 @@ end
 M.ExecuteRunModeAsync = function(self, args)
     task.wait()
     return nil
+end
+-- LoadedFileService.CompressImageAsync: the FilePicker's photo
+-- compression (bytes/buffer, options) -> result dictionary, via the
+-- __svc_compress_image host function (JPEG re-encode with the size
+-- budget the options carry).
+M.CompressImageAsync = function(self, bytes, options)
+    if bytes == nil then error('Argument 1 missing or nil', 2) end
+    if type(bytes) ~= 'string' and type(bytes) ~= 'buffer' then error('Unable to cast value to buffer', 2) end
+    if options == nil then error('Argument 2 missing or nil', 2) end
+    if type(options) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    task.wait()
+    return __svc_compress_image(bytes, options)
 end
 -- UGCValidationService layered-clothing size: the deformed cage size is
 -- the EditableMesh's own bounds (no deformation pass runs here).

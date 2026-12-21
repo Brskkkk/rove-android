@@ -237,6 +237,8 @@ fn studio_engine_feature(feature: &str) -> bool {
             | "GuiHidingApiSupport"
             | "CoreAttributes"
             | "AvatarChatServiceEnabled"
+            | "LoadedFileServiceEnabled"
+            | "LoadedFileServiceCompressSizeLimit"
             | "AddPeoplePageLayoutSettings"
             | "CoreScriptGalleryRetrieval"
     )

@@ -68,6 +68,33 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })();
         Ok(bounds.unwrap_or(Value::Nil))
     })?)?;
+    lua.globals().set("__svc_compress_image", lua.create_function(|lua, (bytes_v, options): (Value, Table)| {
+        let bytes = match &bytes_v {
+            Value::String(s) => s.as_bytes().to_vec(),
+            Value::Buffer(b) => b.to_vec(),
+            _ => Vec::new(),
+        };
+        let r = compress_image(&bytes, &options);
+        let t = lua.create_table()?;
+        t.set("Status", r.status)?;
+        if let Some(content) = r.content {
+            t.set("Content", lua.create_buffer(content)?)?;
+            t.set("MimeType", r.mime)?;
+            t.set(
+                "Resolution",
+                Value::UserData(lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::new(
+                    r.width as f32,
+                    r.height as f32,
+                )))?),
+            )?;
+            t.set("SizeBytes", r.size as i64)?;
+            t.set("Quality", r.quality)?;
+            t.set("EncodeAttempts", r.attempts as i64)?;
+        } else if r.status == "SizeLimitUnreachable" {
+            t.set("EncodeAttempts", r.attempts as i64)?;
+        }
+        Ok(t)
+    })?)?;
     lua.globals().set("__svc_mesh_glb_bytes", lua.create_function(|lua, inst: mlua::Value| {
         let result = (|| -> Result<Value, String> {
             let part = crate::runtime::opt_inst(&inst).ok_or_else(|| "Instance expected".to_string())?;
@@ -127,6 +154,130 @@ pub(super) fn export_mesh_part(lua: &Lua, part: Ref) -> mlua::Result<Value> {
 /// the mesh's GLB 2.0 bytes as a binary Lua string (the API's string
 /// result), unlike export_mesh_part which files the bytes and answers
 /// with the temp path.
+
+/// LoadedFileService.CompressImageAsync's result: the LuaApp
+/// FilePicker reads Status plus, on success, Content/MimeType/
+/// Resolution/SizeBytes/Quality/EncodeAttempts.
+struct Compressed {
+    status: &'static str,
+    content: Option<Vec<u8>>,
+    mime: &'static str,
+    width: u32,
+    height: u32,
+    size: usize,
+    quality: f64,
+    attempts: usize,
+}
+
+fn compress_image(bytes: &[u8], options: &Table) -> Compressed {
+    use image::ImageEncoder as _;
+    let unsupported = Compressed {
+        status: "UnsupportedFormat",
+        content: None,
+        mime: "",
+        width: 0,
+        height: 0,
+        size: 0,
+        quality: 0.0,
+        attempts: 0,
+    };
+    let num = |t: &Table, k: &str| -> Option<f64> {
+        match t.get::<Value>(k) {
+            Ok(Value::Number(n)) => Some(n),
+            Ok(Value::Integer(i)) => Some(i as f64),
+            _ => None,
+        }
+    };
+    let encoding = match options.get::<Value>("Encoding") {
+        Ok(Value::String(s)) => s.to_str().map(|x| x.to_string()).unwrap_or_default(),
+        _ => String::new(),
+    };
+    if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("jpeg") {
+        return unsupported;
+    }
+    let mut img = match rustudio_core::texture::decode(bytes) {
+        Ok(i) => i,
+        Err(_) => return unsupported,
+    };
+    // Downscale to MaxDimension (nearest neighbour: this is the
+    // chat-photo path, not a resampler showcase).
+    if let Some(max_dim) = num(options, "MaxDimension").filter(|v| *v >= 1.0) {
+        let m = img.width.max(img.height) as f64;
+        if m > max_dim && img.width > 0 && img.height > 0 {
+            let scale = max_dim / m;
+            let (nw, nh) = (
+                ((img.width as f64 * scale).round().max(1.0)) as u32,
+                ((img.height as f64 * scale).round().max(1.0)) as u32,
+            );
+            let (ow, oh, src) = (img.width, img.height, &img.pixels);
+            let mut px = vec![0u8; (nw as usize) * (nh as usize) * 4];
+            for y in 0..nh {
+                let sy = ((y as f64 * oh as f64 / nh as f64) as u32).min(oh - 1) as usize;
+                for x in 0..nw {
+                    let sx = ((x as f64 * ow as f64 / nw as f64) as u32).min(ow - 1) as usize;
+                    let si = (sy * ow as usize + sx) * 4;
+                    let di = ((y * nw + x) * 4) as usize;
+                    px[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+            img = rustudio_core::texture::Rgba { width: nw, height: nh, pixels: px };
+        }
+    }
+    // Quality candidates: the size-limit ladder when the caller gave
+    // one (the FilePicker retries down it until the budget fits).
+    let mut candidates: Vec<f64> = Vec::new();
+    let mut max_bytes = 0usize;
+    if let Ok(Value::Table(sl)) = options.get::<Value>("SizeLimit") {
+        max_bytes = num(&sl, "MaxBytes").map(|n| n.max(0.0) as usize).unwrap_or(0);
+        if let Ok(Value::Table(steps)) = sl.get::<Value>("QualitySteps") {
+            for v in steps.sequence_values::<Value>() {
+                match v {
+                    Ok(Value::Number(n)) => candidates.push(n),
+                    Ok(Value::Integer(i)) => candidates.push(i as f64),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push(num(options, "Quality").unwrap_or(85.0));
+    }
+    let mut attempts = 0usize;
+    for q in &candidates {
+        attempts += 1;
+        let quality = q.round().clamp(1.0, 100.0) as u8;
+        let mut out: Vec<u8> = Vec::new();
+        let encoded = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+            .write_image(&img.pixels, img.width, img.height, image::ExtendedColorType::Rgba8)
+            .is_ok();
+        if !encoded {
+            return unsupported;
+        }
+        if max_bytes == 0 || out.len() <= max_bytes {
+            return Compressed {
+                status: "Success",
+                mime: "image/jpeg",
+                size: out.len(),
+                content: Some(out),
+                width: img.width,
+                height: img.height,
+                quality: *q,
+                attempts,
+            };
+        }
+    }
+    Compressed {
+        status: "SizeLimitUnreachable",
+        content: None,
+        mime: "",
+        width: img.width,
+        height: img.height,
+        size: 0,
+        quality: candidates.last().copied().unwrap_or(0.0),
+        attempts,
+    }
+}
+
 pub(super) fn mesh_glb_bytes(lua: &Lua, part: Ref) -> mlua::Result<Value> {
     let data = crate::runtime::editable::part_mesh_data(lua, part)
         .filter(|d| !d.positions.is_empty())
