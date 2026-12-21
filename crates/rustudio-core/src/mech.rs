@@ -771,14 +771,13 @@ pub fn service_class_for_name(name: &str) -> Option<&'static str> {
         "Teleport Service" => Some("TeleportService"),
         "Script Context" => Some("ScriptContext"),
         _ => {
+            // NOTE: only the boot (DATAMODEL) set, deliberately: this
+            // table also drives DataModel indexing (FindFirstChild /
+            // dot access), where UniversalApp-only services must stay
+            // absent until GetService creates them. Those resolve via
+            // is_client_service in the runtime's GetService instead.
             static SERVICES: std::sync::LazyLock<rustc_hash::FxHashSet<&'static str>> =
-                std::sync::LazyLock::new(|| {
-                    DATAMODEL_SERVICES
-                        .iter()
-                        .copied()
-                        .chain(UNIVERSAL_APP_SERVICES.iter().copied())
-                        .collect()
-                });
+                std::sync::LazyLock::new(|| DATAMODEL_SERVICES.iter().copied().collect());
             SERVICES.get(name).copied()
         }
     }

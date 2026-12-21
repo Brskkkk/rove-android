@@ -5736,19 +5736,26 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         ("AuroraService", "StepPhysics") => {
             security::check_security_tag(lua, "call", name, "None")?;
-            let steps = int64_arg(args, 1)?;
-            let parts = match arg(args, 2) {
-                Value::Table(t) => t.clone(),
-                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
-                v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+            // Ungated in the Full dump: missing arguments take the
+            // inert defaults (0 steps, no instances), as the gated
+            // path answered; present-but-wrong-typed still errors.
+            let steps = match arg(args, 1) {
+                Value::Nil => 0,
+                _ => int64_arg(args, 1)?,
             };
             let mut extra = Vec::new();
-            for v in parts.sequence_values::<Value>() {
-                if let Ok(v) = v {
-                    if let Some(r) = opt_inst(&v) {
-                        extra.push(r);
+            match arg(args, 2) {
+                Value::Table(t) => {
+                    for v in t.sequence_values::<Value>() {
+                        if let Ok(v) = v {
+                            if let Some(r) = opt_inst(&v) {
+                                extra.push(r);
+                            }
+                        }
                     }
                 }
+                Value::Nil => {}
+                v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
             }
             let mut st = state(lua)?;
             st.aurora_step += steps;
