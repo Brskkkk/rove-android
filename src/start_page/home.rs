@@ -342,6 +342,11 @@ impl Editor {
         if !self.player_home_visible() {
             return false;
         }
+        // The session behind LuaApp's HTTP. Idempotent; the egui
+        // start page's own restore sits below the early return this
+        // home takes, so without this a signed-in user's stored
+        // cookie may never register before LuaApp mounts.
+        self.game.account.restore();
         if self.start.player_app_loading.show(ui) {
             return true;
         }
@@ -376,6 +381,30 @@ impl Editor {
             return true;
         }
         if !matches!(self.start.player_app_loading.app_status(), Status::Ready) {
+            return false;
+        }
+        // LuaApp must not mount signed-out: its LaunchApp calls
+        // app-launch-info unauthenticated (401), lands on LOGGED_OUT
+        // and dispatches LoginNative — unhandled, the shell stalls
+        // half-loaded. While the session check runs, hold on a
+        // spinner; signed-out falls back to the native page (the
+        // sign-in buttons live there) and mounts next frame once
+        // signed in.
+        if self.game.account.user_id().is_none() {
+            if self.game.account.busy() {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::BG))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((ui.available_height() * 0.30).max(20.0));
+                            ui.heading(RichText::new("Checking your Roblox session").color(theme::TEXT));
+                            ui.add_space(12.0);
+                            ui.spinner();
+                        });
+                    });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+                return true;
+            }
             return false;
         }
         let (user_id, name, display_name) = {

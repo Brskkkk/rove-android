@@ -126,11 +126,13 @@ pub fn start_internal(req: Request) -> u64 {
 
 fn run_internal(req: Request) -> Result<Response, String> {
     let dbg = std::env::var_os("RUSTUDIO_HTTP_DEBUG").is_some();
+    let mut authed = false;
     let res = if is_roblox_domain(&req.url) {
         let _ = rustudio_core::assets::wait_for_session(Duration::from_secs(10));
         let session = rustudio_core::assets::session_client()
             .and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| c.session.downloader())));
         if let Some(s) = session {
+            authed = true;
             let (status, status_message, headers, body) = s
                 .raw_request(&req.method, &req.url, &req.headers, req.body.as_deref())
                 .map_err(|e| format!("HttpError: ConnectFail ({e})"))?;
@@ -145,8 +147,8 @@ fn run_internal(req: Request) -> Result<Response, String> {
         // URLs, responses and transport error strings can contain account or
         // session data. Diagnostic logs deliberately omit them.
         match &res {
-            Ok(r) => eprintln!("[HTTP-INT] transport complete status={} ({} bytes)", r.status, r.body.len()),
-            Err(_) => eprintln!("[HTTP-INT] transport failed"),
+            Ok(r) => eprintln!("[HTTP-INT] transport complete status={} auth={} ({} bytes)", r.status, authed, r.body.len()),
+            Err(_) => eprintln!("[HTTP-INT] transport failed auth={authed}"),
         }
     }
     res
