@@ -5766,7 +5766,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             };
             let ident = super::security::current(lua);
             let mut w = world(lua)?;
-            if w.side == Side::Client {
+            // Server-only, with Roblox's own exception: CoreScripts
+            // run at core identity in a DataModel that is nobody's
+            // server — LuaApp's Console package registers BindToClose
+            // there during React mount, and the real client accepts
+            // it. Game scripts on the client still get the error.
+            if w.side == Side::Client && ident != super::security::CORE {
                 return Err(rt_err("BindToClose can only be called on the server."));
             }
             if w.closing {
