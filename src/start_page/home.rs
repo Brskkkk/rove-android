@@ -435,6 +435,11 @@ impl Editor {
                 match level {
                     rustudio_core::log::Level::Error => log::error!("LuaApp: {text}"),
                     rustudio_core::log::Level::Warn => log::warn!("LuaApp: {text}"),
+                    // Info included: script-error stack traces ("Stack
+                    // Begin" ... "Stack End") ride the Info level, and
+                    // swallowing them left boot failures undiagnosable
+                    // from logcat alone.
+                    rustudio_core::log::Level::Info => log::info!("LuaApp: {text}"),
                     _ => {}
                 }
             }
