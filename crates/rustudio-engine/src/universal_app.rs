@@ -275,31 +275,43 @@ impl AppWorld {
                     -- DefineFastFlag is define-if-absent here, so the
                     -- true above wins and G.luau's mutedError throws
                     -- instead of vanishing into telemetry). Capture the
-                    -- store through Rodux's devtools hook and log the
-                    -- Startup slice as it dispatches: Home's loader never
-                    -- leaves Fetching, and this says whether Done was
+                    -- store by patching Rodux.Store.new (require shares
+                    -- the module cache; the _G devtools hook never fired
+                    -- from this sandboxed env) and log the Startup slice
+                    -- as it dispatches: Home's loader never leaves
+                    -- Fetching, and this says whether Done was
                     -- dispatched, swallowed by a reducer, or lost in a
                     -- flush aborted by an earlier subscriber.
-                    local devtools = {
-                        __className = "Devtools",
-                        _hookIntoStore = function(_, store)
+                    pcall(function()
+                        local Rodux = require(game:GetService("CorePackages").Packages.Rodux)
+                        local origNew = Rodux.Store.new
+                        Rodux.Store.new = function(reducer, state, middlewares, errorReporter, devtools)
+                            local store = origNew(reducer, state, middlewares, errorReporter, devtools)
+                            Rodux._uaStore = store
                             _G.__UA_STORE__ = store
-                            if shared then pcall(function() shared.__UA_STORE__ = store end) end
-                            warn("[UA-STORE] hooked")
-                            store.changed:connect(function(newState, oldState)
+                            warn("[UA-RODUX] captured store")
+                            store.changed:connect(function(ns, os)
                                 pcall(function()
-                                    if newState and oldState and newState.Startup ~= oldState.Startup then
-                                        warn(string.format("[UA-STARTUP] Home=%s All=%s Games=%s",
-                                            tostring(newState.Startup and newState.Startup.HomePageDataStatus),
-                                            tostring(newState.Startup and newState.Startup.FetchHomePageDataStatusAll),
-                                            tostring(newState.Startup and newState.Startup.GamesPageDataStatus and newState.Startup.GamesPageDataStatus.status)))
+                                    if ns.Startup ~= os.Startup then
+                                        warn(string.format("[UA-STARTUP] Home=%s All=%s",
+                                            tostring(ns.Startup and ns.Startup.HomePageDataStatus),
+                                            tostring(ns.Startup and ns.Startup.FetchHomePageDataStatusAll)))
+                                    end
+                                    if ns.OmniRecommendations ~= os.OmniRecommendations then
+                                        local h = ns.OmniRecommendations and ns.OmniRecommendations.Home
+                                        warn("[UA-OMNI] hasHome=" .. tostring(h ~= nil) .. " sorts=" .. tostring(h and h.sorts and #h.sorts))
+                                    end
+                                    local noi = ns.Personalization and ns.Personalization.OrderedOmniItems and ns.Personalization.OrderedOmniItems.Home
+                                    local ooi = os.Personalization and os.Personalization.OrderedOmniItems and os.Personalization.OrderedOmniItems.Home
+                                    if noi ~= ooi then
+                                        warn("[UA-ITEMS] hasLocal=" .. tostring(noi and noi.hasLocalItems) .. " all=" .. tostring(noi and noi.allItems and #noi.allItems))
                                     end
                                 end)
                             end)
-                        end,
-                    }
-                    _G.__RODUX_STORE_DEV_TOOLS__ = devtools
-                    if shared then pcall(function() shared.__RODUX_STORE_DEV_TOOLS__ = devtools end) end
+                            return store
+                        end
+                        warn("[UA-RODUX] Store.new patched")
+                    end)
                     task.defer(function()
                         pcall(function()
                             local cp = game:GetService("CorePackages")
@@ -537,13 +549,21 @@ impl AppWorld {
             .load(
                 r#"
                 pcall(function()
-                    local s = _G.__UA_STORE__ and _G.__UA_STORE__:getState()
+                    local store = _G.__UA_STORE__
+                    if not store then
+                        local ok, Rodux = pcall(require, game:GetService("CorePackages").Packages.Rodux)
+                        if ok then store = Rodux._uaStore end
+                    end
+                    local s = store and store:getState()
                     if s then
                         local oi = s.Personalization and s.Personalization.OrderedOmniItems and s.Personalization.OrderedOmniItems.Home
                         local omni = s.OmniRecommendations and s.OmniRecommendations.Home
-                        warn(string.format("[UA-STATE] Home=%s FetchAll=%s hasOmni=%s sorts=%s hasLocal=%s allItems=%s",
+                        local fs = s.Personalization and s.Personalization.FetchStatus
+                        local omniFs = fs and fs.OmniRecommendations and fs.OmniRecommendations.Home
+                        warn(string.format("[UA-STATE] Home=%s FetchAll=%s omniFetch=%s hasOmni=%s sorts=%s hasLocal=%s allItems=%s",
                             tostring(s.Startup and s.Startup.HomePageDataStatus),
                             tostring(s.Startup and s.Startup.FetchHomePageDataStatusAll),
+                            tostring(omniFs),
                             tostring(omni ~= nil),
                             tostring(omni and omni.sorts and #omni.sorts),
                             tostring(oi and oi.hasLocalItems),
