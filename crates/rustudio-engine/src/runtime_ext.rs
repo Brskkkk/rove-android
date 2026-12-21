@@ -180,6 +180,87 @@ pub fn event_exists(class: &str, name: &str) -> bool {
         "UserCFrameChanged" | "UserCFrameEnabled" | "NavigationRequested" => class == "VRService",
         "StateEnabledChanged" => class == "Humanoid",
         "Hit" => class == "Explosion",
+        // Reflection-listed events with no hand-written firing path yet
+        // (api-dump audit vs the lists above; r-engine answers these
+        // generically from its reflection DB). Reading one yields a
+        // real, connectable signal that simply never fires.
+        "adGuiStateChanged" => is("AdGui"),
+        "ParameterChanged" => is("AnimationTrack"),
+        "RequestCompleted"
+        | "RequestInitiated" => is("Annotation"),
+        "PlayerClientFeaturesResolved" => is("AvatarChatService"),
+        "StatusReported" => is("BaseImportData"),
+        "OutfitChanged" => is("BasePart"),
+        "VerticesModified" => is("BaseWrap"),
+        "MergeStateChanged"
+        | "MergeStateCleared"
+        | "MergeStatusChanged" => is("BranchService"),
+        "OnCallingRemoved"
+        | "OnCallingStateChange" => is("CallingService"),
+        "FirstPersonTransition" => is("Camera"),
+        "mouseClick" => is("ClickDetector"),
+        "RCCProfilerDataComplete" => is("ClientReplicator"),
+        "ReservationExpired" => is("CloudClientService"),
+        "OpenInputActionManagerSignal" => is("ContextActionService"),
+        "GraphicsQualityChangeRequest"
+        | "UniverseMetadataLoaded" => is("DataModel"),
+        "CurrentDataModelTypeAboutToChange"
+        | "CurrentDataModelTypeChanged" => is("DataModelSession"),
+        "BreakpointChanged" => is("DebuggerConnection"),
+        "ReceivedUpdate" => is("ExecutedRemoteCommand"),
+        "InternalFacsOverrideChanged" => is("FaceControls"),
+        "FlagCaptured" => is("FlagStand"),
+        "DownloadCompleted"
+        | "DownloadProgressChanged" => is("GameDownloaderService"),
+        "SecondaryActivated" => is("GuiButton"),
+        "ColormapHasUnknownPixels"
+        | "ProgressUpdate" => is("HeightmapImporterService"),
+        "Deselected"
+        | "Selected" => is("HopperBin"),
+        "ClusterCompositionFinished" => is("Humanoid"),
+        "UploadComplete"
+        | "UploadProgress" => is("ImportSession"),
+        "InputBindingsChanged" => is("InputAction"),
+        "InputActionsChanged" => is("InputContext"),
+        "childAdded" => is("Instance"),
+        "keyDown" => is("Mouse"),
+        "DataModelSessionEnded"
+        | "DataModelSessionStarted" => is("MultipleDocumentInterfaceInstance"),
+        "Received" => is("NetworkMarker"),
+        "OnPinExperienceCompleted" => is("PinShortcutService"),
+        "Deactivation"
+        | "Unloading"
+        | "ViewportDragDropped"
+        | "ViewportDragEntered"
+        | "ViewportDragLeft" => is("Plugin"),
+        "PluginDragDropped"
+        | "PluginDragEntered"
+        | "PluginDragLeft"
+        | "PluginDragMoved" => is("PluginGui"),
+        "DragEnter" => is("PluginMouse"),
+        "DropdownClick" => is("PluginToolbarButton"),
+        "EffectivePathsChanged"
+        | "MutationFailed"
+        | "PathAdded"
+        | "PathChanged"
+        | "PathMoved"
+        | "PathRemoved" => is("ProjectService"),
+        "AudioInputRequested"
+        | "Disconnected"
+        | "OnMessage" => is("RealtimeMedia"),
+        "TestFramesCountdownAboutToStart" => is("RenderingTest"),
+        "EncounteredBreak"
+        | "Resuming" => is("ScriptDebugger"),
+        "CloseLate" => is("ServiceProvider"),
+        "AxisChanged" => is("SkateboardController"),
+        "MoveStateChanged"
+        | "unequipped" => is("SkateboardPlatform"),
+        "ShowRateExperiencePrompt" => is("SocialService"),
+        "TestRegistryChanged" => is("TestService"),
+        "UpdateState" => is("TrackerLodController"),
+        "SubtitlesChanged" => is("VideoFrame"),
+        "Ready" => is("Plugin") || is("TerrainIterateOperation") || is("TerrainModifyOperation")
+            || is("TerrainReadOperation"),
         "Completed" => is("TweenBase"),
         "PlayerAdded" | "PlayerRemoved" => class == "Team",
         "Triggered"
