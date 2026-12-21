@@ -6,18 +6,24 @@
 //! Keep this crate dependency-free and inside the translatable subset:
 //! no unsafe, no FFI, no floats — the scan must stay faster than a build.
 //!
-//! Pilot scope: `clamp_i64` is slated to back the engine's Int32 property
-//! conversion once the scan is green in CI (folding this crate into the
-//! workspace needs a Cargo.lock update from a real cargo run; mainline
-//! builds with --locked). `tick` is the pipeline canary: a checked
-//! increment whose contract a one-character mutation (`<` → `<=`) must
-//! make the kernel reject.
+//! The pinned toolchain's Pure decoder accepts unsigned widths only
+//! (`u8|u16|u32|u64|usize`; signed types are refused fail-closed), so
+//! the pilot contracts are over `u64`. A signed clamp for the engine's
+//! Int32 conversion waits until the subset grows or it is rephrased
+//! over biased unsigned values.
+//!
+//! Pilot scope: `clamp_u64` is slated to back an engine conversion once
+//! the scan is green in CI (folding this crate into the workspace needs
+//! a Cargo.lock update from a real cargo run; mainline builds with
+//! --locked). `tick` is the pipeline canary: a checked increment whose
+//! contract a one-character mutation (`<` → `<=`) must make the kernel
+//! reject.
 
 /// Clamp `x` into the inclusive range `[lo, hi]`; callers pass `lo <= hi`.
 #[cfg_attr(antt, antt::verify)]
 #[cfg_attr(antt, antt::requires(lo <= hi))]
 #[cfg_attr(antt, antt::ensures(result >= lo && result <= hi))]
-pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+pub fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
     if x < lo {
         lo
     } else if x > hi {
@@ -41,20 +47,15 @@ mod tests {
 
     #[test]
     fn clamp_cases() {
-        assert_eq!(clamp_i64(5, 1, 10), 5);
-        assert_eq!(clamp_i64(0, 1, 10), 1);
-        assert_eq!(clamp_i64(11, 1, 10), 10);
-        assert_eq!(clamp_i64(1, 1, 10), 1);
-        assert_eq!(clamp_i64(10, 1, 10), 10);
-        assert_eq!(clamp_i64(-7, -3, -3), -3);
-        assert_eq!(
-            clamp_i64(i64::MIN, i32::MIN as i64, i32::MAX as i64),
-            i32::MIN as i64
-        );
-        assert_eq!(
-            clamp_i64(i64::MAX, i32::MIN as i64, i32::MAX as i64),
-            i32::MAX as i64
-        );
+        assert_eq!(clamp_u64(5, 1, 10), 5);
+        assert_eq!(clamp_u64(0, 1, 10), 1);
+        assert_eq!(clamp_u64(11, 1, 10), 10);
+        assert_eq!(clamp_u64(1, 1, 10), 1);
+        assert_eq!(clamp_u64(10, 1, 10), 10);
+        assert_eq!(clamp_u64(7, 3, 3), 3);
+        assert_eq!(clamp_u64(0, 0, u64::MAX), 0);
+        assert_eq!(clamp_u64(u64::MAX, 0, u64::MAX), u64::MAX);
+        assert_eq!(clamp_u64(u64::MAX, 0, 42), 42);
     }
 
     #[test]
