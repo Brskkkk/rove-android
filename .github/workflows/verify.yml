@@ -5,7 +5,7 @@ name: Verify (cargo-antt)
 # rattle): kernel-checked proofs of the #[cfg_attr(antt, ...)] contracts,
 # erased in normal builds. The scan itself takes seconds; the first run
 # builds the pinned toolchain (OCaml/Aeneas) via cargo-antt's install.sh
-# and caches the whole tools/cargo-antt checkout (keyed by the pinned
+# and caches the whole cargo-antt checkout (keyed by the pinned
 # upstream commit) so later runs go straight to the scan.
 on:
   push:
@@ -45,8 +45,8 @@ jobs:
         id: cache
         uses: actions/cache@v4
         with:
-          path: tools/cargo-antt
-          key: cargo-antt-e9223cce2a0d986cec6e8a02da6cd13910db81fb-v3
+          path: ${{ runner.temp }}/cargo-antt
+          key: cargo-antt-e9223cce2a0d986cec6e8a02da6cd13910db81fb-v4
 
       - name: Install verification toolchain (first run)
         if: steps.cache.outputs.cache-hit != 'true'
@@ -54,15 +54,17 @@ jobs:
           OPAMJOBS: "4"
           CARGO_BUILD_JOBS: "4"
         run: |
-          git clone --quiet https://github.com/GavinRay97/cargo-antt tools/cargo-antt
-          git -C tools/cargo-antt checkout --quiet e9223cce2a0d986cec6e8a02da6cd13910db81fb
-          cd tools/cargo-antt && ./install.sh
+          # Outside the repo: nested under our workspace root, cargo would
+          # adopt our workspace and reject upstream's frontend crate.
+          git clone --quiet https://github.com/GavinRay97/cargo-antt "$RUNNER_TEMP/cargo-antt"
+          git -C "$RUNNER_TEMP/cargo-antt" checkout --quiet e9223cce2a0d986cec6e8a02da6cd13910db81fb
+          cd "$RUNNER_TEMP/cargo-antt" && ./install.sh
 
       - name: Unit tests (normal build; contracts erased)
         run: cargo test --manifest-path crates/rustudio-verify/Cargo.toml
 
       - name: Verify contracts (cargo antt)
-        working-directory: tools/cargo-antt
+        working-directory: ${{ runner.temp }}/cargo-antt
         run: |
           export PATH="$PWD:$PATH"
           cargo antt --crate "$GITHUB_WORKSPACE/crates/rustudio-verify"
