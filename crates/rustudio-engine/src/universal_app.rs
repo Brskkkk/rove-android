@@ -198,6 +198,8 @@ pub struct AppWorld {
     /// ViewportFrame (Catalog/avatar 3D previews): the only 3D the
     /// home draws. Frames without one do no 3D GPU work at all.
     vf_active: bool,
+    /// LuaAppDiag v4 (below): the line-ring dump already fired once.
+    diag_dumped: std::cell::Cell<bool>,
 }
 
 impl AppWorld {
@@ -361,6 +363,41 @@ impl AppWorld {
                     .set_environment(env)
                     .exec();
             }
+            // Diag v4: Roblox-compiled bytecode resolves pcall/xpcall
+            // fastcalls without consulting the env (v2/v3 wrappers never
+            // fired for the real React error), so intercept at the VM
+            // line level instead: record the last CorePackages lines on
+            // this thread and on every coroutine created afterwards
+            // (coroutine.create replaced in _G and shared; the table is
+            // frozen, hence a shallow copy). dump_diag_ring warns the
+            // tail when the nil-index error surfaces in Output.
+            let _ = rt
+                .lua
+                .load(
+                    r#"
+                    local ring = {}
+                    _G.__rs_luapp_diag_ring = ring
+                    local function on_line(_, line)
+                        local src = debug.info(2, "s")
+                        if src and string.find(src, "CorePackages", 1, true) then
+                            ring[#ring + 1] = src .. ":" .. tostring(line)
+                            if #ring > 900 then table.remove(ring, 1, 450) end
+                        end
+                    end
+                    debug.sethook(on_line, "l")
+                    local co = {}
+                    for k, v in pairs(coroutine) do co[k] = v end
+                    local _create = coroutine.create
+                    co.create = function(f)
+                        local t = _create(f)
+                        pcall(debug.sethook, t, on_line, "l")
+                        return t
+                    end
+                    coroutine = co
+                    if shared then pcall(function() shared.coroutine = co end) end
+                    "#,
+                )
+                .exec();
         }
         crate::runtime::start_core_script(&rt.lua, "LuaAppStarterScript", Ref::none())
             .map_err(|e| crate::runtime::describe_error(&e))?
@@ -370,7 +407,7 @@ impl AppWorld {
         // GUI coordinates are the panel's, with no top-bar inset: the
         // app fills the window like the real client's home.
         gui.input_inset = Some(0.0);
-        Ok(Self { rt, gui, cam: Camera::default(), vf_active: false })
+        Ok(Self { rt, gui, cam: Camera::default(), vf_active: false, diag_dumped: std::cell::Cell::new(false) })
     }
 
     /// The app's Runtime (the editor fires GUI events on it).
@@ -393,6 +430,31 @@ impl AppWorld {
             Some(mut w) => std::mem::take(&mut w.output),
             None => Vec::new(),
         }
+    }
+
+    /// LuaAppDiag v4: warn the tail of the CorePackages line ring (see
+    /// the hook install in `new`), once per AppWorld. The home calls
+    /// this when the nil-index boot error reaches Output.
+    pub fn dump_diag_ring(&self) {
+        if self.diag_dumped.replace(true) {
+            return;
+        }
+        let _ = self
+            .rt
+            .lua
+            .load(
+                r#"
+                local r = _G.__rs_luapp_diag_ring
+                if r then
+                    local n = #r
+                    for i = math.max(1, n - 119), n do
+                        warn("[LuaAppRing] " .. r[i])
+                    end
+                    warn("[LuaAppRing] dump-end total=" .. n)
+                end
+                "#,
+            )
+            .exec();
     }
 
     /// Place ids LuaApp asked ExperienceService to launch since the

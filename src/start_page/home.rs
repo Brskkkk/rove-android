@@ -434,6 +434,11 @@ impl Editor {
             let launches = app.take_exp_launches();
             let magic_login = app.take_magic_login();
             for (level, text) in app.take_output() {
+                // LuaAppDiag v4: dump the line ring when the boot
+                // nil-index surfaces, so logcat names the exact line.
+                if text.contains("attempt to index nil") {
+                    app.dump_diag_ring();
+                }
                 match level {
                     rustudio_core::log::Level::Error => log::error!("LuaApp: {text}"),
                     rustudio_core::log::Level::Warn => log::warn!("LuaApp: {text}"),
