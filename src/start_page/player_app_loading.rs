@@ -14,8 +14,11 @@ pub(super) struct PlayerAppLoading {
     /// The running UniversalApp world, once the verified model is
     /// prepared (universal_app.rs). Built with the editor's identity.
     app: Option<rustudio_engine::universal_app::AppWorld>,
-    /// Building the app world failed; the native home shows instead.
+    /// Building the app world failed repeatedly; the native home shows
+    /// instead. Retried a few times first: a boot failure that depends
+    /// on the moment must not disable the app for the whole launch.
     app_failed: bool,
+    app_attempts: u8,
 }
 
 #[derive(Default)]
@@ -34,6 +37,7 @@ impl PlayerAppLoading {
     fn begin(&mut self, ctx: &egui::Context) {
         self.app = None;
         self.app_failed = false;
+        self.app_attempts = 0;
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         match std::thread::Builder::new().name("player-app-content".into()).spawn(move || {
@@ -136,8 +140,11 @@ impl PlayerAppLoading {
             match rustudio_engine::universal_app::AppWorld::new(identity) {
                 Ok(app) => self.app = Some(app),
                 Err(e) => {
-                    self.app_failed = true;
-                    log::warn!("UniversalApp world failed to start: {e}");
+                    self.app_attempts += 1;
+                    if self.app_attempts >= 3 {
+                        self.app_failed = true;
+                    }
+                    log::warn!("UniversalApp world failed to start (attempt {}): {e}", self.app_attempts);
                     return None;
                 }
             }

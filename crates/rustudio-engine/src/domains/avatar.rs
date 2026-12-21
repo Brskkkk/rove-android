@@ -206,8 +206,10 @@ fn accessory_type(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(rig::Fingers::default());
     lua.set_app_data(face::Dirty::default());
-    let web_fn = lua.create_function(|_, (method, url, body): (String, String, Option<String>)| {
-        Ok(web::start(&method, url, body) as f64)
+    let web_fn = lua.create_function(|_, (method, url, body): (String, String, Option<mlua::BString>)| {
+        // Bodies are JSON text; lossy keeps a binary payload from
+        // failing conversion at the callback boundary.
+        Ok(web::start(&method, url, body.map(|b| b.to_string_lossy())) as f64)
     })?;
     let poll_fn = lua.create_function(|lua, id: f64| {
         Ok(match web::poll(id as u64) {

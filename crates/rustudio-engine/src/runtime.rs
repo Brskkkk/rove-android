@@ -7572,7 +7572,14 @@ impl Runtime {
                 Ok(())
             })?;
         let rs_output = lua.create_function(
-            |lua, (kind, msg, src, line): (String, String, Option<String>, Option<i64>)| {
+            |lua, (kind, msg, src, line): (String, mlua::BString, Option<mlua::BString>, Option<i64>)| {
+                // Display text crosses here: a script may print/warn
+                // binary (buffer output, a hash), and strict UTF-8
+                // conversion at this sink failed whole callers with
+                // "bad argument #3: ... invalid utf-8" (observed at
+                // UniversalApp boot). Lossy is right for an output sink.
+                let msg = msg.to_string_lossy();
+                let src = src.map(|s| s.to_string_lossy());
                 if kind == "module_error" {
                     let tb = src.unwrap_or_default();
                     let mut frames = Vec::new();
