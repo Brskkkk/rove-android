@@ -40,6 +40,7 @@ fn constrained(t: rust::MemoryTier) -> bool {
     match t {
         rust::MemoryTier::UltraLow => true,
         rust::MemoryTier::Low => true,
-        _ => false,
+        rust::MemoryTier::Standard => false,
+        rust::MemoryTier::High => false,
     }
 }

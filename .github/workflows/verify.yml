@@ -87,7 +87,7 @@ jobs:
               cat "$log"
             else
               cat "$log"
-              { grep -iE "error|unexpected|expected|unsupported|refused|failed|panic" "$log" | tail -15; \
+              { grep -iE "error|unexpected|expected|unsupported|refused|failed|panic|\.antt:|rejected|not admitted|DependsOn|hole" "$log" | tail -25; \
                 tail -6 "$log"; } | sed 's/^/::error::/' || true
               exit 1
             fi
