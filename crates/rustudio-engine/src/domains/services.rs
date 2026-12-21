@@ -2025,6 +2025,37 @@ struct State {
     prefetch_gen: u64,
     prefetch_status: u32,
     prefetch_seen: bool,
+    /// WebViewService window state (the host owns the real view).
+    wv_open: bool,
+    wv_url: String,
+    wv_visible: bool,
+}
+
+/// The host-provided system WebView behind WebViewService (the Android
+/// app's WebViewBridge; absent on other platforms, where IsAvailable
+/// stays false and the arms are validated no-ops).
+pub trait WebViewHost: Send + Sync {
+    fn available(&self) -> bool;
+    fn open(&self, url: &str, visible: bool);
+    fn load_url(&self, url: &str);
+    fn set_visible(&self, visible: bool);
+    fn close(&self);
+    /// Page JavaScript calls queued since the last pump.
+    fn take_js_calls(&self) -> Vec<String>;
+}
+
+static WEBVIEW_HOST: std::sync::Mutex<Option<std::sync::Arc<dyn WebViewHost>>> = std::sync::Mutex::new(None);
+
+/// Registers the platform WebView host (the Android app, at startup,
+/// when its Java bridge loaded).
+pub fn set_webview_host(host: std::sync::Arc<dyn WebViewHost>) {
+    if let Ok(mut h) = WEBVIEW_HOST.lock() {
+        *h = Some(host);
+    }
+}
+
+fn webview_host() -> Option<std::sync::Arc<dyn WebViewHost>> {
+    WEBVIEW_HOST.lock().ok().and_then(|h| h.clone())
 }
 
 /// A WebStreamClient: its connection (`stream` module) and state.
@@ -5037,32 +5068,85 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         // ---------------------------------------------------- WebViewService
         ("WebViewService", "IsAvailable") => {
             security::check_method_identity(lua, owner, name)?;
-            ok(Value::Boolean(false))
+            ok(Value::Boolean(webview_host().is_some_and(|h| h.available())))
         }
         ("WebViewService", "CloseWindow") => {
             security::check_method_identity(lua, owner, name)?;
+            let was_open = {
+                let mut st = state(lua)?;
+                let was = st.wv_open;
+                st.wv_open = false;
+                was
+            };
+            if was_open {
+                if let Some(h) = webview_host() {
+                    h.close();
+                }
+                fire_sync(lua, this, "OnWindowClosed", vec![]);
+            }
             nothing()
         }
         ("WebViewService", "OpenWindow" | "MutateWindow") => {
             security::check_method_identity(lua, owner, name)?;
-            str_arg(args, 1)?;
+            let url = str_arg(args, 1)?;
+            let mut visible: Option<bool> = None;
             for (ix, kind) in [(2, "string"), (3, "bool"), (4, "string"), (5, "string"), (6, "bool"), (7, "bool")] {
                 match arg(args, ix) {
                     Value::Nil => {}
                     Value::String(_) if kind == "string" => {}
-                    Value::Boolean(_) if kind == "bool" => {}
+                    Value::Boolean(b) if kind == "bool" => {
+                        if ix == 3 {
+                            visible = Some(b);
+                        }
+                    }
                     v => return Err(rt_err(format!("Unable to cast {} to {kind}", v.type_name()))),
                 }
             }
-            // No webview window exists in this client; validated only.
+            // title/searchType/transitionAnimation/showDomainAsTitle/
+            // backButtonVisible have no surface in a bare system WebView.
+            let show = visible.unwrap_or(true);
+            {
+                let mut st = state(lua)?;
+                st.wv_open = true;
+                st.wv_url = url.clone();
+                st.wv_visible = show;
+            }
+            if let Some(h) = webview_host() {
+                if h.available() {
+                    h.open(&url, show);
+                }
+            }
             nothing()
         }
         ("WebViewService", "OpenWindowV2") => {
             security::check_method_identity(lua, owner, name)?;
-            str_arg(args, 1)?;
+            let url = str_arg(args, 1)?;
             match arg(args, 2) {
-                Value::UserData(_) | Value::Nil => {}
+                Value::UserData(_) | Value::Table(_) | Value::Nil => {}
                 v => return Err(rt_err(format!("Unable to cast {} to WebViewParams", v.type_name()))),
+            }
+            // WebViewParams is a Full-dump struct type; accept a
+            // dictionary carrying a visibility flag under any of the
+            // spellings in use.
+            let mut show = true;
+            if let Value::Table(t) = arg(args, 2) {
+                for key in ["Visible", "IsVisible", "isVisible", "visible"] {
+                    if let Ok(Value::Boolean(b)) = t.get::<Value>(key) {
+                        show = b;
+                        break;
+                    }
+                }
+            }
+            {
+                let mut st = state(lua)?;
+                st.wv_open = true;
+                st.wv_url = url.clone();
+                st.wv_visible = show;
+            }
+            if let Some(h) = webview_host() {
+                if h.available() {
+                    h.open(&url, show);
+                }
             }
             nothing()
         }
@@ -7517,6 +7601,22 @@ fn fire_sync(lua: &Lua, r: Ref, name: &str, args: Vec<Value>) {
 }
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+    // WebViewService: page JavaScript calls queued by the host bridge.
+    if let Some(h) = webview_host() {
+        let calls = h.take_js_calls();
+        if !calls.is_empty() {
+            let svc = {
+                let w = world(lua)?;
+                let d = w.d();
+                d.find_child(d.dom.root_ref(), "WebViewService")
+            };
+            if let Some(r) = svc {
+                for msg in calls {
+                    fire_sync(lua, r, "OnJavaScriptCall", vec![s(lua, &msg)?]);
+                }
+            }
+        }
+    }
     // (RunService.FrameTime: simulated under --fixed-dt)
     let edit = world(lua).is_ok_and(|w| w.mode == RunMode::Edit);
     let now = rustudio_core::sim_clock::now();

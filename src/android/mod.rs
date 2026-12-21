@@ -51,6 +51,7 @@ pub mod system_bars;
 pub mod text_bar;
 pub mod text_menu;
 pub mod turnip;
+pub mod webview;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -205,6 +206,9 @@ pub fn run(app: AndroidApp) {
     // The soft keyboard's input connection (ime.rs): its Java class out of
     // the library, its view into the activity.
     ime::install();
+    // The system WebView behind WebViewService (webview.rs): its Java
+    // class out of the same dex; registers the engine host when loaded.
+    webview::install();
     log::info!(
         "files {} / data {} / cache {}",
         files_dir().display(),
