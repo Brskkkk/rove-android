@@ -200,6 +200,10 @@ pub struct AppWorld {
     vf_active: bool,
     /// LuaAppDiag v4 (below): the line-ring dump already fired once.
     diag_dumped: std::cell::Cell<bool>,
+    /// UA-TREE diagnostic: accumulated script time and how many
+    /// CoreGui tree dumps have run (at ~5s and ~20s after boot).
+    age: std::cell::Cell<f64>,
+    tree_dumps: std::cell::Cell<u32>,
 }
 
 impl AppWorld {
@@ -407,7 +411,7 @@ impl AppWorld {
         // GUI coordinates are the panel's, with no top-bar inset: the
         // app fills the window like the real client's home.
         gui.input_inset = Some(0.0);
-        Ok(Self { rt, gui, cam: Camera::default(), vf_active: false, diag_dumped: std::cell::Cell::new(false) })
+        Ok(Self { rt, gui, cam: Camera::default(), vf_active: false, diag_dumped: std::cell::Cell::new(false), age: std::cell::Cell::new(0.0), tree_dumps: std::cell::Cell::new(0) })
     }
 
     /// The app's Runtime (the editor fires GUI events on it).
@@ -418,6 +422,13 @@ impl AppWorld {
     /// One frame of script time.
     pub fn step(&self, dt: f64) {
         self.rt.step(dt);
+        let age = self.age.get() + dt;
+        self.age.set(age);
+        let dumps = self.tree_dumps.get();
+        if (dumps == 0 && age >= 5.0) || (dumps == 1 && age >= 20.0) {
+            self.tree_dumps.set(dumps + 1);
+            self.dump_coregui_tree();
+        }
     }
 
     pub fn dispatch(&self) {
@@ -455,6 +466,84 @@ impl AppWorld {
                 "#,
             )
             .exec();
+    }
+
+    /// UA-TREE diagnostic: dump the live CoreGui tree (class, name,
+    /// absolute box, hidden/enabled flags, text/image) at ~5s and
+    /// ~20s after boot. The Home feed stalls silently in
+    /// distinguishable ways (a swallowed rejection leaves the
+    /// LoadingStatePage mounted; local items never combining
+    /// leaves it mounted too; a layout collapse mounts
+    /// RefreshScrollingFrame at zero size) and the tree is the
+    /// only witness logcat gets. Reading AbsoluteSize lays the
+    /// subtree out, as a script read would.
+    fn dump_coregui_tree(&self) {
+        fn one_line(s: &str, max: usize) -> String {
+            let flat: String = s.chars().map(|c| if c == '\n' { ' ' } else { c }).take(max).collect();
+            if s.chars().count() > max { format!("{flat}…") } else { flat }
+        }
+        fn walk(w: &mut World, r: Ref, depth: usize, lines: &mut Vec<String>, capped: &mut bool) {
+            if lines.len() >= 600 {
+                *capped = true;
+                return;
+            }
+            if depth > 18 {
+                return;
+            }
+            let (class, name, children) = {
+                let d = w.d();
+                let Some(inst) = d.dom.get_by_ref(r) else { return };
+                (
+                    d.class_of(r).unwrap_or("?").to_string(),
+                    inst.name.clone(),
+                    inst.children().to_vec(),
+                )
+            };
+            let mut line = format!("{}{} \"{}\"", "  ".repeat(depth), class, name);
+            if rustudio_core::doc::is_a(&class, "GuiObject") || class == "ScreenGui" {
+                let b = crate::runtime_ext::abs_now(w, r);
+                line += &format!(" abs=({:.0},{:.0})@({:.0},{:.0})", b.size[0], b.size[1], b.pos[0], b.pos[1]);
+                if matches!(w.d().prop(r, "Visible"), Some(Variant::Bool(false))) {
+                    line += " hidden";
+                }
+                if class == "ScreenGui" && matches!(w.d().prop(r, "Enabled"), Some(Variant::Bool(false))) {
+                    line += " disabled";
+                }
+            }
+            let text: String = match w.d().prop(r, "Text") {
+                Some(Variant::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let t = one_line(&text, 48);
+            if !t.is_empty() {
+                line += &format!(" text={t:?}");
+            }
+            let img: String = match w.d().prop(r, "Image") {
+                Some(Variant::String(s)) => s.clone(),
+                Some(Variant::ContentId(c)) => c.as_str().to_string(),
+                _ => String::new(),
+            };
+            let img = one_line(&img, 64);
+            if !img.is_empty() {
+                line += &format!(" image={img}");
+            }
+            lines.push(line);
+            for ch in children {
+                walk(w, ch, depth + 1, lines, capped);
+            }
+        }
+        let Some(mut w) = self.rt.world_mut() else { return };
+        let Some(core_gui) = w.d().find_child(w.d().dom.root_ref(), "CoreGui") else {
+            log::info!("[UA-TREE] no CoreGui service in the app world");
+            return;
+        };
+        let mut lines: Vec<String> = Vec::new();
+        let mut capped = false;
+        walk(&mut w, core_gui, 0, &mut lines, &mut capped);
+        log::info!("[UA-TREE] CoreGui dump at {:.0}s ({} lines{})", self.age.get(), lines.len(), if capped { ", capped" } else { "" });
+        for l in lines {
+            log::info!("[UA-TREE] {l}");
+        }
     }
 
     /// Place ids LuaApp asked ExperienceService to launch since the

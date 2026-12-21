@@ -563,12 +563,39 @@ M["ThirdPartyUserService.ShowAccountPicker"] = function() end
 
 ------------------------------------------------------------ NotificationService
 M["NotificationService.GetScheduledNotifications"] = function() return {} end
+-- UA-MILESTONE: ActionEnabled("HomePageLoaded") is LuaApp's own
+-- HomePageDataStatus==Done signal (irs.luau). Logging it splits the
+-- silent stalls: never fires = dGy/dJb rejection swallowed;
+-- fires but no TriggerOnLuaAppInteractive = layout/interactive gate.
+M["NotificationService.ActionEnabled"] = function(_, actionType)
+	print("[UA-MILESTONE] NotificationService.ActionEnabled " .. tostring(actionType))
+end
+M["NotificationService.ActionTaken"] = function(_, actionType)
+	print("[UA-MILESTONE] NotificationService.ActionTaken " .. tostring(actionType))
+end
 for _, n in {
-	"ActionEnabled", "ActionTaken", "CancelAllNotification", "CancelNotification",
+	"CancelAllNotification", "CancelNotification",
 	"ScheduleNotification", "SubscribeToRccEventNamespace", "SubscribeToTopic",
 	"SwitchedToAppShellFeature", "UnsubscribeFromTopic",
 } do
 	M["NotificationService." .. n] = function() end
+end
+
+------------------------------------------------------------ AppLifecycleObserverService
+-- UA-MILESTONE: TriggerOnLuaAppInteractive is irb.luau's "first
+-- Home frame on screen" signal (it gates second-class preload);
+-- TriggerOnLuaAppReadyToRender fires when HomeOmniFeed renders.
+M["AppLifecycleObserverService.TriggerOnLuaAppInteractive"] = function()
+	print("[UA-MILESTONE] AppLifecycleObserverService.TriggerOnLuaAppInteractive")
+end
+M["AppLifecycleObserverService.TriggerOnLuaAppReadyToRender"] = function()
+	print("[UA-MILESTONE] AppLifecycleObserverService.TriggerOnLuaAppReadyToRender")
+end
+M["AppLifecycleObserverService.TriggerOnLandingPageMount"] = function()
+	print("[UA-MILESTONE] AppLifecycleObserverService.TriggerOnLandingPageMount")
+end
+M["AppLifecycleObserverService.TriggerOnPageMilestone"] = function(_, milestone)
+	print("[UA-MILESTONE] AppLifecycleObserverService.TriggerOnPageMilestone " .. tostring(milestone))
 end
 
 ------------------------------------------------------------ AdService

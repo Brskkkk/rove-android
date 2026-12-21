@@ -305,6 +305,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             | "UserGameSettings"
             | "ThirdPartyUserService"
             | "NotificationService"
+            | "AppLifecycleObserverService"
             | "AdService"
             | "AchievementService"
             | "Animator"
