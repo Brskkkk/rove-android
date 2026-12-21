@@ -1189,11 +1189,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetWidgetFromLabel", "StudioWidgetsService"),
     ("GetWidgetFromPluginGui", "StudioWidgetsService"),
     ("HideSpotlight", "StudioWidgetsService"),
-    ("GetAppliedStyles", "StylingService"),
-    ("GetStyleInfo", "StylingService"),
-    ("GetStyleSheetDerivesChain", "StylingService"),
-    ("GetStyleSheetInfo", "StylingService"),
-    ("UpdateUnitTestOnly", "StylingService"),
     ("CloseGameIfUserDoesntHavePerms", "TeamCreateService"),
     ("Block", "TeleportService"),
     ("GetThirdPartyTeleportInfo", "TeleportService"),
@@ -5005,27 +5000,6 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
                 && part_size.y <= head_size.y * mult
                 && part_size.z <= head_size.z * mult;
             ok(Value::Boolean(valid))
-        }
-        // ---------------------------------------------------- StylingService
-        ("StylingService", "GetAppliedStyles") => {
-            security::check_method_identity(lua, owner, name)?;
-            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            ok(Value::Table(lua.create_table()?))
-        }
-        ("StylingService", "GetStyleInfo" | "GetStyleSheetInfo" | "GetStyleSheetDerivesChain") => {
-            security::check_method_identity(lua, owner, name)?;
-            let r = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            let want = if name == "GetStyleInfo" { "StyleRule" } else { "StyleSheet" };
-            {
-                let w = world(lua)?;
-                let is_want = w.d().dom.get_by_ref(r).is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), want));
-                if !is_want { return Err(rt_err(format!("Unable to cast value to {want}"))); }
-            }
-            ok(Value::Table(lua.create_table()?))
-        }
-        ("StylingService", "UpdateUnitTestOnly") => {
-            security::check_method_identity(lua, owner, name)?;
-            nothing()
         }
         // ---------------------------------------------------- WebViewService
         ("WebViewService", "IsAvailable") => {

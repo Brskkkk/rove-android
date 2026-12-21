@@ -1609,6 +1609,7 @@ methods["StyleRule.SetProperty"] = function(r, name, v)
     if type(name) ~= "string" then error("Unable to cast value to std::string", 0) end
     props_of(r)[name] = v
     style_changed[r] = true
+    fire(r, "StyleRulePropertyChanged", name)
 end
 methods["StyleRule.SetProperties"] = function(r, t)
     if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
@@ -1616,6 +1617,7 @@ methods["StyleRule.SetProperties"] = function(r, t)
     for k, v in t do p[tostring(k)] = v end
     rule_props[r] = p
     style_changed[r] = true
+    for k in p do fire(r, "StyleRulePropertyChanged", k) end
 end
 local function trans_of(r)
     local t = rule_trans[r]
@@ -1910,6 +1912,140 @@ local function hidden_plugin_gui(inst)
     end
     return false
 end
+---------------------------------------------------------- StylingService info APIs
+-- Shapes reverse-engineered from Roblox's own StyleEditor plugin
+-- (which reads .SelectorChains / .Class / .Combinator / .Queries
+-- from GetStyleInfo, .Variables from GetStyleSheetInfo, and
+-- { Instance, Properties[k] = { Exists, IsUsed, Value } } entries
+-- from GetAppliedStyles). Rule props stay token-raw ("$Name")
+-- here, as they do in rule_props; resolution goes through
+-- StyleSheet variables (attributes), walking derives then parents.
+local function _svc_var_of(sheet, name)
+    local cur = sheet
+    local hops = 0
+    while cur and hops < 32 do
+        hops = hops + 1
+        local v = cur:GetAttribute(name)
+        if v ~= nil then return v end
+        for _, d in ipairs(sheet_derives[cur] or {}) do
+            local dv = _svc_var_of(d, name)
+            if dv ~= nil then return dv end
+        end
+        cur = cur.Parent
+        if cur and not cur:IsA("StyleSheet") then cur = nil end
+    end
+    return nil
+end
+local function _svc_resolve(v, sheet)
+    if type(v) ~= "string" or v:sub(1, 1) ~= "$" then return v end
+    if not sheet then return v end
+    local rv = _svc_var_of(sheet, v:sub(2))
+    return rv == nil and v or rv
+end
+local function _svc_sheet_of_rule(r)
+    local base = r and r.Parent
+    while base and not base:IsA("StyleSheet") do base = base.Parent end
+    return base
+end
+-- SelectorChains shape: per comma-alternative, a list of links
+-- { Class, Combinator = Descendant|Child|Pseudo, States, Tags,
+-- Queries, Name? } in selector order, left to right.
+local function _svc_rule_chain(rule)
+    local out = {}
+    for _, alt in parse_selector(rule.Selector or "") do
+        local chain = {}
+        for _, c in alt do
+            local link = { Class = c.class or "", States = copy(c.states), Tags = copy(c.tags), Queries = {},
+                          Combinator = c.rel == "child" and "Child" or c.rel == "pseudo" and "Pseudo" or "Descendant" }
+            if c.name then link.Name = c.name end
+            chain[#chain + 1] = link
+        end
+        out[#out + 1] = chain
+    end
+    return out
+end
+methods["StylingService.GetAppliedStyles"] = function(_s, inst)
+    if not isa(inst, "Instance") then error("Unable to cast value to Instance", 0) end
+    -- Rules from sheets linked to inst or an ancestor, each with its
+    -- live properties; IsUsed marks props whose resolved value is
+    -- the one style_targets currently holds for inst.
+    local out, seen = {}, {}
+    local targets = style_targets[inst]
+    local function collect_from(sheet)
+        local entries = {}
+        collect_rules(sheet, entries, {}, {}, {})
+        for _, e in entries do
+            local r = e.rule
+            if not seen[r] then
+                seen[r] = true
+                local props = {}
+                for k, v in pairs(rule_props[r] or {}) do
+                    local ok_x = pcall(function() return inst[k] end)
+                    local used = targets ~= nil and targets[k] ~= nil
+                        and targets[k] == _svc_resolve(v, _svc_sheet_of_rule(r))
+                    props[k] = { Exists = ok_x, IsUsed = used, Value = v }
+                end
+                table.insert(out, { Instance = r, Properties = props })
+            end
+        end
+    end
+    local cur = inst
+    while cur do
+        for _, c in ipairs(cur:GetChildren()) do
+            if c:IsA("StyleLink") then
+                local sheet = c.StyleSheet
+                if sheet then collect_from(sheet) end
+            end
+        end
+        cur = cur.Parent
+    end
+    return out
+end
+methods["StylingService.GetStyleInfo"] = function(_s, rule)
+    if not isa(rule, "StyleRule") then error("Unable to cast value to StyleRule", 0) end
+    return {
+        Properties = copy(rule_props[rule] or {}),
+        PropertyTransitions = copy(rule_trans[rule] or {}),
+        SelectorChains = _svc_rule_chain(rule),
+    }
+end
+methods["StylingService.GetStyleSheetInfo"] = function(_s, sheet)
+    if not isa(sheet, "StyleSheet") then error("Unable to cast value to StyleSheet", 0) end
+    local vars = {}
+    local function gather(sh)
+        for k, v in pairs(sh:GetAttributes()) do vars[k] = v end
+        for _, d in ipairs(sheet_derives[sh] or {}) do gather(d) end
+    end
+    gather(sheet)
+    local entries = {}
+    collect_rules(sheet, entries, {}, {}, {})
+    local rules = {}
+    for _, e in ipairs(entries) do table.insert(rules, e.rule) end
+    return { Variables = vars, Rules = rules }
+end
+methods["StylingService.GetStyleSheetDerivesChain"] = function(_s, sheet)
+    if not isa(sheet, "StyleSheet") then error("Unable to cast value to StyleSheet", 0) end
+    local out = {}
+    local function walk(sh, depth)
+        table.insert(out, sh)
+        if depth > 16 then return end
+        for _, d in ipairs(sheet_derives[sh] or {}) do walk(d, depth + 1) end
+    end
+    walk(sheet, 0)
+    return out
+end
+methods["StylingService.UpdateUnitTestOnly"] = function(_s) end
+methods["StyleRule.GetPropertiesResolved"] = function(r)
+    local sheet = _svc_sheet_of_rule(r)
+    local out = {}
+    for k, v in pairs(rule_props[r] or {}) do out[k] = _svc_resolve(v, sheet) end
+    return out
+end
+methods["StyleRule.GetPropertyResolved"] = function(r, name)
+    local sheet = _svc_sheet_of_rule(r)
+    return _svc_resolve(props_of(r)[tostring(name)], sheet)
+end
+
 local function step_styles()
     local watch = style_watch
     local links = tracked.StyleLink
@@ -2357,6 +2493,7 @@ local function step_styles()
         styled[inst] = orig
         local last = style_targets[inst] or {}
         style_targets[inst] = last
+        local fired_styled = false
         for k, e in props do
             local ok_c, cur = pcall(function() return inst[k] end)
             if ok_c then
@@ -2392,6 +2529,7 @@ local function step_styles()
             end
             if orig[k] and last[k] ~= e[1] then
                 last[k] = e[1]
+                fired_styled = true
                 if e[2] then
                     pcall(function() svc("TweenService"):Create(inst, e[2], { [k] = e[1] }):Play() end)
                 else
@@ -2399,14 +2537,17 @@ local function step_styles()
                 end
             end
         end
+        if fired_styled then pcall(fire, inst, "StyledPropertiesChanged") end
     end
     for inst in dirty do
         local orig = styled[inst]
         local props = want[inst]
+        local fired_styled = false
         if orig then
             for k, o in orig do
                 if not props or props[k] == nil then
                     pcall(function() inst[k] = o[1] end)
+                    fired_styled = true
                     orig[k] = nil
                     if style_targets[inst] then style_targets[inst][k] = nil end
                 end
@@ -2416,6 +2557,7 @@ local function step_styles()
                 style_targets[inst] = nil
             end
         end
+        if fired_styled then pcall(fire, inst, "StyledPropertiesChanged") end
         local overrides = style_overridden[inst]
         if overrides then
             for k in overrides do
