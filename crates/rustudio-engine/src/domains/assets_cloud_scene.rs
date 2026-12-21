@@ -350,7 +350,7 @@ fn special_mesh_triangles(lua:&Lua,r:Ref)->usize{
     let uri={
         let Ok(w)=world(lua) else{return 0};
         match w.d().prop(r,"MeshId"){
-            Some(rbx_dom_weak::types::Variant::ContentId(c))=>c.to_string(),
+            Some(rbx_dom_weak::types::Variant::ContentId(c))=>c.as_str().to_string(),
             _=>return 0,
         }
     };

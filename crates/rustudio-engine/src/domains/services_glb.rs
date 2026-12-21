@@ -9,7 +9,7 @@ use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 
 #[derive(Default)]
 struct UrlJobs {
@@ -280,7 +280,7 @@ fn primitive_soup(root: &serde_json::Value, bin: &[u8], views: &Views, prim: &se
         )
     };
     let points: Vec<Vec3> = (0..count).map(|i| world.transform_point3(read3(&pos_raw, pn, i))).collect();
-    let normal_mat = world.to_mat3();
+    let normal_mat = Mat3::from_cols(world.x_axis.truncate(), world.y_axis.truncate(), world.z_axis.truncate());
     let mut normals: Vec<Vec3> = Vec::new();
     if let Some(ni) = get("NORMAL") {
         let (nraw, nn) = accessor_values(root, bin, views, ni)?;

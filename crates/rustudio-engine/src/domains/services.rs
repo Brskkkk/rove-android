@@ -824,8 +824,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("RequestFlyToCollaborator", "CollaboratorsService"),
     ("ToggleSelectionHighlights", "CollaboratorsService"),
     ("ToggleTeamCreate", "CollaboratorsService"),
-    ("GetTagAddedSignal", "CollectionService"),
-    ("GetTagRemovedSignal", "CollectionService"),
     ("PrepareCommerceProductPurchase", "CommerceService"),
     ("PromptCommerceProductPurchase", "CommerceService"),
     ("SignalPromptCommerceProductPurchaseFinished", "CommerceService"),
@@ -930,7 +928,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("LoadAssetWithBytecodeAsync", "InsertService"),
     ("LoadAssetWithFormat", "InsertService"),
     ("LoadPackageAssetAsync", "InsertService"),
-    ("loadAsset", "InsertService"),
     ("CountChildren", "InstanceExtensionsService"),
     ("GetAllInstances", "InstanceFileSyncService"),
     ("GetStatus", "InstanceFileSyncService"),
@@ -2101,6 +2098,15 @@ fn buffer_arg(args: &MultiValue, i: usize) -> mlua::Result<Vec<u8>> {
 }
 
 /// An EnumItem argument of `enum_name` (or its number / name), as its value.
+fn float_arg(args: &MultiValue, i: usize) -> mlua::Result<f64> {
+    match arg(args, i) {
+        Value::Number(n) => Ok(n),
+        Value::Integer(n) => Ok(n as f64),
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        v => Err(rt_err(format!("Unable to cast {} to float", v.type_name()))),
+    }
+}
+
 fn enum_arg(args: &MultiValue, i: usize, enum_name: &str) -> mlua::Result<u32> {
     let v = arg(args, i);
     if let Some(e) = opt_ud::<LEnumItem>(&v) {
@@ -3620,7 +3626,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("GenerationService", "ExportMeshToGlbAsync") => {
             security::check_method_identity(lua, owner, name)?;
             let part = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            glb::export_mesh_part(lua, part)
+            ok(glb::export_mesh_part(lua, part)?)
         }
         ("GenerationService", "LoadModelFromGlbAsync") => {
             security::check_method_identity(lua, owner, name)?;
@@ -3629,7 +3635,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
                 Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
                 v => return Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
             };
-            glb::load_model_from_path(lua, &path)
+            ok(glb::load_model_from_path(lua, &path)?)
         }
         ("WebSocketService", "CreateClient") => {
             let url = match arg(args, 1) {
@@ -3652,6 +3658,190 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             let id = stream::start(req, lua.app_data_ref::<egui::Context>().as_deref().cloned());
             state(lua)?.streams.0.insert(r, StreamObj { kind: stream::Kind::WebSocket, id: Some(id), state: 0, owner: owner_ref, waiting: None, ws: true });
             ok(inst_value(lua, r)?)
+        }
+        // ---------------------------------------------------- TeleportService
+        // (internal RobloxScript plumbing around the teleport itself)
+        ("TeleportService", "Block" | "TeleportCancel" | "TeleportReconnect") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("TeleportService", "TeleportTrustedBackForth" | "GetThirdPartyTeleportInfo") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::Boolean(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to bool", v.type_name()))),
+            }
+            Ok(MultiValue::new())
+        }
+        ("TeleportService", "TeleportTrustedBackHistory") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::Integer(_) | Value::Number(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to int64", v.type_name()))),
+            }
+            nothing()
+        }
+        ("TeleportService", "TeleportedPlacesBackHistory" | "TeleportedUniversesBackHistory") => {
+            security::check_method_identity(lua, owner, name)?;
+            // Rove teleports never record a back-history.
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("TeleportService", "PromptExperienceDetailsCompleted") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "PromptExperienceDetailsResult")?;
+            match arg(args, 2) {
+                Value::String(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
+            }
+            nothing()
+        }
+        ("TeleportService", "UnblockAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            Ok(MultiValue::new())
+        }
+        // ---------------------------------------------------- Workspace (internal)
+        ("Workspace", "CalculateJumpHeight") => {
+            security::check_method_identity(lua, owner, name)?;
+            let g = float_arg(args, 1)?;
+            let jp = float_arg(args, 2)?;
+            // Takeoff velocity is JumpPower x 1.06 (the Humanoid's measured
+            // factor); height is v^2 / 2g.
+            let v = jp * 1.06;
+            ok(Value::Number(v * v / (2.0 * g)))
+        }
+        ("Workspace", "CalculateJumpPower") => {
+            security::check_method_identity(lua, owner, name)?;
+            let g = float_arg(args, 1)?;
+            let h = float_arg(args, 2)?;
+            ok(Value::Number((2.0 * g * h).max(0.0).sqrt() / 1.06))
+        }
+        ("Workspace", "CalculateJumpDistance") => {
+            security::check_method_identity(lua, owner, name)?;
+            let g = float_arg(args, 1)?;
+            let jp = float_arg(args, 2)?;
+            let walk = float_arg(args, 3)?;
+            let v = jp * 1.06;
+            ok(Value::Number(walk * (2.0 * v / g)))
+        }
+        ("Workspace", "ExperimentalSolverIsEnabled") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Boolean(false))
+        }
+        ("Workspace", "SetPhysicsThrottleEnabled") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::Boolean(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to bool", v.type_name()))),
+            }
+            nothing()
+        }
+        ("Workspace", "ApplyRecommendedStreamingSettings") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Boolean(false))
+        }
+        ("Workspace", "ZoomToExtents") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("Workspace", "SetAvatarUnificationMode") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "AvatarUnificationMode")?;
+            nothing()
+        }
+        ("Workspace", "SetMeshPartHeadsAndAccessories") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "MeshPartHeadsAndAccessories")?;
+            nothing()
+        }
+        // ---------------------------------------------------- CommerceService / AdService
+        ("CommerceService", "PromptCommerceProductPurchase") => {
+            let player = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            {
+                let w = world(lua)?;
+                let is_player = w.d().dom.get_by_ref(player).is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), "Player"));
+                if !is_player { return Err(rt_err("Unable to cast value to Player")); }
+            }
+            match arg(args, 2) {
+                Value::String(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
+            }
+            nothing()
+        }
+        ("CommerceService", "PrepareCommerceProductPurchase") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::String(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
+            }
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("CommerceService", "SignalPromptCommerceProductPurchaseFinished") => {
+            security::check_method_identity(lua, owner, name)?;
+            let product_id = match arg(args, 1) {
+                Value::String(s) => s.to_str()?.to_string(),
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
+            };
+            let did_try = match arg(args, 2) {
+                Value::Boolean(b) => b,
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to bool", v.type_name()))),
+            };
+            match arg(args, 3) {
+                Value::String(_) | Value::Nil => {}
+                v => return Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
+            }
+            world(lua)?.fire(this, "PromptCommerceProductPurchaseFinished", vec![s(lua, &product_id)?, Value::Boolean(did_try)]);
+            nothing()
+        }
+        ("AdService", "RegisterDisclosureButton") => {
+            let button = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            {
+                let w = world(lua)?;
+                let is_button = w.d().dom.get_by_ref(button).is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), "GuiButton"));
+                if !is_button { return Err(rt_err("Unable to cast value to GuiButton")); }
+            }
+            match arg(args, 2) {
+                Value::String(_) | Value::Nil => {}
+                v => return Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
+            }
+            nothing()
+        }
+        // ---------------------------------------------------- GeometryService (internal)
+        ("GeometryService", "HashMeshAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            let id = match arg(args, 1) {
+                Value::String(s) => s.to_str()?.to_string(),
+                v => crate::runtime::editable::content_of(&v)
+                    .and_then(|c| c.as_uri().map(str::to_owned))
+                    .ok_or_else(|| rt_err(format!("Unable to cast {} to ContentId", v.type_name())))?,
+            };
+            let bytes = rustudio_core::assets::generated(&id).map(|b| (*b).clone())
+                .or_else(|| rustudio_core::assets::resolve(&id, None).and_then(|p| std::fs::read(p).ok()))
+                .or_else(|| rustudio_core::assets::script_content_blocking(&id).ok().map(|b| (*b).clone()))
+                .ok_or_else(|| rt_err("HashMeshAsync: could not load mesh content"))?;
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(&bytes);
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            ok(s(lua, &hex)?)
+        }
+        ("GeometryService", "TranscodeMesh") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            // The transcode pipeline (mesh optimization for upload) has no
+            // counterpart here; the call is accepted.
+            nothing()
+        }
+        ("GeometryService", "TranscodeModel") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            ok(Value::Table(lua.create_table()?))
         }
         (owner, name) if gated::GATED_INERT.iter().any(|(c, m, _, _)| *c == owner && *m == name) => {
             gated_inert_call(lua, owner, name)

@@ -892,7 +892,7 @@ pub(crate) fn part_mesh_data(lua: &Lua, r: Ref) -> Option<rustudio_core::mesh::M
         match w.d().prop(r, "MeshContent") {
             Some(Variant::Content(c)) => Some(c),
             _ => match w.d().prop(r, "MeshId") {
-                Some(Variant::ContentId(c)) if !c.is_empty() => Some(Content::from_uri(c.to_string())),
+                Some(Variant::ContentId(c)) if !c.as_str().is_empty() => Some(Content::from_uri(c.as_str().to_owned())),
                 _ => None,
             },
         }

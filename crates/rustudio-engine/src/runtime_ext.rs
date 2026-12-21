@@ -269,6 +269,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetAllTags", "CollectionService"),
     ("GetInstanceAddedSignal", "CollectionService"),
     ("GetInstanceRemovedSignal", "CollectionService"),
+    ("GetTagAddedSignal", "CollectionService"),
+    ("GetTagRemovedSignal", "CollectionService"),
     ("GetTeams", "Teams"),
     ("GetPlayers", "Team"),
     ("GetPlayerByUserId", "Players"),
@@ -6705,6 +6707,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 format!("TagRemoved:{tag}")
             };
             one(signal(lua, this, &ev)?)
+        }
+        "GetTagAddedSignal" | "GetTagRemovedSignal" => {
+            super::security::check_method_identity(lua, "CollectionService", name)?;
+            let target = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let ev = if name == "GetTagAddedSignal" { "TagAdded" } else { "TagRemoved" };
+            one(signal(lua, target, ev)?)
         }
         "GetTeams" => {
             let kids: Vec<Ref> = {
