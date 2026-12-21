@@ -2356,6 +2356,7 @@ impl Physics {
                         let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-3;
                         if !(near(cx.pos, sx.pos) && cx.rot.abs_diff_eq(sx.rot, 1e-4)) {
                             self.teleport(s, &cx, false);
+                            self.sync_joint_velocity(s);
                         }
                     }
                 }
@@ -2390,6 +2391,7 @@ impl Physics {
                 if near(had, csig.size) {
                     self.set_followed(s, true);
                     self.teleport(s, &cx, false);
+                    self.sync_joint_velocity(s);
                 } else {
                     resized.insert(s);
                 }
@@ -2397,6 +2399,7 @@ impl Physics {
                 if near(had, ssig.size) {
                     self.set_followed(s, false);
                     self.teleport(s, &sx, false);
+                    self.sync_joint_velocity(s);
                 } else {
                     resized.insert(s);
                 }
@@ -2705,7 +2708,13 @@ impl Physics {
         self.rebuild_wakes.clear();
         for r in moved {
             self.server_moved.insert(r);
-            if seeds.contains(&r) {
+            // A rebuilt part was placed by `build` (which preserves its
+            // velocity across the rebuild): enough for parts whose motion
+            // is the sim's, but a joint-posed part (Motor6D/Weld FK) must
+            // still take its velocity from the joint -- otherwise a rig
+            // held by an unbuilt partner accumulates gravity in its split
+            // assembly while the pose pass snaps it back every frame.
+            if seeds.contains(&r) && !self.joint_part1(r) {
                 continue;
             }
             let Some(xf) = xform_of(doc, r) else { continue };
@@ -3429,6 +3438,85 @@ impl Physics {
         }
     }
 
+    /// Whether `r` is the Part1 side of a live rigid joint: its pose is
+    /// written from Part0 (FK), so its assembly's velocity is the joint's,
+    /// never its own integration's.
+    fn joint_part1(&self, r: Ref) -> bool {
+        self.adj.get(&r).is_some_and(|js| {
+            js.iter()
+                .any(|j| self.joints.get(j).is_some_and(|&(_, b)| b == r))
+        })
+    }
+
+    /// The velocity a joint-posed part's assembly takes: the first body
+    /// outside the assembly a live joint touches (the rig root's weld
+    /// partner carries the rig), zero when that partner has no body in
+    /// this world (the client's own character root, held kinematically
+    /// here), or the assembly's own velocity when every joint is internal
+    /// (a character rig: the humanoid owns that velocity). A part that is
+    /// no joint's Part1 is script-owned and takes zero, as authored
+    /// teleports have always left it.
+    fn joint_follow_velocity(&self, r: Ref, own: rp::RigidBodyHandle) -> (Vec3, Vec3) {
+        let own_vel = self
+            .world
+            .bodies
+            .get(own)
+            .map(|b| (gv(b.linvel()), gv(b.angvel())))
+            .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        if !self.joint_part1(r) {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let Some(id) = self.parts.get(&r).and_then(|pb| pb.asm) else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+        let Some(a) = self.asms.get(&id) else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+        let mut external = false;
+        for p in &a.parts {
+            let Some(js) = self.adj.get(p) else { continue };
+            for j in js {
+                let Some(&(x, y)) = self.joints.get(j) else { continue };
+                let partner = if x == *p { y } else { x };
+                if self.parts.get(&partner).and_then(|pb| pb.asm) == Some(id) {
+                    continue;
+                }
+                external = true;
+                if let Some(body) = self.body_of(partner) {
+                    if body != own {
+                        if let Some(b) = self.world.bodies.get(body) {
+                            return (gv(b.linvel()), gv(b.angvel()));
+                        }
+                    }
+                }
+            }
+        }
+        if external {
+            (Vec3::ZERO, Vec3::ZERO)
+        } else {
+            own_vel
+        }
+    }
+
+    /// Re-derives a joint-posed part's assembly velocity from its joints,
+    /// for poses that arrive without authored-teleport semantics
+    /// (follow_client's copies of the client's FK poses).
+    fn sync_joint_velocity(&mut self, r: Ref) {
+        if !self.joint_part1(r) {
+            return;
+        }
+        let Some(pb) = self.parts.get(&r) else { return };
+        if pb.asm.is_none() {
+            return;
+        }
+        let Some(body) = self.body_of(r) else { return };
+        let (lv, av) = self.joint_follow_velocity(r, body);
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.set_linvel(rv(lv), true);
+            b.set_angvel(rv(av), true);
+        }
+    }
+
     /// A script set a part's CFrame: move its collider, or its whole assembly.
     /// `authored` (a write on this document, not a follow-the-other-document
     /// copy): the pose is script-owned this frame, so the assembly body's
@@ -3467,6 +3555,14 @@ impl Physics {
             Some(a) => {
                 let body_pose = target * pb.local.inverse();
                 let body = a.body;
+                // Before the mutable borrow: a joint-posed part takes its
+                // velocity from the joint's other side (read while it
+                // still stands), never from its own integration.
+                let follow = if authored {
+                    Some(self.joint_follow_velocity(r, body))
+                } else {
+                    None
+                };
                 if let Some(b) = self.world.bodies.get(body) {
                     let cur = xform(b.position());
                     let want = xform(&body_pose);
@@ -3475,9 +3571,9 @@ impl Physics {
                     {
                         b.set_position(body_pose, true);
                     }
-                    if authored {
-                        b.set_linvel(rv(Vec3::ZERO), true);
-                        b.set_angvel(rv(Vec3::ZERO), true);
+                    if let Some((lv, av)) = follow {
+                        b.set_linvel(rv(lv), true);
+                        b.set_angvel(rv(av), true);
                     }
                 }
             }
@@ -5836,6 +5932,56 @@ mod tests {
         assert!((rest - 1.0).abs() < 0.05 && (rest4 - 1.0).abs() < 0.05, "resting block held: {rest} {rest4}");
         let (always, _, _) = fall(2);
         assert_eq!(always, 0.0, "Always: the environment never steps");
+    }
+
+    /// A rig whose root is jointed to a part this world does not build (the
+    /// client's own character root, in `skip`) is FK-posed every frame; its
+    /// split assembly must take its velocity from the joint (zero: no body
+    /// on the other side), not accumulate gravity while the pose pass snaps
+    /// it back -- readers between the sim and the pose (a cutscene's
+    /// RenderStepped camera) watch it sink through the floor. The refresh
+    /// below forces the rebuild-seed path every frame (as rig claims do).
+    #[test]
+    fn joint_posed_rig_held_by_unbuilt_root_does_not_sink() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        for n in ["SpawnLocation", "Baseplate"] {
+            if let Some(spawn) = doc.find_named(ws, n) {
+                doc.dom.destroy(spawn);
+            }
+        }
+        let at = Vec3::new(0.0, 10.0, 0.0);
+        let s_root = doc.dom.insert(ws, part("Root", at, false));
+        let rig_root = doc.dom.insert(ws, part("RigRoot", at, false));
+        let limb = doc.dom.insert(ws, part("Limb", at, false));
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", Variant::Ref(s_root))
+                .with_property("Part1", Variant::Ref(rig_root)),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", Variant::Ref(rig_root))
+                .with_property("Part1", Variant::Ref(limb)),
+        );
+        let mut skip = HashSet::default();
+        skip.insert(s_root);
+        let mut physics = Physics::new_skipping(&mut doc, skip);
+        let pose = Variant::CFrame(Xform { pos: at, rot: Mat3::IDENTITY }.to_cframe());
+        for _ in 0..120 {
+            for r in [rig_root, limb] {
+                doc.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr("CFrame"), pose.clone());
+                doc.mark_prop(r, ustr("CFrame"));
+            }
+            physics.refresh([rig_root, limb]);
+            physics.sync(&mut doc);
+            physics.step(&mut doc, 1.0 / 60.0);
+        }
+        let y = |r| xform_of(&doc, r).unwrap().pos.y;
+        assert!(y(limb) > 9.0, "joint-posed limb sank to {}", y(limb));
+        assert!(y(rig_root) > 9.0, "rig root sank to {}", y(rig_root));
     }
 
     /// A hurried job (`PhysicsJob::hurry`) holds the environment still for the rest of its
