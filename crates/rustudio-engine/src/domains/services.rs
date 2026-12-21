@@ -768,7 +768,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("DeserializeInstance", "AssetService"),
     ("GetCreatorAssetID", "AssetService"),
     ("GetOpaqueContentMetadataMap", "AssetService"),
-    ("PromptCreateAssetAsync", "AssetService"),
     ("FindBinding", "AuroraScriptService"),
     ("FindBindings", "AuroraScriptService"),
     ("GetAllCollections", "AuroraScriptService"),
@@ -915,12 +914,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetPlatformFriends", "FriendService"),
     ("ExportMeshToGlbAsync", "GenerationService"),
     ("LoadModelFromGlbAsync", "GenerationService"),
-    ("CreateSolidPrimitive", "GeometryService"),
     ("HashMeshAsync", "GeometryService"),
     ("TranscodeMesh", "GeometryService"),
     ("TranscodeModel", "GeometryService"),
     ("GetClosestVisibleDialogToPosition", "GuiService"),
-    ("GetUIScaleMultiplier", "GuiService"),
     ("ClientRequestDataAsync", "HeapProfilerService"),
     ("ServerRequestDataAsync", "HeapProfilerService"),
     ("CreateWebStreamClientInternal", "HttpService"),
@@ -1164,7 +1161,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("CopyToClipboard", "StudioService"),
     ("GetBadgeConfigureUrl", "StudioService"),
     ("GetBadgeUploadUrl", "StudioService"),
-    ("GetPlaceIsPersistedToCloud", "StudioService"),
     ("GetResourceByCategory", "StudioService"),
     ("GetStartupAssetId", "StudioService"),
     ("GetStartupPluginId", "StudioService"),
@@ -2104,6 +2100,58 @@ fn float_arg(args: &MultiValue, i: usize) -> mlua::Result<f64> {
         Value::Integer(n) => Ok(n as f64),
         Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
         v => Err(rt_err(format!("Unable to cast {} to float", v.type_name()))),
+    }
+}
+
+fn bool_arg(args: &MultiValue, i: usize) -> mlua::Result<bool> {
+    match arg(args, i) {
+        Value::Boolean(b) => Ok(b),
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        v => Err(rt_err(format!("Unable to cast {} to bool", v.type_name()))),
+    }
+}
+
+fn str_arg(args: &MultiValue, i: usize) -> mlua::Result<String> {
+    match arg(args, i) {
+        Value::String(s) => Ok(s.to_str()?.to_string()),
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        v => Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
+    }
+}
+
+fn int64_arg(args: &MultiValue, i: usize) -> mlua::Result<i64> {
+    match arg(args, i) {
+        Value::Integer(n) => Ok(n),
+        Value::Number(n) => Ok(n as i64),
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        v => Err(rt_err(format!("Unable to cast {} to int64", v.type_name()))),
+    }
+}
+
+fn vec3_arg(args: &MultiValue, i: usize) -> mlua::Result<()> {
+    let v = arg(args, i);
+    match &v {
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        _ if opt_ud::<crate::ltypes::LVector3>(&v).is_some() => Ok(()),
+        _ => Err(rt_err(format!("Unable to cast {} to Vector3", v.type_name()))),
+    }
+}
+
+fn vec2_arg(args: &MultiValue, i: usize) -> mlua::Result<()> {
+    let v = arg(args, i);
+    match &v {
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        _ if opt_ud::<crate::ltypes::LVector2>(&v).is_some() || matches!(v, Value::Vector(_)) => Ok(()),
+        _ => Err(rt_err(format!("Unable to cast {} to Vector2", v.type_name()))),
+    }
+}
+
+fn cframe_arg(args: &MultiValue, i: usize) -> mlua::Result<()> {
+    let v = arg(args, i);
+    match &v {
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        _ if opt_ud::<crate::ltypes::LCFrame>(&v).is_some() => Ok(()),
+        _ => Err(rt_err(format!("Unable to cast {} to CFrame", v.type_name()))),
     }
 }
 
@@ -3841,6 +3889,428 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("GeometryService", "TranscodeModel") => {
             security::check_method_identity(lua, owner, name)?;
             opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        // ---------------------------------------------------- RunService (internal)
+        ("RunService", "GetControlAndVariantRolloutFlags") => {
+            security::check_method_identity(lua, owner, name)?;
+            // No experiment/control rollout is served to this client.
+            Ok(MultiValue::new())
+        }
+        ("RunService", "GetPhysicsStepId") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Integer(0))
+        }
+        ("RunService", "GetRobloxClientChannel") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(s(lua, "LIVE")?)
+        }
+        ("RunService", "GetTotalScriptPlusExecutionTime") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Number(0.0))
+        }
+        ("RunService", "Pause" | "Run" | "Stop" | "Reset") => {
+            // Studio play controls for plugins; a live client has no
+            // separate play state to switch.
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("RunService", "Set3dRenderingEnabled") => {
+            security::check_method_identity(lua, owner, name)?;
+            bool_arg(args, 1)?;
+            nothing()
+        }
+        ("RunService", "getThrottleFramerateEnabled") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Boolean(false))
+        }
+        ("RunService", "setThrottleFramerateEnabled") => {
+            security::check_method_identity(lua, owner, name)?;
+            bool_arg(args, 1)?;
+            nothing()
+        }
+        // ---------------------------------------------------- ContentProvider (internal)
+        ("ContentProvider", "GetDependencyContentIds") => {
+            security::check_method_identity(lua, owner, name)?;
+            let root = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            // Every distinct non-empty ContentId property in the subtree
+            // (the dependencies a loader would preload for this root).
+            let mut ids: Vec<String> = Vec::new();
+            {
+                let w = world(lua)?;
+                let d = w.d();
+                let mut refs = vec![root];
+                refs.extend(d.dom.descendants_of(root));
+                for r in refs {
+                    if let Some(inst) = d.dom.get_by_ref(r) {
+                        for (_, v) in &inst.properties {
+                            if let Variant::ContentId(c) = v {
+                                let cur = c.as_str();
+                                if !cur.is_empty() && !ids.iter().any(|x| x == cur) {
+                                    ids.push(cur.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let t = lua.create_table()?;
+            for (ix, id) in ids.iter().enumerate() {
+                t.set((ix + 1) as i64, s(lua, id)?)?;
+            }
+            ok(Value::Table(t))
+        }
+        ("ContentProvider", "GetFailedRequests" | "GetDetailedFailedRequests") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("ContentProvider", "SetBaseUrl") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            // The asset base URL is host-owned configuration; accepted
+            // and left unchanged.
+            nothing()
+        }
+        // ---------------------------------------------------- Players (LocalUser-internal)
+        ("Players", "CreateLocalPlayer") => {
+            security::check_method_identity(lua, owner, name)?;
+            let lp = {
+                let w = world(lua)?;
+                match w.d().prop(this, "LocalPlayer") {
+                    Some(Variant::Ref(p)) => Some(p),
+                    _ => None,
+                }
+            };
+            match lp {
+                Some(p) => ok(inst_value(lua, p)?),
+                None => ok(Value::Nil),
+            }
+        }
+        ("Players", "CreateThumbnailPlayer") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Nil)
+        }
+        ("Players", "ResetLocalPlayer") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        // ---------------------------------------------------- UserInputService (internal)
+        ("UserInputService", "GetDeviceLevel") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(enum_val(lua, "DeviceLevel", 1)?)
+        }
+        ("UserInputService", "GetDeviceType") => {
+            security::check_method_identity(lua, owner, name)?;
+            // Phone on Android, Desktop elsewhere (DeviceType).
+            ok(enum_val(lua, "DeviceType", if cfg!(target_os = "android") { 3 } else { 1 })?)
+        }
+        ("UserInputService", "GetPasteText") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(s(lua, "")?)
+        }
+        ("UserInputService", "SendAppUISizes") => {
+            security::check_method_identity(lua, owner, name)?;
+            vec2_arg(args, 1)?;
+            vec2_arg(args, 2)?;
+            vec2_arg(args, 3)?;
+            vec2_arg(args, 4)?;
+            nothing()
+        }
+        // ---------------------------------------------------- SoundService (internal)
+        ("SoundService", "BeginRecording") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Boolean(false))
+        }
+        ("SoundService", "EndRecording") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("SoundService", "InsertAsset") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::String(_) | Value::UserData(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to ContentId", v.type_name()))),
+            }
+            str_arg(args, 2)?;
+            match arg(args, 3) {
+                Value::Boolean(_) | Value::Nil => {}
+                v => return Err(rt_err(format!("Unable to cast {} to bool", v.type_name()))),
+            }
+            // The insert-into-selection editor flow has no counterpart
+            // here; no instances are produced.
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("SoundService", "OpenAttenuationCurveEditor" | "OpenDirectionalCurveEditor") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::Table(_) | Value::UserData(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Instances", v.type_name()))),
+            }
+            nothing()
+        }
+        // ---------------------------------------------------- HttpService (internal)
+        ("HttpService", "CreateWebStreamClientInternal") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "WebStreamClientType")?;
+            match arg(args, 2) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
+            }
+            ok(Value::Nil)
+        }
+        ("HttpService", "RequestAccessTokenScopesAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+            }
+            ok(Value::Nil)
+        }
+        // ---------------------------------------------------- PhysicsService (internal IK)
+        ("PhysicsService", "IkSolve" | "LocalIkSolve") => {
+            security::check_method_identity(lua, owner, name)?;
+            let part = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            {
+                let w = world(lua)?;
+                let is_part = w.d().dom.get_by_ref(part).is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), "BasePart"));
+                if !is_part { return Err(rt_err("Unable to cast value to BasePart")); }
+            }
+            cframe_arg(args, 2)?;
+            float_arg(args, 3)?;
+            float_arg(args, 4)?;
+            // No IK solver runs in this client; the call is validated
+            // and accepted without moving the part.
+            nothing()
+        }
+        // ---------------------------------------------------- TextChatService (universe chat)
+        ("TextChatService", "SendUniverseChatMessageAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            match arg(args, 2) {
+                Value::String(_) | Value::Nil => {}
+                v => return Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
+            }
+            ok(Value::Nil)
+        }
+        ("TextChatService", "SendUniverseChatPresetAsync" | "SendDictatedSpeechUniverseChatAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            ok(Value::Nil)
+        }
+        // ---------------------------------------------------- GuiService (internal)
+        ("GuiService", "GetClosestVisibleDialogToPosition") => {
+            security::check_method_identity(lua, owner, name)?;
+            vec3_arg(args, 1)?;
+            ok(Value::Nil)
+        }
+        // ---------------------------------------------------- LocalizationService (Studio prompts)
+        ("LocalizationService", "PromptDownloadGameTableToCSV") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            nothing()
+        }
+        ("LocalizationService", "PromptExportToCSVs" | "PromptImportFromCSVs") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("LocalizationService", "PromptUploadCSVToGameTable") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Nil)
+        }
+        // ---------------------------------------------------- ContextActionService (core-activate API)
+        ("ContextActionService", "BindCoreActivate") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "UserInputType")?;
+            match arg(args, 2) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+            }
+            nothing()
+        }
+        ("ContextActionService", "UnbindCoreActivate") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "UserInputType")?;
+            match arg(args, 2) {
+                Value::Integer(_) | Value::Number(_) | Value::UserData(_) | Value::Nil => {}
+                v => return Err(rt_err(format!("Unable to cast {} to KeyCode", v.type_name()))),
+            }
+            nothing()
+        }
+        ("ContextActionService", "GetInputContexts" | "GetInputSchemaKeyCodeTree") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        // ---------------------------------------------------- ScriptContext (internal reports)
+        ("ScriptContext", "CompressLuaApp" | "ReportLuaRequireCount") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("ScriptContext", "GetLuauHeapInstanceReferenceReport" | "GetLuauHeapMemoryReport") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        // ---------------------------------------------------- Stats (internal)
+        ("Stats", "GetPaginatedMemoryByTexture") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "TextureQueryType")?;
+            match arg(args, 2) {
+                Value::Integer(_) | Value::Number(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to int", v.type_name()))),
+            }
+            match arg(args, 3) {
+                Value::Integer(_) | Value::Number(_) => {}
+                Value::Nil => return Err(rt_err("Argument 3 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to int", v.type_name()))),
+            }
+            ok(Value::Table(lua.create_table()?))
+        }
+        // ---------------------------------------------------- Debris / StarterPlayer / LanguageService
+        ("Debris", "SetLegacyMaxItems") => {
+            security::check_method_identity(lua, owner, name)?;
+            bool_arg(args, 1)?;
+            nothing()
+        }
+        ("StarterPlayer", "ClearDefaults") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("LanguageService", "GetCapabilitiesUsedInPackageAsync") => {
+            match arg(args, 1) {
+                Value::Table(_) | Value::UserData(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Instances", v.type_name()))),
+            }
+            ok(Value::Table(lua.create_table()?))
+        }
+        // ---------------------------------------------------- AdService (rewarded ads)
+        ("AdService", "ShowRewardedVideoAdAtClientAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            // No ad inventory in this client: the show never becomes
+            // ready (ShowAdResult.AdNotReady).
+            ok(enum_val(lua, "ShowAdResult", 2)?)
+        }
+        // ---------------------------------------------------- InsertService (internal variants)
+        ("InsertService", "LoadAssetWithBytecodeAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::String(_) | Value::Buffer(_) | Value::UserData(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Content", v.type_name()))),
+            }
+            ok(Value::Nil)
+        }
+        ("InsertService", "LoadAssetWithFormat") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            str_arg(args, 2)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("InsertService", "LoadPackageAssetAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::String(_) | Value::UserData(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to ContentId", v.type_name()))),
+            }
+            ok(Value::Table(lua.create_table()?))
+        }
+        // ---------------------------------------------------- StudioService (plugin-facing)
+        ("StudioService", "AnimationIdSelected") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            nothing()
+        }
+        ("StudioService", "CopyToClipboard") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            // No clipboard bridge in the client; the copy is accepted
+            // and dropped.
+            nothing()
+        }
+        ("StudioService", "GetBadgeConfigureUrl" | "GetBadgeUploadUrl" | "GetStartupAssetId" | "GetStartupPluginId" | "GetTermsOfUseUrl") => {
+            security::check_method_identity(lua, owner, name)?;
+            if name == "GetBadgeConfigureUrl" {
+                int64_arg(args, 1)?;
+            }
+            ok(s(lua, "")?)
+        }
+        ("StudioService", "GetResourceByCategory") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("StudioService", "HasInternalPermission" | "IsPluginInstalled" | "IsPluginUpToDate") => {
+            security::check_method_identity(lua, owner, name)?;
+            if name != "HasInternalPermission" {
+                int64_arg(args, 1)?;
+            }
+            if name == "IsPluginUpToDate" {
+                int64_arg(args, 2)?;
+            }
+            ok(Value::Boolean(false))
+        }
+        ("StudioService", "OpenInBrowser_DONOTUSE") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            nothing()
+        }
+        ("StudioService", "SetPluginEnabled") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            bool_arg(args, 2)?;
+            nothing()
+        }
+        ("StudioService", "ShowPublishToRoblox" | "UpdatePluginManagement") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("StudioService", "TryInstallPlugin") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            int64_arg(args, 2)?;
+            nothing()
+        }
+        ("StudioService", "UninstallPlugin") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            nothing()
+        }
+        ("StudioService", "GizmoRaycast") => {
+            security::check_method_identity(lua, owner, name)?;
+            vec3_arg(args, 1)?;
+            vec3_arg(args, 2)?;
+            match arg(args, 3) {
+                Value::UserData(_) => {}
+                Value::Nil => return Err(rt_err("Argument 3 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to RaycastParams", v.type_name()))),
+            }
+            // No hit: the editor viewport raycast has no client result.
+            ok(Value::Nil)
+        }
+        ("StudioService", "PromptImportFile" | "PromptImportFileAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+            }
+            ok(Value::Nil)
+        }
+        ("StudioService", "PromptImportFiles" | "PromptImportFilesAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+            }
             ok(Value::Table(lua.create_table()?))
         }
         (owner, name) if gated::GATED_INERT.iter().any(|(c, m, _, _)| *c == owner && *m == name) => {
