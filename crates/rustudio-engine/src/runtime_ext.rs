@@ -9,6 +9,17 @@ use rbx_dom_weak::types::Tags;
 
 use super::*;
 
+/// A warning carrying the calling script's stack, as every Roblox warning
+/// does (the server's `StarterGui:SetCore must be called from a local
+/// script.` arrives with one). Goes through the library's output sink so
+/// the frame formatting lives in one place.
+fn warn_stack(lua: &Lua, msg: &str) -> mlua::Result<()> {
+    let f: mlua::Function = lua.globals().get("rs_output")?;
+    let debug: mlua::Table = lua.globals().get("debug")?;
+    let tb: Value = debug.get::<_, mlua::Function>("traceback")?.call((Value::Nil, 2))?;
+    f.call::<()>(("warn_stack", msg.to_string(), tb, 0))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundCmd {
     Play,
@@ -5341,6 +5352,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             lua.create_userdata(LVector2(glam::Vec2::new(v[0], v[1])))?,
         )));
     }
+    if class == "Workspace" && key == "DistributedGameTime" {
+        let w = world(lua)?;
+        let v = if w.mode == RunMode::Edit { 0.0 } else { w.dgt };
+        return Ok(Some(Value::Number(v)));
+    }
     if doc::is_a(class, "Mouse") {
         let inp = world(lua)?.input.clone();
         let hit = inp.mouse_hit.unwrap_or(Xform {
@@ -5784,24 +5800,62 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if let Value::String(k) = arg(args, 1) {
                 if let Ok(ks) = k.to_str() {
                     let ks = ks.to_string();
-                    if ks == "TopbarEnabled" {
-                        let on = matches!(arg(args, 2), Value::Boolean(true));
-                        world(lua)?.topbar_off = !on;
+                    // The value is cast first — copied as a BindableEvent
+                    // argument is, a cyclic table raising — then the side
+                    // is checked, then the name (measured on clients).
+                    let val: Value = match lua.globals().get::<Function>("__rs_setcore_prepare") {
+                        Ok(f) => f.call((ks.clone(), arg(args, 2)))?,
+                        Err(_) => arg(args, 2),
+                    };
+                    if world(lua)?.side == Side::Server {
+                        warn_stack(
+                            lua,
+                            "StarterGui:SetCore must be called from a local script.",
+                        )?;
+                        return none();
                     }
+                    // TopbarEnabled is ours: only a boolean changes it
+                    // (any other value changes nothing, as on a client).
+                    if ks == "TopbarEnabled" {
+                        match &val {
+                            Value::Boolean(true) => world(lua)?.topbar_off = false,
+                            Value::Boolean(false) => world(lua)?.topbar_off = true,
+                            _ => {}
+                        }
+                    }
+                    let mut registered = ks == "TopbarEnabled";
+                    let mut handled = false;
                     if let Ok(f) = lua.globals().get::<Function>("__rs_core_set_core") {
-                        if f.call::<bool>((ks.clone(), arg(args, 2)))? {
-                            return none();
+                        if f.call::<bool>((ks.clone(), val.clone()))? {
+                            handled = true;
+                            registered = true;
                         }
                     }
-                    if ks == "TopbarEnabled" {
-                        let on = matches!(arg(args, 2), Value::Boolean(true));
+                    if !handled
+                        && (ks == "TopbarEnabled"
+                            || matches!(
+                                ks.as_str(),
+                                "ChatActive"
+                                    | "ChatBarDisabled"
+                                    | "ChatMakeSystemMessage"
+                                    | "ChatWindowPosition"
+                                    | "ChatWindowSize"
+                            ))
+                    {
                         if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
-                            let _ = f.call::<()>((ks, Value::Boolean(on)));
+                            let pc_val = if ks == "TopbarEnabled" {
+                                Value::Boolean(!world(lua)?.topbar_off)
+                            } else {
+                                val
+                            };
+                            let _ = f.call::<()>((ks.clone(), pc_val));
                         }
-                    } else if ks.starts_with("Chat") {
-                        if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
-                            let _ = f.call::<()>((ks, arg(args, 2)));
-                        }
+                        registered = true;
+                    }
+                    if !registered {
+                        return Err(rt_err(format!(
+                            "SetCore: {ks} has not been registered by the CoreScripts"
+                        )));
                     }
                 }
             }
@@ -6479,9 +6533,17 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             // type agrees with it (else false). Get reads the type's own
             // entry, All included.
             if world(lua)?.side != Side::Client {
-                return Err(rt_err(format!(
-                    "StarterGui:{name} must be called from a local script."
-                )));
+                // On a server both warn and do nothing (Get answers false),
+                // measured on clients and servers alike.
+                warn_stack(
+                    lua,
+                    &format!("StarterGui:{name} must be called from a local script."),
+                )?;
+                return if name == "GetCoreGuiEnabled" {
+                    one(Value::Boolean(false))
+                } else {
+                    none()
+                };
             }
             // The item, its name or its value, as Roblox's enum arguments
             // (an admin script's console: `GetCoreGuiEnabled("Chat")`).
@@ -6858,13 +6920,20 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     if ks == "TopbarEnabled" {
                         return one(Value::Boolean(!world(lua)?.topbar_off));
                     }
-                    if ks.starts_with("Chat") {
+                    if matches!(
+                        ks.as_str(),
+                        "ChatActive" | "ChatBarDisabled" | "ChatWindowPosition" | "ChatWindowSize"
+                    ) {
                         if let Ok(f) = lua.globals().get::<Function>("__rs_pc_get_core") {
-                            if let Ok(v) = f.call::<Value>(ks) {
+                            if let Ok(v) = f.call::<Value>(ks.clone()) {
                                 return one(v);
                             }
                         }
+                        return one(Value::Nil);
                     }
+                    return Err(rt_err(format!(
+                        "GetCore: {ks} has not been registered by the CoreScripts"
+                    )));
                 }
             }
             one(Value::Nil)

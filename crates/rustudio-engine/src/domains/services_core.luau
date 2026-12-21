@@ -197,6 +197,22 @@ M["StarterGui.RegisterGetCore"] = function(self, name, fn)
 	get_core_ident[k] = rs.identity()
 end
 
+-- The switches Roblox's own CoreScripts register from the start (measured
+-- on a client): SetCore keeps the value, GetCore reads it back. Unset
+-- reads nil -- the client's initial value is its CoreScript's, which we do
+-- not model. ResetButtonCallback takes a function, which the cast below
+-- passes through uncopied.
+local core_switches = {}
+local function core_switch(name)
+	set_core_handlers[name] = function(v) core_switches[name] = v end
+	get_core_handlers[name] = function() return core_switches[name] end
+end
+core_switch("PointsNotificationsActive")
+core_switch("BadgesNotificationsActive")
+core_switch("AvatarContextMenuEnabled")
+core_switch("DevConsoleVisible")
+core_switch("ResetButtonCallback")
+
 -- SetCore values cross into CoreScript code the way Bindable arguments
 -- do: tables are copied without metatables and raw functions are dropped,
 -- so a game script can't hand a CoreScript a metatable or function that
@@ -221,14 +237,41 @@ local function bindable_copy(v, seen, depth)
 	return out
 end
 
+-- SetCore's value cast, before the name is looked at (measured): copied
+-- as a BindableEvent argument is, except a table that contains itself
+-- raises "tables cannot be cyclic" where bindable_copy would silently
+-- share the copy. ResetButtonCallback's value is a function, passed
+-- through as-is.
+local function setcore_check_cycles(v, path)
+	if type(v) ~= "table" then return end
+	if path[v] then error("tables cannot be cyclic", 0) end
+	path[v] = true
+	for k, x in next, v do
+		setcore_check_cycles(k, path)
+		setcore_check_cycles(x, path)
+	end
+	path[v] = nil
+end
+
+function __rs_setcore_prepare(name, val)
+	if name == "ResetButtonCallback" then return val end
+	setcore_check_cycles(val, {})
+	return bindable_copy(val, {}, 0)
+end
+
 function __rs_core_set_core(name, val)
 	local h = set_core_handlers[name]
 	if h == nil then return false end
-	val = bindable_copy(val, {}, 0)
 	if type(h) == "function" then
 		-- Its own thread, at the registrant's identity: the handler's frames
-		-- are never on the calling game script's stack.
-		rs_spawn_with_identity("SetCore:" .. name, set_core_identity[name] or (rs_identity and rs_identity()), h, val)
+		-- are never on the calling game script's stack. A handler error is
+		-- logged, never raised to the caller (measured).
+		rs_spawn_with_identity("SetCore:" .. name, set_core_identity[name] or (rs_identity and rs_identity()), function(v)
+			local ok, err = pcall(h, v)
+			if not ok then
+				warn("SetCore: Unexpected error while invoking callback: " .. tostring(err))
+			end
+		end, val)
 	elseif typeof(h) == "Instance" and h:IsA("BindableEvent") then
 		h:Fire(val)
 	end

@@ -2165,7 +2165,10 @@ function set_core(key, val)
 		topbar_enabled = not not val
 		if topbar_gui then topbar_gui.Enabled = topbar_enabled end
 	elseif key == "ChatActive" then
-		set_chat_visible(val)
+		-- The copy GetCore reads lands only when the deferred queue
+		-- reaches this SetCore (measured), so park it and apply there.
+		local pending = val
+		task.defer(function() set_chat_visible(pending) end)
 	elseif key == "ChatBarDisabled" then
 		chat_bar_disabled = not not val
 	elseif key == "ChatMakeSystemMessage" and type(val) == "table" then

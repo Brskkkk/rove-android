@@ -205,6 +205,10 @@ pub struct World {
     /// lifecycle and property changes replicate over `ID_DATA`.
     pub replicated_right_grips: HashSet<Ref>,
     pub time: f64,
+    /// Workspace.DistributedGameTime: the frame's simulated time, taken as
+    /// the frame passes PreSimulation (see Runtime::step). A script write
+    /// parks its value here until the next step's advance overwrites it.
+    pub dgt: f64,
     /// Waits and delays also come due by wall time, as Roblox's scheduler
     /// counts them: Roblox caps the game's frame step at 1/15 s (time(),
     /// animations) but not waits (Studio 0.746 at 4 fps: delay(1) fired at
@@ -937,6 +941,7 @@ impl World {
             outbox: Vec::new(),
             replicated_right_grips: HashSet::new(),
             time: 0.0,
+            dgt: 0.0,
             realtime: false,
             events: Vec::new(),
             now: Vec::new(),
@@ -5123,7 +5128,23 @@ fn newindex_routed(
     } else {
         None
     };
-    let mut v = lua_to_variant(key, &value, ty, enum_name, existing.as_ref())?;
+    let mut v = if class == "Workspace" && canon == "DistributedGameTime" && !value.is_nil() {
+        // DistributedGameTime's setter coerces what is not a number to 0
+        // (measured: "x" and true both read back 0), where a plain double
+        // property rejects the assignment.
+        Variant::Float64(match &value {
+            Value::Number(n) => *n,
+            Value::Integer(n) => *n as f64,
+            Value::String(s) => s
+                .to_str()
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .unwrap_or(0.0),
+            _ => 0.0,
+        })
+    } else {
+        lua_to_variant(key, &value, ty, enum_name, existing.as_ref())?
+    };
     // ProximityPromptService's indicator setter clamps to [0, 64]. The
     // full-prompt cap deliberately keeps the raw integer.
     clamp_prompt_service_write(class, canon, &mut v);
@@ -5188,6 +5209,11 @@ fn newindex_routed(
                 }
             }
             return Ok(());
+        }
+    }
+    if class == "Workspace" && canon == "DistributedGameTime" {
+        if let Variant::Float64(x) = v {
+            world(lua)?.dgt = x;
         }
     }
     let enabling = canon == "Disabled"
@@ -6968,6 +6994,14 @@ function __rs_member_check(self, class, name)
 end
 local member = __rs_member_check
 function __rs_lua_methods.WaitForChild(self, name, timeout)
+    -- Studio validates the timeout before looking anything up: a number
+    -- that is not greater than 0 (0, a negative, NaN — NaN fails the
+    -- comparison too) raises, even when the child is already there. A
+    -- non-number timeout is no timeout at all.
+    if type(timeout) == "number" and not (timeout > 0) then
+        error("illegal argument #2 (timeOut must be greater than 0)", 2)
+    end
+    if type(timeout) ~= "number" then timeout = nil end
     local c = self:FindFirstChild(name)
     if c then return c end
     -- Studio names the instance as it was at the call (a test place's
@@ -8550,6 +8584,28 @@ impl Runtime {
             w.time += dt;
             (w.time, w.realtime)
         };
+        // DistributedGameTime takes the frame's simulated time as the frame
+        // passes PreSimulation — here, before this frame's PostSimulation,
+        // Heartbeat and task resumptions dispatch below; the PreAnimation /
+        // Stepped / PreSimulation handlers the host already dispatched read
+        // last frame's value. The server stores it (Changed fires every
+        // step, a same-value write firing nothing); a client's advances
+        // silently, its Changed firing only on a script write. Edit reads 0.
+        {
+            let mut server_ws: Option<Ref> = None;
+            if let Some(mut w) = lua.app_data_mut::<World>() {
+                if w.mode != RunMode::Edit {
+                    w.dgt = now;
+                    if w.side == Side::Server {
+                        let d = w.d();
+                        server_ws = d.find_child(d.dom.root_ref(), "Workspace");
+                    }
+                }
+            }
+            if let Some(ws) = server_ws {
+                let _ = store_prop(lua, ws, "DistributedGameTime", Variant::Float64(now));
+            }
+        }
         // RUSTUDIO_FIXED_DT Play (test runs): no wall clock in what resumes when.
         let fixed_step = !realtime && fixed_dt_env();
         if let Ok(mut s) = sched(lua) {
@@ -15535,6 +15591,207 @@ mod weld_offset_tests {
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "NAT"), "55", "{out:?}");
+    }
+
+    #[test]
+    fn wait_for_child_timeout_validation() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let s = d.dom.insert(
+            pg,
+            InstanceBuilder::new("LocalScript").with_property(
+                "Source",
+                r#"
+                    local ok1, e1 = pcall(function() return workspace:WaitForChild("Camera", 0) end)
+                    assert(not ok1 and string.find(tostring(e1), "illegal argument #2 (timeOut must be greater than 0)", 1, true), tostring(e1))
+                    local ok2 = pcall(function() return workspace:WaitForChild("NopeNever", 0/0) end)
+                    assert(not ok2)
+                    local ok3 = pcall(function() return workspace:WaitForChild("NopeNever", -1) end)
+                    assert(not ok3)
+                    assert(workspace:WaitForChild("Camera", "soon") ~= nil)
+                    print("WFC_OK")
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        let out = w.output;
+        assert!(out.iter().any(|(_, l)| l.contains("WFC_OK")), "{out:?}");
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn distributed_game_time_advances_and_coerces() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let s = d.dom.insert(
+            pg,
+            InstanceBuilder::new("LocalScript").with_property(
+                "Source",
+                r#"
+                    local ws = workspace
+                    local changed = 0
+                    ws:GetPropertyChangedSignal("DistributedGameTime"):Connect(function() changed += 1 end)
+                    local t0 = ws.DistributedGameTime
+                    task.wait()
+                    local t1 = ws.DistributedGameTime
+                    assert(t1 > t0, t0 .. " -> " .. t1)
+                    assert(changed == 0, "client advance fired Changed " .. changed .. "x")
+                    ws.DistributedGameTime = 42.5
+                    assert(ws.DistributedGameTime == 42.5)
+                    task.wait()
+                    assert(changed >= 1, "script write fired " .. changed)
+                    ws.DistributedGameTime = "x"
+                    assert(ws.DistributedGameTime == 0)
+                    ws.DistributedGameTime = true
+                    assert(ws.DistributedGameTime == 0)
+                    print("DGT_OK")
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..5 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        let out = w.output;
+        assert!(out.iter().any(|(_, l)| l.contains("DGT_OK")), "{out:?}");
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn distributed_game_time_server_fires_changed_each_step() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+                    local changed = 0
+                    workspace:GetPropertyChangedSignal("DistributedGameTime"):Connect(function() changed += 1 end)
+                    task.wait()
+                    task.wait()
+                    assert(changed >= 2, "changed=" .. changed)
+                    print("DGT_SRV_OK")
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..6 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        let out = w.output;
+        assert!(out.iter().any(|(_, l)| l.contains("DGT_SRV_OK")), "{out:?}");
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn set_core_registration_contract() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let s = d.dom.insert(
+            pg,
+            InstanceBuilder::new("LocalScript").with_property(
+                "Source",
+                r#"
+                    local sg = game:GetService("StarterGui")
+                    local ok1, e1 = pcall(function() return sg:GetCore("NopeCoreName") end)
+                    assert(not ok1 and string.find(tostring(e1), "GetCore: NopeCoreName has not been registered by the CoreScripts", 1, true), tostring(e1))
+                    local ok2, e2 = pcall(function() sg:SetCore("NopeCoreName", 1) end)
+                    assert(not ok2 and string.find(tostring(e2), "SetCore: NopeCoreName has not been registered by the CoreScripts", 1, true), tostring(e2))
+                    local cyc = {}
+                    cyc.me = cyc
+                    local ok3, e3 = pcall(function() sg:SetCore("NopeCoreName", cyc) end)
+                    assert(not ok3 and string.find(tostring(e3), "tables cannot be cyclic", 1, true), tostring(e3))
+                    sg:SetCore("TopbarEnabled", false)
+                    assert(sg:GetCore("TopbarEnabled") == false)
+                    sg:SetCore("TopbarEnabled", "x")
+                    assert(sg:GetCore("TopbarEnabled") == false)
+                    sg:SetCore("PointsNotificationsActive", false)
+                    assert(sg:GetCore("PointsNotificationsActive") == false)
+                    print("SETCORE_OK")
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        let out = w.output;
+        assert!(out.iter().any(|(_, l)| l.contains("SETCORE_OK")), "{out:?}");
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn set_core_on_the_server_warns_and_does_nothing() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+                    local sg = game:GetService("StarterGui")
+                    sg:SetCore("TopbarEnabled", false)
+                    assert(sg:GetCore("TopbarEnabled") == true)
+                    assert(sg:GetCoreGuiEnabled(Enum.CoreGuiType.Chat) == false)
+                    sg:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false)
+                    print("SETCORE_SRV_OK")
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        assert!(!w.topbar_off, "a server SetCore changed the top bar switch");
+        let out = w.output;
+        assert!(out.iter().any(|(_, l)| l.contains("SETCORE_SRV_OK")), "{out:?}");
+        assert!(
+            out.iter().any(|(l, m)| *l == Level::Warn
+                && m.contains("StarterGui:SetCore must be called from a local script.")),
+            "{out:?}"
+        );
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
     }
 
     #[test]
