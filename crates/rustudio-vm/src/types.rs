@@ -193,6 +193,14 @@ impl Debug {
             .expect("stack frame has no Lua function")
     }
 
+    /// The frame's Lua function, if it has one (C frames have none): the
+    /// non-panicking counterpart of [`Debug::function`] for stack walks
+    /// that must skip C frames (e.g. `running_script`, which can be
+    /// reached from Rust-originated stores with only C frames below).
+    pub fn lua_function(&self) -> Option<Function> {
+        self.function.clone()
+    }
+
     pub fn source(&self) -> DebugSource<'_> {
         DebugSource {
             source: self.source.as_deref().map(std::borrow::Cow::Borrowed),

@@ -5221,7 +5221,12 @@ fn script_of_function(f: &Function) -> Option<Ref> {
 /// printidentity asset id).
 pub fn running_script(lua: &Lua) -> Option<Ref> {
     for level in 0..32 {
-        match lua.inspect_stack(level, |d| script_of_function(&d.function())) {
+        // `lua_function`, not `function`: a Rust-originated call (a host
+        // store with only C frames on the stack) has frames with no Lua
+        // function, and `function()` panics on those (mlua backend).
+        match lua.inspect_stack(level, |d| {
+            d.lua_function().and_then(|f| script_of_function(&f))
+        }) {
             Some(Some(r)) => return Some(r),
             Some(None) => {}
             None => break,
