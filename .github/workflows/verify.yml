@@ -1,0 +1,66 @@
+name: Verify (cargo-antt)
+
+# Formal verification of the pure helpers in crates/rustudio-verify with
+# cargo-antt (Charon + Aeneas + Anthropic's AnTT kernel, ported from
+# rattle): kernel-checked proofs of the #[cfg_attr(antt, ...)] contracts,
+# erased in normal builds. The scan itself takes seconds; the first run
+# builds the pinned toolchain (OCaml/Aeneas) via cargo-antt's install.sh
+# and caches the whole tools/cargo-antt checkout (keyed by the pinned
+# upstream commit) so later runs go straight to the scan.
+on:
+  push:
+    paths:
+      - 'crates/rustudio-verify/**'
+      - '.github/workflows/verify.yml'
+  pull_request:
+    paths:
+      - 'crates/rustudio-verify/**'
+      - '.github/workflows/verify.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  antt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgmp-dev rsync pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore cargo-antt + toolchain cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: tools/cargo-antt
+          key: cargo-antt-e9223cce2a0d986cec6e8a02da6cd13910db81fb-v1
+
+      - name: Install verification toolchain (first run)
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          OPAMJOBS: "4"
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          git clone --quiet https://github.com/GavinRay97/cargo-antt tools/cargo-antt
+          git -C tools/cargo-antt checkout --quiet e9223cce2a0d986cec6e8a02da6cd13910db81fb
+          cd tools/cargo-antt && ./install.sh
+
+      - name: Unit tests (normal build; contracts erased)
+        run: cargo test --manifest-path crates/rustudio-verify/Cargo.toml
+
+      - name: Verify contracts (cargo antt)
+        working-directory: tools/cargo-antt
+        run: |
+          export PATH="$PWD:$PATH"
+          cargo antt --crate "$GITHUB_WORKSPACE/crates/rustudio-verify"
+          echo "--- verified.json ---"
+          cat "$GITHUB_WORKSPACE/crates/rustudio-verify/target/antt/verified.json" 2>/dev/null \
+            || find "$GITHUB_WORKSPACE/crates/rustudio-verify" -name verified.json -exec cat {} +

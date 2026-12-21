@@ -1,0 +1,14 @@
+[package]
+name = "rustudio-verify"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Pilot crate for cargo-antt contract verification (the Verify workflow). Not a workspace member yet."
+
+# Standalone on purpose (pilot): the main workspace builds with --locked,
+# and folding this crate in needs a Cargo.lock update from a real cargo
+# run. Until then the Verify workflow builds/tests/scans it standalone.
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(antt)'] }
