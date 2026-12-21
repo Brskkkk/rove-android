@@ -82,7 +82,15 @@ jobs:
           # empty scan is refused ("no verified entry points").
           for crate in crates/rustudio-verify crates/rustudio-core; do
             echo "=== cargo antt: $crate ==="
-            cargo antt --crate "$GITHUB_WORKSPACE/$crate"
+            log="$RUNNER_TEMP/antt.log"
+            if cargo antt --crate "$GITHUB_WORKSPACE/$crate" >"$log" 2>&1; then
+              cat "$log"
+            else
+              cat "$log"
+              grep -iE "error|unsupported|refused|failed|panic" "$log" | tail -15 \
+                | sed 's/^/::error::/' || true
+              exit 1
+            fi
             echo "--- $crate verified.json ---"
             cat "$GITHUB_WORKSPACE/$crate/target/antt/verified.json" 2>/dev/null \
               || find "$GITHUB_WORKSPACE/$crate" -name verified.json -exec cat {} +

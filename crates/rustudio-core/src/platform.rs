@@ -141,7 +141,10 @@ pub fn low_memory() -> bool {
         // MemAvailable includes reclaimable caches and is reported in KiB.
         available_ram_mb().is_some_and(|available_mb| available_mb < 256)
     }
-    #[cfg(any(not(any(windows, target_os = "linux", target_os = "android")), antt))]
+    #[cfg(any(
+        all(windows, antt),
+        not(any(windows, target_os = "linux", target_os = "android"))
+    ))]
     {
         false
     }
