@@ -53,24 +53,24 @@ impl MemoryTier {
     /// (`.github/workflows/verify.yml`, ghost model in
     /// `src/verification/model.rs`). Erased in normal builds.
     #[cfg_attr(antt, antt::verify)]
-    #[cfg_attr(antt, antt::ensures(result == tier_of(android, ptr_width_32, total_ram_mb, low_ram_flag)))]
+    #[cfg_attr(antt, antt::ensures(tier_view(result) == tier_of(android, ptr32, ram, low)))]
     fn classify_signals(
         android: bool,
-        ptr_width_32: bool,
-        total_ram_mb: Option<u64>,
-        low_ram_flag: bool,
+        ptr32: bool,
+        ram: Option<u64>,
+        low: bool,
     ) -> Self {
-        if low_ram_flag || ptr_width_32 {
+        if low || ptr32 {
             return Self::UltraLow;
         }
         if android {
-            return match total_ram_mb {
+            return match ram {
                 Some(mb) if mb <= 3600 => Self::UltraLow,
                 Some(mb) if mb <= 6400 => Self::Low,
                 _ => Self::Standard,
             };
         }
-        match total_ram_mb {
+        match ram {
             Some(mb) if mb <= 4096 => Self::Low,
             Some(mb) if mb <= 8192 => Self::Standard,
             _ => Self::High,
@@ -78,7 +78,7 @@ impl MemoryTier {
     }
 
     #[cfg_attr(antt, antt::verify)]
-    #[cfg_attr(antt, antt::ensures(result == constrained(self)))]
+    #[cfg_attr(antt, antt::ensures(result == constrained(tier_view(self))))]
     pub fn is_constrained(self) -> bool {
         matches!(self, Self::UltraLow | Self::Low)
     }

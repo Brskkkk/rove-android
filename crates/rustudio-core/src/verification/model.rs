@@ -5,42 +5,51 @@
 // independently, so the kernel checks the implementation against it
 // rather than against itself. (Frontend subset: one top-level match on
 // the parameters generates the clauses; no `||`, no nested matches, no
-// guards; ghost numbers are Nat, matching the exec u64s' AnTT type.)
+// guards; ghost numbers are Nat, matching the exec u64s' AnTT type.
+// Specs live in their own module and cannot name exec types — the exec
+// MemoryTier reaches the model through `tier_view` in views.rs.)
+
+enum Tier {
+    UltraLow,
+    Low,
+    Standard,
+    High,
+}
 
 #[spec]
-fn tier_of(android: bool, ptr32: bool, ram: Option<Nat>, low: bool) -> rust::MemoryTier {
+fn tier_of(android: bool, ptr32: bool, ram: Option<Nat>, low: bool) -> Tier {
     match (low, ptr32, android, ram) {
-        (true, _, _, _) => rust::MemoryTier::UltraLow,
-        (false, true, _, _) => rust::MemoryTier::UltraLow,
+        (true, _, _, _) => UltraLow,
+        (false, true, _, _) => UltraLow,
         (false, false, true, Some(mb)) => {
             if mb <= 3600 {
-                rust::MemoryTier::UltraLow
+                UltraLow
             } else if mb <= 6400 {
-                rust::MemoryTier::Low
+                Low
             } else {
-                rust::MemoryTier::Standard
+                Standard
             }
         }
-        (false, false, true, None) => rust::MemoryTier::Standard,
+        (false, false, true, None) => Standard,
         (false, false, false, Some(mb)) => {
             if mb <= 4096 {
-                rust::MemoryTier::Low
+                Low
             } else if mb <= 8192 {
-                rust::MemoryTier::Standard
+                Standard
             } else {
-                rust::MemoryTier::High
+                High
             }
         }
-        (false, false, false, None) => rust::MemoryTier::High,
+        (false, false, false, None) => High,
     }
 }
 
 #[spec]
-fn constrained(t: rust::MemoryTier) -> bool {
+fn constrained(t: Tier) -> bool {
     match t {
-        rust::MemoryTier::UltraLow => true,
-        rust::MemoryTier::Low => true,
-        rust::MemoryTier::Standard => false,
-        rust::MemoryTier::High => false,
+        UltraLow => true,
+        Low => true,
+        Standard => false,
+        High => false,
     }
 }
