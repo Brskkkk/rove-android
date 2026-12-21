@@ -655,7 +655,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 }
             };
             if let Some(lp) = lp {
-                let w = world(lua)?;
+                let mut w = world(lua)?;
                 if user_id != 0 {
                     w.dm()
                         .set_prop_live(lp, rbx_dom_weak::ustr("UserId"), Variant::Int64(user_id));
