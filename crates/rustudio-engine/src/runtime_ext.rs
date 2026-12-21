@@ -14,7 +14,21 @@ use super::*;
 /// script.` arrives with one). Goes through the library's output sink so
 /// the frame formatting lives in one place.
 fn warn_stack(lua: &Lua, msg: &str) -> mlua::Result<()> {
-    let f: mlua::Function = lua.globals().get("rs_output")?;
+    let f: mlua::Function = match lua.named_registry_value("rs_output") {
+        Ok(f) => f,
+        Err(_) => match lua.globals().get("rs_output") {
+            Ok(f) => f,
+            Err(_) => {
+                // No output sink registered (a bare Lua state): record
+                // the warning directly rather than failing the caller
+                // (a server SetCore must warn, not error).
+                if let Ok(mut w) = world(lua) {
+                    w.output.push((Level::Warn, msg.to_string()));
+                }
+                return Ok(());
+            }
+        },
+    };
     let debug: mlua::Table = lua.globals().get("debug")?;
     let tb: Value = debug.get::<mlua::Function>("traceback")?.call((Value::Nil, 2))?;
     f.call::<()>(("warn_stack", msg.to_string(), tb, 0))

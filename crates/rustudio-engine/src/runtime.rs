@@ -4837,6 +4837,28 @@ fn newindex_routed(
         }
         return Ok(());
     }
+    // Workspace.DistributedGameTime: Studio's setter coerces what is not a
+    // number to 0 ("x" and true read back 0) where a plain double property
+    // rejects the assignment, and the value lives in World::dgt, which the
+    // frame step overwrites each frame -- a plain store reads back the
+    // step's value, not the write's. Nil falls through to the generic
+    // path (which rejects it, as a double must). Changed fires from
+    // store_prop.
+    if class == "Workspace" && key == "DistributedGameTime" && !value.is_nil() {
+        let x = match &value {
+            Value::Number(n) => *n,
+            Value::Integer(n) => *n as f64,
+            Value::String(s) => s
+                .to_str()
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .unwrap_or(0.0),
+            _ => 0.0,
+        };
+        world(lua)?.dgt = x;
+        store_prop(lua, r, "DistributedGameTime", Variant::Float64(x))?;
+        return Ok(());
+    }
     // The old FontSize enum ("Size28", Enum.FontSize.Size28) is TextSize in
     // Roblox: setting one sets the other.
     if key == "FontSize" && matches!(class, "TextLabel" | "TextButton" | "TextBox") {
@@ -7007,6 +7029,17 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
     -- Studio names the instance as it was at the call (a test place's
     -- CharacterAdded handler: 'Player:WaitForChild("Torso")', unparented).
     local start, warned, full = os.clock(), false, self:GetFullName()
+    -- The timeout and the warning run on the scheduler's clock
+    -- (elapsedTime), widened by the CPU clock so a hitch cannot delay
+    -- them past Studio's: virtual time races ahead of os.clock when the
+    -- host steps frames (in tests a 0.05s timeout never fired: the
+    -- poller woke every frame but the CPU clock had barely moved), and
+    -- the two track each other on device.
+    local vstart = elapsedTime and elapsedTime() or 0
+    local function waited()
+        local v = elapsedTime and elapsedTime() or vstart
+        return math.max(os.clock() - start, v - vstart)
+    end
     -- Studio's warning names the script line that waits, not this prelude.
     local lvl, src, line = 2, nil, nil
     repeat
@@ -7044,8 +7077,8 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
         coroutine.yield()
         c = self:FindFirstChild(name)
         if c then break end
-        if timeout and os.clock() - start >= timeout then break end
-        if not timeout and not warned and os.clock() - start >= 5 then
+        if timeout and waited() >= timeout then break end
+        if not timeout and not warned and waited() >= 5 then
             warned = true
             rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. tostring(name) .. "\")'", debug.traceback(nil, 2), line)
         end
@@ -7674,6 +7707,9 @@ impl Runtime {
                 .inspect(|_| signal_timing::flush_immediate(lua))
             })?;
         lua.set_named_registry_value("rustudio_shared", self.shared.clone())?;
+        // runtime_ext's warn_stack reads the output sink from here: it is
+        // a prelude upvalue, never a global a script could call.
+        lua.set_named_registry_value("rs_output", rs_output.clone())?;
         let (rs_index_raw, rs_newindex_raw) = (rs_index.clone(), rs_newindex.clone());
         security::install_globals(lua)?;
         let (inst_index, inst_newindex, wrap): (Function, Function, Function) =
@@ -15905,10 +15941,14 @@ mod weld_offset_tests {
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(d, RunMode::Play));
         rt.bind_globals().unwrap();
-        rt.run_script(s);
-        for _ in 0..3 {
-            rt.step(1.0 / 60.0);
-        }
+        // The bar sizes are RobloxScript-security reads (LuaApp's
+        // ViewportManager, a CoreScript, reads them): run at CORE.
+        security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.run_script(s);
+            for _ in 0..3 {
+                rt.step(1.0 / 60.0);
+            }
+        });
         let w = rt.leave();
         let out = w.output;
         assert!(out.iter().any(|(_, l)| l.contains("UIS_BARS_OK")), "{out:?}");
@@ -15944,10 +15984,14 @@ mod weld_offset_tests {
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(d, RunMode::Play));
         rt.bind_globals().unwrap();
-        rt.run_script(s);
-        for _ in 0..3 {
-            rt.step(1.0 / 60.0);
-        }
+        // Instance.new("Player") wants WritePlayer and SetLocalPlayerInfo
+        // is a RobloxScript member: LuaApp calls it as a CoreScript.
+        security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.run_script(s);
+            for _ in 0..3 {
+                rt.step(1.0 / 60.0);
+            }
+        });
         let w = rt.leave();
         let out = w.output;
         assert!(out.iter().any(|(_, l)| l.contains("SLPI_OK")), "{out:?}");

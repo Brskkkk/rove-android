@@ -25,6 +25,10 @@ local LM = __rs_lua_methods -- library methods this domain takes over
 -- A service, or nil when the DataModel's copy is gone (GetService can
 -- hand back a destroyed one on a live client).
 local function svc(name)
+    -- `game` is captured at chunk load, which can predate bind_globals;
+    -- refresh lazily (step_all refreshes it every frame as well).
+    if not game then refresh_game() end
+    if not game then return nil end
     local ok, s = pcall(game.GetService, game, name)
     if ok and s and pcall(function() return s.Parent end) then return s end
     return game:FindFirstChildOfClass(name)
@@ -901,6 +905,7 @@ for _, c in { "TextLabel", "TextButton", "TextBox" } do
     -- label and turns TextScaled on when it is false: the footer drew huge,
     -- over itself.)
     get[c .. ".TextFits"] = function(o)
+        if not game then refresh_game() end
         -- A server measures no text (measured): TextBounds reads (0, 0)
         -- and TextFits is false there; Edit still lays out and measures.
         local rs = game:GetService("RunService")
