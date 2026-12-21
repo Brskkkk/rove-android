@@ -5023,6 +5023,23 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
             };
             Ok(Some(Value::UserData(lua.create_userdata(LVector2(v))?)))
         }
+        // RobloxScriptSecurity, computed by the client app and pushed via
+        // SendAppUISizes (its arm discards for now): read as zero —
+        // desktop-shaped — until window insets are wired through. LuaApp's
+        // ViewportManager indexes .Y/.X off these at mount; nil here was
+        // the mount crash (`attempt to index nil with 'Y'`).
+        ("UserInputService", "StatusBarSize" | "BottomBarSize" | "RightBarSize" | "NavBarSize") => {
+            Ok(Some(Value::UserData(lua.create_userdata(LVector2(glam::Vec2::ZERO))?)))
+        }
+        ("UserInputService", "OnScreenKeyboardAnimationDuration") => {
+            Ok(Some(Value::Number(0.0)))
+        }
+        ("UserInputService", "LegacyInputEventsEnabled") => {
+            stored_or(lua, r, key, |_| Ok(Value::Boolean(true)))
+        }
+        ("UserInputService", "OverrideMouseIconBehavior") => {
+            stored_or(lua, r, key, |l| enum_item(l, "OverrideMouseIconBehavior", "None"))
+        }
         ("UserInputService", "TouchEnabled" | "TouchScreenEnabled") => b(touch),
         ("UserInputService", "ModalEnabled") => stored_or(lua, r, key, |_| Ok(Value::Boolean(false))),
         ("UserInputService", "AccelerometerEnabled") => b(crate::device_sensors::available().0),

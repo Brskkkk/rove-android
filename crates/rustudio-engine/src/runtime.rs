@@ -15862,6 +15862,52 @@ mod weld_offset_tests {
     }
 
     #[test]
+    fn user_input_service_bar_sizes_are_vectors() {
+        // LuaApp's ViewportManager indexes StatusBarSize.Y (and
+        // BottomBarSize.Y, RightBarSize.X) during mount. These props are
+        // RobloxScriptSecurity with no stub default: without device_prop
+        // they read nil and the mount dies on `.Y`.
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+                    local uis = game:GetService("UserInputService")
+                    assert(uis.StatusBarSize == Vector2.zero, tostring(uis.StatusBarSize))
+                    assert(uis.StatusBarSize.Y == 0)
+                    assert(uis.BottomBarSize == Vector2.zero, tostring(uis.BottomBarSize))
+                    assert(uis.RightBarSize == Vector2.zero, tostring(uis.RightBarSize))
+                    assert(uis.NavBarSize == Vector2.zero, tostring(uis.NavBarSize))
+                    assert(uis.OnScreenKeyboardAnimationDuration == 0)
+                    assert(uis.LegacyInputEventsEnabled == true)
+                    assert(uis.OverrideMouseIconBehavior == Enum.OverrideMouseIconBehavior.None)
+                    local ok, err = pcall(function() uis.LegacyInputEventsEnabled = false end)
+                    if ok then
+                        assert(uis.LegacyInputEventsEnabled == false)
+                    else
+                        assert(string.find(tostring(err), "read only", 1, true), tostring(err))
+                    end
+                    print("UIS_BARS_OK")
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        let out = w.output;
+        assert!(out.iter().any(|(_, l)| l.contains("UIS_BARS_OK")), "{out:?}");
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    #[test]
     fn topbar_inset_safe_insets_and_set_core_topbar_enabled() {
         let mut d = Document::new_place();
         let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
