@@ -51,3 +51,58 @@ pub unsafe extern "C" fn rustudio_on_create(activity: *mut c_void, saved_state: 
 fn android_main(app: rustudio::android::AndroidApp) {
     rustudio::android::run(app);
 }
+
+/// ARM32 (armv7) Android shims for the libgcc/compiler-rt runtime helpers
+/// luaur-code-gen references: `flush_instruction_cache_mut` calls
+/// `__clear_cache` and `create_block_unwind_info` calls `__register_frame`.
+/// On aarch64 the flush is inline asm and the NDK's libc++abi provides
+/// `__register_frame`, so the arm64 APK links; on arm32 neither symbol is
+/// provided and `-Wl,--no-undefined` (build.rs) fails the link with both
+/// undefined (ld.lld, referencing luaur_code_gen cgu.08).
+///
+/// Neither is reachable at runtime on arm32: luaur-code-gen's `Arch` is
+/// X64/A64 only, so no native code is ever emitted (hence no cache to flush
+/// and no JIT eh_frame to register) — the definitions exist to satisfy the
+/// link. `__clear_cache` is still implemented for real, via the kernel
+/// `cacheflush` syscall (ARM private syscall 0x0f0002, args
+/// `(addr, len, flags)` in r0/r1/r2 with the number in r7 — the same call
+/// compiler-rt's own `__clear_cache` makes), in case a future ARM32 emitter
+/// ever calls it.
+#[cfg(all(target_os = "android", target_arch = "arm"))]
+#[allow(dead_code)]
+mod arm32_codegen_shims {
+    use std::ffi::c_void;
+
+    /// `void __clear_cache(void *begin, void *end)`: clean the data cache
+    /// and invalidate the instruction cache over `[begin, end)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn __clear_cache(begin: *mut c_void, end: *mut c_void) {
+        let begin = begin as usize;
+        let end = end as usize;
+        if end <= begin {
+            return;
+        }
+        let len = end - begin;
+        // SAFETY: `svc 0` with r7 = __NR_cacheflush (0x0f0002) is the ARM
+        // Linux cacheflush syscall; r0/r1/r2 are its (addr, len, flags=0)
+        // arguments and r0 receives the result, which is ignored (a failed
+        // flush can only matter to code that emitted JIT code, which arm32
+        // never does — see the module docs).
+        unsafe {
+            core::arch::asm!(
+                "svc 0",
+                inlateout("r0") begin => _,
+                inlateout("r1") len => _,
+                inlateout("r2") 0usize => _,
+                inlateout("r7") 0x0f_0002usize => _,
+                options(nostack),
+            );
+        }
+    }
+
+    /// `void __register_frame(const void *begin)`: register one `.eh_frame`
+    /// FDE with the unwinder. No-op here — see the module docs: on arm32
+    /// there is no JIT code whose frames could be registered.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn __register_frame(_begin: *const c_void) {}
+}
