@@ -457,6 +457,27 @@ impl Mesh {
         self.bones.iter().next().is_some()
     }
 
+    /// Every bone's name, in id order (UGCValidationService).
+    pub fn bone_names(&self) -> Vec<String> {
+        self.bones.iter().map(|(_, b)| b.name.clone()).collect()
+    }
+
+    /// Names of bones FACS actions drive, in first-reference order
+    /// (UGCValidationService).
+    pub fn facs_joint_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for pairs in self.facs.values() {
+            for (bone_id, _) in pairs {
+                if let Some(b) = self.bones.get(*bone_id) {
+                    if !out.iter().any(|n| n == &b.name) {
+                        out.push(b.name.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The (vertex, normal, UV, colour) ids behind each corner of
     /// `corners()` (same order and skips; u64::MAX where a face has none).
     pub fn corner_ids(&self) -> Vec<[u64; 4]> {

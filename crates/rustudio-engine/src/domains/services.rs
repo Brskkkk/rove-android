@@ -1271,16 +1271,13 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetMeshIdBlocking", "UGCValidationService"),
     ("ValidateDynamicHeadEditableMesh", "UGCValidationService"),
     ("ValidateEditableMeshCageMeshIntersection", "UGCValidationService"),
-    ("ValidateEditableMeshCageNonManifoldAndHoles", "UGCValidationService"),
     ("ValidateEditableMeshCageUVCoincident", "UGCValidationService"),
     ("ValidateEditableMeshCageUVTriangleArea", "UGCValidationService"),
     ("ValidateEditableMeshFacialBounds", "UGCValidationService"),
     ("ValidateEditableMeshFacialExpressiveness", "UGCValidationService"),
-    ("ValidateEditableMeshFullBodyCageDeletion", "UGCValidationService"),
     ("ValidateEditableMeshMisMatchUV", "UGCValidationService"),
     ("ValidateEditableMeshOverlappingVertices", "UGCValidationService"),
     ("ValidateEditableMeshTriangleArea", "UGCValidationService"),
-    ("ValidateEditableMeshTriangles", "UGCValidationService"),
     ("ValidateEditableMeshUVDuplicates", "UGCValidationService"),
     ("ValidateEditableMeshUVSpace", "UGCValidationService"),
     ("ValidateEditableMeshUVValuesInReference", "UGCValidationService"),
@@ -2153,6 +2150,76 @@ fn cframe_arg(args: &MultiValue, i: usize) -> mlua::Result<()> {
         _ if opt_ud::<crate::ltypes::LCFrame>(&v).is_some() => Ok(()),
         _ => Err(rt_err(format!("Unable to cast {} to CFrame", v.type_name()))),
     }
+}
+
+fn vec3_value(args: &MultiValue, i: usize) -> mlua::Result<glam::Vec3> {
+    let v = arg(args, i);
+    match &v {
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        _ => opt_ud::<crate::ltypes::LVector3>(&v).map(|x| x.0)
+            .ok_or_else(|| rt_err(format!("Unable to cast {} to Vector3", v.type_name()))),
+    }
+}
+
+fn cframe_value(args: &MultiValue, i: usize) -> mlua::Result<rustudio_core::math::Xform> {
+    let v = arg(args, i);
+    match &v {
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        _ => opt_ud::<crate::ltypes::LCFrame>(&v).map(|x| x.0)
+            .ok_or_else(|| rt_err(format!("Unable to cast {} to CFrame", v.type_name()))),
+    }
+}
+
+fn binary_arg(args: &MultiValue, i: usize) -> mlua::Result<Vec<u8>> {
+    match arg(args, i) {
+        Value::String(s) => Ok(s.as_bytes().to_vec()),
+        Value::Buffer(b) => Ok(b.to_vec()),
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        v => Err(rt_err(format!("Unable to cast {} to BinaryString", v.type_name()))),
+    }
+}
+
+/// An EditableMesh argument and its triangle soup (UGCValidationService).
+fn editable_mesh_arg(args: &MultiValue, i: usize) -> mlua::Result<(Ref, rustudio_core::mesh::MeshData)> {
+    let r = opt_inst(&arg(args, i)).ok_or_else(|| rt_err(format!("Argument {i} missing or nil")))?;
+    let data = crate::runtime::editable::editable_mesh_data(r)
+        .ok_or_else(|| rt_err("Unable to cast value to EditableMesh"))?;
+    Ok((r, data))
+}
+
+/// Distinct positions of a triangle soup, in first-seen order.
+fn unique_positions(data: &rustudio_core::mesh::MeshData) -> Vec<glam::Vec3> {
+    let mut out: Vec<glam::Vec3> = Vec::new();
+    for p in &data.positions {
+        if !out.contains(p) {
+            out.push(*p);
+        }
+    }
+    out
+}
+
+/// Distinct UVs of a triangle soup, as raw component bits.
+fn unique_uv_bits(data: &rustudio_core::mesh::MeshData) -> std::collections::HashSet<(u32, u32)> {
+    data.uvs.iter().map(|u| (u.x.to_bits(), u.y.to_bits())).collect()
+}
+
+/// A Lua array of Vector2s (UGCValidationService reference UV lists).
+fn vec2_list(args: &MultiValue, i: usize) -> mlua::Result<Vec<glam::Vec2>> {
+    let t = match arg(args, i) {
+        Value::Table(t) => t,
+        Value::Nil => return Err(rt_err(format!("Argument {i} missing or nil"))),
+        v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+    };
+    let mut out = Vec::new();
+    for item in t.sequence_values::<Value>() {
+        let item = item?;
+        if let Some(u) = opt_ud::<crate::ltypes::LVector2>(&item) {
+            out.push(u.0);
+        } else if let Value::Vector(vec) = item {
+            out.push(glam::Vec2::new(vec.x(), vec.y()));
+        }
+    }
+    Ok(out)
 }
 
 fn enum_arg(args: &MultiValue, i: usize, enum_name: &str) -> mlua::Result<u32> {
@@ -3939,17 +4006,18 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             {
                 let w = world(lua)?;
                 let d = w.d();
-                let mut refs = vec![root];
-                refs.extend(d.dom.descendants_of(root));
-                for r in refs {
-                    if let Some(inst) = d.dom.get_by_ref(r) {
-                        for (_, v) in &inst.properties {
-                            if let Variant::ContentId(c) = v {
-                                let cur = c.as_str();
-                                if !cur.is_empty() && !ids.iter().any(|x| x == cur) {
-                                    ids.push(cur.to_string());
-                                }
-                            }
+                let mut props: Vec<Variant> = Vec::new();
+                if let Some(inst) = d.dom.get_by_ref(root) {
+                    props.extend(inst.properties.values().cloned());
+                }
+                for inst in d.dom.descendants_of(root) {
+                    props.extend(inst.properties.values().cloned());
+                }
+                for v in &props {
+                    if let Variant::ContentId(c) = v {
+                        let cur = c.as_str();
+                        if !cur.is_empty() && !ids.iter().any(|x| x == cur) {
+                            ids.push(cur.to_string());
                         }
                     }
                 }
@@ -4312,6 +4380,905 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
                 v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
             }
             ok(Value::Table(lua.create_table()?))
+        }
+        // ---------------------------------------------------- UGCValidationService
+        // Computations run over the EditableMesh triangle soup the
+        // validation plugins hand us; where a check has no counterpart
+        // quantity here (cage relevancy tuples, FACS expressiveness),
+        // the member validates its arguments and returns the inert
+        // result, as noted per member.
+        ("UGCValidationService", "CalculateAverageEditableCageMeshDistance") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, inner) = editable_mesh_arg(args, 1)?;
+            let (_, outer) = editable_mesh_arg(args, 2)?;
+            editable_mesh_arg(args, 3)?;
+            let it = cframe_value(args, 4)?;
+            let ot = cframe_value(args, 5)?;
+            let inner_pts: Vec<glam::Vec3> = unique_positions(&inner).iter().map(|p| it.apply(*p)).collect();
+            let outer_pts: Vec<glam::Vec3> = unique_positions(&outer).iter().map(|p| ot.apply(*p)).collect();
+            if inner_pts.is_empty() || outer_pts.is_empty() {
+                return ok(Value::Number(0.0));
+            }
+            let step = (outer_pts.len() / 512).max(1);
+            let mut total = 0f32;
+            for p in &inner_pts {
+                let mut best = f32::MAX;
+                let mut j = 0;
+                while j < outer_pts.len() {
+                    best = best.min(p.distance_squared(outer_pts[j]));
+                    j += step;
+                }
+                total += best.sqrt();
+            }
+            let n = inner_pts.len().max(1) as f32;
+            ok(Value::Number((total / n) as f64))
+        }
+        ("UGCValidationService", "CalculateBodyMaxCageDistance" | "CalculateEditableMeshModifiedCageBoundingBox" | "CalculateEditableMeshNumModifiedCageUVsInSet" | "GetEditableCagingRelevancyMetrics" | "ValidateEditableMeshCageMeshIntersection" | "ValidatePropertiesSensible") => {
+            security::check_method_identity(lua, owner, name)?;
+            match name {
+                "CalculateBodyMaxCageDistance" => {
+                    match arg(args, 1) {
+                        Value::Table(_) => {}
+                        Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                        v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+                    }
+                }
+                "CalculateEditableMeshModifiedCageBoundingBox" | "CalculateEditableMeshNumModifiedCageUVsInSet" => {
+                    vec2_list(args, 1)?;
+                    editable_mesh_arg(args, 2)?;
+                    cframe_value(args, 3)?;
+                    editable_mesh_arg(args, 4)?;
+                    cframe_value(args, 5)?;
+                }
+                "GetEditableCagingRelevancyMetrics" => {
+                    editable_mesh_arg(args, 1)?;
+                    editable_mesh_arg(args, 2)?;
+                    editable_mesh_arg(args, 3)?;
+                    vec3_value(args, 4)?;
+                    vec3_value(args, 5)?;
+                }
+                "ValidateEditableMeshCageMeshIntersection" => {
+                    editable_mesh_arg(args, 1)?;
+                    editable_mesh_arg(args, 2)?;
+                    editable_mesh_arg(args, 3)?;
+                }
+                _ => {
+                    opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+                    match arg(args, 2) {
+                        Value::Table(_) => {}
+                        Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                        v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
+                    }
+                }
+            }
+            // Tuple results (modified-cage box/metrics, body cage
+            // distance, sensible-properties report) have no producer
+            // here; the calls validate and yield nothing.
+            Ok(MultiValue::new())
+        }
+        ("UGCValidationService", "CalculateEditableMeshInsideMeshPercentage") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, root) = editable_mesh_arg(args, 1)?;
+            let (_, query) = editable_mesh_arg(args, 2)?;
+            let xf = cframe_value(args, 3)?;
+            let scale = vec3_value(args, 4)?;
+            // Estimate: containment is tested against the root mesh's
+            // bounding box (the exact parity test stays native-side).
+            let pts = unique_positions(&query);
+            let mut inside = 0usize;
+            for p in &pts {
+                let q = xf.apply(*p) * scale;
+                if (root.min.x..=root.max.x).contains(&q.x)
+                    && (root.min.y..=root.max.y).contains(&q.y)
+                    && (root.min.z..=root.max.z).contains(&q.z) {
+                    inside += 1;
+                }
+            }
+            let pct = if pts.is_empty() { 0.0 } else { inside as f32 / pts.len() as f32 };
+            ok(Value::Number(pct as f64))
+        }
+        ("UGCValidationService", "CalculateEditableMeshTotalSurfaceArea") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let scale = vec3_value(args, 2)?;
+            let mut area = 0f32;
+            for tri in data.positions.chunks_exact(3) {
+                let a = tri[0] * scale;
+                let b = tri[1] * scale;
+                let c = tri[2] * scale;
+                area += (b - a).cross(c - a).length() * 0.5;
+            }
+            ok(Value::Number(area as f64))
+        }
+        ("UGCValidationService", "CalculateEditableMeshUniqueUVCount" | "GetEditableMeshTriCount") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let n = if name == "CalculateEditableMeshUniqueUVCount" {
+                unique_uv_bits(&data).len()
+            } else {
+                data.positions.len() / 3
+            };
+            ok(Value::Integer(n as i64))
+        }
+        ("UGCValidationService", "CanLoadAsset") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            // No UGC asset backend to probe here.
+            ok(Value::Boolean(false))
+        }
+        ("UGCValidationService", "CheckEditableMeshInCameraFrustum") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let scale = vec3_value(args, 2)?;
+            let handle = cframe_value(args, 3)?;
+            let camera = cframe_value(args, 4)?;
+            // Estimate: the mesh bounds centre against a 70-degree
+            // vertical-FOV frustum at 16:9.
+            let centre = handle.apply(((data.min + data.max) * 0.5) * scale);
+            let local = camera.inverse().apply(centre);
+            let forward = -local.z;
+            let tan_v = 35f32.to_radians().tan();
+            let visible = forward > 0.0
+                && local.x.abs() <= forward * tan_v * 1.7778
+                && local.y.abs() <= forward * tan_v;
+            ok(Value::Boolean(visible))
+        }
+        ("UGCValidationService", "CreateEditableImageFromBinaryStringRobloxOnly") => {
+            security::check_method_identity(lua, owner, name)?;
+            let bytes = binary_arg(args, 1)?;
+            let d = rustudio_core::texture::decode(&bytes).map_err(|e| rt_err(e))?;
+            ok(crate::runtime::editable::add_image_from_pixels(lua, d.width, d.height, d.pixels)?)
+        }
+        ("UGCValidationService", "CreateEditableImageOriginalSizeAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            ok(Value::Nil)
+        }
+        ("UGCValidationService", "CreateEditableMeshFromBinaryStringRobloxOnly") => {
+            security::check_method_identity(lua, owner, name)?;
+            let bytes = binary_arg(args, 1)?;
+            let data = rustudio_core::mesh::parse(&bytes).map_err(|e| rt_err(e))?;
+            ok(crate::runtime::editable::add_mesh_from_data(lua, &data)?)
+        }
+        ("UGCValidationService", "DoesMeshHaveSkinningData" | "GetMeshDataBinaryString" | "GetMeshVerts") => {
+            security::check_method_identity(lua, owner, name)?;
+            let id = str_arg(args, 1)?;
+            let bytes = rustudio_core::assets::generated(&id).map(|b| (*b).clone())
+                .or_else(|| rustudio_core::assets::resolve(&id, None).and_then(|p| std::fs::read(p).ok()))
+                .or_else(|| rustudio_core::assets::script_content_blocking(&id).ok().map(|b| (*b).clone()));
+            match name {
+                "DoesMeshHaveSkinningData" => {
+                    let has = bytes.and_then(|b| rustudio_core::mesh::parse(&b).ok()).is_some_and(|d| d.skin.is_some());
+                    ok(Value::Boolean(has))
+                }
+                "GetMeshDataBinaryString" => {
+                    let bytes = bytes.ok_or_else(|| rt_err("GetMeshDataBinaryString: could not load mesh content"))?;
+                    ok(s(lua, &bytes)?)
+                }
+                _ => {
+                    let bytes = bytes.ok_or_else(|| rt_err("GetMeshVerts: could not load mesh content"))?;
+                    let data = rustudio_core::mesh::parse(&bytes).map_err(|e| rt_err(e))?;
+                    let pts = unique_positions(&data);
+                    let t = lua.create_table()?;
+                    for (ix, p) in pts.iter().enumerate() {
+                        t.set((ix + 1) as i64, crate::ltypes::LVector3(*p).into_value())?;
+                    }
+                    ok(Value::Table(t))
+                }
+            }
+        }
+        ("UGCValidationService", "DoesSurfaceAppearanceMatchTexturePackAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            let sa = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            {
+                let w = world(lua)?;
+                let is_sa = w.d().dom.get_by_ref(sa).is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), "SurfaceAppearance"));
+                if !is_sa { return Err(rt_err("Unable to cast value to SurfaceAppearance")); }
+            }
+            ok(Value::Boolean(false))
+        }
+        ("UGCValidationService", "FetchAssetWithFormat") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::String(_) | Value::UserData(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to ContentId", v.type_name()))),
+            }
+            str_arg(args, 2)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("UGCValidationService", "GetBoundingBoxManipulationData") => {
+            security::check_method_identity(lua, owner, name)?;
+            for ix in 1..=3 {
+                match arg(args, ix) {
+                    Value::Table(_) => {}
+                    Value::Nil => return Err(rt_err(format!("Argument {ix} missing or nil"))),
+                    v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+                }
+            }
+            ok(Value::Nil)
+        }
+        ("UGCValidationService", "GetDynamicHeadEditableMeshInactiveControls") => {
+            security::check_method_identity(lua, owner, name)?;
+            editable_mesh_arg(args, 1)?;
+            match arg(args, 2) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+            }
+            Ok(MultiValue::new())
+        }
+        ("UGCValidationService", "GetEditableImageSize") => {
+            security::check_method_identity(lua, owner, name)?;
+            let r = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let (w, h) = crate::runtime::editable::editable_image_size(r)
+                .ok_or_else(|| rt_err("Unable to cast value to EditableImage"))?;
+            ok(Value::UserData(lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::new(w as f32, h as f32)))?))
+        }
+        ("UGCValidationService", "GetEditableMeshMaxNearbyVerticesCollisions") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let scale = vec3_value(args, 2)?;
+            let pts: Vec<glam::Vec3> = unique_positions(&data).iter().map(|p| *p * scale).collect();
+            let step = (pts.len() / 6000).max(1);
+            let idx: Vec<usize> = (0..pts.len()).step_by(step).collect();
+            let mut count = 0i64;
+            for (a, &i) in idx.iter().enumerate() {
+                for &j in &idx[a + 1..] {
+                    if pts[i].distance_squared(pts[j]) < 1e-6 {
+                        count += 1;
+                    }
+                }
+            }
+            ok(Value::Integer(count))
+        }
+        ("UGCValidationService", "GetEditableMeshSkinningTransferJointsInfo" | "GetMaximalJointDistancesWithinFacs") => {
+            security::check_method_identity(lua, owner, name)?;
+            editable_mesh_arg(args, 1)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("UGCValidationService", "GetEditableMeshVertColors") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let mut seen: Vec<glam::Vec3> = Vec::new();
+            let t = lua.create_table()?;
+            let mut ix = 0i64;
+            for (p, c) in data.positions.iter().zip(&data.colors) {
+                if !seen.contains(p) {
+                    seen.push(*p);
+                    ix += 1;
+                    t.set(ix, Value::UserData(lua.create_userdata(crate::ltypes::LColor3([c.x, c.y, c.z]))?))?;
+                }
+            }
+            ok(Value::Table(t))
+        }
+        ("UGCValidationService", "GetEditableMeshVerticesSimilarityRate") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            vec3_value(args, 2)?;
+            // Estimate: the share of corners whose position is a distinct
+            // vertex (1 = no duplicated positions at all).
+            let rate = if data.positions.is_empty() {
+                0.0
+            } else {
+                unique_positions(&data).len() as f32 / data.positions.len() as f32
+            };
+            ok(Value::Number(rate as f64))
+        }
+        ("UGCValidationService", "GetEditableMeshVerts") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let pts = unique_positions(&data);
+            let t = lua.create_table()?;
+            for (ix, p) in pts.iter().enumerate() {
+                t.set((ix + 1) as i64, crate::ltypes::LVector3(*p).into_value())?;
+            }
+            ok(Value::Table(t))
+        }
+        ("UGCValidationService", "GetExpectedTposeRotation") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "RigLabel")?;
+            opt_inst(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
+            let xf = rustudio_core::math::Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+            ok(mlua::IntoLua::into_lua(crate::ltypes::LCFrame(xf), lua)?)
+        }
+        ("UGCValidationService", "GetFacsDrivenJointNamesFromEditableMesh" | "GetSkinnedJointNamesFromEditableMesh") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (r, _) = editable_mesh_arg(args, 1)?;
+            let names = crate::runtime::editable::editable_mesh_joint_names(r, name.starts_with("GetFacs"));
+            let mut vals: Vec<Value> = Vec::new();
+            for n in &names {
+                vals.push(s(lua, n)?);
+            }
+            Ok(MultiValue::from_iter(vals))
+        }
+        ("UGCValidationService", "GetLayeredClothingPostDeformationSize") => {
+            security::check_method_identity(lua, owner, name)?;
+            let acc = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            {
+                let w = world(lua)?;
+                let is_acc = w.d().dom.get_by_ref(acc).is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), "Accessory"));
+                if !is_acc { return Err(rt_err("Unable to cast value to Accessory")); }
+            }
+            let (_, data) = editable_mesh_arg(args, 2)?;
+            let scale = vec3_value(args, 3)?;
+            let size = (data.max - data.min) * scale;
+            ok(crate::ltypes::LVector3(size).into_value())
+        }
+        ("UGCValidationService", "GetMinAndMaxMeshSizeAcrossAllFacs") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let size = data.max - data.min;
+            let t = lua.create_table()?;
+            t.set(1i64, crate::ltypes::LVector3(size).into_value())?;
+            t.set(2i64, crate::ltypes::LVector3(size).into_value())?;
+            ok(Value::Table(t))
+        }
+        ("UGCValidationService", "GetPropertyValue") => {
+            security::check_method_identity(lua, owner, name)?;
+            let r = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let prop = str_arg(args, 2)?;
+            let v = {
+                let w = world(lua)?;
+                w.d().prop(r, &prop)
+            };
+            match v {
+                Some(variant) => ok(variant_to_lua(lua, &variant, None)?),
+                None => ok(Value::Nil),
+            }
+        }
+        ("UGCValidationService", "IsDeformedLayeredClothingOutOfRenderBounds") => {
+            security::check_method_identity(lua, owner, name)?;
+            let acc = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            {
+                let w = world(lua)?;
+                let is_acc = w.d().dom.get_by_ref(acc).is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), "Accessory"));
+                if !is_acc { return Err(rt_err("Unable to cast value to Accessory")); }
+            }
+            ok(Value::Boolean(false))
+        }
+        ("UGCValidationService", "IsEditableMeshNumCoplanarIntersectionsOverLimit") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let limit = int64_arg(args, 2)?;
+            let scale = vec3_value(args, 3)?;
+            bool_arg(args, 4)?;
+            // Estimate: duplicated triangles (shared vertex triples,
+            // scaled) stand in for coplanar intersection pairs.
+            let key = |p: glam::Vec3| (p.x.to_bits(), p.y.to_bits(), p.z.to_bits());
+            let mut seen = std::collections::HashSet::new();
+            let mut dup = 0i64;
+            for tri in data.positions.chunks_exact(3) {
+                let mut ks = [key(tri[0] * scale), key(tri[1] * scale), key(tri[2] * scale)];
+                ks.sort();
+                if !seen.insert(ks) {
+                    dup += 1;
+                }
+            }
+            ok(Value::Boolean(dup > limit.max(0)))
+        }
+        ("UGCValidationService", "RegisterAlternateMesh") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            binary_arg(args, 2)?;
+            nothing()
+        }
+        ("UGCValidationService", "RegisterUGCValidationFunction") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::Function(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to function", v.type_name()))),
+            }
+            // No validation pipeline here invokes registered functions.
+            nothing()
+        }
+        ("UGCValidationService", "ReportUGCValidationCounter") => {
+            security::check_method_identity(lua, owner, name)?;
+            bool_arg(args, 1)?;
+            str_arg(args, 2)?;
+            nothing()
+        }
+        ("UGCValidationService", "ReportUGCValidationFailureTelemetry") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            nothing()
+        }
+        ("UGCValidationService", "ReportUGCValidationTelemetry") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            match arg(args, 2) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
+            }
+            nothing()
+        }
+        ("UGCValidationService", "ResetCollisionFidelity") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            enum_arg(args, 2, "CollisionFidelity")?;
+            nothing()
+        }
+        ("UGCValidationService", "ResetCollisionFidelityWithEditableMeshDataLua") => {
+            security::check_method_identity(lua, owner, name)?;
+            let part = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            {
+                let w = world(lua)?;
+                let is_part = w.d().dom.get_by_ref(part).is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), "MeshPart"));
+                if !is_part { return Err(rt_err("Unable to cast value to MeshPart")); }
+            }
+            editable_mesh_arg(args, 2)?;
+            enum_arg(args, 3, "CollisionFidelity")?;
+            nothing()
+        }
+        ("UGCValidationService", "SetMeshIdBlocking") => {
+            security::check_method_identity(lua, owner, name)?;
+            let part = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let mesh_id = str_arg(args, 2)?;
+            if let Some(i) = world(lua)?.dm().dom.get_by_ref_mut(part) {
+                i.properties.insert(rbx_dom_weak::ustr("MeshId"), Variant::ContentId(mesh_id.into()));
+            }
+            nothing()
+        }
+        ("UGCValidationService", "ValidateDynamicHeadEditableMesh" | "ValidateSkinnedEditableMesh") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (r, data) = editable_mesh_arg(args, 1)?;
+            // Estimate: structural validity (non-empty, finite, UVs in
+            // range); skinned meshes also need bones.
+            let mut valid = !data.positions.is_empty()
+                && data.positions.iter().all(|p| p.is_finite())
+                && data.uvs.iter().all(|u| (0.0..=1.0).contains(&u.x) && (0.0..=1.0).contains(&u.y));
+            if name == "ValidateSkinnedEditableMesh" {
+                valid = valid && !crate::runtime::editable::editable_mesh_joint_names(r, false).is_empty();
+            }
+            ok(Value::Boolean(valid))
+        }
+        ("UGCValidationService", "ValidateEditableMeshCageUVCoincident") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            ok(Value::Boolean(unique_uv_bits(&data).len() == unique_positions(&data).len()))
+        }
+        ("UGCValidationService", "ValidateEditableMeshCageUVTriangleArea") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let mut valid = true;
+            for tri in data.uvs.chunks_exact(3) {
+                let area2 = ((tri[1].x - tri[0].x) * (tri[2].y - tri[0].y)
+                    - (tri[1].y - tri[0].y) * (tri[2].x - tri[0].x)).abs();
+                if area2 <= 0.0 {
+                    valid = false;
+                }
+            }
+            ok(Value::Boolean(valid))
+        }
+        ("UGCValidationService", "ValidateEditableMeshFacialBounds") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let bounds_scale = float_arg(args, 2)?;
+            let part_size = vec3_value(args, 3)?;
+            let size = data.max - data.min;
+            let valid = size.x as f64 <= part_size.x as f64 * bounds_scale
+                && size.y as f64 <= part_size.y as f64 * bounds_scale
+                && size.z as f64 <= part_size.z as f64 * bounds_scale;
+            ok(Value::Boolean(valid))
+        }
+        ("UGCValidationService", "ValidateEditableMeshFacialExpressiveness") => {
+            security::check_method_identity(lua, owner, name)?;
+            editable_mesh_arg(args, 1)?;
+            float_arg(args, 2)?;
+            vec3_value(args, 3)?;
+            // No neutral-vs-expression delta is computable from one mesh.
+            ok(Value::Number(0.0))
+        }
+        ("UGCValidationService", "ValidateEditableMeshMisMatchUV") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, inner) = editable_mesh_arg(args, 1)?;
+            let (_, outer) = editable_mesh_arg(args, 2)?;
+            ok(Value::Boolean(unique_uv_bits(&inner) == unique_uv_bits(&outer)))
+        }
+        ("UGCValidationService", "ValidateEditableMeshOverlappingVertices") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            // Estimate: no degenerate triangles and no duplicated
+            // triangles (distinct vertices sharing one position cannot
+            // be told apart from a soup alone).
+            let key = |p: glam::Vec3| (p.x.to_bits(), p.y.to_bits(), p.z.to_bits());
+            let mut seen = std::collections::HashSet::new();
+            let mut valid = true;
+            for tri in data.positions.chunks_exact(3) {
+                if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                    valid = false;
+                }
+                let mut ks = [key(tri[0]), key(tri[1]), key(tri[2])];
+                ks.sort();
+                if !seen.insert(ks) {
+                    valid = false;
+                }
+            }
+            ok(Value::Boolean(valid))
+        }
+        ("UGCValidationService", "ValidateEditableMeshTriangleArea") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let mut valid = true;
+            for tri in data.positions.chunks_exact(3) {
+                if (tri[1] - tri[0]).cross(tri[2] - tri[0]).length_squared() <= 0.0 {
+                    valid = false;
+                }
+            }
+            ok(Value::Boolean(valid))
+        }
+        ("UGCValidationService", "ValidateEditableMeshUVDuplicates") => {
+            security::check_method_identity(lua, owner, name)?;
+            let refs = vec2_list(args, 1)?;
+            let (_, data) = editable_mesh_arg(args, 2)?;
+            let refset: std::collections::HashSet<(u32, u32)> =
+                refs.iter().map(|u| (u.x.to_bits(), u.y.to_bits())).collect();
+            let count = unique_uv_bits(&data).intersection(&refset).count();
+            ok(Value::Integer(count as i64))
+        }
+        ("UGCValidationService", "ValidateEditableMeshUVSpace") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let valid = data.uvs.iter().all(|u| (-1e-6..=1.0 + 1e-6).contains(&u.x) && (-1e-6..=1.0 + 1e-6).contains(&u.y));
+            ok(Value::Boolean(valid))
+        }
+        ("UGCValidationService", "ValidateEditableMeshUVValuesInReference") => {
+            security::check_method_identity(lua, owner, name)?;
+            let refs = vec2_list(args, 1)?;
+            let (_, data) = editable_mesh_arg(args, 2)?;
+            let refset: std::collections::HashSet<(u32, u32)> =
+                refs.iter().map(|u| (u.x.to_bits(), u.y.to_bits())).collect();
+            ok(Value::Boolean(unique_uv_bits(&data).is_subset(&refset)))
+        }
+        ("UGCValidationService", "ValidateEditableMeshUniqueUVCount") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let required = int64_arg(args, 2)?;
+            ok(Value::Boolean(unique_uv_bits(&data).len() as i64 >= required.max(0)))
+        }
+        ("UGCValidationService", "ValidateEditableMeshVertColors") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, data) = editable_mesh_arg(args, 1)?;
+            let include_alpha = bool_arg(args, 2)?;
+            // Estimate: alpha is only policed when asked for; RGB is
+            // always in range by construction here.
+            let valid = !include_alpha || data.colors.iter().all(|c| c.w == 1.0);
+            ok(Value::Boolean(valid))
+        }
+        ("UGCValidationService", "ValidateHSRMeshIds") => {
+            security::check_method_identity(lua, owner, name)?;
+            let wrap = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let hsr = opt_inst(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
+            let (a, b) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let ga = |r: Ref| match d.prop(r, "MeshId") {
+                    Some(Variant::ContentId(c)) => c.as_str().to_string(),
+                    _ => String::new(),
+                };
+                (ga(wrap), ga(hsr))
+            };
+            ok(Value::Boolean(a == b))
+        }
+        ("UGCValidationService", "ValidateLeaderSkinnedVertsNearCageIslands") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, render) = editable_mesh_arg(args, 1)?;
+            let (_, cage) = editable_mesh_arg(args, 2)?;
+            vec2_list(args, 3)?;
+            cframe_value(args, 4)?;
+            let threshold = float_arg(args, 5)? as f32;
+            // Estimate: every render vertex within the threshold of a
+            // cage vertex (untransformed local spaces).
+            let cage_pts = unique_positions(&cage);
+            let step = (cage_pts.len() / 512).max(1);
+            let thresh2 = threshold * threshold;
+            let mut valid = true;
+            for p in unique_positions(&render) {
+                let mut best = f32::MAX;
+                let mut j = 0;
+                while j < cage_pts.len() {
+                    best = best.min(p.distance_squared(cage_pts[j]));
+                    if best <= thresh2 {
+                        break;
+                    }
+                    j += step;
+                }
+                if best > thresh2 {
+                    valid = false;
+                    break;
+                }
+            }
+            ok(Value::Boolean(valid))
+        }
+        ("UGCValidationService", "ValidatePartBBoxAfterFullFacs") => {
+            security::check_method_identity(lua, owner, name)?;
+            let (_, head) = editable_mesh_arg(args, 1)?;
+            let (_, part) = editable_mesh_arg(args, 2)?;
+            let head_scale = vec3_value(args, 3)?;
+            let part_scale = vec3_value(args, 4)?;
+            let mult = float_arg(args, 5)? as f32;
+            let head_size = (head.max - head.min) * head_scale;
+            let part_size = (part.max - part.min) * part_scale;
+            let valid = part_size.x <= head_size.x * mult
+                && part_size.y <= head_size.y * mult
+                && part_size.z <= head_size.z * mult;
+            ok(Value::Boolean(valid))
+        }
+        // ---------------------------------------------------- StylingService
+        ("StylingService", "GetAppliedStyles") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("StylingService", "GetStyleInfo" | "GetStyleSheetInfo" | "GetStyleSheetDerivesChain") => {
+            security::check_method_identity(lua, owner, name)?;
+            let r = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let want = if name == "GetStyleInfo" { "StyleRule" } else { "StyleSheet" };
+            {
+                let w = world(lua)?;
+                let is_want = w.d().dom.get_by_ref(r).is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), want));
+                if !is_want { return Err(rt_err(format!("Unable to cast value to {want}"))); }
+            }
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("StylingService", "UpdateUnitTestOnly") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        // ---------------------------------------------------- WebViewService
+        ("WebViewService", "IsAvailable") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Boolean(false))
+        }
+        ("WebViewService", "CloseWindow") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("WebViewService", "OpenWindow" | "MutateWindow") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            for (ix, kind) in [(2, "string"), (3, "bool"), (4, "string"), (5, "string"), (6, "bool"), (7, "bool")] {
+                match arg(args, ix) {
+                    Value::Nil => {}
+                    Value::String(_) if kind == "string" => {}
+                    Value::Boolean(_) if kind == "bool" => {}
+                    v => return Err(rt_err(format!("Unable to cast {} to {kind}", v.type_name()))),
+                }
+            }
+            // No webview window exists in this client; validated only.
+            nothing()
+        }
+        ("WebViewService", "OpenWindowV2") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            match arg(args, 2) {
+                Value::UserData(_) | Value::Nil => {}
+                v => return Err(rt_err(format!("Unable to cast {} to WebViewParams", v.type_name()))),
+            }
+            nothing()
+        }
+        // ---------------------------------------------------- PlayerViewService
+        ("PlayerViewService", "GetDeviceCameraCFrameForSelfView") => {
+            security::check_method_identity(lua, owner, name)?;
+            let xf = {
+                let w = world(lua)?;
+                let d = w.d();
+                let cam = d.find_child(d.dom.root_ref(), "Workspace").and_then(|ws| match d.prop(ws, "CurrentCamera") {
+                    Some(Variant::Ref(c)) => Some(c),
+                    _ => None,
+                });
+                cam.and_then(|c| match d.prop(c, "CFrame") {
+                    Some(Variant::CFrame(cf)) => Some(rustudio_core::math::Xform::from_cframe(&cf)),
+                    _ => None,
+                })
+            };
+            let xf = xf.unwrap_or(rustudio_core::math::Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+            ok(mlua::IntoLua::into_lua(crate::ltypes::LCFrame(xf), lua)?)
+        }
+        ("PlayerViewService", "OnCameraCFrameReplicationRequest") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("PlayerViewService", "UpdateDeviceCFrame") => {
+            security::check_method_identity(lua, owner, name)?;
+            let player = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            {
+                let w = world(lua)?;
+                let is_player = w.d().dom.get_by_ref(player).is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), "Player"));
+                if !is_player { return Err(rt_err("Unable to cast value to Player")); }
+            }
+            cframe_value(args, 2)?;
+            int64_arg(args, 3)?;
+            nothing()
+        }
+        // ---------------------------------------------------- CoreScriptSyncService
+        ("CoreScriptSyncService", "GetScriptFilePath") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            // Core scripts are not files in this client.
+            ok(Value::Nil)
+        }
+        // ---------------------------------------------------- ScriptDebuggerService
+        // No debugger backend drives breakpoints/evaluation here; the
+        // members validate and report the empty state.
+        ("ScriptDebuggerService", "AddBreakpoint") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            match arg(args, 2) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
+            }
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("ScriptDebuggerService", "ClearBreakpoints" | "Pause") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("ScriptDebuggerService", "Evaluate" | "GetStackTrace" | "GetRootVariables" | "GetVariables") => {
+            security::check_method_identity(lua, owner, name)?;
+            match name {
+                "Evaluate" => {
+                    str_arg(args, 1)?;
+                    match arg(args, 2) {
+                        Value::Integer(_) | Value::Number(_) | Value::Nil => {}
+                        v => return Err(rt_err(format!("Unable to cast {} to int", v.type_name()))),
+                    }
+                }
+                "GetStackTrace" => {
+                    int64_arg(args, 1)?;
+                    match arg(args, 2) {
+                        Value::Integer(_) | Value::Number(_) | Value::Nil => {}
+                        v => return Err(rt_err(format!("Unable to cast {} to int", v.type_name()))),
+                    }
+                }
+                _ => {
+                    int64_arg(args, 1)?;
+                }
+            }
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("ScriptDebuggerService", "GetThreads") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("ScriptDebuggerService", "RemoveBreakpoint") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            int64_arg(args, 2)?;
+            ok(Value::Boolean(false))
+        }
+        ("ScriptDebuggerService", "SetExceptionBreakMode") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "DebugBreakModeType")?;
+            nothing()
+        }
+        // ---------------------------------------------------- AssetManagerService
+        // The Studio asset manager (aliases/places/packages) has no
+        // backing store here: members validate and report empty/zero.
+        ("AssetManagerService", "AddNewPlace" | "GetMeshIdFromAliasName" | "GetTextureIdFromAliasName") => {
+            security::check_method_identity(lua, owner, name)?;
+            if name != "AddNewPlace" {
+                str_arg(args, 1)?;
+            }
+            ok(Value::Integer(0))
+        }
+        ("AssetManagerService", "GetMeshIdFromAssetId" | "GetTextureIdFromAssetId") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            ok(Value::Integer(0))
+        }
+        ("AssetManagerService", "CreateAlias" | "RenameAlias") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            int64_arg(args, 2)?;
+            str_arg(args, 3)?;
+            if name == "RenameAlias" {
+                str_arg(args, 4)?;
+            }
+            nothing()
+        }
+        ("AssetManagerService", "DeleteAlias") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            nothing()
+        }
+        ("AssetManagerService", "InsertAudio" | "InsertVideo" | "RenameModel" | "RenamePlace") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            str_arg(args, 2)?;
+            nothing()
+        }
+        ("AssetManagerService", "InsertImage" | "InsertModel" | "InsertPackage" | "OpenPlace" | "RemovePlace" | "ShowPackageDetails" | "UpdateAllPackages" | "ViewPackageOnWebsite") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            nothing()
+        }
+        ("AssetManagerService", "InsertImages") => {
+            security::check_method_identity(lua, owner, name)?;
+            match arg(args, 1) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+            }
+            nothing()
+        }
+        ("AssetManagerService", "InsertMesh") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            bool_arg(args, 2)?;
+            int64_arg(args, 3)?;
+            nothing()
+        }
+        ("AssetManagerService", "InsertMeshesWithLocation") => {
+            security::check_method_identity(lua, owner, name)?;
+            for ix in 1..=2 {
+                match arg(args, ix) {
+                    Value::Table(_) => {}
+                    Value::Nil => return Err(rt_err(format!("Argument {ix} missing or nil"))),
+                    v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+                }
+            }
+            nothing()
+        }
+        // ---------------------------------------------------- AssetImportService
+        ("AssetImportService", "GetAllPresets" | "GetFilesInDirAsync" | "GetPreset") => {
+            security::check_method_identity(lua, owner, name)?;
+            if name != "GetAllPresets" {
+                str_arg(args, 1)?;
+            }
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("AssetImportService", "PickFileWithPromptAsync" | "PickImageFileWithPrompt" | "PickMeshFileWithPrompt") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(s(lua, "")?)
+        }
+        ("AssetImportService", "PickMultipleFilesWithPrompt") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("AssetImportService", "RemovePreset" | "StartSessionWithPath" | "StartSessionWithPathAsync" | "StartSingleFileWatch" | "StopSingleFileWatch") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            if name.starts_with("StartSession") {
+                // No import session machinery in this client.
+                ok(Value::Nil)
+            } else {
+                nothing()
+            }
+        }
+        ("AssetImportService", "SavePreset") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            match arg(args, 2) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
+            }
+            ok(Value::Boolean(false))
+        }
+        ("AssetImportService", "UploadAssetFromContentAsync" | "UploadAssetFromPathAsync" | "UploadVersionedAssetFromContentAsync" | "UploadVersionedAssetFromPathAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            match arg(args, 2) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
+            }
+            // Uploading is unavailable in this client; the tuple
+            // result stays empty as the inert path produced.
+            Ok(MultiValue::new())
+        }
+        // ---------------------------------------------------- DeferredAssetManagerService
+        ("DeferredAssetManagerService", "CancelPrefetch") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("DeferredAssetManagerService", "GetPrefetchDownloadStatus") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(enum_val(lua, "PrefetchDownloadStatus", 0)?)
         }
         (owner, name) if gated::GATED_INERT.iter().any(|(c, m, _, _)| *c == owner && *m == name) => {
             gated_inert_call(lua, owner, name)

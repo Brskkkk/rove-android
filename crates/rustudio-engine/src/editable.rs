@@ -883,6 +883,50 @@ pub(crate) fn editable_triangles(r: Ref) -> usize {
     with(|s| s.meshes.get(&r).map(|m| lock(m).corners().len() / 3).unwrap_or(0))
 }
 
+/// An EditableMesh's triangle soup as MeshData (UGCValidationService).
+pub(crate) fn editable_mesh_data(r: Ref) -> Option<rustudio_core::mesh::MeshData> {
+    with(|s| {
+        let m = lock(s.meshes.get(&r)?);
+        let corners = m.corners();
+        if corners.is_empty() { return None; }
+        let (mut mn, mut mx) = (corners[0].0, corners[0].0);
+        for c in &corners { mn = mn.min(c.0); mx = mx.max(c.0); }
+        Some(rustudio_core::mesh::MeshData {
+            positions: corners.iter().map(|c| c.0).collect(),
+            normals: corners.iter().map(|c| c.1).collect(),
+            uvs: corners.iter().map(|c| c.2).collect(),
+            colors: corners.iter().map(|c| glam::Vec4::new(c.3[0], c.3[1], c.3[2], c.3[3])).collect(),
+            colors_tint: false,
+            projection_tags: Vec::new(),
+            min: mn,
+            max: mx,
+            skin: None,
+        })
+    })
+}
+
+/// An EditableMesh from parsed mesh data (UGCValidationService).
+pub(crate) fn add_mesh_from_data(lua: &Lua, data: &rustudio_core::mesh::MeshData) -> mlua::Result<Value> {
+    add_mesh(lua, Mesh::from_mesh_data(data))
+}
+
+/// An EditableImage's pixel size (UGCValidationService).
+pub(crate) fn editable_image_size(r: Ref) -> Option<(u32, u32)> {
+    with(|s| s.images.get(&r).map(|i| (i.w, i.h)))
+}
+
+/// Joint (bone) names of an EditableMesh: every bone, or only the ones
+/// FACS actions drive (UGCValidationService).
+pub(crate) fn editable_mesh_joint_names(r: Ref, facs_only: bool) -> Vec<String> {
+    with(|s| match s.meshes.get(&r) {
+        Some(m) => {
+            let m = lock(m);
+            Some(if facs_only { m.facs_joint_names() } else { m.bone_names() })
+        }
+        None => None,
+    }).unwrap_or_default()
+}
+
 /// A MeshPart's triangle soup (GenerationService GLB export, SceneAnalysis
 /// triangle composition): its EditableMesh, else the mesh file its
 /// MeshContent/MeshId names.
