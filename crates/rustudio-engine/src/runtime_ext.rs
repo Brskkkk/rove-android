@@ -160,7 +160,11 @@ pub fn event_exists(class: &str, name: &str) -> bool {
         | "LastInputTypeChanged"
         | "GamepadConnected"
         | "GamepadDisconnected"
-        | "DeviceRotationChanged" => class == "UserInputService",
+        | "DeviceRotationChanged"
+        | "DeviceAccelerationChanged"
+        | "DeviceGravityChanged"
+        | "StatusBarTapped"
+        | "TouchDrag" => class == "UserInputService",
         "PreferredInputChanged"
         | "PointerAction"
         | "TouchStarted"

@@ -15891,6 +15891,12 @@ mod weld_offset_tests {
                     end
                     assert(type(game:GetService("GuiService"):GetUIScaleOptions()) == "table")
                     assert(uis:CreateVirtualInputForPluginGuiId("plugin") ~= nil)
+                    -- RefreshScrollingFrame passes StatusBarTapped to an
+                    -- ExternalEventConnection that Connects in didMount;
+                    -- nil there breaks the Home feed's mount.
+                    assert(uis.StatusBarTapped ~= nil, "StatusBarTapped")
+                    assert(uis.StatusBarTapped:Connect(function() end) ~= nil)
+                    assert(uis.TouchDrag ~= nil)
                     print("UIS_BARS_OK")
                 "#
                 .to_string(),
