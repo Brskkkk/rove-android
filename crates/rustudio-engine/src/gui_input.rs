@@ -1120,6 +1120,21 @@ impl Gui {
                         let Some(class) = d.class_of(g) else { continue };
                         if class == "ScreenGui" {
                             if boolp(d, g, "Enabled", true) {
+                                // Playing (the UniversalApp world): the play
+                                // view's ScreenInsets roots, as in its CoreGui
+                                // branch above — a DeviceSafeInsets gui's canvas
+                                // is the whole view with absolutes counting
+                                // from 58 px above its top (matching gui_rect /
+                                // GetInsetArea), a CoreUISafeInsets one starts
+                                // below the top bar. Editing keeps the whole
+                                // view at 0, 0 (F46).
+                                let (target, canvas, abs_offset) = if inp.playing {
+                                    let si = enum_u32(d.prop(g, "ScreenInsets"));
+                                    let inset = if matches!(si, Some(0) | Some(1)) { 0.0 } else { mech::GUI_TOP_INSET };
+                                    self.screen_root(rect, si, inset)
+                                } else {
+                                    (Target::Screen(rect.min), [rect.width(), rect.height()], [0.0, 0.0])
+                                };
                                 roots.push(Root {
                                     on_top: true,
                                     layer: 2,
@@ -1127,9 +1142,9 @@ impl Gui {
                                     order: num(d, g, "DisplayOrder", 0.0) as i64,
                                     dist: 0.0,
                                     gui: g,
-                                    target: Target::Screen(rect.min),
-                                    canvas: [rect.width(), rect.height()],
-                                    abs_offset: [0.0, 0.0],
+                                    target,
+                                    canvas,
+                                    abs_offset,
                                 });
                             }
                         } else if !doc::is_a(&class, "LayerCollector") && !doc::is_a(&class, "GuiObject") {

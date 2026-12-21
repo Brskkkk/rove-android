@@ -469,10 +469,11 @@ impl AppWorld {
             .map_err(|e| crate::runtime::describe_error(&e))?
             .ok_or("UniversalApp has no LuaAppStarterScript entry")?;
         rt.dispatch();
-        let mut gui = Gui::default();
-        // GUI coordinates are the panel's, with no top-bar inset: the
-        // app fills the window like the real client's home.
-        gui.input_inset = Some(0.0);
+        let gui = Gui::default();
+        // Play-mode input (input_inset stays None): InputObject positions
+        // in GUI coordinates below the top-bar inset and events in play
+        // order — the real client's home is a playing client's CoreGui,
+        // and its absolutes are core-safe coordinates (see draw).
         Ok(Self { rt, gui, cam: Camera::default(), vf_active: false, diag_dumped: std::cell::Cell::new(false), age: std::cell::Cell::new(0.0), tree_dumps: std::cell::Cell::new(0) })
     }
 
@@ -720,6 +721,17 @@ impl AppWorld {
                 roots: Roots::CoreGui,
             },
         );
+        // The play loop installs the drawn layout and fires the
+        // AbsoluteSize / AbsolutePosition / AbsoluteCanvasSize changes
+        // after every draw (play.rs); the app world must too, or
+        // signal-bound sizes stay at their initial bindings forever
+        // (LuaApp's NavigationTab reads Contents.AbsoluteSize's signal:
+        // the buttons sat at 0x0) and carousels/grids never resize from
+        // AbsoluteCanvasSize. Events queue onto the runtime; home.rs's
+        // dispatch delivers them this frame.
+        w.input.gui_layout = self.gui.layout.clone();
+        drop(w);
+        let _ = crate::runtime::ext::fire_layout_changes(&self.rt.lua);
     }
 
     /// Renders the ViewportFrames the last draw walked (LuaApp's
