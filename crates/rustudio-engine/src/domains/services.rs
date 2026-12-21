@@ -918,8 +918,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("TranscodeMesh", "GeometryService"),
     ("TranscodeModel", "GeometryService"),
     ("GetClosestVisibleDialogToPosition", "GuiService"),
-    ("ClientRequestDataAsync", "HeapProfilerService"),
-    ("ServerRequestDataAsync", "HeapProfilerService"),
     ("CreateWebStreamClientInternal", "HttpService"),
     ("RequestAccessTokenScopesAsync", "HttpService"),
     ("LoadAssetWithBytecodeAsync", "InsertService"),
@@ -960,11 +958,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("AddBreakpoint", "MetaBreakpointManager"),
     ("GetBreakpointById", "MetaBreakpointManager"),
     ("RemoveBreakpointById", "MetaBreakpointManager"),
-    ("DumpToFileAsync", "MicroProfilerService"),
     ("ClearSessionId", "OmniRecommendationsService"),
     ("GetSessionId", "OmniRecommendationsService"),
     ("MakeRequest", "OmniRecommendationsService"),
-    ("HttpRequestAsync", "OpenCloudService"),
     ("RegisterOpenCloud", "OpenCloudService"),
     ("RegistrationComplete", "OpenCloudService"),
     ("GetOverrides", "PackageService"),
@@ -1016,13 +1012,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetPluginPolicy", "PluginPolicyService"),
     ("GetSnapshot", "PopLatencyService"),
     ("IsEnabled", "PopLatencyService"),
-    ("CreateAssetAndWaitForAssetId", "PublishService"),
-    ("CreateAssetOrAssetVersionAndPollAssetWithTelemetryAsync", "PublishService"),
-    ("CreateAssetOrAssetVersionAndPollAssetWithTelemetryAsyncWithAddParam", "PublishService"),
-    ("CreateAssetOrAssetVersionAndPollAssetWithTelemetryAsyncWithAddParamErrorJson", "PublishService"),
-    ("PublishCageMeshAsync", "PublishService"),
     ("PublishDescendantAssets", "PublishService"),
-    ("PublishDescendantAssetsAsync", "PublishService"),
     ("GetPropertyNames", "ReflectionService"),
     ("GetStyledPropertyNames", "ReflectionService"),
     ("ExecuteCommand", "RemoteCommandService"),
@@ -1179,9 +1169,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("TryInstallPlugin", "StudioService"),
     ("UninstallPlugin", "StudioService"),
     ("UpdatePluginManagement", "StudioService"),
-    ("ExecuteMultiplayerTestAsync", "StudioTestService"),
-    ("ExecutePlayModeAsync", "StudioTestService"),
-    ("ExecuteRunModeAsync", "StudioTestService"),
     ("ApplyFillInBox", "StudioWidgetsService"),
     ("ApplyHighlight", "StudioWidgetsService"),
     ("ApplyShadows", "StudioWidgetsService"),
@@ -1356,6 +1343,19 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetAsync", "HttpService"),
     ("PostAsync", "HttpService"),
     ("RequestAsync", "HttpService"),
+    ("ClientRequestDataAsync", "HeapProfilerService"),
+    ("ServerRequestDataAsync", "HeapProfilerService"),
+    ("DumpToFileAsync", "MicroProfilerService"),
+    ("HttpRequestAsync", "OpenCloudService"),
+    ("CreateAssetAndWaitForAssetId", "PublishService"),
+    ("CreateAssetOrAssetVersionAndPollAssetWithTelemetryAsync", "PublishService"),
+    ("CreateAssetOrAssetVersionAndPollAssetWithTelemetryAsyncWithAddParam", "PublishService"),
+    ("CreateAssetOrAssetVersionAndPollAssetWithTelemetryAsyncWithAddParamErrorJson", "PublishService"),
+    ("PublishCageMeshAsync", "PublishService"),
+    ("PublishDescendantAssetsAsync", "PublishService"),
+    ("ExecuteMultiplayerTestAsync", "StudioTestService"),
+    ("ExecutePlayModeAsync", "StudioTestService"),
+    ("ExecuteRunModeAsync", "StudioTestService"),
 ];
 
 pub const EVENTS: &[(&str, &str)] = &[
@@ -5254,6 +5254,222 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             security::check_method_identity(lua, owner, name)?;
             ok(enum_val(lua, "PrefetchDownloadStatus", 0)?)
         }
+        // ---------------------------------------------------- live-client batch: providers / browser / misc
+        ("AnimationClipProvider", "GetAnimationClip") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            ok(Value::Nil)
+        }
+        ("AnimationClipProvider", "GetAnimationClipById") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            bool_arg(args, 2)?;
+            ok(Value::Nil)
+        }
+        ("AnimationClipProvider", "GetAnimationNodeDefinition") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "AnimationNodeType")?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("AnimationClipProvider", "GetAnimationNodeTypes") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("AnimationClipProvider" | "KeyframeSequenceProvider", "GetMemStats") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("KeyframeSequenceProvider", "GetKeyframeSequence") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            ok(Value::Nil)
+        }
+        ("KeyframeSequenceProvider", "GetKeyframeSequenceById") => {
+            security::check_method_identity(lua, owner, name)?;
+            int64_arg(args, 1)?;
+            bool_arg(args, 2)?;
+            ok(Value::Nil)
+        }
+        ("BrowserService", "CloseBrowserWindow" | "CopyAuthCookieFromBrowserToEngine" | "OpenWeChatAuthWindow") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("BrowserService", "OpenBrowserWindow" | "ExecuteJavaScript" | "SendCommand") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            nothing()
+        }
+        ("BrowserService", "EmitHybridEvent") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            str_arg(args, 2)?;
+            str_arg(args, 3)?;
+            nothing()
+        }
+        ("BrowserService", "OpenNativeOverlay") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            str_arg(args, 2)?;
+            nothing()
+        }
+        ("BrowserService", "ReturnToJavaScript") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            bool_arg(args, 2)?;
+            str_arg(args, 3)?;
+            nothing()
+        }
+        ("FriendService", "GetPlatformFriends") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("OpenCloudService", "RegisterOpenCloud") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            str_arg(args, 2)?;
+            match arg(args, 3) {
+                Value::Function(_) => {}
+                Value::Nil => return Err(rt_err("Argument 3 missing or nil")),
+                _ => return Err(rt_err("Unable to cast value to Function")),
+            }
+            nothing()
+        }
+        ("OpenCloudService", "RegistrationComplete") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("PlacesService", "StartPlaySolo" | "StopPlaySolo") => {
+            security::check_method_identity(lua, owner, name)?;
+            nothing()
+        }
+        ("PublishService", "PublishDescendantAssets") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            ok(Value::Boolean(false))
+        }
+        ("ScriptProfilerService", "SaveScriptProfilingData") => {
+            security::check_method_identity(lua, owner, name)?;
+            str_arg(args, 1)?;
+            str_arg(args, 2)?;
+            ok(s(lua, "")?)
+        }
+        ("ServiceVisibilityService", "SetServiceVisibilityPreference") => {
+            security::check_method_identity(lua, owner, name)?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            bool_arg(args, 2)?;
+            nothing()
+        }
+        ("SlimContentProvider", "GetContentMemoryData") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("VideoService", "GameStreamingEnabled") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Boolean(false))
+        }
+        // ---------------------------------------------------- AuroraService / AuroraScriptService
+        // (classes from the Full dump, absent from the pinned dump: gated
+        // by their Full-dump security tags; no prediction runtime exists
+        // in this client, so members answer with inert typed results)
+        ("AuroraService", "GetPredictedInstances") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("AuroraService", "GetRemoteWorldStepId" | "GetWorldStepId") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            ok(Value::Integer(0))
+        }
+        ("AuroraService", "GetServerView") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            ok(Value::Nil)
+        }
+        ("AuroraService", "IsInstancePredicted") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            ok(Value::Boolean(false))
+        }
+        ("AuroraService", "PlayInputRecording" | "StartInputRecording" | "StopInputRecording") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            nothing()
+        }
+        ("AuroraService", "SetReplicationLag") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            float_arg(args, 1)?;
+            nothing()
+        }
+        ("AuroraService", "ShowDebugVisualizer") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            bool_arg(args, 1)?;
+            nothing()
+        }
+        ("AuroraService", "StartPrediction" | "StopPrediction" | "UpdateProperties") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            nothing()
+        }
+        ("AuroraService", "StepPhysics") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            int64_arg(args, 1)?;
+            match arg(args, 2) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                _ => return Err(rt_err("Unable to cast value to Array")),
+            }
+            nothing()
+        }
+        ("AuroraScriptService", "FindBinding") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            str_arg(args, 2)?;
+            ok(Value::Nil)
+        }
+        ("AuroraScriptService", "FindBindings" | "getBehaviorsForInstance") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("AuroraScriptService", "GetAllCollections" | "getBehaviors" | "getInstancesForBehavior") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            if name == "getInstancesForBehavior" {
+                opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            }
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("AuroraScriptService", "GetLocalFrameId") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            ok(Value::Integer(0))
+        }
+        ("AuroraScriptService", "SendMessage") => {
+            security::check_security_tag(lua, "call", name, "None")?;
+            opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            str_arg(args, 2)?;
+            str_arg(args, 3)?;
+            nothing()
+        }
+        ("AuroraScriptService", "getBehaviorObjects") => {
+            security::check_security_tag(lua, "call", name, "RobloxScriptSecurity")?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        // ---------------------------------------------------- DataModelPatchService / BulkImportService
+        // (Full-dump classes with no published signatures: permissive
+        // validated-by-presence arms returning the inert typed result)
+        ("DataModelPatchService", "GetLuaVersion") => {
+            security::check_security_tag(lua, "call", name, "RobloxScriptSecurity")?;
+            ok(s(lua, "")?)
+        }
+        ("DataModelPatchService", "GetPatch") => {
+            security::check_security_tag(lua, "call", name, "RobloxScriptSecurity")?;
+            ok(Value::Nil)
+        }
+        ("DataModelPatchService", "RegisterPatch" | "UpdatePatch") => {
+            security::check_security_tag(lua, "call", name, "RobloxScriptSecurity")?;
+            nothing()
+        }
+        ("BulkImportService", "LaunchBulkImport" | "ShowBulkImportView") => {
+            security::check_security_tag(lua, "call", name, "RobloxScriptSecurity")?;
+            nothing()
+        }
         (owner, name) if gated::GATED_INERT.iter().any(|(c, m, _, _)| *c == owner && *m == name) => {
             gated_inert_call(lua, owner, name)
         }
@@ -5886,6 +6102,115 @@ M.LoadModelFromUrlAsync = function(self, url)
     local model, merr = __svc_model_from_glb(download(url))
     if merr then error(merr, 0) end
     return model
+end
+-- Live-client batch Asyncs: no backend in this client; validate, yield
+-- once, then answer with the inert typed result.
+M.ClientRequestDataAsync = function(self, player)
+    if player == nil then error('Argument 1 missing or nil', 2) end
+    if typeof(player) ~= 'Instance' or not player:IsA('Player') then error('Unable to cast value to Player', 2) end
+    task.wait()
+    return ''
+end
+M.ServerRequestDataAsync = function(self)
+    task.wait()
+    return ''
+end
+M.DumpToFileAsync = function(self, secondsToDelay, framesToDump)
+    if secondsToDelay == nil then error('Argument 1 missing or nil', 2) end
+    if type(secondsToDelay) ~= 'number' then error('Unable to cast value to int', 2) end
+    if framesToDump == nil then error('Argument 2 missing or nil', 2) end
+    if type(framesToDump) ~= 'number' then error('Unable to cast value to int', 2) end
+    task.wait()
+    return ''
+end
+M.HttpRequestAsync = function(self, options)
+    if options == nil then error('Argument 1 missing or nil', 2) end
+    if type(options) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    task.wait()
+    return {}
+end
+M.CreateAssetAndWaitForAssetId = function(self, instances, operationId, creatorType, creatorId, assetType, name, description, expectedPrice, additionalParameters)
+    if instances == nil then error('Argument 1 missing or nil', 2) end
+    if type(instances) ~= 'table' then error('Unable to cast value to Array', 2) end
+    if operationId == nil then error('Argument 2 missing or nil', 2) end
+    if type(operationId) ~= 'string' then error('Unable to cast value to string', 2) end
+    if creatorId == nil then error('Argument 4 missing or nil', 2) end
+    if type(creatorId) ~= 'number' then error('Unable to cast value to int64', 2) end
+    if assetType == nil then error('Argument 5 missing or nil', 2) end
+    if type(assetType) ~= 'string' then error('Unable to cast value to string', 2) end
+    if name == nil then error('Argument 6 missing or nil', 2) end
+    if type(name) ~= 'string' then error('Unable to cast value to string', 2) end
+    if description == nil then error('Argument 7 missing or nil', 2) end
+    if type(description) ~= 'string' then error('Unable to cast value to string', 2) end
+    if expectedPrice == nil then error('Argument 8 missing or nil', 2) end
+    if type(expectedPrice) ~= 'number' then error('Unable to cast value to int', 2) end
+    if additionalParameters ~= nil and type(additionalParameters) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    task.wait()
+    return 0
+end
+M.CreateAssetOrAssetVersionAndPollAssetWithTelemetryAsync = function(self, serializedInstance, creatorType, creatorId, assetType, assetId, name, description, token, contentType, expectedPrice)
+    if serializedInstance == nil then error('Argument 1 missing or nil', 2) end
+    if type(serializedInstance) ~= 'string' then error('Unable to cast value to string', 2) end
+    if creatorId == nil then error('Argument 3 missing or nil', 2) end
+    if type(creatorId) ~= 'number' then error('Unable to cast value to int64', 2) end
+    if assetType == nil then error('Argument 4 missing or nil', 2) end
+    if type(assetType) ~= 'string' then error('Unable to cast value to string', 2) end
+    if assetId == nil then error('Argument 5 missing or nil', 2) end
+    if type(assetId) ~= 'number' then error('Unable to cast value to int64', 2) end
+    if name == nil then error('Argument 6 missing or nil', 2) end
+    if type(name) ~= 'string' then error('Unable to cast value to string', 2) end
+    if description == nil then error('Argument 7 missing or nil', 2) end
+    if type(description) ~= 'string' then error('Unable to cast value to string', 2) end
+    if token == nil then error('Argument 8 missing or nil', 2) end
+    if type(token) ~= 'string' then error('Unable to cast value to string', 2) end
+    if contentType == nil then error('Argument 9 missing or nil', 2) end
+    if type(contentType) ~= 'string' then error('Unable to cast value to string', 2) end
+    if expectedPrice == nil then error('Argument 10 missing or nil', 2) end
+    if type(expectedPrice) ~= 'number' then error('Unable to cast value to int', 2) end
+    task.wait()
+    return {}
+end
+M.CreateAssetOrAssetVersionAndPollAssetWithTelemetryAsyncWithAddParam = function(self, serializedInstance, publishInfo)
+    if serializedInstance == nil then error('Argument 1 missing or nil', 2) end
+    if type(serializedInstance) ~= 'string' then error('Unable to cast value to string', 2) end
+    if publishInfo == nil then error('Argument 2 missing or nil', 2) end
+    if type(publishInfo) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    task.wait()
+    return {}
+end
+M.CreateAssetOrAssetVersionAndPollAssetWithTelemetryAsyncWithAddParamErrorJson = function(self, serializedInstance, publishInfo)
+    if serializedInstance == nil then error('Argument 1 missing or nil', 2) end
+    if type(serializedInstance) ~= 'string' then error('Unable to cast value to string', 2) end
+    if publishInfo == nil then error('Argument 2 missing or nil', 2) end
+    if type(publishInfo) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    task.wait()
+    return {}
+end
+M.PublishCageMeshAsync = function(self, wrap, cageType)
+    if wrap == nil then error('Argument 1 missing or nil', 2) end
+    if typeof(wrap) ~= 'Instance' then error('Unable to cast value to Instance', 2) end
+    task.wait()
+    return ''
+end
+M.PublishDescendantAssetsAsync = function(self, instance)
+    if instance == nil then error('Argument 1 missing or nil', 2) end
+    if typeof(instance) ~= 'Instance' then error('Unable to cast value to Instance', 2) end
+    task.wait()
+    return false
+end
+M.ExecuteMultiplayerTestAsync = function(self, numPlayers, args)
+    if numPlayers == nil then error('Argument 1 missing or nil', 2) end
+    if type(numPlayers) ~= 'number' then error('Unable to cast value to int', 2) end
+    task.wait()
+    return nil
+end
+M.ExecutePlayModeAsync = function(self, args)
+    task.wait()
+    return nil
+end
+M.ExecuteRunModeAsync = function(self, args)
+    task.wait()
+    return nil
 end
 "#;
 
