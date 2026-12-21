@@ -92,7 +92,8 @@ fn verify_universal_model(bytes: &[u8]) -> Result<(), String> {
     let hash = crate::studio_target::sha256_hex(bytes);
     if HARVEST_PLAYER_HASHES || hash != PLAYER_APP_MODEL_SHA256 {
         log::warn!(
-            "UniversalApp model sha256={hash} size={} deployment={PLAYER_APP_DEPLOYMENT} harvest={HARVEST_PLAYER_HASHES}",
+            "UniversalApp model sha256={hash} sha512={} size={} deployment={PLAYER_APP_DEPLOYMENT} harvest={HARVEST_PLAYER_HASHES}",
+            crate::studio_target::sha512_hex(bytes),
             bytes.len()
         );
     }
@@ -130,7 +131,8 @@ pub fn read_verified_in_experience(path: &Path) -> Result<Vec<u8>, String> {
     let hash = crate::studio_target::sha256_hex(&bytes);
     if HARVEST_PLAYER_HASHES || hash != PLAYER_EXPERIENCE_MODEL_SHA256 {
         log::warn!(
-            "InExperience model sha256={hash} size={} deployment={PLAYER_APP_DEPLOYMENT} harvest={HARVEST_PLAYER_HASHES}",
+            "InExperience model sha256={hash} sha512={} size={} deployment={PLAYER_APP_DEPLOYMENT} harvest={HARVEST_PLAYER_HASHES}",
+            crate::studio_target::sha512_hex(&bytes),
             bytes.len()
         );
     }
@@ -153,7 +155,8 @@ fn install_player_model(path: &Path, entry_name: &str, read_verified: fn(&Path) 
     let archive_hash = crate::studio_target::sha256_hex(&archive);
     if HARVEST_PLAYER_HASHES || archive_hash != PLAYER_APP_ARCHIVE_SHA256 {
         log::warn!(
-            "Player content archive sha256={archive_hash} size={} deployment={PLAYER_APP_DEPLOYMENT} harvest={HARVEST_PLAYER_HASHES}",
+            "Player content archive sha256={archive_hash} sha512={} size={} deployment={PLAYER_APP_DEPLOYMENT} harvest={HARVEST_PLAYER_HASHES}",
+            crate::studio_target::sha512_hex(&archive),
             archive.len()
         );
     }

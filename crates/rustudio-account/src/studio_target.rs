@@ -55,6 +55,12 @@ pub fn sha256_hex(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Lowercase hex SHA-512.
+pub fn sha512_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha512};
+    Sha512::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The pinned hash of a package or single file, if it is one we pin.
 pub fn expected(name: &str) -> Option<&'static str> {
     PACKAGES.iter().chain(FILES).find(|(n, _)| *n == name).map(|(_, h)| *h)
