@@ -87,15 +87,20 @@ mod arm32_codegen_shims {
         // Linux cacheflush syscall; r0/r1/r2 are its (addr, len, flags=0)
         // arguments and r0 receives the result, which is ignored (a failed
         // flush can only matter to code that emitted JIT code, which arm32
-        // never does — see the module docs).
+        // never does — see the module docs). r7 is the frame pointer on
+        // ARM EABI, so Rust refuses it as an asm operand: it is saved,
+        // loaded with the syscall number, and restored inside the template,
+        // leaving the frame pointer exactly as the compiler expects.
         unsafe {
             core::arch::asm!(
+                "push {{r7}}",
+                "mov r7, {nr}",
                 "svc 0",
+                "pop {{r7}}",
                 inlateout("r0") begin => _,
                 inlateout("r1") len => _,
                 inlateout("r2") 0usize => _,
-                inlateout("r7") 0x0f_0002usize => _,
-                options(nostack),
+                nr = in(reg) 0x0f_0002usize,
             );
         }
     }
