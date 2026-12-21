@@ -268,6 +268,56 @@ impl AppWorld {
                     r#"
                     game:DefineFastInt("LuaAppErrorReporterRateLimitThreshold", 3)
                     game:DefineFastInt("LuaAppErrorReporterRateLimitIntervalInSec", 600)
+                    game:DefineFastFlag("DebugUnmuteLuaErrors", true)
+                    -- [UA-DIAG] (remove once Home loads) UniversalApp's
+                    -- Rodux error reporter mutes reducer/flush errors
+                    -- behind that flag (bb.luau defines it false;
+                    -- DefineFastFlag is define-if-absent here, so the
+                    -- true above wins and G.luau's mutedError throws
+                    -- instead of vanishing into telemetry). Capture the
+                    -- store through Rodux's devtools hook and log the
+                    -- Startup slice as it dispatches: Home's loader never
+                    -- leaves Fetching, and this says whether Done was
+                    -- dispatched, swallowed by a reducer, or lost in a
+                    -- flush aborted by an earlier subscriber.
+                    local devtools = {
+                        __className = "Devtools",
+                        _hookIntoStore = function(_, store)
+                            _G.__UA_STORE__ = store
+                            if shared then pcall(function() shared.__UA_STORE__ = store end) end
+                            warn("[UA-STORE] hooked")
+                            store.changed:connect(function(newState, oldState)
+                                pcall(function()
+                                    if newState and oldState and newState.Startup ~= oldState.Startup then
+                                        warn(string.format("[UA-STARTUP] Home=%s All=%s Games=%s",
+                                            tostring(newState.Startup and newState.Startup.HomePageDataStatus),
+                                            tostring(newState.Startup and newState.Startup.FetchHomePageDataStatusAll),
+                                            tostring(newState.Startup and newState.Startup.GamesPageDataStatus and newState.Startup.GamesPageDataStatus.status)))
+                                    end
+                                end)
+                            end)
+                        end,
+                    }
+                    _G.__RODUX_STORE_DEV_TOOLS__ = devtools
+                    if shared then pcall(function() shared.__RODUX_STORE_DEV_TOOLS__ = devtools end) end
+                    task.defer(function()
+                        pcall(function()
+                            local cp = game:GetService("CorePackages")
+                            local pkgs = cp and cp:FindFirstChild("Packages")
+                            local pm = pkgs and pkgs:FindFirstChild("Promise")
+                            if not pm then return end
+                            local ok, Promise = pcall(require, pm)
+                            if ok and Promise and Promise.onUnhandledRejection then
+                                Promise.onUnhandledRejection(function(...)
+                                    local parts = {}
+                                    for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+                                    warn("[UA-PROMISE-UNHANDLED] " .. table.concat(parts, " | "))
+                                end)
+                                warn("[UA-PROMISE] unhandled-rejection hook installed")
+                            end
+                        end)
+                    end)
+                    warn("[UA-DIAG] hooks installed")
                     "#,
                 )
                 .exec()
@@ -478,6 +528,33 @@ impl AppWorld {
     /// only witness logcat gets. Reading AbsoluteSize lays the
     /// subtree out, as a script read would.
     fn dump_coregui_tree(&self) {
+        // [UA-STATE] the captured Rodux store's startup/omni slice (see
+        // the devtools hook in new). Before the world borrow below: Lua
+        // here would re-enter the appdata the walk is holding.
+        let _ = self
+            .rt
+            .lua
+            .load(
+                r#"
+                pcall(function()
+                    local s = _G.__UA_STORE__ and _G.__UA_STORE__:getState()
+                    if s then
+                        local oi = s.Personalization and s.Personalization.OrderedOmniItems and s.Personalization.OrderedOmniItems.Home
+                        local omni = s.OmniRecommendations and s.OmniRecommendations.Home
+                        warn(string.format("[UA-STATE] Home=%s FetchAll=%s hasOmni=%s sorts=%s hasLocal=%s allItems=%s",
+                            tostring(s.Startup and s.Startup.HomePageDataStatus),
+                            tostring(s.Startup and s.Startup.FetchHomePageDataStatusAll),
+                            tostring(omni ~= nil),
+                            tostring(omni and omni.sorts and #omni.sorts),
+                            tostring(oi and oi.hasLocalItems),
+                            tostring(oi and oi.allItems and #oi.allItems)))
+                    else
+                        warn("[UA-STATE] no store captured")
+                    end
+                end)
+                "#,
+            )
+            .exec();
         fn one_line(s: &str, max: usize) -> String {
             let flat: String = s.chars().map(|c| if c == '\n' { ' ' } else { c }).take(max).collect();
             if s.chars().count() > max { format!("{flat}…") } else { flat }
