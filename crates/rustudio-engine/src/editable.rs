@@ -872,6 +872,85 @@ fn snapshot(r: Ref) -> Option<(String, Vec3, Vec3)> {
     Some((id, lo, hi))
 }
 
+/// An EditableImage from downloaded pixels (AssetService:
+/// CreateEditableImageFromDownloadAsync).
+pub(crate) fn add_image_from_pixels(lua: &Lua, w: u32, h: u32, px: Vec<u8>) -> mlua::Result<Value> {
+    add_image(lua, new_image(w, h, px))
+}
+
+/// Triangle count of an EditableMesh object (SceneAnalysisService).
+pub(crate) fn editable_triangles(r: Ref) -> usize {
+    with(|s| s.meshes.get(&r).map(|m| lock(m).corners().len() / 3).unwrap_or(0))
+}
+
+/// A MeshPart's triangle soup (GenerationService GLB export, SceneAnalysis
+/// triangle composition): its EditableMesh, else the mesh file its
+/// MeshContent/MeshId names.
+pub(crate) fn part_mesh_data(lua: &Lua, r: Ref) -> Option<rustudio_core::mesh::MeshData> {
+    let content = {
+        let w = world(lua).ok()?;
+        match w.d().prop(r, "MeshContent") {
+            Some(Variant::Content(c)) => Some(c),
+            _ => match w.d().prop(r, "MeshId") {
+                Some(Variant::ContentId(c)) if !c.is_empty() => Some(Content::from_uri(c.to_string())),
+                _ => None,
+            },
+        }
+    }?;
+    match content.value() {
+        ContentType::Object(eref) => with(|s| {
+            let m = lock(s.meshes.get(&eref)?);
+            let corners = m.corners();
+            if corners.is_empty() { return None; }
+            let (mut mn, mut mx) = (corners[0].0, corners[0].0);
+            for c in &corners { mn = mn.min(c.0); mx = mx.max(c.0); }
+            Some(rustudio_core::mesh::MeshData {
+                positions: corners.iter().map(|c| c.0).collect(),
+                normals: corners.iter().map(|c| c.1).collect(),
+                uvs: corners.iter().map(|c| c.2).collect(),
+                colors: corners.iter().map(|c| glam::Vec4::new(c.3[0], c.3[1], c.3[2], c.3[3])).collect(),
+                colors_tint: false,
+                projection_tags: Vec::new(),
+                min: mn,
+                max: mx,
+                skin: None,
+            })
+        }),
+        ContentType::Uri(uri) => {
+            let bytes = rustudio_core::assets::generated(&uri).map(|b| (*b).clone())
+                .or_else(|| rustudio_core::assets::resolve(&uri, None).and_then(|p| std::fs::read(p).ok()))?;
+            rustudio_core::mesh::parse(&bytes).ok()
+        }
+        _ => None,
+    }
+}
+
+/// A MeshPart from triangle soup (GenerationService GLB load): an
+/// EditableMesh holding the soup, snapshotted as the generated mesh the
+/// part shows, sized to its bounds.
+pub(crate) fn mesh_part_from_soup(lua: &Lua, data: &rustudio_core::mesh::MeshData) -> mlua::Result<Ref> {
+    if data.positions.is_empty() {
+        return Err(rt_err("mesh_part_from_soup: empty mesh"));
+    }
+    let value = add_mesh(lua, Mesh::from_mesh_data(data))?;
+    let em = opt_inst(&value).ok_or_else(|| rt_err("mesh_part_from_soup: no mesh"))?;
+    let (id, lo, hi) = snapshot(em).ok_or_else(|| rt_err("mesh_part_from_soup: empty mesh"))?;
+    let size = (hi - lo).max(Vec3::splat(0.001));
+    let part = new_object(lua, "MeshPart")?;
+    {
+        let mut w = world(lua)?;
+        if let Some(i) = w.dm().dom.get_by_ref_mut(part) {
+            let v = rbx_dom_weak::types::Vector3::new(size.x, size.y, size.z);
+            i.properties.insert(rbx_dom_weak::ustr("MeshId"), Variant::ContentId(id.clone().into()));
+            i.properties.insert(rbx_dom_weak::ustr("Size"), Variant::Vector3(v.clone()));
+            i.properties.insert(rbx_dom_weak::ustr("MeshSize"), Variant::Vector3(v.clone()));
+            i.properties.insert(rbx_dom_weak::ustr("InitialSize"), Variant::Vector3(v));
+        }
+    }
+    link(&Content::from_referent(em), part, &id);
+    Ok(part)
+}
+
 /// AssetService:CreateMeshPartAsync(Content.fromObject(editableMesh)):
 /// the generated mesh id and the mesh's bounds size.
 pub fn mesh_part_source(c: &Content) -> Option<mlua::Result<(String, Vec3)>> {

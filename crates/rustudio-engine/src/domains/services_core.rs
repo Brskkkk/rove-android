@@ -26,6 +26,7 @@ use crate::runtime::*;
 /// the services chunk's helpers, plus `new_object(class)`: a parentless
 /// engine-made instance (MessageBusService:Subscribe's MessageBusConnection).
 pub(super) fn install(lua: &Lua, rs: &Table) -> mlua::Result<()> {
+    lua.set_app_data(TextState::default());
     rs.set(
         "new_object",
         lua.create_function(|lua, class: String| {
@@ -55,6 +56,12 @@ pub(super) fn install(lua: &Lua, rs: &Table) -> mlua::Result<()> {
     let m: Table = lua.load(include_str!("services_core.luau")).set_name("=rustudio.services.core").call(rs.clone())?;
     lua.set_named_registry_value("svc_core_impl", m)
 }
+
+/// SetResolutionScale's stored scale (no font-memory accounting backs
+/// GetFontMemoryData here).
+#[allow(dead_code)]
+#[derive(Default)]
+struct TextState { scale: f64 }
 
 /// The fast flags defined in this DataModel (DefineFastFlag / Int / String).
 #[derive(Default)]
@@ -394,6 +401,44 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             Ok(MultiValue::from_iter([v2_new.call::<Value>((w as f64, h as f64))?]))
         }
         "GetTextSizeOffsetAsync" => Ok(MultiValue::from_iter([Value::Number(0.0)])),
+        "GetFamilyInfoAsync" => {
+            let raw = match arg(args, 1) {
+                Value::String(s) => s.to_str()?.to_string(),
+                v => crate::runtime::editable::content_of(&v)
+                    .and_then(|c| c.as_uri().map(str::to_owned))
+                    .ok_or_else(|| rt_err("GetFamilyInfoAsync: Argument 1 missing or nil"))?,
+            };
+            let base = raw.rsplit('/').next().unwrap_or("").split(['?', '#']).next().unwrap_or("");
+            let named = base.strip_suffix(".json").unwrap_or(base);
+            let family = if named.is_empty() { "Unknown".to_string() } else { named.to_string() };
+            let t = lua.create_table()?;
+            let faces = lua.create_table()?;
+            let face = lua.create_table()?;
+            face.set("Name", family.as_str())?;
+            face.set("Weight", super::enum_val(lua, "FontWeight", 400)?)?;
+            face.set("Style", super::enum_val(lua, "FontStyle", 0)?)?;
+            faces.push(face)?;
+            t.set("Name", family)?;
+            t.set("Faces", faces)?;
+            Ok(MultiValue::from_iter([Value::Table(t)]))
+        }
+        "GetFontMemoryData" => {
+            security::check_method_identity(lua, "TextService", name)?;
+            Ok(MultiValue::from_iter([Value::Table(lua.create_table()?)]))
+        }
+        "SetResolutionScale" => {
+            security::check_method_identity(lua, "TextService", name)?;
+            let scale = match arg(args, 1) {
+                Value::Number(n) => n,
+                Value::Integer(n) => n as f64,
+                Value::Nil => return Err(rt_err("SetResolutionScale: Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to float", v.type_name()))),
+            };
+            if let Some(mut state) = lua.app_data_mut::<TextState>() {
+                state.scale = scale;
+            }
+            Ok(MultiValue::new())
+        }
         "OpenScreenshotsFolder" => Ok(MultiValue::new()),
         "GetMaxQualityLevel" => Ok(MultiValue::from_iter([Value::Integer(21)])),
         "AddCoreScriptLocal" => {

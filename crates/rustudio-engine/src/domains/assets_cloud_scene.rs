@@ -326,6 +326,74 @@ fn composition(lua:&Lua)->mlua::Result<mlua::Table>{
     }
     let root=node(lua,"InstanceComposition",total)?;root.set("Children",children)?;Ok(root)
 }
+fn memory_groups(lua:&Lua,root_name:&str,classes:&[&str])->mlua::Result<mlua::Table>{
+    let w=world(lua)?;let d=w.d();
+    let mut counts:BTreeMap<String,usize>=BTreeMap::new();
+    for &root in d.dom.root().children(){
+        let Some(service)=d.dom.get_by_ref(root) else{continue};
+        if !ROOTS.contains(&service.class.as_str()){continue}
+        for instance in d.dom.descendants_of(root){
+            if classes.iter().any(|c|*c==instance.class.as_str()){
+                *counts.entry(instance.class.to_string()).or_default()+=1;
+            }
+        }
+    }
+    drop(w);
+    let children=lua.create_table()?;let mut total=0;
+    for(i,(class,count))in counts.iter().enumerate(){
+        total+=count;
+        children.set(i+1,node(lua,class,*count)?)?;
+    }
+    let root=node(lua,root_name,total)?;root.set("Children",children)?;Ok(root)
+}
+fn special_mesh_triangles(lua:&Lua,r:Ref)->usize{
+    let uri={
+        let Ok(w)=world(lua) else{return 0};
+        match w.d().prop(r,"MeshId"){
+            Some(rbx_dom_weak::types::Variant::ContentId(c))=>c.to_string(),
+            _=>return 0,
+        }
+    };
+    if uri.is_empty(){return 0}
+    let Some(bytes)=rustudio_core::assets::generated(&uri).map(|b|(*b).clone())
+        .or_else(||rustudio_core::assets::resolve(&uri,None).and_then(|p|std::fs::read(p).ok()))else{return 0};
+    rustudio_core::mesh::parse(&bytes).map(|m|m.positions.len()/3).unwrap_or(0)
+}
+fn triangle_composition(lua:&Lua)->mlua::Result<mlua::Table>{
+    let mut parts:Vec<(Ref,String)>=Vec::new();
+    {
+        let w=world(lua)?;let d=w.d();
+        for &root in d.dom.root().children(){
+            let Some(service)=d.dom.get_by_ref(root) else{continue};
+            if !ROOTS.contains(&service.class.as_str()){continue}
+            for instance in d.dom.descendants_of(root){
+                if instance.referent()==root{continue}
+                parts.push((instance.referent(),instance.class.to_string()));
+            }
+        }
+    }
+    let mut counts:Vec<BTreeMap<String,usize>>=(0..NAMES.len()).map(|_|BTreeMap::new()).collect();
+    for(r,class)in parts{
+        let tris=match class.as_str(){
+            "MeshPart"=>crate::runtime::editable::part_mesh_data(lua,r).map(|m|m.positions.len()/3).unwrap_or(0),
+            "EditableMesh"=>crate::runtime::editable::editable_triangles(r),
+            "SpecialMesh"|"DataModelMesh"=>special_mesh_triangles(lua,r),
+            _=>0,
+        };
+        if tris==0{continue}
+        let category=CATEGORIES.iter().find(|(base,_)|rustudio_core::doc::is_a(&class,base)).map(|(_,n)|*n).unwrap_or(15);
+        *counts[category].entry(class).or_default()+=tris;
+    }
+    let children=lua.create_table()?;let mut total=0;let mut index=1;
+    for(i,classes)in counts.iter().enumerate(){
+        let size=classes.values().sum::<usize>();if size==0{continue}
+        let category=node(lua,NAMES[i],size)?;
+        let leaves=lua.create_table()?;
+        for(j,(class,count))in classes.iter().enumerate(){leaves.set(j+1,node(lua,class,*count)?)?;}
+        category.set("Children",leaves)?;children.set(index,category)?;index+=1;total+=size;
+    }
+    let root=node(lua,"TriangleComposition",total)?;root.set("Children",children)?;Ok(root)
+}
 pub fn install(lua:&Lua)->mlua::Result<()>{
     let blocked:std::collections::HashSet<Ref>=lua.try_app_data_ref::<World>().ok().flatten().and_then(|w|w.doc.as_ref().map(|d|d.dom.descendants().filter(|i|i.class=="RealtimeMedia").map(|i|i.referent()).collect())).unwrap_or_default();
     if !blocked.is_empty(){ANY_BLOCKED.store(true,std::sync::atomic::Ordering::Relaxed);}
@@ -335,5 +403,8 @@ pub fn install(lua:&Lua)->mlua::Result<()>{
     lua.globals().set("__ac_unparented",lua.create_function(|lua,()|unparented(lua))?)?;
     lua.globals().set("__ac_script_memory",lua.create_function(|lua,()|script_memory(lua))?)?;
     lua.globals().set("__ac_instance_composition",lua.create_function(|lua,()|composition(lua))?)?;
-    lua.load("__rs_lua_methods.GetInstanceCompositionAsync=function(self) task.wait(); return __ac_instance_composition() end; __rs_lua_methods.GetUnparentedInstancesAsync=function(self) task.wait(); return __ac_unparented() end; __rs_lua_methods.GetScriptMemoryAsync=function(self) task.wait(); return __ac_script_memory() end").set_name("=rustudio.assets_cloud.scene").exec()
+    lua.globals().set("__ac_animation_memory",lua.create_function(|lua,()|memory_groups(lua,"AnimationMemory",&["Animation","Animator","KeyframeSequence"]))?)?;
+    lua.globals().set("__ac_audio_memory",lua.create_function(|lua,()|memory_groups(lua,"AudioMemory",&["Sound","SoundGroup","SoundEffect","AudioPlayer","AudioListener","AudioDeviceInput"]))?)?;
+    lua.globals().set("__ac_triangle_composition",lua.create_function(|lua,()|triangle_composition(lua))?)?;
+    lua.load("__rs_lua_methods.GetInstanceCompositionAsync=function(self) task.wait(); return __ac_instance_composition() end; __rs_lua_methods.GetUnparentedInstancesAsync=function(self) task.wait(); return __ac_unparented() end; __rs_lua_methods.GetScriptMemoryAsync=function(self) task.wait(); return __ac_script_memory() end; __rs_lua_methods.GetAnimationMemoryAsync=function(self) task.wait(); return __ac_animation_memory() end; __rs_lua_methods.GetAudioMemoryAsync=function(self) task.wait(); return __ac_audio_memory() end; __rs_lua_methods.GetTriangleCompositionAsync=function(self) task.wait(); return __ac_triangle_composition() end").set_name("=rustudio.assets_cloud.scene").exec()
 }

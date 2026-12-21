@@ -8,7 +8,7 @@ static NEXT:AtomicU64=AtomicU64::new(1);
 #[derive(Default)]
 struct Captures { pending:HashMap<u64,(Ref,Receiver<Result<Vec<u8>,String>>)>, objects:HashMap<Ref,Info>, prompts:Vec<mlua::Function> }
 struct Info {time:i64,id:String,place:i64,universe:i64}
-pub const LUA_METHODS:&[(&str,&str)]=&[("CaptureScreenshot","CaptureService"),("TakeScreenshotCaptureAsync","CaptureService"),("StartVideoCaptureAsync","CaptureService"),("StopVideoCapture","CaptureService"),("ReadCapturesFromGalleryAsync","CaptureService"),("PromptSaveCapturesToGallery","CaptureService"),("PromptShareCapture","CaptureService")];
+pub const LUA_METHODS:&[(&str,&str)]=&[("CaptureScreenshot","CaptureService"),("TakeScreenshotCaptureAsync","CaptureService"),("StartVideoCaptureAsync","CaptureService"),("StopVideoCapture","CaptureService"),("ReadCapturesFromGalleryAsync","CaptureService"),("PromptSaveCapturesToGallery","CaptureService"),("PromptShareCapture","CaptureService"),("PromptCaptureGalleryPermissionAsync","CaptureService"),("StartUploadCaptureAsync","CaptureService"),("UploadCaptureAsync","CaptureService")];
 pub const EVENTS:&[(&str,&str)]=&[];
 fn capture_type(lua:&Lua)->mlua::Result<Value>{Ok(Value::UserData(lua.create_userdata(LEnumItem::from_name("CaptureType","Screenshot").unwrap())?))}
 /// Called by the editor after drawing the viewport; captures only its own GPU frame.
@@ -159,6 +159,27 @@ M.ReadCapturesFromGalleryAsync=function(self,filters,allExperiences)
 end
 M.CaptureScreenshot=function(self,callback) capture(self,callback,false) end
 M.TakeScreenshotCaptureAsync=function(self,callback,params) capture(self,callback,true) end
+local function upload_capture(value)
+    if value==nil then error('Argument 1 missing or nil',3) end
+    if typeof(value)~='Instance' or not value:IsA('Capture') then error('Unable to cast value to Capture',3) end
+end
+-- Desktop Studio presents no capture-gallery prompt: permission is never
+-- granted, so uploads report NeedPermission (and no token/asset id).
+M.PromptCaptureGalleryPermissionAsync=function(self,permission)
+    if permission==nil then error('Argument 1 missing or nil',2) end
+    task.wait()
+    return false
+end
+M.StartUploadCaptureAsync=function(self,capture)
+    upload_capture(capture)
+    task.wait()
+    return Enum.UploadCaptureResult.NeedPermission,''
+end
+M.UploadCaptureAsync=function(self,capture)
+    upload_capture(capture)
+    task.wait()
+    return Enum.UploadCaptureResult.NeedPermission,0
+end
 "#).set_name("=rustudio.assets_cloud.capture").exec()
 }
 pub fn prop_get(lua:&Lua,r:Ref,class:&str,key:&str)->mlua::Result<Option<Value>> {

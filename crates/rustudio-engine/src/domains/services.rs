@@ -39,6 +39,8 @@ pub(crate) mod reflect;
 pub mod stream;
 #[path = "services_gated.rs"]
 mod gated;
+#[path = "services_glb.rs"]
+mod glb;
 
 pub const METHODS: &[(&str, &str)] = &[
     ("IsPropertyModified", "Instance"),
@@ -763,16 +765,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("FetchAssetQualityValidationRawFromModelsAsync", "AssetQualityService"),
     ("FetchAssetQualityVisualizationDataFromUrlAsync", "AssetQualityService"),
     ("GenerateAssetQualityGltfFromInstanceAsync", "AssetQualityService"),
-    ("CachePartOperationsAsync", "AssetService"),
-    ("CanEditAssetAsync", "AssetService"),
-    ("ComposeDecalAsync", "AssetService"),
-    ("CreateEditableImageFromDownloadAsync", "AssetService"),
-    ("CreatePlaceAsync", "AssetService"),
     ("DeserializeInstance", "AssetService"),
     ("GetCreatorAssetID", "AssetService"),
     ("GetOpaqueContentMetadataMap", "AssetService"),
     ("PromptCreateAssetAsync", "AssetService"),
-    ("SavePlaceAsync", "AssetService"),
     ("FindBinding", "AuroraScriptService"),
     ("FindBindings", "AuroraScriptService"),
     ("GetAllCollections", "AuroraScriptService"),
@@ -818,9 +814,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("AttachCallout", "CalloutService"),
     ("DefineCallout", "CalloutService"),
     ("DetachCalloutsByDefinitionId", "CalloutService"),
-    ("PromptCaptureGalleryPermissionAsync", "CaptureService"),
-    ("StartUploadCaptureAsync", "CaptureService"),
-    ("UploadCaptureAsync", "CaptureService"),
     ("Clear", "ClientStorageService"),
     ("GetItem", "ClientStorageService"),
     ("RemoveItem", "ClientStorageService"),
@@ -923,11 +916,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("RevealFileInFolder", "FileManagerService"),
     ("GetPlatformFriends", "FriendService"),
     ("ExportMeshToGlbAsync", "GenerationService"),
-    ("GenerateMeshAsync", "GenerationService"),
-    ("GenerateModelAsync", "GenerationService"),
-    ("InternalGenerateMeshAsync", "GenerationService"),
     ("LoadModelFromGlbAsync", "GenerationService"),
-    ("LoadModelFromUrlAsync", "GenerationService"),
     ("CreateSolidPrimitive", "GeometryService"),
     ("HashMeshAsync", "GeometryService"),
     ("TranscodeMesh", "GeometryService"),
@@ -972,9 +961,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("Logout", "LoginService"),
     ("PromptLogin", "LoginService"),
     ("CreateExpression", "LuauExpressionService"),
-    ("GetUserSubscriptionPaymentHistoryAsync", "MarketplaceService"),
     ("PromptBulkPurchase", "MarketplaceService"),
-    ("PromptRobuxTransferAsync", "MarketplaceService"),
     ("GenerateMaterialVariantsAsync", "MaterialGenerationService"),
     ("AddBreakpoint", "MetaBreakpointManager"),
     ("GetBreakpointById", "MetaBreakpointManager"),
@@ -1065,9 +1052,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("Stop", "RunService"),
     ("getThrottleFramerateEnabled", "RunService"),
     ("setThrottleFramerateEnabled", "RunService"),
-    ("GetAnimationMemoryAsync", "SceneAnalysisService"),
-    ("GetAudioMemoryAsync", "SceneAnalysisService"),
-    ("GetTriangleCompositionAsync", "SceneAnalysisService"),
     ("CompressLuaApp", "ScriptContext"),
     ("GetLuauHeapInstanceReferenceReport", "ScriptContext"),
     ("GetLuauHeapMemoryReport", "ScriptContext"),
@@ -1325,6 +1309,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SendAppUISizes", "UserInputService"),
     ("GameStreamingEnabled", "VideoService"),
     ("CreateClient", "WebSocketService"),
+    ("Send", "WebSocketClient"),
+    ("Close", "WebSocketClient"),
     ("CloseWindow", "WebViewService"),
     ("IsAvailable", "WebViewService"),
     ("MutateWindow", "WebViewService"),
@@ -1370,6 +1356,16 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("PostAsyncFullUrl", "HttpRbxApiService"),
     ("RequestAsync", "HttpRbxApiService"),
     ("GetPlayerSegmentsAsync", "AnalyticsService"),
+    ("CachePartOperationsAsync", "AssetService"),
+    ("CanEditAssetAsync", "AssetService"),
+    ("CreateEditableImageFromDownloadAsync", "AssetService"),
+    ("CreatePlaceAsync", "AssetService"),
+    ("SavePlaceAsync", "AssetService"),
+    ("GenerateMeshAsync", "GenerationService"),
+    ("GenerateModelAsync", "GenerationService"),
+    ("InternalGenerateMeshAsync", "GenerationService"),
+    ("LoadModelFromUrlAsync", "GenerationService"),
+    ("PromptRobuxTransferAsync", "MarketplaceService"),
     ("SerializeInstancesAsync", "SerializationService"),
     ("DeserializeInstancesAsync", "SerializationService"),
     ("GetAsync", "HttpService"),
@@ -2042,6 +2038,9 @@ struct StreamObj {
     owner: Option<Ref>,
     /// (plugin Name, request) while the plugin's HTTP permission is pending.
     waiting: Option<(String, stream::Request)>,
+    /// A WebSocketService client (Opened carries no arguments there and an
+    /// error reports as Closed; see pump_streams).
+    ws: bool,
 }
 
 #[derive(Default)]
@@ -3135,7 +3134,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         | ("RenderSettings", "GetMaxQualityLevel")
         | ("HttpService", "RequestInternal" | "GetHttpEnabled" | "SetHttpEnabled" | "GetUserAgent" | "JSONDecodeAsync" | "JSONEncodeAsync")
         | ("HttpRbxApiService", "GetDocumentationUrl")
-        | ("TextService", "GetTextSize" | "GetTextBoundsAsync" | "GetTextSizeOffsetAsync") => {
+        | ("TextService", "GetTextSize" | "GetTextBoundsAsync" | "GetTextSizeOffsetAsync" | "GetFamilyInfoAsync" | "GetFontMemoryData" | "SetResolutionScale") => {
             core_members::call(lua, owner, name, args)
         }
         ("UserGameSettings", "GetDefaultFramerateCap" | "GetTutorialState" | "ResetOnboardingCompleted" | "SetTutorialState") => {
@@ -3277,7 +3276,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             Err(rt_err("Can't find secret with given key"))
         }
         ("HttpService", "CreateWebStreamClient") => create_stream(lua, this, args),
-        ("WebStreamClient", "Send") => {
+        ("WebStreamClient" | "WebSocketClient", "Send") => {
             let data = match arg(args, 1) {
                 Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
                 v @ (Value::String(_) | Value::Integer(_) | Value::Number(_)) => match lua.coerce_string(v)? {
@@ -3288,7 +3287,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             };
             let (kind, id, st) = {
                 let st = state(lua)?;
-                let o = st.streams.0.get(&this).ok_or_else(|| rt_err("WebStreamClient is not connected"))?;
+                let o = st.streams.0.get(&this).ok_or_else(|| rt_err(format!("{class} is not connected")))?;
                 (o.kind, o.id, o.state)
             };
             // (Both wordings are rustudio's: Studio's are not measured.)
@@ -3297,10 +3296,10 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             }
             match id {
                 Some(id) if st == 1 && stream::send(id, data) => nothing(),
-                _ => Err(rt_err("WebStreamClient is not connected")),
+                _ => Err(rt_err(format!("{class} is not connected"))),
             }
         }
-        ("WebStreamClient", "Close") => {
+        ("WebStreamClient" | "WebSocketClient", "Close") => {
             let mut st = state(lua)?;
             if let Some(o) = st.streams.0.get_mut(&this) {
                 match o.id {
@@ -3564,6 +3563,96 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         ("NetworkReplicator", "GetPlayer") => ok(Value::Nil),
         ("NetworkServer", _) => Err(capability("call", name, "RobloxScript")),
+        // ---------------------------------------------------- AssetService /
+        // MarketplaceService / GenerationService / WebSocketService
+        ("AssetService", "DeserializeInstance") => {
+            security::check_method_identity(lua, owner, name)?;
+            let bytes = match arg(args, 1) {
+                Value::String(s) => s.as_bytes().to_vec(),
+                Value::Buffer(b) => b.to_vec(),
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
+            };
+            if !bytes.starts_with(b"<roblox!") {
+                return Err(rt_err("Serializer::checkHeaderForXML can't read header"));
+            }
+            let dom = rbx_binary::from_reader(std::io::Cursor::new(bytes)).map_err(|e| rt_err(e.to_string()))?;
+            let first = dom.root().children().first().copied().ok_or_else(|| rt_err("DeserializeInstance: no instances in string"))?;
+            let made = {
+                let mut w = world(lua)?;
+                dom.clone_into_external(first, &mut w.dm().dom)
+            };
+            ok(inst_value(lua, made)?)
+        }
+        ("AssetService", "GetCreatorAssetID") => {
+            match arg(args, 1) {
+                Value::Integer(_) | Value::Number(_) => {}
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to int64", v.type_name()))),
+            }
+            // The creator lookup needs the asset backend; unknown reads 0.
+            ok(Value::Integer(0))
+        }
+        ("AssetService", "GetOpaqueContentMetadataMap") => {
+            security::check_method_identity(lua, owner, name)?;
+            crate::runtime::editable::content_of(&arg(args, 1)).ok_or_else(|| rt_err("Unable to cast value to Content"))?;
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("MarketplaceService", "PromptBulkPurchase") => {
+            let player = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            {
+                let w = world(lua)?;
+                let is_player = w.d().dom.get_by_ref(player).is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), "Player"));
+                if !is_player { return Err(rt_err("Unable to cast value to Player")); }
+            }
+            match arg(args, 2) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Array", v.type_name()))),
+            }
+            match arg(args, 3) {
+                Value::Table(_) => {}
+                Value::Nil => return Err(rt_err("Argument 3 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to Dictionary", v.type_name()))),
+            }
+            nothing()
+        }
+        ("GenerationService", "ExportMeshToGlbAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            let part = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            glb::export_mesh_part(lua, part)
+        }
+        ("GenerationService", "LoadModelFromGlbAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            let path = match arg(args, 1) {
+                Value::String(s) => s.to_str()?.to_string(),
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
+            };
+            glb::load_model_from_path(lua, &path)
+        }
+        ("WebSocketService", "CreateClient") => {
+            let url = match arg(args, 1) {
+                Value::String(s) => s.to_str()?.to_string(),
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => return Err(rt_err(format!("Unable to cast {} to string", v.type_name()))),
+            };
+            if !["ws://", "wss://", "http://", "https://"].iter().any(|p| url.starts_with(p)) {
+                return Err(rt_err("URL must be http"));
+            }
+            // WebSocketService's own client, on the HttpService stream
+            // machinery: no HttpEnabled or plugin gate (those belong to
+            // HttpService's stream clients).
+            let req = stream::Request { kind: stream::Kind::WebSocket, method: "GET".to_string(), url, headers: Vec::new(), body: None };
+            let r = ext::create_any(lua, "WebSocketClient")?;
+            if let Some(i) = world(lua)?.dm().dom.get_by_ref_mut(r) {
+                i.name = "WebSocketClient".to_string();
+            }
+            let owner_ref = crate::runtime::running_script(lua);
+            let id = stream::start(req, lua.app_data_ref::<egui::Context>().as_deref().cloned());
+            state(lua)?.streams.0.insert(r, StreamObj { kind: stream::Kind::WebSocket, id: Some(id), state: 0, owner: owner_ref, waiting: None, ws: true });
+            ok(inst_value(lua, r)?)
+        }
         (owner, name) if gated::GATED_INERT.iter().any(|(c, m, _, _)| *c == owner && *m == name) => {
             gated_inert_call(lua, owner, name)
         }
@@ -3997,7 +4086,7 @@ fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiVal
         i.name = "WebStreamClient".to_string();
     }
     let owner = crate::runtime::running_script(lua);
-    let mut o = StreamObj { kind, id: None, state: 0, owner, waiting: None };
+    let mut o = StreamObj { kind, id: None, state: 0, owner, waiting: None, ws: false };
     match (decision, plugin) {
         (Some(Decision::Pending), Some(p)) => o.waiting = Some((p, req)),
         _ => o.id = Some(stream::start(req, lua.app_data_ref::<egui::Context>().as_deref().cloned())),
@@ -4050,13 +4139,21 @@ fn pump_streams(lua: &Lua) -> mlua::Result<()> {
                 match ev {
                     stream::Event::Opened(code, headers) => {
                         o.state = 1;
-                        fires.push((*r, "Opened", vec![Value::Integer(code as i64), s(lua, headers)?]));
+                        if o.ws {
+                            fires.push((*r, "Opened", vec![]));
+                        } else {
+                            fires.push((*r, "Opened", vec![Value::Integer(code as i64), s(lua, headers)?]));
+                        }
                     }
                     stream::Event::Message(m) => fires.push((*r, "MessageReceived", vec![s(lua, m)?])),
                     stream::Event::Error(code, m) => {
                         o.state = 2;
                         ended = true;
-                        fires.push((*r, "Error", vec![Value::Integer(code), s(lua, m)?]));
+                        if o.ws {
+                            fires.push((*r, "Closed", vec![]));
+                        } else {
+                            fires.push((*r, "Error", vec![Value::Integer(code), s(lua, m)?]));
+                        }
                     }
                     stream::Event::Closed => {
                         o.state = 3;
@@ -4092,6 +4189,104 @@ pub fn close_streams_of(lua: &Lua, code: &HashSet<Ref>) {
         }
     }
 }
+
+const SVC_EXTRA_LUA: &str = r#"
+local M = __rs_lua_methods
+-- MarketplaceService:PromptRobuxTransferAsync shows the Robux transfer
+-- prompt and yields its transaction id; with no prompt to show, the
+-- transfer never completes and the id is empty.
+M.PromptRobuxTransferAsync = function(self, player, receiverUserId, amount)
+    if player == nil then error('Argument 1 missing or nil', 2) end
+    if typeof(player) ~= 'Instance' or not player:IsA('Player') then error('Unable to cast value to Player', 2) end
+    if receiverUserId == nil then error('Argument 2 missing or nil', 2) end
+    if type(receiverUserId) ~= 'number' then error('Unable to cast value to int64', 2) end
+    if amount == nil then error('Argument 3 missing or nil', 2) end
+    if type(amount) ~= 'number' then error('Unable to cast value to int64', 2) end
+    task.wait()
+    return ''
+end
+M.CachePartOperationsAsync = function(self, operations)
+    if operations == nil then error('Argument 1 missing or nil', 2) end
+    if type(operations) ~= 'table' then error('Unable to cast value to Array', 2) end
+    task.wait()
+end
+M.CanEditAssetAsync = function(self, content)
+    if content == nil then error('Argument 1 missing or nil', 2) end
+    if typeof(content) ~= 'Content' and type(content) ~= 'string' then error('Unable to cast value to Content', 2) end
+    task.wait()
+    return false
+end
+local function download(url)
+    local token = __svc_url_begin(url)
+    while true do
+        local done, bytes, err = __svc_url_poll(token)
+        if err then error(err, 0) end
+        if done then return bytes end
+        task.wait()
+    end
+end
+M.CreateEditableImageFromDownloadAsync = function(self, url)
+    if url == nil then error('Argument 1 missing or nil', 2) end
+    if type(url) ~= 'string' then error('Unable to cast value to string', 2) end
+    local image, ierr = __svc_image_from_bytes(download(url))
+    if ierr then error(ierr, 0) end
+    return image
+end
+M.CreatePlaceAsync = function(self, name, templatePlaceID, description)
+    if name == nil then error('Argument 1 missing or nil', 2) end
+    if type(name) ~= 'string' then error('Unable to cast value to string', 2) end
+    if templatePlaceID == nil then error('Argument 2 missing or nil', 2) end
+    if type(templatePlaceID) ~= 'number' then error('Unable to cast value to int64', 2) end
+    if description == nil then error('Argument 3 missing or nil', 2) end
+    if type(description) ~= 'string' then error('Unable to cast value to string', 2) end
+    task.wait()
+    error('CreatePlaceAsync is unavailable in this client', 0)
+end
+M.SavePlaceAsync = function(self, options)
+    if options ~= nil and type(options) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    task.wait()
+    error('SavePlaceAsync is unavailable in this client', 0)
+end
+local function generation_unavailable()
+    task.wait()
+    error('GenerationService: no generation backend is connected', 0)
+end
+M.GenerateMeshAsync = function(self, inputs, player, options, callback)
+    if inputs == nil then error('Argument 1 missing or nil', 2) end
+    if type(inputs) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    if player == nil then error('Argument 2 missing or nil', 2) end
+    if typeof(player) ~= 'Instance' or not player:IsA('Player') then error('Unable to cast value to Player', 2) end
+    if options == nil then error('Argument 3 missing or nil', 2) end
+    if type(options) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    if callback ~= nil and type(callback) ~= 'function' then error('Unable to cast value to function', 2) end
+    generation_unavailable()
+end
+M.GenerateModelAsync = function(self, inputs, schema, options)
+    if inputs == nil then error('Argument 1 missing or nil', 2) end
+    if type(inputs) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    if schema == nil then error('Argument 2 missing or nil', 2) end
+    if type(schema) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    if options ~= nil and type(options) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    generation_unavailable()
+end
+M.InternalGenerateMeshAsync = function(self, inputs, userId, options, callback)
+    if inputs == nil then error('Argument 1 missing or nil', 2) end
+    if type(inputs) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    if userId == nil then error('Argument 2 missing or nil', 2) end
+    if type(userId) ~= 'number' then error('Unable to cast value to int64', 2) end
+    if options == nil then error('Argument 3 missing or nil', 2) end
+    if type(options) ~= 'table' then error('Unable to cast value to Dictionary', 2) end
+    if callback ~= nil and type(callback) ~= 'function' then error('Unable to cast value to function', 2) end
+    generation_unavailable()
+end
+M.LoadModelFromUrlAsync = function(self, url)
+    if url == nil then error('Argument 1 missing or nil', 2) end
+    if type(url) ~= 'string' then error('Unable to cast value to string', 2) end
+    local model, merr = __svc_model_from_glb(download(url))
+    if merr then error(merr, 0) end
+    return model
+end
+"#;
 
 const HTTP_LUA: &str = r#"
 local start, poll, internal_start = ...
@@ -4279,7 +4474,12 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 None => return Ok(None),
             }
         }
-        "ConnectionState" if class == "WebSocketClient" => enum_val(lua, "WebSocketState", 3)?,
+        "ConnectionState" if class == "WebSocketClient" => {
+            // Enum.WebSocketState: Connecting 0, Open 1, Closing 2, Closed 3
+            // (a failed stream has ended: Closed).
+            let v = state(lua)?.streams.0.get(&r).map(|o| if o.state == 2 { 3 } else { o.state }).unwrap_or(3);
+            enum_val(lua, "WebSocketState", v)?
+        }
         "ConnectionState" if class == "WebStreamClient" => {
             let v = state(lua)?.streams.0.get(&r).map(|o| o.state).unwrap_or(3);
             enum_val(lua, "WebStreamClientState", v)?
@@ -4816,6 +5016,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let ser = lua.create_function(serialize)?;
     let deser = lua.create_function(deserialize)?;
     lua.load(SER_LUA).set_name("=rustudio.services.serialization").call::<()>((ser, deser))?;
+    glb::install(lua)?;
+    lua.load(SVC_EXTRA_LUA).set_name("=rustudio.services.extra").exec()?;
     hydrate_persisted_ugs(lua)?;
     Ok(())
 }

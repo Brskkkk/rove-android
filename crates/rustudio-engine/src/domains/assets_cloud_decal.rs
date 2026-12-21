@@ -23,6 +23,36 @@ pub fn install(lua:&Lua)->mlua::Result<()>{
         })();
         Ok(match result{Ok(value)=>(value,None),Err(e)=>(Value::Nil,Some(crate::runtime::describe_error(&e)))})
     })?)?;
+    lua.globals().set("__ac_compose_decal",lua.create_function(|lua,(decal,maps):(Value,mlua::Table)|{
+        let result=(|| ->mlua::Result<()>{
+        let r=opt_inst(&decal).ok_or_else(||rt_err("AssetService:ComposeDecalAsync: Decal expected"))?;
+        for entry in maps.sequence_values::<Value>() {
+            let entry=entry?;
+            let pairs:Vec<(String,Value)>=match &entry {
+                Value::Table(t)=>t.pairs::<String,Value>().collect::<mlua::Result<Vec<_>>>()?,
+                _=>vec![("TextureContent".to_string(),entry.clone())],
+            };
+            for(key,value)in pairs{
+                let prop=match key.as_str(){
+                    "Texture"|"TextureContent"=>"Texture",
+                    "NormalMap"|"NormalMapContent"=>"NormalMap",
+                    "MetalnessMap"|"MetalnessMapContent"=>"MetalnessMap",
+                    "RoughnessMap"|"RoughnessMapContent"=>"RoughnessMap",
+                    _=>{
+                        world(lua)?.output.push((Level::Warn,format!("AssetService:ComposeDecalAsync: Unknown content parameter: {key}")));
+                        continue
+                    }
+                };
+                let c=crate::runtime::editable::content_of(&value);
+                let valid=c.as_ref().and_then(|c|c.as_object()).is_some_and(|r|world(lua).ok().is_some_and(|w|w.d().dom.get_by_ref(r).is_some_and(|i|i.class=="EditableImage")));
+                if !valid{return Err(rt_err(format!("AssetService:ComposeDecalAsync: {key} value should be an EditableImage Content")))}
+                store_prop(lua,r,prop,Variant::Content(c.unwrap()))?;
+            }
+        }
+        Ok(())
+        })();
+        Ok(match result{Ok(())=>None,Err(e)=>Some(crate::runtime::describe_error(&e))})
+    })?)?;
     lua.load(r#"
 local M=__rs_lua_methods
 local function dictionary(content)
@@ -35,6 +65,15 @@ M.CreateDecalAsync=function(self,content)
     local value,err=__ac_create_decal(content)
     if err then error(err,0) end
     return value
+end
+M.ComposeDecalAsync=function(self,decal,maps)
+    if decal==nil then error('Argument 1 missing or nil',2) end
+    if typeof(decal)~='Instance' or not decal:IsA('Decal') then error('Unable to cast value to Decal',2) end
+    if maps==nil then error('Argument 2 missing or nil',2) end
+    if type(maps)~='table' then error('Unable to cast value to Array',2) end
+    task.wait()
+    local err=__ac_compose_decal(decal,maps)
+    if err then error(err,0) end
 end
 M.CreateTextureAsync=function(self,content)
     dictionary(content)
