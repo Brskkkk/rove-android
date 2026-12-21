@@ -267,6 +267,56 @@ impl AppWorld {
                 .exec()
         })
         .map_err(|e| crate::runtime::describe_error(&e))?;
+        // Diagnostic (AppWorld only): React catches render errors with
+        // its own xpcall and rethrows the bare message, so thread
+        // tracebacks only ever name the scheduler frame. Wrap
+        // pcall/xpcall in this Lua state (host globals and the scripts'
+        // shared globals alike) to warn each distinct caught error with
+        // its stack; error values and handler results pass through
+        // unchanged.
+        {
+            let wrappers: mlua::Table = rt
+                .lua
+                .load(
+                    r#"
+                    local _pcall, _xpcall = pcall, xpcall
+                    local seen = {}
+                    local function diag(err)
+                        if type(err) == "string" and not seen[err] then
+                            seen[err] = true
+                            _pcall(function()
+                                warn("[LuaAppDiag] " .. err .. "\n" .. debug.traceback("", 1))
+                            end)
+                        end
+                        return err
+                    end
+                    return {
+                        pcall = function(f, ...)
+                            return _xpcall(f, diag, ...)
+                        end,
+                        xpcall = function(f, msgh, ...)
+                            return _xpcall(f, function(e)
+                                diag(e)
+                                if msgh then
+                                    return msgh(e)
+                                end
+                                return e
+                            end, ...)
+                        end,
+                    }
+                    "#,
+                )
+                .call::<mlua::Table>(())
+                .map_err(|e| crate::runtime::describe_error(&e))?;
+            let wp: mlua::Function = wrappers.get("pcall").map_err(|e| e.to_string())?;
+            let wx: mlua::Function = wrappers.get("xpcall").map_err(|e| e.to_string())?;
+            let _ = rt.lua.globals().set("pcall", wp.clone());
+            let _ = rt.lua.globals().set("xpcall", wx.clone());
+            if let Ok(public) = rt.lua.named_registry_value::<mlua::Table>("rustudio_shared") {
+                let _ = public.set("pcall", wp);
+                let _ = public.set("xpcall", wx);
+            }
+        }
         crate::runtime::start_core_script(&rt.lua, "LuaAppStarterScript", Ref::none())
             .map_err(|e| crate::runtime::describe_error(&e))?
             .ok_or("UniversalApp has no LuaAppStarterScript entry")?;
