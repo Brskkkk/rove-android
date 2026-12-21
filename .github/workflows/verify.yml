@@ -32,7 +32,8 @@ jobs:
       - name: Install prerequisites
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libgmp-dev rsync pkg-config
+          # bubblewrap + darcs: opam refuses to operate without bwrap sandboxing
+          sudo apt-get install -y -qq libgmp-dev rsync pkg-config bubblewrap darcs
 
       - uses: dtolnay/rust-toolchain@stable
 
