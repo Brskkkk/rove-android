@@ -140,16 +140,40 @@ if [ "$profile" = "release" ] && [ -x "$strip_bin" ]; then
   "$strip_bin" --strip-unneeded "$stage/lib/armeabi-v7a/librustudio_android.so"
 fi
 
-# Verify ELF architecture and ensure libc++_shared.so is not dynamically needed
+# Verify ELF architecture and ensure libc++_shared.so is not dynamically needed.
+# The architecture verdict comes from the ELF header itself (EI_CLASS=1,
+# e_machine=EM_ARM=40, endianness per EI_DATA), not from llvm-readelf's
+# human-readable Machine line: piping readelf into `grep -q` under
+# `set -o pipefail` can fail a good ARM binary (readelf's output format and
+# flush timing are not ours to depend on), which is how a correctly linked
+# armv7 .so got rejected here. The readelf header dump is still printed on
+# failure so a genuinely wrong-arch artifact stays diagnosable from the log.
+so_path="$stage/lib/armeabi-v7a/librustudio_android.so"
+if ! python3 - "$so_path" <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    ident = f.read(20)
+if len(ident) < 20 or ident[:4] != b"\x7fELF":
+    sys.exit(1)
+ei_class, ei_data = ident[4], ident[5]
+e_machine = struct.unpack("<H" if ei_data == 1 else ">H", ident[18:20])[0]
+sys.exit(0 if (ei_class == 1 and e_machine == 40) else 1)
+PY
+then
+  echo "error: librustudio_android.so is not an ARM32 ELF binary" >&2
+  if [ -x "$readelf_bin" ]; then
+    "$readelf_bin" -h "$so_path" >&2 || true
+  fi
+  exit 1
+fi
 if [ -x "$readelf_bin" ]; then
-  if ! "$readelf_bin" -h "$stage/lib/armeabi-v7a/librustudio_android.so" | grep -q 'Machine:.*ARM'; then
-    echo "error: librustudio_android.so is not an ARM32 ELF binary" >&2
-    exit 1
-  fi
-  if "$readelf_bin" -d "$stage/lib/armeabi-v7a/librustudio_android.so" | grep -q 'libc++_shared\.so'; then
-    echo "error: librustudio_android.so unexpectedly links libc++_shared.so (expected c++_static)" >&2
-    exit 1
-  fi
+  dynamic_dump="$("$readelf_bin" -d "$so_path" 2>/dev/null || true)"
+  case "$dynamic_dump" in
+    *libc++_shared.so*)
+      echo "error: librustudio_android.so unexpectedly links libc++_shared.so (expected c++_static)" >&2
+      exit 1
+      ;;
+  esac
 fi
 
 cp "$repo/assets/icons/rustudio-512.png" "$stage/res/mipmap-xxxhdpi/ic_launcher.png"
