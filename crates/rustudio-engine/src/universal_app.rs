@@ -235,7 +235,7 @@ impl AppWorld {
             } else {
                 identity.display_name.clone()
             };
-            p.properties.insert(ustr("DisplayName"), Variant::String(ustr(&disp)));
+            p.properties.insert(ustr("DisplayName"), Variant::String(disp));
         }
         doc.dom
             .get_by_ref_mut(players)
