@@ -764,10 +764,43 @@ impl AppWorld {
         self.vf_active
     }
 
-    /// Feeds the pointer/keyboard over `rect` to the drawn GUI and
+    /// Feeds the pointer/touch over `rect` to the drawn GUI and
     /// returns the events to fire on the app runtime. Call after
     /// [`Self::draw`] (hit shapes come from the last walk).
     pub fn input(&mut self, ctx: &egui::Context, resp: &egui::Response, rect: egui::Rect) -> Vec<crate::gui::GuiEvent> {
+        use crate::gui::{GuiTouch, TouchState};
+        // The frame's fingers first, as in the play view (game_view):
+        // touch_input tracks each finger (press, ScrollDrag + fling,
+        // Click/Activated on lift, TouchTap) and clears the shared
+        // pressed state. The egui pointer path alone drops the release:
+        // egui reports no hover position once a touch lifts, so its
+        // PointerButton release was skipped — buttons stayed glowing
+        // (GuiState Press forever) with no Click/Activated, and
+        // ScrollingFrames had no finger drag (wheel only). egui
+        // synthesizes no PointerButton for touches in this backend, so
+        // the two paths don't double-fire (play runs both likewise);
+        // touch_input's TouchOuts (camera routing) have no use here.
+        let touches: Vec<GuiTouch> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Touch { id, phase, pos, .. } => Some(GuiTouch {
+                        id: id.0,
+                        state: match phase {
+                            egui::TouchPhase::Start => TouchState::Begin,
+                            egui::TouchPhase::Move => TouchState::Change,
+                            egui::TouchPhase::End => TouchState::End,
+                            egui::TouchPhase::Cancel => TouchState::Cancel,
+                        },
+                        pos: *pos,
+                    }),
+                    _ => None,
+                })
+                .collect()
+        });
+        if !touches.is_empty() {
+            self.gui.touch_input(&touches, rect);
+        }
         self.gui.input(ctx, resp, rect);
         std::mem::take(&mut self.gui.events)
     }
