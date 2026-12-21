@@ -454,7 +454,10 @@ impl Editor {
             for (level, text) in app.take_output() {
                 // LuaAppDiag v4: dump the line ring when the boot
                 // nil-index surfaces, so logcat names the exact line.
-                if text.contains("attempt to index nil") {
+                if text.contains("attempt to index nil")
+                    || text.contains("attempt to call a nil value")
+                    || text.contains("Error caught by React")
+                {
                     app.dump_diag_ring();
                 }
                 match level {

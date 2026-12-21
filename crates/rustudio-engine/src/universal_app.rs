@@ -329,6 +329,59 @@ impl AppWorld {
                             end
                         end)
                     end)
+                    -- [REACT-DIAG] a render error React catches unmounts
+                    -- the whole tree (black screen on tile click): log the
+                    -- captured error and its component stack line by line.
+                    -- Patch the shared module tables pre-starter (require
+                    -- cache, as with Rodux above); if the usual _Index paths
+                    -- move between bundle versions, find them by name.
+                    pcall(function()
+                        local cp = game:GetService("CorePackages")
+                        local pkgs = cp and cp:FindFirstChild("Packages")
+                        local idx = pkgs and pkgs:FindFirstChild("_Index")
+                        local function find_mod(name)
+                            if not idx then return nil end
+                            for _, d in ipairs(idx:GetDescendants()) do
+                                if d.Name == name and d:IsA("ModuleScript") then
+                                    local ok, m = pcall(require, d)
+                                    if ok then return m end
+                                end
+                            end
+                            return nil
+                        end
+                        local function split_warn(tag, s)
+                            for line in string.gmatch(tostring(s), "[^\n]+") do
+                                warn(tag .. " " .. line)
+                            end
+                        end
+                        local eh = find_mod("ErrorHandling.roblox")
+                        if eh and eh.describeError then
+                            local orig = eh.describeError
+                            eh.describeError = function(val)
+                                warn("[REACT-ERR] " .. tostring(val))
+                                local ok, tb = pcall(debug.traceback, nil, 2)
+                                if ok and tb then split_warn("[REACT-STACK]", tb) end
+                                return orig(val)
+                            end
+                            warn("[REACT-DIAG] ErrorHandling hook installed")
+                        else
+                            warn("[REACT-DIAG] ErrorHandling.roblox not found")
+                        end
+                        local el = find_mod("ReactFiberErrorLogger")
+                        if el and el.logCapturedError then
+                            local orig = el.logCapturedError
+                            el.logCapturedError = function(fiber, info)
+                                warn("[REACT-COMP] fiber=" .. tostring(fiber and fiber.type) .. " value=" .. tostring(info and info.value) .. " stack=" .. tostring(info and info.stack))
+                                if info and info.stack then
+                                    split_warn("[REACT-CSTACK]", info.stack)
+                                end
+                                return orig(fiber, info)
+                            end
+                            warn("[REACT-DIAG] ReactFiberErrorLogger hook installed")
+                        else
+                            warn("[REACT-DIAG] ReactFiberErrorLogger not found")
+                        end
+                    end)
                     warn("[UA-DIAG] hooks installed")
                     "#,
                 )
