@@ -1,13 +1,16 @@
-//! Ghost model for the verification scan (`.github/workflows/verify.yml`).
-//! cargo-antt's driver reads this file as text and compiles the specs with
-//! its own frontend; cargo never sees it (no `mod` declares this directory).
-//! The model restates `MemoryTier::classify_signals`' threshold decision
-//! independently, so the kernel checks the implementation against it
-//! rather than against itself.
+// Ghost model for the verification scan (`.github/workflows/verify.yml`).
+// cargo-antt's driver reads this file as text and compiles the specs with
+// its own frontend; cargo never sees it (no `mod` declares this directory).
+// The model restates `MemoryTier::classify_signals`' threshold decision
+// independently, so the kernel checks the implementation against it
+// rather than against itself. (Frontend subset: no `||` — nested ifs;
+// ghost numbers are Nat, matching the exec u64s' AnTT type.)
 
 #[spec]
-fn tier_of(android: bool, ptr32: bool, ram: Option<u64>, low: bool) -> rust::MemoryTier {
-    if low || ptr32 {
+fn tier_of(android: bool, ptr32: bool, ram: Option<Nat>, low: bool) -> rust::MemoryTier {
+    if low {
+        rust::MemoryTier::UltraLow
+    } else if ptr32 {
         rust::MemoryTier::UltraLow
     } else if android {
         match ram {

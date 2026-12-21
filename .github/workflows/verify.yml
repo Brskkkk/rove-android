@@ -87,8 +87,8 @@ jobs:
               cat "$log"
             else
               cat "$log"
-              grep -iE "error|unsupported|refused|failed|panic" "$log" | tail -15 \
-                | sed 's/^/::error::/' || true
+              { grep -iE "error|unexpected|expected|unsupported|refused|failed|panic" "$log" | tail -15; \
+                tail -6 "$log"; } | sed 's/^/::error::/' || true
               exit 1
             fi
             echo "--- $crate verified.json ---"
