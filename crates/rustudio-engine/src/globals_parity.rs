@@ -831,6 +831,18 @@ pub fn new_env(lua: &Lua, script: Option<Value>) -> mlua::Result<Table> {
     if let Some(s) = script {
         env.raw_set("script", s)?;
     }
+    // LuaApp diagnostic (universal_app.rs): when a wrapper pair is stashed
+    // in the registry, every fresh script env gets it as a raw entry, so a
+    // global pcall/xpcall lookup lands on the wrapper whatever the env's
+    // __index chain (or its safeenv fast paths) would otherwise resolve.
+    if let Ok(Some(diag)) = lua.named_registry_value::<Option<Table>>("rs_luapp_diag") {
+        if let Ok(f) = diag.raw_get::<Function>("pcall") {
+            let _ = env.raw_set("pcall", f);
+        }
+        if let Ok(f) = diag.raw_get::<Function>("xpcall") {
+            let _ = env.raw_set("xpcall", f);
+        }
+    }
     env.set_metatable(Some(reg::<Table>(lua, "rs_env_mt")?))?;
     env.set_safeenv(true);
     Ok(env)

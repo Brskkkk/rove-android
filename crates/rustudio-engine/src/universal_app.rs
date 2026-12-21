@@ -309,26 +309,58 @@ impl AppWorld {
                 .map_err(|e| crate::runtime::describe_error(&e))?;
             let wp: mlua::Function = wrappers.get("pcall").map_err(|e| e.to_string())?;
             let wx: mlua::Function = wrappers.get("xpcall").map_err(|e| e.to_string())?;
+            // Stash for new_env (globals_parity): every script env created
+            // from now on gets the wrappers as raw entries. UniversalApp's
+            // chunks run in fresh privileged envs whose global lookups
+            // read through rs_env_mt to the public table — patching _G and
+            // rustudio_shared alone (v2) never fired for them.
+            let _ = rt.lua.set_named_registry_value("rs_luapp_diag", wrappers.clone());
             // raw_set bypasses any locking metatable on the tables.
             let g_p = rt.lua.globals().raw_set("pcall", wp.clone()).is_ok();
             let g_x = rt.lua.globals().raw_set("xpcall", wx.clone()).is_ok();
             let (s_p, s_x) = match rt.lua.named_registry_value::<mlua::Table>("rustudio_shared") {
                 Ok(public) => (
-                    public.raw_set("pcall", wp).is_ok(),
-                    public.raw_set("xpcall", wx).is_ok(),
+                    public.raw_set("pcall", wp.clone()).is_ok(),
+                    public.raw_set("xpcall", wx.clone()).is_ok(),
                 ),
                 Err(_) => (false, false),
             };
+            // The scripts' own _G tables and the env metatable's __index
+            // target, wherever they already exist.
+            let (mut t_p, mut t_x) = (Vec::new(), Vec::new());
+            for key in ["rs_script_G", "rs_privileged_G"] {
+                if let Ok(Some(t)) = rt.lua.named_registry_value::<Option<mlua::Table>>(key) {
+                    t_p.push(key);
+                    let _ = t.raw_set("pcall", wp.clone());
+                    let _ = t.raw_set("xpcall", wx.clone());
+                    t_x.push(key);
+                }
+            }
+            let mut mt_p = false;
+            if let Ok(mt) = rt.lua.named_registry_value::<mlua::Table>("rs_env_mt") {
+                if let Ok(idx) = mt.raw_get::<mlua::Table>("__index") {
+                    mt_p = idx.raw_set("pcall", wp.clone()).is_ok()
+                        && idx.raw_set("xpcall", wx.clone()).is_ok();
+                }
+            }
             log::info!(
-                "LuaAppDiag wrappers: globals pcall={g_p} xpcall={g_x} shared pcall={s_p} xpcall={s_x}"
+                "LuaAppDiag wrappers: globals pcall={g_p} xpcall={g_x} shared pcall={s_p} xpcall={s_x} envG={t_p:?}/{t_x:?} envmt_index={mt_p}"
             );
-            // Self-test through the wrapped global: the diag handler
-            // warns "[LuaAppDiag] [LuaAppDiag] self-test" (+ stack) iff
-            // the interception path works.
+            // Self-tests: through _G (as v2) and through a fresh privileged
+            // env (as UniversalApp's chunks run). The env one firing is what
+            // distinguishes an __index/env-lookup miss from Luau fastcall
+            // resolution bypassing the env altogether.
             let _ = rt
                 .lua
                 .load("pcall(function() error('[LuaAppDiag] self-test') end)")
                 .exec();
+            if let Ok(env) = crate::globals_parity::new_privileged_env(&rt.lua, None) {
+                let _ = rt
+                    .lua
+                    .load("pcall(function() error('[LuaAppDiag] env-self-test') end)")
+                    .set_environment(env)
+                    .exec();
+            }
         }
         crate::runtime::start_core_script(&rt.lua, "LuaAppStarterScript", Ref::none())
             .map_err(|e| crate::runtime::describe_error(&e))?
