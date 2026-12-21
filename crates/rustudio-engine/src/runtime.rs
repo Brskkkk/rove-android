@@ -7006,7 +7006,7 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
     if c then return c end
     -- Studio names the instance as it was at the call (a test place's
     -- CharacterAdded handler: 'Player:WaitForChild("Torso")', unparented).
-    local start, warned, full = time(), false, self:GetFullName()
+    local start, warned, full = os.clock(), false, self:GetFullName()
     -- Studio's warning names the script line that waits, not this prelude.
     local lvl, src, line = 2, nil, nil
     repeat
@@ -7044,8 +7044,8 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
         coroutine.yield()
         c = self:FindFirstChild(name)
         if c then break end
-        if timeout and time() - start >= timeout then break end
-        if not timeout and not warned and time() - start >= 5 then
+        if timeout and os.clock() - start >= timeout then break end
+        if not timeout and not warned and os.clock() - start >= 5 then
             warned = true
             rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. tostring(name) .. "\")'", debug.traceback(nil, 2), line)
         end
@@ -8593,17 +8593,41 @@ impl Runtime {
         // silently, its Changed firing only on a script write. Edit reads 0.
         {
             let mut server_ws: Option<Ref> = None;
+            let mut quiet = false;
             if let Some(mut w) = lua.app_data_mut::<World>() {
                 if w.mode != RunMode::Edit {
                     w.dgt = now;
                     if w.side == Side::Server {
                         let d = w.d();
-                        server_ws = d.find_child(d.dom.root_ref(), "Workspace");
+                        if let Some(ws) = d.find_child(d.dom.root_ref(), "Workspace") {
+                            server_ws = Some(ws);
+                            // Nobody can observe the store (no Changed
+                            // listener, no peer to replicate to): set the
+                            // stored value directly instead of the full
+                            // store path (journal mark + replication
+                            // record every step). Script writes still go
+                            // through store_prop and fire Changed.
+                            quiet = !(w.has_peer
+                                || w.item_changed
+                                || w.listening.contains(&ws)
+                                || w.hears_suffixed(ws, "Changed:", "DistributedGameTime")
+                                || rustudio_core::telemetry::on());
+                            if quiet {
+                                if let Some(inst) = w.dm().dom.get_by_ref_mut(ws) {
+                                    inst.properties.insert(
+                                        ustr("DistributedGameTime"),
+                                        Variant::Float64(now),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if let Some(ws) = server_ws {
-                let _ = store_prop(lua, ws, "DistributedGameTime", Variant::Float64(now));
+            if !quiet {
+                if let Some(ws) = server_ws {
+                    let _ = store_prop(lua, ws, "DistributedGameTime", Variant::Float64(now));
+                }
             }
         }
         // RUSTUDIO_FIXED_DT Play (test runs): no wall clock in what resumes when.
@@ -15736,6 +15760,10 @@ mod weld_offset_tests {
                     assert(sg:GetCore("TopbarEnabled") == false)
                     sg:SetCore("PointsNotificationsActive", false)
                     assert(sg:GetCore("PointsNotificationsActive") == false)
+                    local ok4, e4 = pcall(function() sg:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, "false") end)
+                    assert(not ok4 and string.find(tostring(e4), "Unable to cast string to bool", 1, true), tostring(e4))
+                    local ok5, e5 = pcall(function() sg:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, 1) end)
+                    assert(not ok5 and string.find(tostring(e5), "Unable to cast double to bool", 1, true), tostring(e5))
                     print("SETCORE_OK")
                 "#
                 .to_string(),
@@ -15791,6 +15819,45 @@ mod weld_offset_tests {
                 && m.contains("StarterGui:SetCore must be called from a local script.")),
             "{out:?}"
         );
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn server_measures_no_text() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let _label = d
+            .dom
+            .insert(
+                sss,
+                InstanceBuilder::new("TextLabel")
+                    .with_name("Lbl")
+                    .with_property("Text", Variant::String("Hello".into()))
+                    .with_property("TextSize", Variant::Float32(24.0)),
+            );
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+                    local label = script.Parent:WaitForChild("Lbl")
+                    assert(label.TextBounds == Vector2.zero, tostring(label.TextBounds))
+                    assert(label.TextFits == false)
+                    print("TB_SRV_OK")
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        let out = w.output;
+        assert!(out.iter().any(|(_, l)| l.contains("TB_SRV_OK")), "{out:?}");
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
     }
 

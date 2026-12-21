@@ -896,6 +896,10 @@ for _, c in { "TextLabel", "TextButton", "TextBox" } do
     -- label and turns TextScaled on when it is false: the footer drew huge,
     -- over itself.)
     get[c .. ".TextFits"] = function(o)
+        -- A server measures no text (measured): TextBounds reads (0, 0)
+        -- and TextFits is false there; Edit still lays out and measures.
+        local rs = game:GetService("RunService")
+        if rs:IsServer() and not rs:IsEdit() then return false end
         local x, _, _, _, _, _, tw, _, _, _, fits = G.layout(o)
         if x == nil or tw < 0 then
             local b, s = o.TextBounds, o.AbsoluteSize

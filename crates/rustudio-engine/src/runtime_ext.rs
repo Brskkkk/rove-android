@@ -5281,6 +5281,16 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         }
     }
     if key == "TextBounds" && matches!(class, "TextLabel" | "TextButton" | "TextBox") {
+        // A server measures no text (measured): TextBounds reads (0, 0)
+        // there; Edit lays out and measures as before.
+        {
+            let w = world(lua)?;
+            if w.side == Side::Server && w.mode != RunMode::Edit {
+                return Ok(Some(Value::UserData(
+                    lua.create_userdata(LVector2(glam::Vec2::ZERO))?,
+                )));
+            }
+        }
         let measured = {
             let mut w = world(lua)?;
             let drawn = w.input.gui_layout.get(&r).and_then(|b| b.text);
@@ -6557,7 +6567,31 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if name == "GetCoreGuiEnabled" {
                 return one(Value::Boolean(!w.core_gui_off.contains(&ty_name)));
             }
-            let on = matches!(arg(args, 2), Value::Boolean(true));
+            let on = match arg(args, 2) {
+                Value::Boolean(b) => b,
+                v => {
+                    // The client's cast (measured): a non-bool second
+                    // argument raises instead of reading as false.
+                    let tn = match &v {
+                        Value::Nil => "null",
+                        Value::Boolean(_) => "bool",
+                        Value::Number(_) | Value::Integer(_) => "double",
+                        Value::String(_) => "string",
+                        Value::Table(_) => "Dictionary",
+                        Value::Function(_) => "Function",
+                        Value::Thread(_) => "null",
+                        Value::UserData(u) => {
+                            if u.borrow::<LInst>().is_ok() {
+                                "InstanceRef"
+                            } else {
+                                "userdata"
+                            }
+                        }
+                        _ => "userdata",
+                    };
+                    return Err(rt_err(format!("Unable to cast {tn} to bool")));
+                }
+            };
             let chat_was_off = w.core_gui_off.contains("Chat");
             let set = |w: &mut World, t: String| {
                 if on {
