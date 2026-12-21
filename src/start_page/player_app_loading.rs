@@ -172,7 +172,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let ok = result.is_ok();
             tx.send(result).unwrap();
-            let mut loading = PlayerAppLoading { state: State::Working, rx: Some(rx) };
+            let mut loading = PlayerAppLoading { state: State::Working, rx: Some(rx), ..Default::default() };
             loading.poll();
             assert_eq!(matches!(loading.state, State::Prepared), ok);
             assert_eq!(matches!(loading.state, State::Failed(_)), !ok);
@@ -180,7 +180,7 @@ mod tests {
         }
         let (tx, rx) = mpsc::channel();
         drop(tx);
-        let mut loading = PlayerAppLoading { state: State::Working, rx: Some(rx) };
+        let mut loading = PlayerAppLoading { state: State::Working, rx: Some(rx), ..Default::default() };
         loading.poll();
         assert!(matches!(loading.state, State::Failed(_)));
     }
@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn bypass_ignores_a_late_worker_result() {
         let (tx, rx) = mpsc::channel();
-        let mut loading = PlayerAppLoading { state: State::Working, rx: Some(rx) };
+        let mut loading = PlayerAppLoading { state: State::Working, rx: Some(rx), ..Default::default() };
         loading.continue_to_fallback();
         assert!(tx.send(Ok(())).is_err());
         loading.poll();
