@@ -93,7 +93,10 @@ pub fn studio_headers(mut h: Vec<(String, String)>, place_id: i64) -> Vec<(Strin
 
 pub fn start(req: Request) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    std::thread::Builder::new()
+    // A spawn failure must still answer the poll: the Lua side
+    // polls until an answer lands, so a lost thread is a caller
+    // that waits forever (LuaApp's Home loader, spinning).
+    let spawned = std::thread::Builder::new()
         .name("rustudio-http".into())
         .spawn(move || {
             let r = {
@@ -101,8 +104,13 @@ pub fn start(req: Request) -> u64 {
                 run(req)
             };
             done().lock().unwrap().insert(id, r);
-        })
-        .ok();
+        });
+    if spawned.is_err() {
+        done()
+            .lock()
+            .unwrap()
+            .insert(id, Err("HttpError: ConnectFail".into()));
+    }
     id
 }
 
@@ -111,7 +119,9 @@ pub fn start(req: Request) -> u64 {
 /// `*.roblox.com` URLs when signed in, falling back to unauthenticated HTTP.
 pub fn start_internal(req: Request) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    std::thread::Builder::new()
+    // See `start`: a spawn failure answers immediately instead of
+    // leaving the Lua poll looping on an id that never lands.
+    let spawned = std::thread::Builder::new()
         .name("rustudio-http-internal".into())
         .spawn(move || {
             let r = {
@@ -119,37 +129,65 @@ pub fn start_internal(req: Request) -> u64 {
                 run_internal(req)
             };
             done().lock().unwrap().insert(id, r);
-        })
-        .ok();
+        });
+    if spawned.is_err() {
+        done()
+            .lock()
+            .unwrap()
+            .insert(id, Err("HttpError: ConnectFail".into()));
+    }
     id
 }
 
+/// Host + path of a URL for [HTTP-INT] logs: scheme, query and
+/// fragment dropped (the query is where tokens hide). Headers,
+/// bodies, cookies and transport error text are never logged.
+fn host_and_path(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    rest.split(['?', '#']).next().unwrap_or(rest).to_string()
+}
+
 fn run_internal(req: Request) -> Result<Response, String> {
-    let dbg = std::env::var_os("RUSTUDIO_HTTP_DEBUG").is_some();
+    // Always-on logcat lines (method + host/path, status, auth,
+    // elapsed, bytes): a CoreScript request that never completes
+    // or fails must be visible on device, where there is no shell
+    // env to gate on. LuaApp's Home loader spins forever on a
+    // failed omni-recommendation and its middleware warnings are
+    // the only other signal; these lines name the stalling call.
+    let started = std::time::Instant::now();
+    let what = format!("{} {}", req.method, host_and_path(&req.url));
+    log::info!("[HTTP-INT] start {what}");
     let mut authed = false;
     let res = if is_roblox_domain(&req.url) {
         let _ = rustudio_core::assets::wait_for_session(Duration::from_secs(10));
         let session = rustudio_core::assets::session_client()
             .and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| c.session.downloader())));
-        if let Some(s) = session {
-            authed = true;
-            let (status, status_message, headers, body) = s
-                .raw_request(&req.method, &req.url, &req.headers, req.body.as_deref())
-                .map_err(|e| format!("HttpError: ConnectFail ({e})"))?;
-            Ok(Response { status, status_message, headers, body })
-        } else {
-            run(req)
+        match session {
+            Some(s) => {
+                authed = true;
+                // A whole-request deadline for API calls: the
+                // session agent otherwise bounds only each step
+                // (60s to first response byte, 60s per read), so a
+                // stalled call sits in flight long past the
+                // caller's own retry backoff before surfacing as
+                // a transport failure. 30s matches `run`.
+                let s = s.with_timeout(Duration::from_secs(30));
+                match s.raw_request(&req.method, &req.url, &req.headers, req.body.as_deref()) {
+                    Ok((status, status_message, headers, body)) => {
+                        Ok(Response { status, status_message, headers, body })
+                    }
+                    Err(e) => Err(format!("HttpError: ConnectFail ({e})")),
+                }
+            }
+            None => run(req),
         }
     } else {
         run(req)
     };
-    if dbg {
-        // URLs, responses and transport error strings can contain account or
-        // session data. Diagnostic logs deliberately omit them.
-        match &res {
-            Ok(r) => eprintln!("[HTTP-INT] transport complete status={} auth={} ({} bytes)", r.status, authed, r.body.len()),
-            Err(_) => eprintln!("[HTTP-INT] transport failed auth={authed}"),
-        }
+    let secs = started.elapsed().as_secs_f64();
+    match &res {
+        Ok(r) => log::info!("[HTTP-INT] done {what} -> {} auth={authed} {secs:.2}s {}B", r.status, r.body.len()),
+        Err(_) => log::info!("[HTTP-INT] failed {what} auth={authed} {secs:.2}s"),
     }
     res
 }

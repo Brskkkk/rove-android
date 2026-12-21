@@ -15910,6 +15910,45 @@ mod weld_offset_tests {
     }
 
     #[test]
+    fn set_local_player_info_updates_local_player() {
+        // LuaApp's setToLocalPlayer (after app-launch-info)
+        // calls Players:SetLocalPlayerInfo; it used to be a
+        // none() stub, so the server's identity never landed
+        // on LocalPlayer.
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+                    local players = game:GetService("Players")
+                    local p = Instance.new("Player")
+                    p.Parent = players
+                    players:SetLocalPlayerInfo(424242, "BuilderBob", "Bob", Enum.MembershipType.Premium, false)
+                    assert(p.UserId == 424242, tostring(p.UserId))
+                    assert(p.Name == "BuilderBob", p.Name)
+                    assert(p.DisplayName == "Bob", tostring(p.DisplayName))
+                    assert(p.MembershipType == Enum.MembershipType.Premium, tostring(p.MembershipType))
+                    print("SLPI_OK")
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        let out = w.output;
+        assert!(out.iter().any(|(_, l)| l.contains("SLPI_OK")), "{out:?}");
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    #[test]
     fn topbar_inset_safe_insets_and_set_core_topbar_enabled() {
         let mut d = Document::new_place();
         let players = d.find_child(d.dom.root_ref(), "Players").unwrap();

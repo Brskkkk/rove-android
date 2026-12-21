@@ -608,9 +608,80 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         | "ReportAbuseV3"
         | "ReportAvatarAbuse"
         | "ReportChatAbuse"
-        | "SetChatStyle"
-        | "SetLocalPlayerInfo" => none(),
+        | "SetChatStyle" => none(),
         "Chat" => none(),
+        "SetLocalPlayerInfo" => {
+            // Players:SetLocalPlayerInfo(userId, userName,
+            // displayName, membershipType, isUnder13). LuaApp
+            // calls it from app-launch-info's setToLocalPlayer;
+            // the app world also pre-seeds the fixture player
+            // from the signed-in account, so this keeps that
+            // LocalPlayer in step with the server's answers
+            // instead of dropping them on the floor.
+            let user_id = match arg(args, 1) {
+                Value::Integer(i) => i,
+                Value::Number(n) => n as i64,
+                _ => 0,
+            };
+            let text = |i: usize| match arg(args, i) {
+                Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
+                _ => None,
+            };
+            let user_name = text(2);
+            let display_name = text(3);
+            let membership = match arg(args, 4) {
+                Value::UserData(u) => u
+                    .borrow::<crate::ltypes::LEnumItem>()
+                    .ok()
+                    .map(|e| e.value),
+                Value::Integer(i) => Some(i as u32),
+                Value::Number(n) => Some(n as u32),
+                _ => None,
+            };
+            let lp = {
+                let w = world(lua)?;
+                let d = w.d();
+                match d.prop(this, "LocalPlayer") {
+                    Some(Variant::Ref(r)) if r != Ref::none() => Some(r),
+                    _ => d
+                        .dom
+                        .get_by_ref(this)
+                        .and_then(|inst| {
+                            inst.children()
+                                .iter()
+                                .copied()
+                                .find(|c| d.class_of(*c).as_deref() == Some("Player"))
+                        }),
+                }
+            };
+            if let Some(lp) = lp {
+                let w = world(lua)?;
+                if user_id != 0 {
+                    w.dm()
+                        .set_prop_live(lp, rbx_dom_weak::ustr("UserId"), Variant::Int64(user_id));
+                }
+                if let Some(n) = user_name.as_deref().filter(|n| !n.is_empty()) {
+                    w.dm().rename(lp, n);
+                }
+                if let Some(dn) = display_name {
+                    if !dn.is_empty() {
+                        w.dm().set_prop_live(
+                            lp,
+                            rbx_dom_weak::ustr("DisplayName"),
+                            Variant::String(dn),
+                        );
+                    }
+                }
+                if let Some(m) = membership {
+                    w.dm().set_prop_live(
+                        lp,
+                        rbx_dom_weak::ustr("MembershipType"),
+                        Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m)),
+                    );
+                }
+            }
+            none()
+        }
         "ChatIsLoaded"
         | "SendEnableChatButtonClicked"
         | "SendEnableChatButtonShown"

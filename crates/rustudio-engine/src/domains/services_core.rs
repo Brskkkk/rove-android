@@ -114,10 +114,12 @@ fn log_missing_http_flag(method: &'static str, flag: &str) {
 
 fn studio_fast_flag(flag: &str) -> Option<bool> {
     match flag {
-        // LuaApp's HTTP middleware warns on each empty-200 rejection
-        // (post-authentication attribution) unless this is set.
-        // Output-only choice (log level), not a Studio measurement.
-        "RemoveHttpErrorLog2" => Some(true),
+        // RemoveHttpErrorLog2 deliberately NOT seeded: it switches
+        // LuaApp's HTTP middleware (iNe.luau) from warn to debug for
+        // every failure, which hid a failing omni-recommendation
+        // behind the Home loader (the rejection is swallowed by
+        // FetchHomePageData besides). The empty-200 attribution
+        // noise it would silence is harmless; the visibility is not.
         // Measured live in Studio 0.747/0.748 (StudioAppSettings.json + StudioIxpSettings.json):
         // Chrome Unibar TopBar, ChatInputBarV2, BubbleChatConfiguration children, channel tabs,
         // SettingsHub Gallery tab, People grid view, and blue Resume button with focus nav.
