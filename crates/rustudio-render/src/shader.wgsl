@@ -428,9 +428,11 @@ struct PartOut {
 @group(0) @binding(19) var mat_emission: texture_2d_array<f32>;
 // Studio's PartMaterialConsts per material layer (render.rs MaterialArrays,
 // mech.rs PART_MATERIAL_FULL_*): five rows per layer; see render.rs.
-// Then the 32² detiling noise and packed 128² Wang indices.
+// Then the 32² detiling noise and packed 128² Wang indices. Storage, not
+// uniform: 2560 vec4 is 40960 B over low-end GLES's 16 KB uniform limit
+// (Mali-T760: BufferRangeTooLarge at bind-group creation).
 const MAT_PARAM_LAYERS: u32 = 256u;
-@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 2560>;
+@group(0) @binding(18) var<storage, read> mat_params: array<vec4<f32>>;
 
 /// The detiling noise at `uv`, bilinear and wrapping like Studio's sampler.
 fn detile_noise(uv: vec2<f32>) -> f32 {

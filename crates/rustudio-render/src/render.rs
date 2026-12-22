@@ -1589,7 +1589,9 @@ impl MaterialArrays {
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("material params"),
             contents: bytemuck::cast_slice(&params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            // Storage to match binding 18 (shader.wgsl): a uniform's
+            // 40960 B binding range exceeds low-end GLES's 16 KB limit.
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         MaterialArrays {
             albedo_view: view(&albedo),
@@ -3397,10 +3399,12 @@ impl Renderer {
                     view_dimension: wgpu::TextureViewDimension::D3, multisampled: false,
                 }),
                 // Studio's per-material constants and detiling noise (MaterialArrays).
+                // Storage (see shader.wgsl binding 18): as a uniform its
+                // 40960 B range breaks 16 KB-limit GLES adapters.
                 frag(
                     18,
                     wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
