@@ -274,6 +274,24 @@ jobs:
           echo "PanVK driver: $PANVK_ZIP (PANVK=$PANVK)"
           bash tools/android/fetch-turnip.sh
 
+      - name: Rebuild Java dex (ImeBridge + WebViewBridge)
+        run: |
+          set -euo pipefail
+          # The committed assets/android/ImeBridge.dex predates WebViewBridge
+          # (the class exists in tools/android/java but was never dexed), so
+          # the packaged APK had no dev.rustudio.studio.WebViewBridge and
+          # UniversalApp's WebView settings pages were dead. Rebuild it here
+          # (JDK 17 is set up above; sdkmanager provides android.jar + d8).
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if ! ls "$sdk"/platforms/android-*/android.jar >/dev/null 2>&1; then
+            yes | sdkmanager "platforms;android-35" >/dev/null
+          fi
+          if ! ls "$sdk"/build-tools/*/d8 >/dev/null 2>&1 && ! ls "$sdk"/build-tools/*/lib/d8.jar >/dev/null 2>&1; then
+            yes | sdkmanager "build-tools;35.0.0" >/dev/null
+          fi
+          bash tools/android/build-dex.sh
+          grep -a -c "WebViewBridge" assets/android/ImeBridge.dex
+
       - name: Build APK
         env:
           # A release signing key (PEM: private key + certificate, the

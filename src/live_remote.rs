@@ -491,6 +491,23 @@ pub(crate) fn apply_ordered(
         let emit_event = kind == Some("event")
             && matches!(name, Some("OnEmitRequested" | "OnClearRequested" | "Emit" | "Clear"));
         let invoke_result = kind == Some("live_invoke_result");
+        // Schema events other than remote invocations (Player appearance,
+        // Part ownership, chat/safety config, ...): forward to the signal of
+        // the same name on the instance instead of dropping them — scripts
+        // waiting on Player.CharacterAppearanceLoaded otherwise stall.
+        let schema_event = kind == Some("event") && matches!(name, Some(
+            "NetworkOwnerChanged" | "ServerApplyDescription" | "ServerUpdatedHead"
+            | "PlayerCharacterLoaded" | "CharacterAppearanceLoaded"
+            | "DeviceTrustLevelReplicated"
+            | "ServerToClientPresetChatConfigChangedSignal"
+            | "ServerToClientPresetChatUserAccessChangedSignal"
+            | "ReconcileCommunicationAccessCompleted" | "OnClientFeatures"
+            | "FSTriggeredSignal"));
+        // RemoteFunction replies: the worker correlates these into
+        // `live_invoke_result` actions (session.rs observe_rpc_record), so
+        // the original event action here is already handled — never warn.
+        let invoke_reply = kind == Some("event")
+            && matches!(name, Some("RemoteOnInvokeSuccess" | "RemoteOnInvokeError"));
         // During play, dispatch each received attribute at its position, before
         // later writes can overwrite the value observed by its signal handler.
         let attribute = game.play.is_some() && (kind == Some("attribute")
@@ -519,7 +536,7 @@ pub(crate) fn apply_ordered(
         // schema event name. Bounded (first 16, then powers of two) so a
         // busy schema cannot flood the log; the name is a protocol event
         // name, not game data.
-        if kind == Some("event") && !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event {
+        if kind == Some("event") && !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event && !schema_event && !invoke_reply {
             static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
@@ -532,7 +549,7 @@ pub(crate) fn apply_ordered(
                     name.unwrap_or("?"));
             }
         }
-        if !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event && !invoke_result && !attribute && !sound_state && !value_state && !character_state { continue; }
+        if !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event && !schema_event && !invoke_result && !attribute && !sound_state && !value_state && !character_state { continue; }
         if attribute || sound_state || value_state || character_state {
             if start < index {
                 let stats = live.apply(&mut game.doc, &actions[start..index], converter);
@@ -618,6 +635,11 @@ pub(crate) fn apply_ordered(
                         );
                     }
                 }
+            }
+        } else if schema_event {
+            match SchemaEvent::read(action, live, &game.doc) {
+                Ok(event) => pending.send_schema_event(game, event),
+                Err(reason) => pending.refuse(reason),
             }
         } else if invoke_result {
             finish_live_invoke(game, live, action);
@@ -725,6 +747,38 @@ impl ClientInvoke {
         if !rt.has(self.remote) { return; }
         rt.serve_live_client_invoke(self.remote, self.request_id, &self.args,
             &|r| rt.has(r).then_some(r));
+        rt.dispatch();
+    }
+}
+
+/// One received server schema event (Player/Humanoid/Part/chat-service
+/// signals), forwarded to the signal of the same name on its instance.
+/// `ServerApplyDescription` additionally completes as
+/// `Humanoid.ApplyDescriptionFinished`, which is the signal scripts wait on.
+struct SchemaEvent {
+    target: Ref,
+    name: String,
+    args: Vec<Xfer>,
+}
+
+impl SchemaEvent {
+    fn read(action: &Value, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document) -> Result<Self> {
+        let id = action.get("id").and_then(Value::as_str).ok_or("missing event id")?;
+        let target = live.referent(id).filter(|r| doc.exists(*r)).ok_or("event target not present")?;
+        let name = action.get("name").and_then(Value::as_str).ok_or("missing event name")?.to_owned();
+        let args = match action.get("arguments") {
+            Some(tuple) => arguments(tuple, &|id| live.referent(id).filter(|r| doc.exists(*r)))?,
+            None => Vec::new(),
+        };
+        Ok(Self { target, name, args })
+    }
+
+    fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
+        if !rt.has(self.target) { return; }
+        rt.deliver_event(self.target, &self.name, None, &self.args, &|r| rt.has(r).then_some(r));
+        if self.name == "ServerApplyDescription" {
+            rt.deliver_event(self.target, "ApplyDescriptionFinished", None, &[], &|r| rt.has(r).then_some(r));
+        }
         rt.dispatch();
     }
 }
@@ -838,9 +892,9 @@ impl ToolEvent {
     }
 }
 
-enum BufferedEvent { Remote(Event), ClientInvoke(ClientInvoke), Animation(AnimationEvent), Sound(SoundEvent), Tool(ToolEvent) }
+enum BufferedEvent { Remote(Event), ClientInvoke(ClientInvoke), Animation(AnimationEvent), Sound(SoundEvent), Tool(ToolEvent), Schema(SchemaEvent) }
 impl BufferedEvent {
-    fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::ClientInvoke(e) => e.size, Self::Animation(e) => e.size(), Self::Sound(_) | Self::Tool(_) => 32 } }
+    fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::ClientInvoke(e) => e.size, Self::Animation(e) => e.size(), Self::Sound(_) | Self::Tool(_) | Self::Schema(_) => 32 } }
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
         match self {
             Self::Remote(e) => e.deliver(rt),
@@ -848,6 +902,7 @@ impl BufferedEvent {
             Self::Animation(e) => e.deliver(rt),
             Self::Sound(e) => e.deliver(rt),
             Self::Tool(e) => e.deliver(rt),
+            Self::Schema(e) => e.deliver(rt),
         }
     }
 }
@@ -923,6 +978,18 @@ impl Pending {
             event.deliver(rt);
         }).is_none() {
             self.push_buffered(BufferedEvent::Sound(event));
+        }
+    }
+
+    fn send_schema_event(&mut self, game: &mut crate::game::Game, event: SchemaEvent) {
+        if game.with_live_client(|rt| {
+            while let Some(queued) = self.queue.pop_front() {
+                self.bytes -= queued.size();
+                queued.deliver(rt);
+            }
+            event.deliver(rt);
+        }).is_none() {
+            self.push_buffered(BufferedEvent::Schema(event));
         }
     }
 

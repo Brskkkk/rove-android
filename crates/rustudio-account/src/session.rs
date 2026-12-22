@@ -1086,8 +1086,32 @@ impl Session {
         // request, in the open place's context: `Roblox-Place-Id` makes the
         // creator's private animations and audio reach collaborators),
         // usually already answered because the asset was queued ahead.
-        let resolved = crate::asset_batch::resolve(&std::sync::Arc::new(self.downloader()), asset_id, version)?;
-        let location = resolved.location.as_str();
+        let resolved = crate::asset_batch::resolve(&std::sync::Arc::new(self.downloader()), asset_id, version);
+        match resolved {
+            Ok(r) if !r.location.is_empty() => self.fetch_asset_location(asset_id, &r.location),
+            batch => {
+                // Experience-private assets (most animation clips) are
+                // refused by batch resolution: it never asks with the
+                // client's `serverplaceid` grant. The v1 endpoint with
+                // `serverplaceid` + `scriptinsert=1` is what the real
+                // client fetches them through, session cookie included.
+                match self.asset_v1_bytes(asset_id, version) {
+                    Ok(b) => Ok(b),
+                    Err(_) => match batch {
+                        Ok(r) => self.fetch_asset_location(asset_id, &r.location),
+                        Err(e) => Err(e),
+                    },
+                }
+            }
+        }
+    }
+
+    /// One CDN fetch of a resolved asset location.
+    fn fetch_asset_location(
+        &self,
+        asset_id: u64,
+        location: &str,
+    ) -> std::result::Result<Vec<u8>, AssetDownloadError> {
         let response = self
             .agent
             .get(location)
@@ -1103,6 +1127,61 @@ impl Session {
             return Err(Error(format!(
                 "asset {asset_id}: download returned HTTP {status}"
             )).into());
+        }
+        Ok(bytes)
+    }
+
+    /// The client's own asset path: `v1/asset` with the session cookie and,
+    /// in a join, the `serverplaceid` grant for the place's private assets.
+    /// Answers with a redirect to the CDN (followed here, without the
+    /// cookie) or, occasionally, the bytes directly.
+    fn asset_v1_bytes(
+        &self,
+        asset_id: u64,
+        version: Option<u64>,
+    ) -> std::result::Result<Vec<u8>, AssetDownloadError> {
+        let mut url = match version {
+            Some(v) => format!("https://assetdelivery.roblox.com/v1/asset/?assetversionid={v}"),
+            None => format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}"),
+        };
+        let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
+        if place != 0 {
+            url.push_str(&format!("&serverplaceid={place}&scriptinsert=1&clientinsert=0"));
+        }
+        let response = self
+            .agent
+            .get(&url)
+            .header("Cookie", &self.held().header())
+            .header("Accept-Encoding", "gzip")
+            .call()
+            .map_err(|e| AssetDownloadError::transport(asset_id, "asset delivery", e))?;
+        if let Some(error) = AssetDownloadError::transient_response(asset_id, "asset delivery", &response) {
+            return Err(error);
+        }
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|h| h.to_str().ok())
+                .ok_or_else(|| Error(format!("asset {asset_id}: asset delivery redirect without location")))?;
+            return self.fetch_asset_location(asset_id, location);
+        }
+        let status = response.status().as_u16();
+        let bytes = Self::read_bytes(response)?;
+        if !(200..300).contains(&status) {
+            return Err(Error(format!(
+                "asset {asset_id}: asset delivery returned HTTP {status}"
+            )).into());
+        }
+        // A 200 JSON `errors` body is a refusal, not asset bytes.
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+                if let Some(msg) = v.pointer("/errors/0/message").and_then(|m| m.as_str()) {
+                    return Err(AssetDownloadError::Refused(Error(format!(
+                        "asset {asset_id}: asset delivery: {msg}"
+                    ))));
+                }
+            }
         }
         Ok(bytes)
     }

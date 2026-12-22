@@ -444,10 +444,30 @@ pub fn gpu_lost() -> bool {
 /// (The vendored egui-wgpu skips a frame whose upload the device refuses,
 /// renderer.rs `upload_failed`; a single refused frame recovers by
 /// itself.) Returns true when the frame should draw nothing.
-/// The activity's requested orientation for the current surface:
-/// portrait on the start page (UniversalApp's phone layout), sensor
-/// landscape in the editor/game. The manifest carries no lock; the JNI
-/// call fires only when the wanted orientation changes.
+/// Feeds `GuiService.ViewportSizeInMM` from the display's metrics,
+/// re-asking only when the window's pixel size changes (a rotation swaps
+/// the axes; the metrics themselves are orientation-native).
+pub fn sync_viewport_mm(px: (u32, u32)) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let key = ((px.0 as u64) << 32) | px.1 as u64;
+    if key != 0 && LAST.swap(key, Ordering::Relaxed) != key {
+        match jni::display_mm() {
+            Ok((x, y)) if x > 0.0 && y > 0.0 => {
+                // Metrics are portrait-native; in landscape the window's
+                // long axis is X.
+                let (mm_x, mm_y) = if px.0 >= px.1 { (x.max(y), x.min(y)) } else { (x, y) };
+                rustudio_engine::gui::set_viewport_mm([mm_x, mm_y]);
+            }
+            Err(e) => log::warn!("rustudio: display metrics failed: {e}"),
+            _ => {}
+        }
+    }
+}
+
+/// Requests portrait on the start page (UniversalApp's phone layout),
+/// sensor landscape in the editor/game. The manifest carries no lock; the
+/// JNI call fires only when the wanted orientation changes.
 pub fn sync_orientation(portrait: bool) {
     use std::sync::atomic::{AtomicI32, Ordering};
     static CURRENT: AtomicI32 = AtomicI32::new(i32::MIN);

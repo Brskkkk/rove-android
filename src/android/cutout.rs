@@ -170,6 +170,17 @@ impl Cutout {
         }
     }
 
+    /// The cutout insets in points, as (left, top, right, bottom): fed to
+    /// the engine each frame for `ScreenGui` DeviceSafeInsets and
+    /// `GuiService:GetSafeZoneOffsets` (src/app.rs's ui block).
+    pub fn margin_points(&self, pixels_per_point: f32) -> [f32; 4] {
+        if !wanted() {
+            return [0.0; 4];
+        }
+        let m = self.margin(pixels_per_point);
+        [m.left, m.top, m.right, m.bottom]
+    }
+
     /// The insets in points.
     fn margin(&self, pixels_per_point: f32) -> MarginF32 {
         let ppp = pixels_per_point.max(0.1);

@@ -4781,17 +4781,19 @@ fn encode_native_interaction(
             Vec::new(), Vec::new(), std::collections::HashMap::new())
     } else {
         if !matches!(class, "TextButton" | "ImageButton" | "GuiButton") { return Err("not a GUI button"); }
-        let (count, expected) = match action {
-            "MouseButton1Click" => ("MouseButton1ClickConnectionCount", 0),
-            "MouseButton1Down" => ("MouseButton1DownConnectionCount", 2),
-            "MouseButton1Up" => ("MouseButton1UpConnectionCount", 2),
-            "MouseButton2Click" => ("MouseButton2ClickConnectionCount", 0),
-            "MouseButton2Down" => ("MouseButton2DownConnectionCount", 2),
-            "MouseButton2Up" => ("MouseButton2UpConnectionCount", 2),
+        let expected = match action {
+            "MouseButton1Click" | "MouseButton2Click" => 0,
+            "MouseButton1Down" | "MouseButton1Up" | "MouseButton2Down" | "MouseButton2Up" => 2,
             _ => return Err("unknown GUI action"),
         };
-        if coords.len() != expected || view.get_property(target, count).and_then(|v| v.as_i64()).unwrap_or(0) <= 0 {
-            return Err("GUI listener not received");
+        // No legacy-listener gate: the *ConnectionCount ISR property rarely
+        // reaches this view (it rides client->server for connections the
+        // client script made, not the server's), so gating on it dropped
+        // every replicated press ("GUI listener not received") even when a
+        // server script was connected. The signature match below is the
+        // real check; the server ignores events it has no listener for.
+        if coords.len() != expected {
+            return Err("invalid GUI action coordinates");
         }
         let mut current = target;
         let mut local_gui = false;
@@ -4861,8 +4863,22 @@ fn encode_prompt_action(
 /// Schema metadata only: native GUI and world-interaction descriptors differ
 /// between server versions. No event payload or game-provided value is logged.
 fn log_native_input_schema(schema: &rove_client_core::schema::Schema) {
+    // GuiButton/GuiObject are abstract: a server schema built from
+    // instantiated classes omits them (their events ride on the concrete
+    // subclasses), so list through a subclass instead of reporting the
+    // base unavailable.
+    let subclass_of = |name: &str| -> &[&str] { match name {
+        "GuiButton" => &["TextButton", "ImageButton"],
+        "GuiObject" => &["TextLabel", "TextButton", "ImageLabel", "Frame"],
+        _ => &[],
+    } };
     for name in ["GuiButton", "GuiObject", "TextButton", "ImageButton", "Tool", "ClickDetector", "ProximityPrompt", "Player", "Humanoid"] {
-        let Some(class) = schema.classes.iter().find(|class| class.name == name) else {
+        let by_name = |n: &str| schema.classes.iter().find(|class| class.name == n);
+        let class = match by_name(name) {
+            Some(c) => Some(c),
+            None => subclass_of(name).iter().find_map(|s| by_name(s)),
+        };
+        let Some(class) = class else {
             log::info!("session: native input schema class={name} unavailable");
             continue;
         };

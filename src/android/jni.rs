@@ -484,6 +484,31 @@ pub fn window_insets() -> Result<Insets> {
     })
 }
 
+/// The window's physical size in millimetres, from the display's
+/// `DisplayMetrics` (width/height in px over xdpi/ydpi): behind
+/// `GuiService.ViewportSizeInMM`, which UniversalApp's form-factor and
+/// UIScale logic reads (a phone in landscape is not a tablet).
+pub fn display_mm() -> Result<(f32, f32)> {
+    with_activity(|env, activity| {
+        let resources = env
+            .call_method(activity, jni_str!("getResources"), jni_sig!("()Landroid/content/res/Resources;"), &[])?
+            .l()?;
+        let metrics = env
+            .call_method(&resources, jni_str!("getDisplayMetrics"), jni_sig!("()Landroid/util/DisplayMetrics;"), &[])?
+            .l()?;
+        let w = env.get_field(&metrics, jni_str!("widthPixels"), jni_sig!("I"))?.i()? as f32;
+        let h = env.get_field(&metrics, jni_str!("heightPixels"), jni_sig!("I"))?.i()? as f32;
+        let xdpi = env.get_field(&metrics, jni_str!("xdpi"), jni_sig!("F"))?.f()?;
+        let ydpi = env.get_field(&metrics, jni_str!("ydpi"), jni_sig!("F"))?.f()?;
+        if w <= 0.0 || h <= 0.0 || xdpi <= 0.0 || ydpi <= 0.0 {
+            return Ok((0.0, 0.0));
+        }
+        // Portrait-native metrics: report the size in the window's current
+        // orientation (the caller re-asks on resize).
+        Ok((w / xdpi * 25.4, h / ydpi * 25.4))
+    })
+}
+
 // ---------------------------------------------------------------- cutout
 
 /// `WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES`

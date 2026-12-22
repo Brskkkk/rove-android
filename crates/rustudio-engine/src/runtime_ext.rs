@@ -4998,8 +4998,19 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
             return ([0.0, 0.0], w.input.gui_layout.get(&r).filter(|_| matches!(d.prop(r, "Enabled"), Some(Variant::Bool(true)))).map_or([0.0, 0.0], |b| b.size));
         }
         return match i.class.as_str() {
-            "ScreenGui" if matches!(rustudio_render::scene::enum_u32(d.prop(r, "ScreenInsets")), Some(0 | 1)) => {
+            "ScreenGui" if rustudio_render::scene::enum_u32(d.prop(r, "ScreenInsets")) == Some(0) => {
                 ([0.0, -inset], screen)
+            }
+            // DeviceSafeInsets: the host's hardware-safe area (cutout/system
+            // bars; zero on a desktop, i.e. the full screen). Mirrors
+            // gui_input.rs's screen_root so AbsolutePosition/AbsoluteSize
+            // and painting agree.
+            "ScreenGui" if rustudio_render::scene::enum_u32(d.prop(r, "ScreenInsets")) == Some(1) => {
+                let s = w.device_safe_insets();
+                (
+                    [s[0], s[1] - inset],
+                    [(screen[0] - s[0] - s[2]).max(0.0), (screen[1] - s[1] - s[3]).max(0.0)],
+                )
             }
             // TopbarSafeInsets: the bar's free area, GuiService.TopbarInset
             // (gui_input.rs roots; gui_input.luau topbar_inset).

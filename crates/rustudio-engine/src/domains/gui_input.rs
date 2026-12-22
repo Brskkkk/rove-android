@@ -1260,6 +1260,39 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(w.topbar_inset(w.input.view_size[0]))
         })?,
     )?;
+    // The host window's hardware safe-area insets (left, top, right, bottom
+    // in viewport points) and physical size in mm: the app shell feeds both
+    // (Android cutout / DisplayMetrics; zeros on a desktop).
+    g.set(
+        "device_safe",
+        lua.create_function(|_, ()| {
+            let s = crate::gui::device_safe_insets();
+            Ok((s[0], s[1], s[2], s[3]))
+        })?,
+    )?;
+    g.set(
+        "viewport_mm",
+        lua.create_function(|_, ()| {
+            let s = crate::gui::viewport_mm();
+            Ok((s[0], s[1]))
+        })?,
+    )?;
+    // Whether the instance's class owns this property descriptor (the 0.751
+    // StyleRule cascade checks the descriptor and silently skips the rest;
+    // probing every instance raised a member error per TextLabel).
+    g.set(
+        "class_has_prop",
+        lua.create_function(|lua, (inst, name): (Value, String)| {
+            let Some(r) = opt_inst(&inst) else { return Ok(false) };
+            if matches!(name.as_str(), "Parent" | "Name" | "ClassName") {
+                return Ok(true);
+            }
+            let w = world(lua)?;
+            let d = w.d();
+            let Some(class) = d.class_of(r) else { return Ok(false) };
+            Ok(crate::runtime::prop_desc(class.as_str(), &name).is_some())
+        })?,
+    )?;
     g.set(
         "set_topbar_inset",
         lua.create_function(|lua, rect: LRect| {

@@ -107,6 +107,20 @@ if [ -n "$arm32_features" ]; then
   rustflags="-C target-feature=${arm32_features} ${rustflags}"
 fi
 
+# The Java side (ImeBridge + WebViewBridge) is embedded as a dex built from
+# tools/android/java. The committed dex goes stale when the Java changes, so
+# rebuild it whenever a JDK + SDK are at hand (this script already requires
+# the SDK); without them, warn instead of silently shipping the old dex.
+if [ "${RUSTUDIO_SKIP_DEX:-0}" != "1" ]; then
+  if command -v javac >/dev/null 2>&1; then
+    if ! bash "$repo/tools/android/build-dex.sh"; then
+      echo "warning: build-dex.sh failed; packaging the committed assets/android/ImeBridge.dex (WebViewBridge may be missing)" >&2
+    fi
+  else
+    echo "warning: no javac; packaging the committed assets/android/ImeBridge.dex as-is (run tools/android/build-dex.sh on an SDK machine to refresh it)" >&2
+  fi
+fi
+
 cargo_args=(build -p rustudio-android --target "$triple" --locked --features "$features")
 if [ "$profile" = "release" ]; then
   cargo_args+=(--release)

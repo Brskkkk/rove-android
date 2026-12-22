@@ -1026,6 +1026,12 @@ impl World {
             .expect("play document present while Lua runs")
     }
 
+    /// The host window's hardware safe-area insets (left, top, right,
+    /// bottom in viewport points); zeros where the host has none.
+    pub fn device_safe_insets(&self) -> [f32; 4] {
+        crate::gui::device_safe_insets()
+    }
+
     pub fn topbar_inset(&self, width: f32) -> LRect {
         if self.mode == RunMode::Edit {
             return LRect { min: glam::Vec2::ZERO, max: glam::Vec2::ZERO };
@@ -1537,7 +1543,7 @@ pub(super) fn prop_hidden_from_scripts(class: &str, name: &str) -> bool {
         })
 }
 
-fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>, bool)> {
+pub(crate) fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>, bool)> {
     // Sound.Pitch is a deprecated alias of PlaybackSpeed in Roblox, but the
     // reflection database lists it as its own property (RbxCharacterSounds sets it).
     if name == "Pitch" && class == "Sound" {
@@ -1665,7 +1671,13 @@ fn lua_to_variant(
     let number = || {
         num(v)
             .or_else(|| match v {
-                Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse::<f64>().ok()),
+                Value::String(s) => s.to_str().ok().and_then(|s| {
+                    let t = s.trim();
+                    // A ContentId string naming an asset id (`HumanoidDescription`'s
+                    // animation ids reach UniversalApp's avatar code as
+                    // `rbxassetid://…` strings; Studio takes them).
+                    t.strip_prefix("rbxassetid://").unwrap_or(t).parse::<f64>().ok()
+                }),
                 _ => None,
             })
             .ok_or_else(|| bad_assign(prop, "number", v))

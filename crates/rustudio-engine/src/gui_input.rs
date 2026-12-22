@@ -877,6 +877,20 @@ impl Gui {
     }
 
     fn screen_root(&self, rect: Rect, insets: Option<u32>, inset: f32) -> (Target, [f32; 2], [f32; 2]) {
+        // DeviceSafeInsets: the canvas is the host window's hardware-safe
+        // area (display cutout / system bars); all zero on a desktop, which
+        // makes this the plain full-screen root it replaces. Absolutes
+        // count from the safe corner, 58 px above the top as for None.
+        if insets == Some(1) {
+            let s = crate::gui::device_safe_insets();
+            let w = (rect.width() - s[0] - s[2]).max(0.0);
+            let h = (rect.height() - s[1] - s[3]).max(0.0);
+            return (
+                Target::Screen(rect.min + egui::vec2(s[0], s[1])),
+                [w, h],
+                [s[0], s[1] - mech::GUI_TOP_INSET],
+            );
+        }
         if insets == Some(3) {
             let bar = self.topbar_inset.unwrap_or_else(|| {
                 crate::gui::fallback_topbar_inset(rect.width(), self.topbar_chat.unwrap_or(true))

@@ -88,6 +88,37 @@ impl GuiBox {
     }
 }
 
+/// The host window's hardware safe-area insets (left, top, right, bottom
+/// in viewport points): Android's display cutout and system bars, fed by
+/// the app shell each frame (src/android/cutout.rs). Zero on hosts without
+/// one (desktop). `ScreenGui` DeviceSafeInsets roots and
+/// `GuiService:GetSafeZoneOffsets` read these — without them a phone's
+/// punch-hole cutout overlaps UniversalApp's left navigation (its
+/// HardwareSafeAreaInsets, computed from full-vs-device test GUIs, came
+/// out zero because both guis got identical rects).
+thread_local! {
+    static DEVICE_SAFE_INSETS: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
+    /// The window's physical size in millimetres (DisplayMetrics xdpi/ydpi
+    /// behind `GuiService.ViewportSizeInMM`); (0, 0) until the host feeds it.
+    static VIEWPORT_MM: std::cell::Cell<[f32; 2]> = const { std::cell::Cell::new([0.0, 0.0]) };
+}
+
+pub fn set_device_safe_insets(v: [f32; 4]) {
+    DEVICE_SAFE_INSETS.with(|c| c.set([v[0].max(0.0), v[1].max(0.0), v[2].max(0.0), v[3].max(0.0)]));
+}
+
+pub fn device_safe_insets() -> [f32; 4] {
+    DEVICE_SAFE_INSETS.with(|c| c.get())
+}
+
+pub fn set_viewport_mm(v: [f32; 2]) {
+    VIEWPORT_MM.with(|c| c.set(v));
+}
+
+pub fn viewport_mm() -> [f32; 2] {
+    VIEWPORT_MM.with(|c| c.get())
+}
+
 /// What the viewport's GUI and the client's scripts tell each other between
 /// frames (crates/rustudio-engine/src/domains/gui_input.rs): which TextBox has the keyboard, what
 /// is hovered / pressed (GuiObject.GuiState), which images have loaded
@@ -3568,7 +3599,41 @@ pub(super) fn apply_font_ligatures<'a>(family: &FontFamily, text: &'a str) -> Co
     if let Some(&ch) = ligs.get(text) {
         return Cow::Owned(ch.to_string());
     }
-    Cow::Borrowed(text)
+    // Icon fonts (BuilderIcons) embed their names as GSUB ligatures: an
+    // icon label is usually the whole string, but a name inside a longer
+    // run ("house" beside a caption) must substitute too, longest first
+    // so `circle-three-dots-horizontal` wins over a shorter prefix.
+    let max_len = ligs.keys().map(|k| k.chars().count()).max().unwrap_or(0);
+    if max_len == 0 || !text.is_char_boundary(0) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut changed = false;
+    while !rest.is_empty() {
+        let mut hit: Option<(usize, char, usize)> = None; // (byte len, glyph, chars)
+        let limit = max_len.min(rest.chars().count());
+        for n in (1..=limit).rev() {
+            let end = rest.char_indices().nth(n).map(|(i, _)| i).unwrap_or(rest.len());
+            if let Some(&ch) = ligs.get(&rest[..end]) {
+                hit = Some((end, ch, n));
+                break;
+            }
+        }
+        match hit {
+            Some((bytes, ch, _)) => {
+                out.push(ch);
+                rest = &rest[bytes..];
+                changed = true;
+            }
+            None => {
+                let ch = rest.chars().next().unwrap();
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+    }
+    if changed { Cow::Owned(out) } else { Cow::Borrowed(text) }
 }
 
 pub fn legacy_face_key(enum_name: &str) -> FaceKey {

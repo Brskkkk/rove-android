@@ -177,7 +177,11 @@ get["GuiService.DisplayScalingMode"] = function()
     local ok, v = pcall(function() return Enum.DisplayScalingMode.Auto end)
     return ok and v or nil
 end
-get["GuiService.ViewportSizeInMM"] = function() return Vector2.new(400, 225) end
+get["GuiService.ViewportSizeInMM"] = function()
+    local x, y = G.viewport_mm()
+    if x and x > 0 and y and y > 0 then return Vector2.new(x, y) end
+    return Vector2.new(400, 225)
+end
 get["GuiService.SelectedCoreObject"] = function() return gs_state.selected_core end
 get["GuiService.SendCoreUiNotification"] = function() return gs_state.send_core_ui_notif end
 set["GuiService.SendCoreUiNotification"] = function(_, _, v)
@@ -202,10 +206,14 @@ set["GuiService.SelectedCoreObject"] = function(gs, _, v)
 end
 
 methods["GuiService.GetResolutionScale"] = function() return 1 end
-methods["GuiService.GetSafeZoneOffsets"] = function() return { top = 0, bottom = 0, left = 0, right = 0 } end
+methods["GuiService.GetSafeZoneOffsets"] = function()
+    local l, t, r, b = G.device_safe()
+    return { top = t or 0, bottom = b or 0, left = l or 0, right = r or 0 }
+end
 methods["GuiService.GetHardwareSafeViewport"] = function()
     local w, h = G.view()
-    return Vector2.new(w, h)
+    local l, t, r, b = G.device_safe()
+    return Vector2.new(w - (l or 0) - (r or 0), h - (t or 0) - (b or 0))
 end
 local topbar_seen
 methods["GuiService.SetTopbarInset"] = function(gs, rect)
@@ -513,6 +521,11 @@ methods["GuiService.GetInsetArea"] = function(_, insets)
     local inset = (G.is_client() and not G.is_edit()) and 58 or 0
     if insets == Enum.ScreenInsets.CoreUISafeInsets then
         return Rect.new(0, 0, w, h - inset)
+    end
+    if insets == Enum.ScreenInsets.DeviceSafeInsets then
+        local l, t, r, b = G.device_safe()
+        l, t, r, b = l or 0, t or 0, r or 0, b or 0
+        return Rect.new(l, t - inset, w - r, h - b - inset)
     end
     -- TopbarSafeInsets: the bar's free area (TopbarInset), above y = 0.
     if insets == Enum.ScreenInsets.TopbarSafeInsets and inset > 0 then
@@ -2547,6 +2560,31 @@ local function step_styles()
         local ok_eq, eq = pcall(function() return cur == dv[1] end)
         return ok_eq and eq
     end
+    -- Properties some Luau get/set handler owns (GuiObject.Transparency and
+    -- friends are not reflection properties): a descriptor miss alone must
+    -- not skip those. Built once from the handler tables' keys.
+    local routed_bases = nil
+    local function routed_prop_found(inst, k)
+        if not routed_bases then
+            routed_bases = {}
+            for _, src in { get, set } do
+                for key in pairs(src) do
+                    local cls, prop = tostring(key):match("^([%w_]+)%.([%w_]+)$")
+                    if cls and prop then
+                        local m = routed_bases[prop]
+                        if not m then m = {} routed_bases[prop] = m end
+                        m[cls] = true
+                    end
+                end
+            end
+        end
+        local bases = routed_bases[k]
+        if not bases then return false end
+        for cls in pairs(bases) do
+            if inst:IsA(cls) then return true end
+        end
+        return false
+    end
     -- Apply, remembering originals; restore what nothing sets any more.
     for inst, props in want do
         local orig = styled[inst] or {}
@@ -2555,6 +2593,14 @@ local function step_styles()
         style_targets[inst] = last
         local fired_styled = false
         for k, e in props do
+            -- The cascade skips properties the target's class does not own
+            -- (0.751 checks the PropertyDescriptor silently): probing
+            -- inst[k] for e.g. ImageTransparency on a TextLabel raised a
+            -- member error (and a log warning) per instance. Luau-routed
+            -- properties still apply.
+            if G.class_has_prop and not G.class_has_prop(inst, k) and not routed_prop_found(inst, k) then
+                continue
+            end
             local ok_c, cur = pcall(function() return inst[k] end)
             if ok_c then
                 if orig[k] == nil then

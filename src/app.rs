@@ -2715,6 +2715,17 @@ impl eframe::App for RustudioApp {
                 && self.ed.game.doc.id == self.ed.start.doc_id
                 && !self.ed.game.is_playing();
             crate::android::sync_orientation(start_page);
+            // Hardware safe insets (the cutout the editor pads by) and the
+            // display's physical size: UniversalApp reads both through
+            // GuiService / DeviceSafeInsets ScreenGuis.
+            let ppp = ui.ctx().pixels_per_point();
+            rustudio_engine::gui::set_device_safe_insets(self.cutout.margin_points(ppp));
+            if let Some(sr) = ui.ctx().input(|i| i.screen_rect) {
+                crate::android::sync_viewport_mm((
+                    (sr.width() * ppp) as u32,
+                    (sr.height() * ppp) as u32,
+                ));
+            }
         }
         self.frame(ui);
         if first {

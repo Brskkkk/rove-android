@@ -165,12 +165,15 @@ pub fn joint_parts(doc: &Document, j: Ref) -> Option<(Ref, Ref)> {
         _ => None,
     };
     if class == "RigidConstraint" {
-        return Some((
-            attachment_part(doc, pr(crate::ukey!("Attachment0"))?)?,
-            attachment_part(doc, pr(crate::ukey!("Attachment1"))?)?,
-        ));
+        let p0 = attachment_part(doc, pr(crate::ukey!("Attachment0"))?)?;
+        let p1 = attachment_part(doc, pr(crate::ukey!("Attachment1"))?)?;
+        // A constraint whose ends resolve to one part (a self-weld) holds
+        // nothing; posing against itself would walk the part by its own
+        // offset every frame.
+        return (p0 != p1).then_some((p0, p1));
     }
-    Some((pr(crate::ukey!("Part0"))?, pr(crate::ukey!("Part1"))?))
+    let (p0, p1) = (pr(crate::ukey!("Part0"))?, pr(crate::ukey!("Part1"))?);
+    (p0 != p1).then_some((p0, p1))
 }
 
 /// A joint's two parts and frames, for every class that holds parts by a
@@ -198,6 +201,9 @@ pub fn joint_frames_for(doc: &Document, i: &rbx_dom_weak::Instance) -> Option<(R
             let (i0, i1) = (doc.dom.get_by_ref(a0)?, doc.dom.get_by_ref(a1)?);
             let p0 = attachment_part(doc, a0)?;
             let p1 = attachment_part(doc, a1)?;
+            if p0 == p1 {
+                return None;
+            }
             let cframe = crate::ukey!("CFrame");
             return Some((p0, p1, cf_of(i0, cframe), cf_of(i1, cframe)));
         }
@@ -210,10 +216,17 @@ pub fn joint_frames_for(doc: &Document, i: &rbx_dom_weak::Instance) -> Option<(R
     // frame pair to pose or walk through.
     if i.class == "WeldConstraint" {
         let (p0, p1) = (refp(crate::ukey!("Part0"))?, refp(crate::ukey!("Part1"))?);
+        if p0 == p1 {
+            return None;
+        }
         let offset = weld_offset(doc, i.referent())?;
         return Some((p0, p1, offset, Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }));
     }
-    Some((refp(crate::ukey!("Part0"))?, refp(crate::ukey!("Part1"))?, cf_of(i, crate::ukey!("C0")), cf_of(i, crate::ukey!("C1"))))
+    let (p0, p1) = (refp(crate::ukey!("Part0"))?, refp(crate::ukey!("Part1"))?);
+    if p0 == p1 {
+        return None;
+    }
+    Some((p0, p1, cf_of(i, crate::ukey!("C0")), cf_of(i, crate::ukey!("C1"))))
 }
 
 /// Humanoid states this simulation produces (Enum.HumanoidStateType names).
