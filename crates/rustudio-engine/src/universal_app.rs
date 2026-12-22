@@ -269,6 +269,18 @@ impl AppWorld {
                     game:DefineFastInt("LuaAppErrorReporterRateLimitThreshold", 3)
                     game:DefineFastInt("LuaAppErrorReporterRateLimitIntervalInSec", 600)
                     game:DefineFastFlag("DebugUnmuteLuaErrors", true)
+                    -- LuaApp's production ClientAppSettings have these on;
+                    -- at the bundle's compiled-in false defaults they
+                    -- compose into a nil call: aPj.luau (the Sdui pages
+                    -- behind every tile click) calls
+                    -- useCollectionLayoutConfig unless CompositionAlways
+                    -- is on, but aBQ.luau only loads that module when
+                    -- LayoutParamsInContext is on — both off is a nil
+                    -- call in render, which React catches by unmounting
+                    -- the root (black screen). DefineFastFlag is
+                    -- define-if-absent, so these win.
+                    game:DefineFastFlag("LuaAppLayoutParamsInContext2", true)
+                    game:DefineFastFlag("LuaAppCompositionAlways4", true)
                     -- [UA-DIAG] (remove once Home loads) UniversalApp's
                     -- Rodux error reporter mutes reducer/flush errors
                     -- behind that flag (bb.luau defines it false;
