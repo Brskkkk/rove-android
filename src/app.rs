@@ -609,6 +609,10 @@ impl RustudioApp {
             start: Default::default(),
             #[cfg(feature = "live")]
             join_win: Default::default(),
+            #[cfg(feature = "live")]
+            join_home: false,
+            #[cfg(feature = "live")]
+            join_home_played: false,
             switch_to_viewport: false,
         };
         ed.info(format!(
