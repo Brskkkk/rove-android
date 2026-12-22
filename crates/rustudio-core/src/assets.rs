@@ -1241,7 +1241,17 @@ fn download_asset_bytes(id: u64) -> Result<Vec<u8>, String> {
             guard.as_ref().map(|c| c.session.downloader())
         };
         match downloader {
-            Some(d) => ASSET_DOWNLOADS.retry(|| d.download_asset_typed(id, None)),
+            // A session refusal (batch + serverplaceid v1 both said no) can
+            // still be a public asset the session path misjudges; try the
+            // unauthenticated delivery before giving up, keeping the
+            // session's error as the reported one.
+            Some(d) => match ASSET_DOWNLOADS.retry(|| d.download_asset_typed(id, None)) {
+                ok @ Ok(_) => ok,
+                Err(session_error) => match public() {
+                    ok @ Ok(_) => ok,
+                    Err(_) => Err(session_error),
+                },
+            },
             None => public(),
         }
     } else {

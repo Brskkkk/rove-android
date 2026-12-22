@@ -1675,7 +1675,18 @@ impl WorldGuiPass {
         let held = |mips: &std::collections::HashMap<wgpu::Texture, (wgpu::Texture, wgpu::TextureView, u64, TextureRevision)>| {
             mips.values().map(|(c, ..)| mip_copy_bytes(c.size().width, c.size().height)).sum::<u64>()
         };
-        if held(&self.mips) + bytes <= budget {
+        // Copies being made on the async thread are not in `mips` yet, but
+        // they will be, and each spawn re-checks the room against the same
+        // `held` — without counting them, a frame spawning many makes (a
+        // join warming dozens of world-GUI canvases) each saw the same free
+        // budget and overshot it by an order of magnitude (the device log's
+        // 39 MB x 32 "world gui effect texture" reservations).
+        let making: u64 = self
+            .mips_making
+            .keys()
+            .map(|t| mip_copy_bytes(t.size().width, t.size().height))
+            .sum();
+        if held(&self.mips) + making + bytes <= budget {
             return true;
         }
         let frame = self.frame;
@@ -1683,7 +1694,7 @@ impl WorldGuiPass {
             self.mips.iter().filter(|(_, (_, _, used, _))| *used != frame).map(|(t, (_, _, used, _))| (*used, t.clone())).collect();
         by_age.sort_by_key(|(used, _)| *used);
         for (_, t) in by_age {
-            if held(&self.mips) + bytes <= budget {
+            if held(&self.mips) + making + bytes <= budget {
                 break;
             }
             if let Some((copy, view, ..)) = self.mips.remove(&t) {
@@ -1693,7 +1704,7 @@ impl WorldGuiPass {
                 self.mips_release.push_back((copy, !sampled));
             }
         }
-        held(&self.mips) + bytes <= budget
+        held(&self.mips) + making + bytes <= budget
     }
 
     /// Copy and downsample a texture when its uploaded contents change.

@@ -1676,7 +1676,18 @@ fn lua_to_variant(
                     // A ContentId string naming an asset id (`HumanoidDescription`'s
                     // animation ids reach UniversalApp's avatar code as
                     // `rbxassetid://…` strings; Studio takes them).
-                    t.strip_prefix("rbxassetid://").unwrap_or(t).parse::<f64>().ok()
+                    let t = t.strip_prefix("rbxassetid://").unwrap_or(t).trim();
+                    // UniversalApp clears equipped ids by assigning "" (its
+                    // LuauForge description mirror); for the animation-id
+                    // properties that is 0, Studio's "none".
+                    let anim_prop = matches!(prop,
+                        "IdleAnimation" | "WalkAnimation" | "RunAnimation" | "JumpAnimation"
+                        | "FallAnimation" | "ClimbAnimation" | "SwimAnimation" | "MoodAnimation");
+                    if t.is_empty() && anim_prop {
+                        Some(0.0)
+                    } else {
+                        t.parse::<f64>().ok()
+                    }
                 }),
                 _ => None,
             })
@@ -6827,15 +6838,24 @@ Signal.connect = Signal.Connect
 -- The calling script (level 3: past this function and the named C method
 -- function, cmeta) must sit under an Actor; checked before anything else.
 local getfenv, rawget_, typeof_ = getfenv, rawget, typeof
-local function under_actor(level)
-    local ok, env = pcall(getfenv, level + 1)
-    local s = ok and type(env) == "table" and env.script
-    if typeof_(s) ~= "Instance" then return false end
-    local ok2, a = pcall(function() return s:FindFirstAncestorWhichIsA("Actor") end)
-    return ok2 and a ~= nil
+local function under_actor()
+    -- The thread's Actor, not the lexical script's: a ModuleScript required
+    -- by an Actor-rooted Script runs its functions on that Script's stack,
+    -- and Roblox accepts the connection (the check is on the calling
+    -- thread's Actor). Walk the stack for any Actor-rooted frame.
+    for level = 3, 16 do
+        local ok, env = pcall(getfenv, level)
+        if not ok then break end
+        local s = type(env) == "table" and env.script
+        if typeof_(s) == "Instance" then
+            local ok2, a = pcall(function() return s:FindFirstAncestorWhichIsA("Actor") end)
+            if ok2 and a ~= nil then return true end
+        end
+    end
+    return false
 end
 function Signal:ConnectParallel(fn)
-    if not under_actor(2) then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
+    if not under_actor() then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
     return connect(self, fn, false)
 end
 function Signal:Wait()
@@ -6886,9 +6906,16 @@ local FAILED = newproxy(false) -- a module whose code raised
 local function require_path(path, ctx)
     -- Studio's require raises without a position (RE-GLOBALS.md require.*).
     local function fail(why) error(string.format('error requiring "%s": %s', path, why), 0) end
-    if typeof(ctx) ~= "Instance" then fail("could not get requiring context") end
     local node, rest
-    if path:sub(1, 2) == "./" then
+    local game_rest = path:match("^@game/(.*)$")
+    if game_rest and game then
+        -- Deferred/engine chunks have no requiring script; an absolute
+        -- @game path needs none (UniversalApp's deferred bundled chunk
+        -- requires `@game/CorePackages/LuauForgeChunks/bundled` this way).
+        node, rest = game, game_rest
+    elseif typeof(ctx) ~= "Instance" then
+        fail("could not get requiring context")
+    elseif path:sub(1, 2) == "./" then
         node, rest = ctx.Parent, path:sub(3)
     elseif path:sub(1, 3) == "../" then
         node, rest = ctx.Parent and ctx.Parent.Parent, path:sub(4)

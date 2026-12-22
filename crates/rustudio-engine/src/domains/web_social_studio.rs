@@ -240,10 +240,16 @@ pub fn call(
                 if world(lua)?.side == Side::Server {
                     return Err(rt_err("Local player is not available"));
                 }
-                world(lua)?.output.push((
-                    Level::Warn,
-                    "AdService:GetAdAvailabilityNowAsync: ad system not initialized yet".into(),
-                ));
+                // The clean unavailable answer below is the contract; the
+                // warning is a once-per-process diagnostic, not per-call spam
+                // (UniversalApp's ad checks poll this in a loop).
+                static AD_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !AD_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    world(lua)?.output.push((
+                        Level::Warn,
+                        "AdService:GetAdAvailabilityNowAsync: ad system not initialized yet".into(),
+                    ));
+                }
                 let t = lua.create_table()?;
                 t.set(
                     "AdAvailabilityResult",

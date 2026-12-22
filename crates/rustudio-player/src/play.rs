@@ -3716,6 +3716,19 @@ impl Game {
                 // (`none`), a joint the rig read but could not carry
                 // (`open`/`off`), or a part it carried at the wrong offset
                 // (`via`). Printed when the counts change, not per frame.
+                // The per-joint dump is 36 log lines; during streaming the
+                // counts change often enough to repeat it thousands of
+                // times. The summary line already fired on this change;
+                // dump the joints at most once every few seconds.
+                static LAST_RIG_DUMP: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+                let dump_due = {
+                    let mut g = LAST_RIG_DUMP.lock().unwrap_or_else(|e| e.into_inner());
+                    let due = g.as_ref().is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+                    if due {
+                        *g = Some(std::time::Instant::now());
+                    }
+                    due
+                };
                 let doc = &self.doc;
                 let name = |r: Ref| {
                     doc.dom
@@ -3724,7 +3737,7 @@ impl Game {
                         .unwrap_or_else(|| "-".to_string())
                 };
                 let mut lines = 0;
-                for i in doc.dom.descendants_of(model) {
+                for i in if dump_due { doc.dom.descendants_of(model).collect::<Vec<_>>() } else { Vec::new() } {
                     if lines >= 24 {
                         break;
                     }
@@ -3767,7 +3780,7 @@ impl Game {
                         name(b)
                     );
                 }
-                for a in ch.rig.attached.iter().take(12) {
+                for a in if dump_due { ch.rig.attached.iter().take(12).cloned().collect::<Vec<_>>() } else { Vec::new() } {
                     lines += 1;
                     log::info!(
                         "Live: rig carried {} on {} via={} offset=({:.2},{:.2},{:.2}) loose={}",
