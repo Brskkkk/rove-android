@@ -10,6 +10,12 @@ cargo build --release
 cargo test --workspace
 ```
 
+The sandbox this branch is normally worked in has **no Rust/JDK/Android
+SDK**: there, CI is the compiler (`ci.yml`, `android.yml`, `live.yml`,
+`verify.yml` in `.github/workflows/`) — push, read the job log, download
+the APK artifacts for device tests. Current status and open retests:
+[docs/WORK-STATE.md](docs/WORK-STATE.md).
+
 The workspace is the app (`src/`, the editor shell only) plus the engine
 crates under `crates/`. Engine code lives there and nowhere else: `src/` once
 carried a stale copy of it, which was deleted in December 2026. Why, and what
@@ -45,6 +51,10 @@ The rest of `docs/`:
   matching Studio's editor UI and materials.
 - [docs/TEAMCREATE.md](docs/TEAMCREATE.md), [docs/AUTH.md](docs/AUTH.md):
   Team Create and sign-in.
+- [docs/CLIENT.md](docs/CLIENT.md), [docs/LIVE-JOIN.md](docs/LIVE-JOIN.md):
+  what the live-client / UniversalApp path runs (`src/join_window.rs`,
+  `src/live_remote.rs`, `crates/rustudio-join`, `crates/rustudio-live`)
+  and the replication bridge design.
 - `checks/parity/`: per-area notes and results comparing rustudio with Studio.
 
 ## How changes should look
@@ -59,3 +69,6 @@ The rest of `docs/`:
   a gap.
 - Keep a change to one thing, match the style of the surrounding code, and
   add a test for a bug fix where it's practical.
+- UniversalApp's bundled Luau is signature-verified: never patch the
+  chunks. Accommodate the shell with engine-side hooks only
+  (`universal_app.rs`, service domains) — see docs/CLIENT.md.

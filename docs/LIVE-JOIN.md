@@ -1,6 +1,10 @@
 # Live join: the bridge design
 
-**Status:** M1 in progress (offline half built). The live half is M2.
+**Status:** M2 built and device-verified (2026-12-22). The live half joins
+public places end-to-end — including from UniversalApp's home feed — with
+remotes, physics ownership, animation replication and schema-event
+signals; see `docs/WORK-STATE.md` for the current status and the remaining
+items (mid-batch drain slicing, `rbxtemp://` temp assets).
 **Pinned:** rove `alexkkork/rove@70b24c3b7d94` (copied under `rove/`, see
 `rove/README-MIRROR.md`); rustudio `TouseefX/rustudio-android@7917ac1`
 (v0.5.2) is this repository's tree. M0's reading of both is

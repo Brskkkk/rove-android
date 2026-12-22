@@ -86,13 +86,25 @@ plays it for 5 s and records the average and 1%-low frame times.
 | `rustudio-core` | Documents, undo, file I/O, math, assets, meshes, and terrain data |
 | `rustudio-physics` | Rigid bodies, collisions, queries, and humanoid physics |
 | `rustudio-render` | Rendering, shaders, lighting, skinning, and world-space GUIs |
-| `rustudio-engine` | Luau APIs, simulation, replication, GUIs, avatar, and audio |
+| `rustudio-engine` | Luau APIs, simulation, replication, GUIs, avatar, and audio; hosts UniversalApp (`universal_app.rs`) on the client path |
 | `rustudio-player` | Play and Run, game input, the game menu, and the standalone window |
 | `rustudio-net` | Team Create connections and live synchronization |
 | `rustudio-account` | Sign-in, avatars, asset access, and publishing |
+| `rustudio-join` | Live-client session worker: allocation/gateway, WebTransport, the rove replication decoder, RPC observation |
+| `rustudio-live` | Replication → DataModel bridge (driven by `src/live_remote.rs`) |
+| `rustudio-vm` | The Luau VM (dual-backend: mlua lua52 and luaur; arm32 always luaur) |
+| `rustudio-android` | The Android app shell: JVM entry, touch/IME bridge, embedded dex |
+| `rustudio-profiler-ui` | Profiler capture UI |
+| `rustudio-verify` | cargo-antt verification crates (don't name things here that `agent-check` forbids) |
 
 Build the standalone player with `cargo build -p rustudio-player`.
 Use `cargo check --workspace --all-targets` and `cargo test --workspace` to check the full workspace.
+
+Version 0.5.2. The development environment this tree is usually worked in
+has **no Rust/JDK/Android SDK**: push and let CI (`.github/workflows/ci.yml`,
+`android.yml`, `live.yml`, `verify.yml`) compile; download the artifacts for
+device tests. This branch is `arena/ee236e70-rove-android`; current status
+and open retests are in [WORK-STATE.md](WORK-STATE.md).
 
 ## Source paths
 
@@ -124,4 +136,7 @@ Use `cargo check --workspace --all-targets` and `cargo test --workspace` to chec
 | `src/android/`, `crates/rustudio-android`, `crates/rustudio-core/src/android_dirs.rs` | the Android app: logcat, APK assets, JNI (Vibrator, orientation, insets, connectivity, content URIs, clipboard, browser, storage permission), sensors, the file picker, the system clipboard, the activity's end and the Back button (`lifecycle.rs`); the cdylib `NativeActivity` loads and its `manifest.yaml`; the app's folders, which core's `paths.rs` reads — see docs/ANDROID.md |
 | `crates/rustudio-engine/src/touch_input.rs`, `crates/rustudio-player/src/touch_gestures.rs`, `crates/rustudio-engine/src/device_sensors.rs` | fingers → scroll / tap / hold-to-drag / camera look, the Play movement stick and jump button; the game's touch gestures; the motion sensors behind UserInputService (platform-neutral; the tests run on the desktop) |
 | `src/graphics_settings.rs` | View > GPU Driver: the adapter, backend and driver the 3D view runs on, weak-GPU mode, and on Android the Mesa (Turnip / PanVK) driver switch |
+| `crates/rustudio-engine/src/universal_app.rs` | UniversalApp/LuaApp hosting: the `AppWorld` frame pipeline, FastFlag seeds, service hooks (the bundled Luau is signature-verified and never patched) — see [CLIENT.md](CLIENT.md) |
+| `src/live_remote.rs` | Ordered live-action applier: replication → DataModel mutations, remotes, schema events |
+| `src/join_window.rs` | Join window: per-frame drain budget, session cookie source, exit-to-shell routing |
 

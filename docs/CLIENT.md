@@ -39,12 +39,16 @@ The same sweep removed five unreachable files from the crates
 
 ## What is still editor-only
 
-Everything above app.rs is Studio: the Start Page and its templates, the
-Explorer and Properties panels, the script editor, terrain brushes, the plugin
-host and Toolbox, project files/folders, the MCP server, the self-test and
-screenshot harnesses. A joined client never builds any of it while Play fills
-the screen (`--play-only`, or the join's Play step), but it is still **compiled
-into the APK** and its crates' dependencies still link.
+Everything above app.rs is Studio: the Explorer and Properties panels, the
+script editor, terrain brushes, the plugin host and Toolbox, project
+files/folders, the MCP server, the self-test and screenshot harnesses. The
+one piece of the shell the client *does* run is the Start Page: signed in,
+it hosts **UniversalApp** (below), and exiting a joined game returns to it
+(`home_join_tick`, `src/join_window.rs` — a join begun from the start page
+discards its world and reopens the shell instead of restoring the editor).
+A joined client never builds the editor panels while Play fills the screen
+(`--play-only`, or the join's Play step), but they are still **compiled into
+the APK** and their crates' dependencies still link.
 
 Making that a build-time split (`--no-default-features` for a client build) is a
 feature-flag project of its own: `app.rs` names every panel, and a client build
@@ -53,6 +57,11 @@ statement is: the *runtime* client path is small, the *binary* is not.
 
 ## What the client path runs
 
+0. **UniversalApp** (`crates/rustudio-engine/src/universal_app.rs`): on a
+   signed-in start page, Roblox's bundled LuaApp runs as an `AppWorld` —
+   see the next section. Picking a game funnels into the same
+   `join_place` as the native home (`src/start_page/home.rs`) and the
+   editor's join window.
 1. **Join** (`crates/rustudio-join`, `src/join_window.rs`): allocation, the five
    login packets, the WebTransport session, the replication decoder.
 2. **World** (`crates/rustudio-live`): rove ids → refs, `$`-tagged values →
@@ -63,6 +72,48 @@ statement is: the *runtime* client path is small, the *binary* is not.
    was already written; nothing here writes it twice.
 4. **The game**: `rustudio-player`'s `Game` — the client Luau runtime, the
    Humanoid controller, the solver, the renderer, PlayerGui and CoreGui.
+
+## UniversalApp hosting
+
+UniversalApp is **Roblox's own LuaApp**, bundled as signed Luau chunks
+(deployment pinned in `crates/rustudio-core/src/studio_content.rs`). Its
+bytes are signature-verified by the engine (`loadstring` checksums), so it
+**cannot be patched** — every accommodation is an engine-side hook in
+`universal_app.rs` / the service domains (`services.rs`, `services_core.luau`,
+`services_gated.rs`, `services_gb`/`services_glb.rs`), never an edit to the
+bundled source:
+
+- `AppWorld::step` runs the full frame pipeline (PreAnimation/Stepped,
+  physics, Heartbeat, RenderStepped) — without Heartbeat its Rodux stores
+  never flush and the shell sits on the loading spinner forever (Issue 1).
+- Two FastFlags the shell's feature probes read are seeded true before its
+  starter chunk (`LuaAppLayoutParamsInContext2`, `LuaAppCompositionAlways4`
+  in `AppWorld::new`); without them a tile tap composed a nil hook call and
+  React unmounted the whole tree. The systemic ClientAppSettings fetch
+  (`clientsettingscdn.roblox.com/v2/settings/application/RobloxAndroidApp`)
+  is not wired; the seeds are the per-flag equivalent.
+- Layout and input ride the same `GuiInput` path as Play
+  (`AppWorld::draw` installs layout and fires changes; touches route to
+  `touch_input` ahead of egui events — the release-drop bug). Painting uses
+  canvas coordinates; `AbsolutePosition` counting from `(0,-58)` is
+  Roblox's DeviceSafeInsets/CoreUISafeInsets semantics, not clipping.
+- `ScreenGui` DeviceSafeInsets resolves to the host's hardware-safe area
+  (Android display cutout, fed from `src/android/cutout.rs`), so the
+  shell's computed `HardwareSafeAreaInsets` matches the device.
+- Orientation is the shell's, not the manifest's: no activity lock; the
+  app requests portrait while the start page is up (phone layout, bottom
+  nav) and sensor-landscape in the editor/game (`sync_orientation`,
+  `src/app.rs`). Exiting a game started from the shell returns to it.
+- Settings subpages are WebView-backed in LuaApp (`GenericWebPage`); they
+  need the `dev.rustudio.studio.WebViewBridge` dex class
+  (`tools/android/java/…`, `src/android/webview.rs`). CI rebuilds the dex
+  before packaging and `build-arm32-apk.sh` rebuilds it when a JDK is
+  present — a stale committed dex silently removes the class.
+
+Known limits: BuilderIcons ligature glyphs substitute only when the face
+file loads from the on-device Studio content; `rbxtemp://` server temp
+assets have no replication channel yet; mid-batch join application is not
+yet time-sliced (a single JoinData batch can still take a long frame).
 
 ## The two fixes this round
 

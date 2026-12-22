@@ -1,4 +1,50 @@
-# Work state, 2026-12-13
+# Work state
+
+## Current status (2026-12-22)
+
+Branch `arena/ee236e70-rove-android`, version 0.5.2. The sandbox has no
+Rust/JDK/Android SDK: **CI is the compiler**, and device verification comes
+from user-supplied logcats/screenshots. No PR is open (by user decision).
+
+**UniversalApp (Issue 3) — device-confirmed end-to-end** on a Galaxy S20
+Ultra (SM-G988U): home feed, experience details pages, live play, GUI
+clicks/scrolling. Landed across `1ce2c13` (AppWorld Stepped/Heartbeat),
+`7cb18b3` (layout install), `8feaadf` (touch routing), `3f7a996` (seeded
+FastFlags), then `d9881b6`+`7ea41c8` (exit-to-shell routing, portrait
+start page, no manifest orientation lock) and `8c85ae0`+`04ff39c`
+(0.751 audit batches: DeviceSafeInsets from the Android cutout,
+ViewportSizeInMM from DisplayMetrics, StyleRule descriptor skip,
+schema-event forwarding, outbound GUI press gate removed, serverplaceid
+asset fallback, self-weld guard, ConnectParallel stack walk, `@game/`
+require without context, mip-budget in-flight accounting).
+
+**Tab S2 / arm32:** GL-only backends past surface creation (`cb897ec`,
+Mali-T760 GLES 3.2), material params moved to a storage buffer for the
+16 KB uniform limit (`7eef1eb`). **Retest pending** on an arm32 APK from
+`7eef1eb` or later (check `files/crash/` newest report if it dies again).
+
+**Open retests/items:**
+- Issue 2 (cutscene camera through floor, `566c186`) and first-boot
+  startup resilience (`af5ba51`, `4e77b33`): device retest pending.
+- BuilderIcons icons render as literal text if the face file is missing
+  from the on-device content deployment (ligature substitution itself
+  works when the face registers).
+- `rbxtemp://` server temp assets: no replication channel yet.
+- Join drain: per-frame budget exists, but a single JoinData batch's
+  apply is not yet time-sliced mid-batch (multi-second frames possible
+  on huge joins).
+- Settings WebView subpages need the rebuilt dex (CI does this now;
+  local arm32 builds rebuild it when a JDK is present).
+- Streaming/GCJob region eviction: not implemented (removals apply via
+  replication).
+
+Sandbox checkouts may reset to `be5dafa` with all branch work showing as
+uncommitted diffs; realign with `git fetch` + `git reset --mixed
+origin/arena/ee236e70-rove-android` and verify the diff before committing.
+
+---
+
+# Work state, 2026-12-13 (history)
 
 > **Draft:** claims about Roblox internals, timing, and symptom causes require
 > independent verification. The implementation is not device-verified.

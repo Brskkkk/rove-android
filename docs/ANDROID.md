@@ -12,14 +12,41 @@ workspace's crates like the rest of the engine: `touch_input.rs` and
 `device_sensors.rs` in rustudio-engine (the sensors behind a `Source` the
 Android entry point installs), `touch_gestures.rs` in rustudio-player.
 Targets:
-`aarch64-linux-android` (arm64-v8a, every phone and tablet) and
-`x86_64-linux-android` (the emulator).
+`aarch64-linux-android` (arm64-v8a, every phone and tablet),
+`x86_64-linux-android` (the emulator) and `armv7-linux-androideabi`
+(armeabi-v7a, via `tools/android/build-arm32-apk.sh` only — xbuild has no
+arm32 target).
+
+## Current state (2026-12-22)
+
+- **UniversalApp is the start page** on a signed-in install (the bundled
+  LuaApp shell on this engine, `docs/CLIENT.md`). The activity carries
+  **no orientation lock**: portrait is requested while the start page is
+  up (phone layout, bottom navigation), sensor-landscape in the
+  editor/game (`sync_orientation`, `src/app.rs`).
+- **arm32 (e.g. Galaxy Tab S2, Mali-T760):** the standalone script builds
+  a signed armeabi-v7a APK with aapt2/signapk against a system SDK. The
+  GPU path is GL-only on arm32 (Vulkan WSI surface creation fails on the
+  T760; `RUSTUDIO_GPU_BACKENDS=vulkan` overrides), and renderer uniform
+  buffers are bounds-checked against the 16 KB limit (material params are
+  a storage buffer, not a uniform). Retest status: `docs/WORK-STATE.md`.
+- **Java dex:** `WebViewBridge`/`ImeBridge` live in
+  `assets/android/ImeBridge.dex` embedded via `include_bytes!`. CI
+  rebuilds it before packaging (`build-dex.sh` with an sdkmanager-installed
+  platform + build-tools) and `build-arm32-apk.sh` rebuilds it when a JDK
+  is present; a stale dex silently drops the WebView class.
+- **Safe insets:** the display cutout polled by `src/android/cutout.rs` is
+  also fed to the engine for `ScreenGui` DeviceSafeInsets and
+  `GuiService` safe-area APIs; `ViewportSizeInMM` comes from
+  `DisplayMetrics` xdpi/ydpi. Desktop hosts report zero insets.
 
 ## Building
 
-CI (`.github/workflows/android.yml`) builds four APKs on every push / PR
-that touches Rust sources — arm64 and x64, debug and release — and uploads
-them as artifacts (`rustudio-<arch>-<profile>.apk`). A `v*` tag builds the
+CI (`.github/workflows/android.yml`) builds the arm64 and x64 APKs (debug
+and release) on every push / PR that touches Rust sources and uploads them
+as artifacts (`rustudio-<arch>-<profile>.apk`); it rebuilds the Java dex
+first (see "Current state" above). The arm32 APK is built locally with
+`tools/android/build-arm32-apk.sh`. A `v*` tag builds the
 two release APKs and adds them to the tag's GitHub release beside the
 desktop downloads (`rustudio-android-arm64-v8a.apk`,
 `rustudio-android-x86_64.apk`, `SHA256SUMS-android`); the editor's update

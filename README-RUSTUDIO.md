@@ -8,10 +8,14 @@
   <a href="https://discord.gg/pdVZpADpWr"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
 </p>
 
-> **In this repository** rustudio is the *client shell* of Rove, a native
-> Roblox client: the browser below and the editor it advertises are upstream
-> rustudio's, kept because the client is built on the same document, engine and
-> renderer. What the client runs and what was pruned: [docs/CLIENT.md](docs/CLIENT.md).
+> **In this repository** rustudio is both the editor below *and* the engine
+> under Rove, a native Roblox client: signed in, the start page runs Roblox's
+> own **UniversalApp** mobile shell (home, search, experience pages,
+> in-experience CoreGui) on this engine, and joining a place uses the rove
+> transport in `rove/` through the bridge in `crates/rustudio-join` +
+> `crates/rustudio-live`. The top-level [README.md](README.md) describes the
+> combined project; what the client path runs and what editor code stays
+> compiled in: [docs/CLIENT.md](docs/CLIENT.md).
 
 **A native Linux/Windows/macOS/Android Roblox Studio, written in Rust.** Open, edit and save
 Roblox places, press Play and run them with real Luau, physics, characters
@@ -38,6 +42,12 @@ screen, where Studio has never run.
 - **Play / Run:** separate server and client, remotes, physics that follows
   Studio's solver, R15/R6 characters, sounds, tweens, 2D and 3D GUIs, and
   teleports between places of the same experience.
+- **Roblox shell + live client (this fork):** the start page is Roblox's
+  UniversalApp/LuaApp — browse and search experiences, open details pages,
+  join a server and play it in the same window, with the game's own
+  CoreGui, chat and remotes; leaving a game returns to the shell. On
+  phones it uses the portrait phone layout (bottom navigation); the
+  editor and game are landscape. See [docs/CLIENT.md](docs/CLIENT.md).
 - **Luau:** the real Luau VM with most of the engine API real games use
   ([what's missing](docs/ENGINE-GAPS.md)).
 - **Rendering:** wgpu, with lighting, shadows, sky, atmosphere, materials,
@@ -54,8 +64,11 @@ screen, where Studio has never run.
 
 ## Install
 
-Download the latest build from the
-[releases page](https://github.com/rippelz/rustudio/releases):
+Desktop builds and Android APKs are produced by this repository's CI
+(`.github/workflows/ci.yml`, `android.yml`) as workflow artifacts, and on
+`v*` tags attached to the tag's GitHub release. The upstream project's
+releases are at [rippelz/rustudio](https://github.com/rippelz/rustudio/releases)
+(editor lineage, without the UniversalApp/live-client work).
 
 - **Linux (x86_64):** extract the archive and run `./install.sh`. It installs
   into `~/.local` and adds rustudio to your app launcher. Run it again from a
@@ -73,15 +86,19 @@ Downloaded copies check for updates on start (verified against the release's
 
 ### Build from source
 
-You need Rust 1.95 or newer and a GPU with Vulkan or OpenGL (Metal on macOS).
+You need a recent stable Rust and a GPU with Vulkan or OpenGL (Metal on
+macOS).
 
-An Android APK (`rustudio-android-arm64-v8a.apk`; `x86_64` for the emulator)
-is on the releases page as well: install it with `adb install` or by opening
-it on the device. See [docs/ANDROID.md](docs/ANDROID.md).
+Android APKs (arm64-v8a; x86_64 for the emulator) are CI artifacts and, on
+tags, release assets: install with `adb install` or by opening the APK on
+the device. A standalone **arm32** (armeabi-v7a) APK for older devices
+(e.g. Galaxy Tab S2) builds without xbuild via
+`tools/android/build-arm32-apk.sh` (needs an Android SDK). See
+[docs/ANDROID.md](docs/ANDROID.md).
 
 ```sh
-git clone https://github.com/rippelz/rustudio
-cd rustudio
+git clone https://github.com/TouseefX/rove-android
+cd rove-android
 cargo build --release
 # The default desktop build includes the player home and official-server join.
 # For a Studio-only build without the live transport, use:
@@ -116,7 +133,7 @@ export RUSTUDIO_STUDIO_DIR=~/.var/app/org.vinegarhq.Vinegar/data/vinegar/version
 | Linux ARM64 | Should build; untested |
 | macOS 11+ (Apple Silicon and Intel) | Builds and runs (tested on Apple Silicon) |
 | Windows x86_64 (MSVC) | Builds and runs (tested on Windows 11) |
-| Android 7+ (arm64-v8a; x86_64 for the emulator) | Builds and runs (tested on Samsung Galaxy phones, Android 13); see [docs/ANDROID.md](docs/ANDROID.md) |
+| Android 7+ (minSdk 26; arm64-v8a, x86_64 emulator; arm32 via `tools/android/build-arm32-apk.sh`) | Builds and runs (tested on Samsung Galaxy phones; arm32 exercised on a Galaxy Tab S2, Mali-T760 — GL backend, see docs/ANDROID.md); see [docs/ANDROID.md](docs/ANDROID.md) |
 
 CI builds and tests on Linux, Windows and macOS (ARM and Intel), and builds
 the Android APKs.
@@ -152,7 +169,9 @@ session in your system keyring (the Keychain on macOS). See
 ## Docs
 
 - [DEVELOPING.md](docs/DEVELOPING.md): workspace layout, command-line options and tests
-- [ANDROID.md](docs/ANDROID.md): the Android app — building the APK, touch input, the soft keyboard, graphics on a phone, device-run notes
+- [CLIENT.md](docs/CLIENT.md): what the live-client path runs, UniversalApp hosting, what editor code stays compiled in
+- [LIVE-JOIN.md](docs/LIVE-JOIN.md): the replication bridge to the rove transport
+- [ANDROID.md](docs/ANDROID.md): the Android app — building the APK (incl. arm32), touch input, the soft keyboard, graphics on a phone, device-run notes
 - [MECHANICS.md](docs/MECHANICS.md): every tuning number and where it comes from
 - [ENGINE-GAPS.md](docs/ENGINE-GAPS.md): engine API that's still missing
 - [TEAMCREATE.md](docs/TEAMCREATE.md): Team Create
@@ -173,5 +192,8 @@ first launch.
 
 ## License
 
-MIT OR Apache-2.0, at your option. Vendored crates in `vendor/` keep their
-own licences.
+In this repository the combined application is **GPL-3.0-only** (see
+[LICENSE](LICENSE)); upstream rustudio was MIT OR Apache-2.0 and retains
+those notices in `LICENSE-MIT` / `LICENSE-APACHE` and
+[UPSTREAM-NOTICES.md](UPSTREAM-NOTICES.md). Vendored crates in `vendor/`
+keep their own licences.
