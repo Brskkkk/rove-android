@@ -2720,7 +2720,7 @@ impl eframe::App for RustudioApp {
             // GuiService / DeviceSafeInsets ScreenGuis.
             let ppp = ui.ctx().pixels_per_point();
             rustudio_engine::gui::set_device_safe_insets(self.cutout.margin_points(ppp));
-            if let Some(sr) = ui.ctx().input(|i| i.screen_rect) {
+            if let Some(sr) = ui.ctx().input(|i| i.raw.screen_rect) {
                 crate::android::sync_viewport_mm((
                     (sr.width() * ppp) as u32,
                     (sr.height() * ppp) as u32,
