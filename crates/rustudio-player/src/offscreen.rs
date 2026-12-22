@@ -293,8 +293,22 @@ pub fn wgpu_options_with(
             setup.instance_descriptor.flags = egui_wgpu::wgpu::InstanceFlags::empty().with_env();
             #[cfg(target_os = "android")]
             {
-                setup.instance_descriptor.backends =
-                    egui_wgpu::wgpu::Backends::VULKAN | egui_wgpu::wgpu::Backends::GL;
+                // 32-bit ARM gets OpenGL ES only: its Vulkan drivers
+                // (the Tab S2's Mali-T760) enumerate an adapter whose
+                // WSI surface is invalid, and wgpu panics inside
+                // Surface::configure before any adapter fallback can
+                // run — the app dies at load (crash folder:
+                // 20261222-094501). GLES is those drivers' primary
+                // path; the VM has the same arm32 split (FORCE_LUAUR
+                // in rustudio-vm). RUSTUDIO_GPU_BACKENDS=vulkan
+                // overrides for testing.
+                let arm32_gl = cfg!(target_arch = "arm")
+                    && std::env::var("RUSTUDIO_GPU_BACKENDS").ok().as_deref() != Some("vulkan");
+                setup.instance_descriptor.backends = if arm32_gl {
+                    egui_wgpu::wgpu::Backends::GL
+                } else {
+                    egui_wgpu::wgpu::Backends::VULKAN | egui_wgpu::wgpu::Backends::GL
+                };
             }
             let descriptor = setup.device_descriptor.clone();
             // A real GPU before a software one, a native API before
