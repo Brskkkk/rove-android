@@ -350,6 +350,13 @@ pub struct Editor {
     /// only into the build that carries the transport.
     #[cfg(feature = "live")]
     pub join_win: crate::join_window::JoinWindow,
+    /// A join begun from the start page (`join_place`: UniversalApp or the
+    /// native home): when its session ends the app returns there instead
+    /// of the editor (`home_join_tick`, src/join_window.rs).
+    #[cfg(feature = "live")]
+    pub join_home: bool,
+    #[cfg(feature = "live")]
+    pub join_home_played: bool,
     /// Requests switching to the main viewport tab.
     pub switch_to_viewport: bool,
 }
@@ -2692,6 +2699,18 @@ impl eframe::App for RustudioApp {
         #[cfg(target_os = "android")]
         if crate::android::gpu_watch(&mut self.ed) {
             return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            #[cfg(feature = "live")]
+            self.ed.home_join_tick();
+            // Portrait on the start page (UniversalApp's phone layout and
+            // bottom nav), sensor landscape in the editor/game: the
+            // manifest no longer locks it (manifest.yaml).
+            let start_page = self.ed.start.visible
+                && self.ed.game.doc.id == self.ed.start.doc_id
+                && !self.ed.game.is_playing();
+            crate::android::sync_orientation(start_page);
         }
         self.frame(ui);
         if first {

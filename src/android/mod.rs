@@ -444,6 +444,23 @@ pub fn gpu_lost() -> bool {
 /// (The vendored egui-wgpu skips a frame whose upload the device refuses,
 /// renderer.rs `upload_failed`; a single refused frame recovers by
 /// itself.) Returns true when the frame should draw nothing.
+/// The activity's requested orientation for the current surface:
+/// portrait on the start page (UniversalApp's phone layout), sensor
+/// landscape in the editor/game. The manifest carries no lock; the JNI
+/// call fires only when the wanted orientation changes.
+pub fn sync_orientation(portrait: bool) {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static CURRENT: AtomicI32 = AtomicI32::new(i32::MIN);
+    // ActivityInfo constants (src/android/jni.rs's map): 1 portrait,
+    // 6 sensor landscape.
+    let want = if portrait { 1 } else { 6 };
+    if CURRENT.swap(want, Ordering::Relaxed) != want {
+        if let Err(e) = jni::set_requested_orientation(want) {
+            log::warn!("rustudio: setRequestedOrientation({want}) failed: {e}");
+        }
+    }
+}
+
 pub fn gpu_watch(ed: &mut crate::app::Editor) -> bool {
     use std::sync::atomic::Ordering;
     use std::time::Instant;

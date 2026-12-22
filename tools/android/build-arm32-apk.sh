@@ -227,7 +227,6 @@ cat >"$stage/AndroidManifest.xml" <<'EOF'
         <activity
             android:name="android.app.NativeActivity"
             android:exported="true"
-            android:screenOrientation="sensorLandscape"
             android:launchMode="standard"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode|touchscreen|navigation|mcc|mnc|colorMode|fontWeightAdjustment"
             android:windowSoftInputMode="adjustResize">

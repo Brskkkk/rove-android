@@ -68,10 +68,9 @@ android:
       label: rustudio
       theme: "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
       activities:
-        - # The editor is a landscape tool; a place's
-          # StarterGui.ScreenOrientation re-requests the orientation while
-          # it plays (Activity.setRequestedOrientation, src/android/jni.rs).
-          orientation: sensorLandscape
+        - # No orientation lock: the host requests portrait on the start
+          # page (UniversalApp's phone layout) and sensor landscape in
+          # the editor/game (android::sync_orientation, src/app.rs ui()).
           # A new instance for every intent (xbuild's default is singleTop):
           # NativeActivity passes no onNewIntent on to native code, so a
           # VIEW intent reaching a running instance would be lost. Each

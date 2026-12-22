@@ -2673,7 +2673,32 @@ impl Editor {
 
     /// Press Join for `place` (Start Page, the ribbon, `RUSTUDIO_JOIN`).
     pub fn join_place(&mut self, place: u64) {
+        // From the start page (UniversalApp or the native home): the
+        // session's end returns here instead of to the editor.
+        self.join_home = true;
+        self.join_home_played = false;
         self.start_join(place);
+    }
+
+    /// Per-frame (app.rs ui): a start-page join whose session has ended —
+    /// it played, then stopped — returns to the start page (UniversalApp)
+    /// instead of the editor, discarding the joined world for a blank
+    /// place. A join that never played (failed/cancelled) stays in the
+    /// editor with its report, as before.
+    pub fn home_join_tick(&mut self) {
+        if !self.join_home {
+            return;
+        }
+        if self.game.is_playing() {
+            self.join_home_played = true;
+            return;
+        }
+        if self.join_home_played && !self.join_win.running() {
+            self.join_home = false;
+            self.join_home_played = false;
+            self.set_document(crate::start_page::templates::baseplate());
+            self.show_start_page();
+        }
     }
 
     /// Start the join the window's own **Join** button asks for.
