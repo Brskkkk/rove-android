@@ -5375,7 +5375,12 @@ mod worker_timing_tests {
         assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:3","MouseButton1Click",&[]).unwrap(),
             vec![131,7,1,3,0,0,0,0,0,0]);
         schema.classes[0].name = "GuiButton".into();
-        assert!(encode_native_interaction(&schema,&view,"1:1","1:4","MouseButton1Click",&[]).is_err());
+        // No legacy-listener gate: a press on a button with no received
+        // *ConnectionCount still replicates (the server ignores it when it
+        // has no listener); that count rides client->server and rarely
+        // reaches this view, which used to drop every replicated press.
+        assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:4","MouseButton1Click",&[]).unwrap(),
+            vec![131,7,1,4,0,0,0,0,0,0]);
         assert!(encode_native_interaction(&schema,&view,"1:8","1:3","MouseButton1Click",&[]).is_err());
         assert!(encode_native_interaction(&schema,&view,"1:1","1:3","MouseButton1Click",&[1]).is_err());
         assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorClick",&[]).unwrap(),
