@@ -5373,11 +5373,11 @@ mod worker_timing_tests {
         assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorClick",&[]).unwrap(),
             vec![131,7,1,7,0,0,0,1,0,1,1,0,0,0,0,0]);
         assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorLeftUp",&[]).unwrap(),
-            vec![131,7,1,7,0,0,0,1,0,1,1,1,0,0,0,0]);
+            vec![131,7,1,7,0,0,0,1,0,1,1,0,0,0,2,0]);
         assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorRightDown",&[]).unwrap(),
-            vec![131,7,1,7,0,0,0,1,0,1,1,2,0,0,0,0]);
+            vec![131,7,1,7,0,0,0,1,0,1,1,0,0,0,4,0]);
         assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorRightUp",&[]).unwrap(),
-            vec![131,7,1,7,0,0,0,1,0,1,1,3,0,0,0,0]);
+            vec![131,7,1,7,0,0,0,1,0,1,1,0,0,0,6,0]);
         schema.events[1].arguments[1].type_id = 11;
         assert!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorClick",&[]).is_err());
     }
