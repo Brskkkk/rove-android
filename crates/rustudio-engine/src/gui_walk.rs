@@ -1435,16 +1435,25 @@ impl Walk<'_, '_> {
                     has_custom_size = true;
                 }
                 let rs = safe_font_size(run.size.map(|s| s * scale * legacy_scale).unwrap_or(size));
-                let (fam, em) = match (run.bold, run.italic) {
-                    (true, true) => bold_italic_family
-                        .as_ref()
-                        .or(bold_family.as_ref())
-                        .or(italic_family.as_ref())
-                        .cloned()
-                        .unwrap_or_else(|| (family.clone(), k)),
-                    (true, false) => bold_family.clone().unwrap_or_else(|| (family.clone(), k)),
-                    (false, true) => italic_family.clone().unwrap_or_else(|| (family.clone(), k)),
-                    (false, false) => (family.clone(), k),
+                let (fam, em) = if let Some(ref rf_str) = run.family {
+                    let w = if run.bold { 700 } else { font.1 };
+                    let rf = (rf_str.clone(), w, run.italic);
+                    let fam = self.gui.family(self.ctx, self.input.store, &rf);
+                    let em = self.em_per_size(&fam);
+                    note_text_face(self.ctx, &rf, &fam, em);
+                    (fam, em)
+                } else {
+                    match (run.bold, run.italic) {
+                        (true, true) => bold_italic_family
+                            .as_ref()
+                            .or(bold_family.as_ref())
+                            .or(italic_family.as_ref())
+                            .cloned()
+                            .unwrap_or_else(|| (family.clone(), k)),
+                        (true, false) => bold_family.clone().unwrap_or_else(|| (family.clone(), k)),
+                        (false, true) => italic_family.clone().unwrap_or_else(|| (family.clone(), k)),
+                        (false, false) => (family.clone(), k),
+                    }
                 };
                 let shaped = apply_font_ligatures(&fam, &run.text);
                 let mut f = TextFormat::simple(FontId::new(raster_font_size(rs * em), fam), Color32::WHITE);
@@ -2902,19 +2911,13 @@ impl Walk<'_, '_> {
                 size: None,
                 transparency: None,
                 stroke_transparency: None,
+                family: None,
             }]
         };
-        if rich {
-            for run in &mut runs {
-                if let Cow::Owned(s) = apply_font_ligatures(&family, &run.text) {
-                    run.text = s;
-                }
-            }
-        }
-        // RichText <b>, <i>, <b><i>: load the family's bold / italic / bold-italic faces.
+        // RichText <b>, <i>, <b><i>, <font family="...">: load the needed faces.
         let italic_face = font.2;
         let base_is_italic_file = matches!(&family, FontFamily::Name(n) if n.contains("Italic") || n.contains("Oblique"));
-        let bold_family = if rich && !bold_face && runs.iter().any(|r| r.bold && !r.italic) {
+        let bold_family = if rich && !bold_face && runs.iter().any(|r| r.family.is_none() && r.bold && !r.italic) {
             let bf = (font.0.clone(), 700, font.2);
             let fam = self.gui.family(self.ctx, self.input.store, &bf);
             let em = self.em_per_size(&fam);
@@ -2923,7 +2926,7 @@ impl Walk<'_, '_> {
         } else {
             None
         };
-        let italic_family = if rich && !italic_face && runs.iter().any(|r| r.italic && !r.bold) {
+        let italic_family = if rich && !italic_face && runs.iter().any(|r| r.family.is_none() && r.italic && !r.bold) {
             let itf = (font.0.clone(), font.1, true);
             let fam = self.gui.family(self.ctx, self.input.store, &itf);
             let em = self.em_per_size(&fam);
@@ -2932,7 +2935,7 @@ impl Walk<'_, '_> {
         } else {
             None
         };
-        let bold_italic_family = if rich && !(bold_face && italic_face) && runs.iter().any(|r| r.bold && r.italic) {
+        let bold_italic_family = if rich && !(bold_face && italic_face) && runs.iter().any(|r| r.family.is_none() && r.bold && r.italic) {
             let bif = (font.0.clone(), 700, true);
             let fam = self.gui.family(self.ctx, self.input.store, &bif);
             let em = self.em_per_size(&fam);
@@ -2941,6 +2944,21 @@ impl Walk<'_, '_> {
         } else {
             None
         };
+        let mut custom_families: HashMap<(String, u32, bool), (FontFamily, f32)> = HashMap::default();
+        if rich {
+            for r in &runs {
+                if let Some(ref rf_str) = r.family {
+                    let w = if r.bold { 700 } else { font.1 };
+                    let key = (rf_str.clone(), w, r.italic);
+                    if !custom_families.contains_key(&key) {
+                        let fam = self.gui.family(self.ctx, self.input.store, &key);
+                        let em = self.em_per_size(&fam);
+                        note_text_face(self.ctx, &key, &fam, em);
+                        custom_families.insert(key, (fam, em));
+                    }
+                }
+            }
+        }
         let legacy_scale = legacy_text_scale(&font);
         let build = |size: f32, wrap: bool| -> LayoutJob {
             let mut job = LayoutJob::default();
@@ -2951,24 +2969,39 @@ impl Walk<'_, '_> {
                     [c[0] * tint[0], c[1] * tint[1], c[2] * tint[2]],
                     (1.0 - run.transparency.unwrap_or(tt)) * alpha,
                 );
-                let (fam, em, real_italic, has_bold) = match (run.bold, run.italic) {
-                    (true, true) => match &bold_italic_family {
-                        Some((bf, be)) => (bf.clone(), *be, *bf != family, true),
-                        None => match (&bold_family, &italic_family) {
-                            (Some((bf, be)), _) => (bf.clone(), *be, base_is_italic_file, true),
-                            (_, Some((itf, ite))) => (itf.clone(), *ite, *itf != family, bold_face),
-                            _ => (family.clone(), em_per_size, base_is_italic_file, bold_face),
+                let (fam, em, real_italic, has_bold) = if let Some(ref rf_str) = run.family {
+                    let w = if run.bold { 700 } else { font.1 };
+                    let (fam, em) = custom_families
+                        .get(&(rf_str.clone(), w, run.italic))
+                        .cloned()
+                        .unwrap_or_else(|| (family.clone(), em_per_size));
+                    let has_italic = matches!(&fam, FontFamily::Name(n) if n.contains("Italic") || n.contains("Oblique"));
+                    (fam, em, has_italic, w >= 600)
+                } else {
+                    match (run.bold, run.italic) {
+                        (true, true) => match &bold_italic_family {
+                            Some((bf, be)) => (bf.clone(), *be, *bf != family, true),
+                            None => match (&bold_family, &italic_family) {
+                                (Some((bf, be)), _) => (bf.clone(), *be, base_is_italic_file, true),
+                                (_, Some((itf, ite))) => (itf.clone(), *ite, *itf != family, bold_face),
+                                _ => (family.clone(), em_per_size, base_is_italic_file, bold_face),
+                            },
                         },
-                    },
-                    (true, false) => match &bold_family {
-                        Some((bf, be)) => (bf.clone(), *be, base_is_italic_file, true),
-                        None => (family.clone(), em_per_size, base_is_italic_file, bold_face),
-                    },
-                    (false, true) => match &italic_family {
-                        Some((itf, ite)) => (itf.clone(), *ite, *itf != family, bold_face),
-                        None => (family.clone(), em_per_size, base_is_italic_file, bold_face),
-                    },
-                    (false, false) => (family.clone(), em_per_size, base_is_italic_file, bold_face),
+                        (true, false) => match &bold_family {
+                            Some((bf, be)) => (bf.clone(), *be, base_is_italic_file, true),
+                            None => (family.clone(), em_per_size, base_is_italic_file, bold_face),
+                        },
+                        (false, true) => match &italic_family {
+                            Some((itf, ite)) => (itf.clone(), *ite, *itf != family, bold_face),
+                            None => (family.clone(), em_per_size, base_is_italic_file, bold_face),
+                        },
+                        (false, false) => (family.clone(), em_per_size, base_is_italic_file, bold_face),
+                    }
+                };
+                let shaped = if rich {
+                    apply_font_ligatures(&fam, &run.text)
+                } else {
+                    Cow::Borrowed(run.text.as_str())
                 };
                 let mut f = TextFormat::simple(FontId::new(raster_font_size(rs * em), fam), color);
                 f.studio_text_size = Some(rs);
@@ -2984,7 +3017,7 @@ impl Walk<'_, '_> {
                     // Faux bold: egui has no synthetic bold, so a little extra spacing.
                     f.extra_letter_spacing = rs * 0.04;
                 }
-                job.append(&run.text, 0.0, f);
+                job.append(shaped.as_ref(), 0.0, f);
             }
             job.wrap.max_width = if wrap || truncate {
                 rect.width().max(1.0) + if truncate && !wrap { 0.5 } else { 0.0 }

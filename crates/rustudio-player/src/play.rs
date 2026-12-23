@@ -3214,53 +3214,65 @@ impl Game {
         // the dedupe below walks the document and the walk after it needs
         // `self.play` mutable, and holding both is what made the borrow checker
         // want a clone of a 4,887-entry set every frame.
-        let (mut roots, need_prune) = {
+        let (mut roots, mut owner_changed, need_prune) = {
             let Some(s) = self.play.as_ref() else { return false };
             if !s.live_claimed_tree.is_some_and(|(id, old_ws, _)| id == self.doc.id && old_ws == ws) {
                 return false;
             }
             let Some(marks) = self.doc.marks_since(s.live_claimed_journal) else { return false };
             let mut roots = Vec::new();
+            let mut owner_changed = Vec::new();
             let mut need_prune = false;
+            let k_owner = ustr("NetworkOwnerV3");
+            let k_anchored = ustr("Anchored");
             for mark in marks {
-                let doc::Mark::Tree(r) = *mark else { continue };
-                if r == ws {
-                    // Adding/removing a direct child of Workspace marks each
-                    // child individually; never force a full Workspace rescan
-                    // just because Workspace itself was touched.
-                    continue;
-                }
-                if !self.doc.exists(r) {
-                    if s.live_claimed.contains(&r) || s.live_claimed_ancestors.contains(&r) {
-                        need_prune = true;
+                match *mark {
+                    doc::Mark::Prop(r, name) if name == k_owner || name == k_anchored => {
+                        if s.live_claimed.contains(&r) && self.doc.exists(r) {
+                            owner_changed.push(r);
+                        }
                     }
-                    continue;
-                }
-                let mut in_ws = false;
-                let mut at = r;
-                while let Some(i) = self.doc.dom.get_by_ref(at) {
-                    if at == ws {
-                        in_ws = true;
-                        break;
+                    doc::Mark::Tree(r) => {
+                        if r == ws {
+                            // Adding/removing a direct child of Workspace marks each
+                            // child individually; never force a full Workspace rescan
+                            // just because Workspace itself was touched.
+                            continue;
+                        }
+                        if !self.doc.exists(r) {
+                            if s.live_claimed.contains(&r) || s.live_claimed_ancestors.contains(&r) {
+                                need_prune = true;
+                            }
+                            continue;
+                        }
+                        let mut in_ws = false;
+                        let mut at = r;
+                        while let Some(i) = self.doc.dom.get_by_ref(at) {
+                            if at == ws {
+                                in_ws = true;
+                                break;
+                            }
+                            at = i.parent();
+                        }
+                        if !in_ws {
+                            if s.live_claimed.contains(&r) || s.live_claimed_ancestors.contains(&r) {
+                                need_prune = true;
+                            }
+                            continue;
+                        }
+                        // An already-claimed BasePart (e.g. renamed or reparented within
+                        // Workspace) does not need a fresh subtree claim walk unless it
+                        // has unclaimed children; containers that already held claimed
+                        // parts have their new children marked individually.
+                        if s.live_claimed_ancestors.contains(&r) {
+                            continue;
+                        }
+                        roots.push(r);
                     }
-                    at = i.parent();
+                    _ => {}
                 }
-                if !in_ws {
-                    if s.live_claimed.contains(&r) || s.live_claimed_ancestors.contains(&r) {
-                        need_prune = true;
-                    }
-                    continue;
-                }
-                // An already-claimed BasePart (e.g. renamed or reparented within
-                // Workspace) does not need a fresh subtree claim walk unless it
-                // has unclaimed children; containers that already held claimed
-                // parts have their new children marked individually.
-                if s.live_claimed_ancestors.contains(&r) {
-                    continue;
-                }
-                roots.push(r);
             }
-            (roots, need_prune)
+            (roots, owner_changed, need_prune)
         };
         if need_prune {
             if let Some(s) = self.play.as_mut() {
@@ -3270,7 +3282,13 @@ impl Game {
                     .retain(|r| doc.exists(*r) && (*r == ws || doc.is_ancestor(ws, *r)));
             }
         }
+        owner_changed.sort_unstable();
+        owner_changed.dedup();
         if roots.is_empty() {
+            if !owner_changed.is_empty() {
+                let s = self.play.as_mut().expect("live session checked above");
+                s.physics.claim_owned(&mut self.doc, owner, &owner_changed);
+            }
             if let Some(s) = self.play.as_mut() {
                 s.live_claimed_tree = Some(tree);
                 s.live_claimed_journal = journal_end;
@@ -3334,8 +3352,13 @@ impl Game {
         let count = fresh.len();
         s.live_claimed.extend(seen);
         s.live_claimed_ancestors.extend(ancestors);
-        if count > 0 {
+        if count > 0 || !owner_changed.is_empty() {
             let _scope = rustudio_core::bench::scope("p1_streamed_claim");
+            if !owner_changed.is_empty() {
+                fresh.extend(owner_changed);
+                fresh.sort_unstable();
+                fresh.dedup();
+            }
             s.physics.claim_owned(&mut self.doc, owner, &fresh);
             s.live_claimed_parts += count as u64;
         }

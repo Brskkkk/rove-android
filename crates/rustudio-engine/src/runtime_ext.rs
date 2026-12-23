@@ -4813,6 +4813,17 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             }
         }
+        let safe = crate::gui::device_safe_insets();
+        if w.safe_seen != Some(safe) {
+            let had = w.safe_seen.replace(safe).is_some();
+            if had {
+                let d = w.d();
+                if let Some(gs) = d.find_child(d.dom.root_ref(), "GuiService") {
+                    fires.push((gs, "SafeZoneOffsetsChanged"));
+                }
+                all = true;
+            }
+        }
         let marks = w.dm().marks_for(doc::Reader::Layout);
         // The delivered drawing covers the journal up to this pass. Later
         // script reads still detect any mutations that happen after it.

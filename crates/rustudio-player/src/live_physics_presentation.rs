@@ -428,7 +428,7 @@ impl PhysicsPresentation {
             // quantization drift between 0x83 and ISR 161 poses. This avoids
             // dropping a track and ejecting the rig into the fallback tween.
             if !last.xf.pos.abs_diff_eq(current.pos, 0.05) || !last.xf.rot.abs_diff_eq(current.rot, 0.02) { return false; }
-            let Some(xf) = track.sample(now, model.is_some()) else { return false };
+            let Some(xf) = track.sample(now, true) else { return false };
             // A rig root is always emitted: its sample is what places the
             // rig, even at zero offset at the end of a segment.
             if model.is_some() || xf != current { out.push((part, model, xf)); }

@@ -118,7 +118,7 @@ pub fn bundled_fonts() -> egui::FontDefinitions {
     // Egui already embeds Hack for monospace. Reuse its arrows and symbols
     // when the proportional and emoji faces have no matching glyph.
     let symbols = defs.families[&FontFamily::Monospace][0].clone();
-    defs.families.entry(FontFamily::Proportional).or_default().push(symbols);
+    defs.families.entry(FontFamily::Proportional).or_default().push(symbols.clone());
     defs.font_data.insert(
         "tabler".into(),
         std::sync::Arc::new(egui::FontData::from_static(OUTLINE)),
@@ -128,10 +128,10 @@ pub fn bundled_fonts() -> egui::FontDefinitions {
         std::sync::Arc::new(egui::FontData::from_static(FILLED)),
     );
     defs.families
-        .insert(FontFamily::Name("tabler".into()), vec!["tabler".into()]);
+        .insert(FontFamily::Name("tabler".into()), vec!["tabler".into(), symbols.clone()]);
     defs.families.insert(
         FontFamily::Name("tabler-filled".into()),
-        vec!["tabler-filled".into()],
+        vec!["tabler-filled".into(), symbols],
     );
     defs
 }

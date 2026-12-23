@@ -1134,7 +1134,7 @@ impl Editor {
         let playing = self.game.play.is_some();
         let budget = live_drain_budget_for_age(playing, live.pending(), live.oldest_batch_age());
         let deadline = apply_started + budget;
-        let chunk_limit = if playing { 128 } else { 2048 };
+        let chunk_limit = if playing { 512 } else { 2048 };
         let new_world = !self.join_win.installed;
         let mut drained_batches = 0usize;
         let mut drained_actions = 0usize;

@@ -1945,28 +1945,35 @@ fn face_file(
     let mut g = FAMILIES.lock().ok()?;
     let map = g.get_or_insert_with(HashMap::new);
     if !map.contains_key(family) {
-        let faces = match store.content(family, None) {
-            Fetch::Ready(b) => serde_json::from_slice::<serde_json::Value>(&b)
-                .ok()
-                .and_then(|j| {
-                    Some(
-                        j.get("faces")?
-                            .as_array()?
-                            .iter()
-                            .filter_map(|f| {
-                                Some((
-                                    f.get("weight")?.as_u64()? as u32,
-                                    f.get("style")?.as_str()? == "italic",
-                                    f.get("assetId")?.as_str()?.to_string(),
-                                ))
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                }),
-            _ => None,
+        let fetched = match store.content(family, None) {
+            Fetch::Ready(b) => Some(
+                serde_json::from_slice::<serde_json::Value>(&b)
+                    .ok()
+                    .and_then(|j| {
+                        Some(
+                            j.get("faces")?
+                                .as_array()?
+                                .iter()
+                                .filter_map(|f| {
+                                    Some((
+                                        f.get("weight")?.as_u64()? as u32,
+                                        f.get("style")?.as_str()? == "italic",
+                                        f.get("assetId")?.as_str()?.to_string(),
+                                    ))
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .unwrap_or_default(),
+            ),
+            Fetch::Unavailable(_) => Some(Vec::new()),
+            Fetch::Pending => None,
+        };
+        if let Some(faces) = fetched {
+            map.insert(family.to_string(), faces);
+        } else {
+            return None;
         }
-        .unwrap_or_default();
-        map.insert(family.to_string(), faces);
     }
     let available = |id: &str| -> bool {
         if failed.contains(id) {
@@ -2919,6 +2926,7 @@ struct Run {
     size: Option<f32>,
     transparency: Option<f32>,
     stroke_transparency: Option<f32>,
+    family: Option<String>,
 }
 
 fn parse_color(s: &str) -> Option<[f32; 3]> {
@@ -2978,6 +2986,7 @@ fn rich_runs(src: &str) -> Vec<Run> {
         size: Option<f32>,
         tr: Option<f32>,
         stroke_tr: Option<f32>,
+        family: Option<String>,
     }
     let mut stack: Vec<(String, St)> = Vec::new();
     let mut st = St::default();
@@ -2998,6 +3007,7 @@ fn rich_runs(src: &str) -> Vec<Run> {
             size: st.size,
             transparency: st.tr,
             stroke_transparency: st.stroke_tr,
+            family: st.family.clone(),
         });
     };
     while let Some(lt) = rest.find('<') {
@@ -3047,6 +3057,9 @@ fn rich_runs(src: &str) -> Vec<Run> {
                     w.eq_ignore_ascii_case("bold") || w.parse::<u32>().is_ok_and(|n| n >= 600)
                 }) {
                     st.b = true;
+                }
+                if let Some(f) = attr(tag, "family").filter(|s| !s.is_empty()) {
+                    st.family = Some(f);
                 }
             }
             "stroke" => {
@@ -3506,51 +3519,74 @@ fn parse_ttf_ligatures(data: &[u8]) -> Option<HashMap<String, char>> {
         else if tag == b"GSUB" { gsub_off = Some(off); }
     }
     let (c_off, g_off) = (cmap_off?, gsub_off?);
-    // Parse cmap format 4 to build glyph_id -> char
+    // Parse cmap formats 4 and 12 to build glyph_id -> char
     let n_sub = u16be(c_off + 2)? as usize;
     let mut g2c: HashMap<u16, char> = HashMap::new();
     for i in 0..n_sub {
         let sub_off = u32be(c_off + 4 + i * 8 + 4)? as usize;
         let so = c_off + sub_off;
-        if u16be(so)? != 4 { continue; }
-        let seg_count = (u16be(so + 6)? / 2) as usize;
-        let end_base = so + 14;
-        let start_base = end_base + seg_count * 2 + 2;
-        let delta_base = start_base + seg_count * 2;
-        let ro_base = delta_base + seg_count * 2;
-        for s in 0..seg_count {
-            let ec = u16be(end_base + s * 2)?;
-            if ec == 0xFFFF { continue; }
-            let sc = u16be(start_base + s * 2)?;
-            let dl = i16be(delta_base + s * 2)? as i32;
-            let ro = u16be(ro_base + s * 2)? as usize;
-            for cp in sc..=ec {
-                let gid = if ro == 0 {
-                    ((cp as i32 + dl) & 0xFFFF) as u16
-                } else {
-                    let ptr = ro_base + s * 2 + ro + (cp - sc) as usize * 2;
-                    let raw = u16be(ptr)?;
-                    if raw == 0 { 0 } else { ((raw as i32 + dl) & 0xFFFF) as u16 }
-                };
-                if gid != 0 {
-                    if let Some(ch) = char::from_u32(cp as u32) {
-                        g2c.entry(gid).or_insert(ch);
+        let Some(fmt) = u16be(so) else { continue };
+        if fmt == 4 {
+            let Some(seg_raw) = u16be(so + 6) else { continue };
+            let seg_count = (seg_raw / 2) as usize;
+            let end_base = so + 14;
+            let start_base = end_base + seg_count * 2 + 2;
+            let delta_base = start_base + seg_count * 2;
+            let ro_base = delta_base + seg_count * 2;
+            for s in 0..seg_count {
+                let Some(ec) = u16be(end_base + s * 2) else { break };
+                if ec == 0xFFFF { continue; }
+                let Some(sc) = u16be(start_base + s * 2) else { break };
+                let Some(dl) = i16be(delta_base + s * 2).map(|v| v as i32) else { break };
+                let Some(ro) = u16be(ro_base + s * 2).map(|v| v as usize) else { break };
+                for cp in sc..=ec {
+                    let gid = if ro == 0 {
+                        ((cp as i32 + dl) & 0xFFFF) as u16
+                    } else {
+                        let ptr = ro_base + s * 2 + ro + (cp - sc) as usize * 2;
+                        let raw = u16be(ptr).unwrap_or(0);
+                        if raw == 0 { 0 } else { ((raw as i32 + dl) & 0xFFFF) as u16 }
+                    };
+                    if gid != 0 {
+                        if let Some(ch) = char::from_u32(cp as u32) {
+                            g2c.entry(gid).or_insert(ch);
+                        }
+                    }
+                }
+            }
+        } else if fmt == 12 {
+            let Some(n_groups) = u32be(so + 12).map(|n| n as usize) else { continue };
+            for g in 0..n_groups {
+                let rec = so + 16 + g * 12;
+                let (Some(sc), Some(ec), Some(sg)) = (u32be(rec), u32be(rec + 4), u32be(rec + 8)) else { break };
+                let ec = ec.min(0x10FFFF);
+                for cp in sc..=ec {
+                    let gid_u32 = sg.saturating_add(cp - sc);
+                    if gid_u32 != 0 && gid_u32 <= u16::MAX as u32 {
+                        if let Some(ch) = char::from_u32(cp) {
+                            g2c.entry(gid_u32 as u16).or_insert(ch);
+                        }
                     }
                 }
             }
         }
     }
-    // Parse GSUB LookupList -> Type 4 (LigatureSubst)
+    // Parse GSUB LookupList -> Type 4 (LigatureSubst), including Type 7 (ExtensionSubst)
     let ll_off = g_off + u16be(g_off + 8)? as usize;
     let n_lookups = u16be(ll_off)? as usize;
     let mut ligs: HashMap<String, char> = HashMap::new();
     for i in 0..n_lookups {
         let lo = ll_off + u16be(ll_off + 2 + i * 2)? as usize;
         let ltype = u16be(lo)?;
-        if ltype != 4 { continue; }
+        if ltype != 4 && ltype != 7 { continue; }
         let n_st = u16be(lo + 4)? as usize;
         for j in 0..n_st {
-            let so = lo + u16be(lo + 6 + j * 2)? as usize;
+            let mut so = lo + u16be(lo + 6 + j * 2)? as usize;
+            if ltype == 7 {
+                if u16be(so) != Some(1) || u16be(so + 2) != Some(4) { continue; }
+                let Some(ext_off) = u32be(so + 4) else { continue };
+                so += ext_off as usize;
+            }
             let cov_off = so + u16be(so + 2)? as usize;
             let cov_fmt = u16be(cov_off)?;
             let mut cov = Vec::new();

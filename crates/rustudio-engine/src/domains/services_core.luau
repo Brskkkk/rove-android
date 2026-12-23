@@ -78,8 +78,38 @@ end
 M["MessageBusService.GetLast"] = function(self, mid)
 	return last[str_arg(mid, 1)]
 end
-M["MessageBusService.Call"] = function(self, key)
-	str_arg(key, 1)
+M["MessageBusService.Call"] = function(self, key, params)
+	local mid = str_arg(key, 1)
+	if mid == "SystemInfo.getSystemInfo" then
+		local info = {
+			manufacturer = "Android",
+			deviceName = "Android Device",
+			maxMemory = 4096,
+			maxResolution = "1080x2400",
+			baseOs = "Android",
+			systemVersion = "14",
+			appVersion = "0.751.0",
+			cpuMake = "ARM64",
+			is64bit = true,
+			cpuLogicalCount = 8,
+			cpuCoreCount = 8,
+			cpuPhysCount = 8,
+			cpuSpeed = 2400,
+			GPU = "Vulkan",
+			availRAM = 2048,
+			networkType = "wifi",
+			batteryLevel = 1.0,
+			thermalStatus = "nominal",
+		}
+		if type(params) == "table" and #params > 0 then
+			local out = {}
+			for _, name in ipairs(params) do
+				out[name] = info[name]
+			end
+			return out
+		end
+		return info
+	end
 	return nil
 end
 M["MessageBusService.PublishProtocolMethodRequest"] = function(self, protocol, method, message)

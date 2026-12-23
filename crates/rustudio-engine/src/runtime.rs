@@ -351,6 +351,8 @@ pub struct World {
     pub viewport_seen: Option<[f32; 2]>,
     /// Physical display size in millimetres last observed by `fire_layout_changes`.
     pub mm_seen: Option<[f32; 2]>,
+    /// Hardware device safe insets last observed by `fire_layout_changes`.
+    pub safe_seen: Option<[f32; 4]>,
     /// GUI instances with live connections or waiters.
     pub gui_listening: rustc_hash::FxHashSet<Ref>,
     pub layout_listening: rustc_hash::FxHashSet<Ref>,
@@ -462,7 +464,19 @@ impl World {
                         }))
             }
             (Side::Client, "Script") => {
-                ctx == 2 && !under("ServerScriptService") && !under("ServerStorage")
+                if ctx != 2 || under("ServerScriptService") || under("ServerStorage") {
+                    return false;
+                }
+                let mut p = i.parent();
+                let mut template = false;
+                while let Some(a) = d.dom.get_by_ref(p) {
+                    if matches!(a.class.as_str(), "StarterPlayerScripts" | "StarterCharacterScripts" | "StarterGui" | "StarterPack") {
+                        template = true;
+                        break;
+                    }
+                    p = a.parent();
+                }
+                !template
             }
             (Side::Client, "LocalScript") => {
                 let lp =
@@ -993,6 +1007,7 @@ impl World {
             scroll_seen: HashMap::new(),
             viewport_seen: None,
             mm_seen: None,
+            safe_seen: None,
             gui_listening: Default::default(),
             layout_listening: Default::default(),
             listen_new: Default::default(),
@@ -8537,6 +8552,30 @@ impl Runtime {
                     })?,
                 )?;
             }
+        }
+        if let Ok(co) = lua.globals().get::<Table>("coroutine") {
+            let orig_create: Function = co.get("create")?;
+            let orig_create2 = orig_create.clone();
+            co.set(
+                "create",
+                lua.create_function(move |lua, f: Function| {
+                    let owner = script_of_function(&f);
+                    let th: Thread = orig_create.call(f)?;
+                    propagate_thread_actor(lua, &th, owner);
+                    Ok(th)
+                })?,
+            )?;
+            co.set(
+                "wrap",
+                lua.create_function(move |lua, f: Function| {
+                    let owner = script_of_function(&f);
+                    let th: Thread = orig_create2.call(f)?;
+                    propagate_thread_actor(lua, &th, owner);
+                    lua.create_function(move |_, args: mlua::MultiValue| {
+                        th.resume::<mlua::MultiValue>(args)
+                    })
+                })?,
+            )?;
         }
         crate::globals_parity::sync(lua)?;
         crate::globals_parity::freeze_libraries(lua)?;
