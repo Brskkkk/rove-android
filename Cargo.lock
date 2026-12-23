@@ -4914,6 +4914,7 @@ dependencies = [
  "gilrs",
  "glam 0.30.10",
  "image",
+ "jni 0.22.4",
  "libc",
  "log",
  "pollster 0.4.0",
