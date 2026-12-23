@@ -763,13 +763,14 @@ impl AppWorld {
         render_state: Option<&egui_wgpu::RenderState>,
     ) {
         let Some(mut w) = self.rt.world_mut() else { return };
-        // The camera's ViewportSize (and GetScreenResolution) read the
-        // input's view_size: without this the app world reports the
-        // default landscape buffer whatever rect we draw into, and
-        // LuaApp lays out its wide shell. Physical pixels, as a real
-        // client's ViewportSize.
+        // Feed the real device pixel ratio (DPR) for GuiService:GetResolutionScale()
+        // and report logical viewport points in `view_size` — matching `self.gui.draw`'s
+        // `rect`, `gui_rect`, `GetSafeZoneOffsets` (device_safe_insets), and
+        // `widgets_ui`. Passing physical pixels (`rect * ppp`) caused Camera.ViewportSize
+        // and CW/ViewportManager to read 1080+ wide on phones and select tablet mode.
         let ppp = ctx.pixels_per_point();
-        w.input.view_size = [rect.width() * ppp, rect.height() * ppp];
+        crate::gui::set_resolution_scale(ppp);
+        w.input.view_size = [rect.width(), rect.height()];
         self.gui.sync_roots(w.dm());
         self.gui.draw(
             ctx,

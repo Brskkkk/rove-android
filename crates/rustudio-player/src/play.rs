@@ -8027,6 +8027,7 @@ impl Game {
                         }
                         {
                             let _s = rustudio_core::bench::scope("p6b_render_fire");
+                            rt.spawn_global("__rs_fire_render_steps", vec![d()]);
                             rt.fire(rs, "RenderStepped", vec![d()]);
                             rt.fire(rs, "PreRender", vec![d()]);
                         }

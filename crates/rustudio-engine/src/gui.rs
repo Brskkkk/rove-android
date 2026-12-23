@@ -101,6 +101,8 @@ thread_local! {
     /// The window's physical size in millimetres (DisplayMetrics xdpi/ydpi
     /// behind `GuiService.ViewportSizeInMM`); (0, 0) until the host feeds it.
     static VIEWPORT_MM: std::cell::Cell<[f32; 2]> = const { std::cell::Cell::new([0.0, 0.0]) };
+    /// Display scale factor (`pixels_per_point`) behind `GuiService:GetResolutionScale()`.
+    static RESOLUTION_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
 }
 
 pub fn set_device_safe_insets(v: [f32; 4]) {
@@ -117,6 +119,15 @@ pub fn set_viewport_mm(v: [f32; 2]) {
 
 pub fn viewport_mm() -> [f32; 2] {
     VIEWPORT_MM.with(|c| c.get())
+}
+
+pub fn set_resolution_scale(s: f32) {
+    let clamped = if s.is_finite() && s > 0.0 { s.max(0.5) } else { 1.0 };
+    RESOLUTION_SCALE.with(|c| c.set(clamped));
+}
+
+pub fn resolution_scale() -> f32 {
+    RESOLUTION_SCALE.with(|c| c.get())
 }
 
 /// What the viewport's GUI and the client's scripts tell each other between

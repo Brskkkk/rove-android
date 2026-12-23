@@ -952,33 +952,99 @@ pub fn xform_of(doc: &Document, r: Ref) -> Option<Xform> {
     Some(xf.orthonormalized())
 }
 
-/// `Instance:IsA` against the reflection database.
+struct IsaTable {
+    by_str: FxHashMap<&'static str, (u32, u32)>,
+    by_ustr: FxHashMap<Ustr, (u32, u32)>,
+}
+
+fn isa_table() -> &'static IsaTable {
+    static TABLE: std::sync::OnceLock<IsaTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let db = db();
+        let mut nodes: FxHashMap<&'static str, Option<&'static str>> =
+            FxHashMap::with_capacity_and_hasher(db.classes.len() + 256, Default::default());
+        for (name, desc) in &db.classes {
+            nodes.insert(name.as_ref(), desc.superclass.as_deref());
+        }
+        if let Some(api) = crate::api::get() {
+            for (name, desc) in &api.classes {
+                nodes.entry(name.as_str()).or_insert(desc.superclass.as_deref());
+            }
+        }
+        let mut children: FxHashMap<&'static str, Vec<&'static str>> =
+            FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+        let mut roots = Vec::new();
+        for (&name, &parent) in &nodes {
+            match parent {
+                Some(p) if p != name && nodes.contains_key(p) => {
+                    children.entry(p).or_default().push(name);
+                }
+                _ => roots.push(name),
+            }
+        }
+        let mut by_str = FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+        let mut by_ustr = FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+        let mut next_id = 1u32;
+        fn dfs(
+            node: &'static str,
+            children: &FxHashMap<&'static str, Vec<&'static str>>,
+            by_str: &mut FxHashMap<&'static str, (u32, u32)>,
+            by_ustr: &mut FxHashMap<Ustr, (u32, u32)>,
+            next_id: &mut u32,
+        ) {
+            if by_str.contains_key(node) {
+                return;
+            }
+            let enter = *next_id;
+            *next_id = next_id.wrapping_add(1);
+            // Sentinel prevents cycles before children finish.
+            by_str.insert(node, (enter, 0));
+            if let Some(kids) = children.get(node) {
+                for &child in kids {
+                    dfs(child, children, by_str, by_ustr, next_id);
+                }
+            }
+            let span = next_id.wrapping_sub(1).wrapping_sub(enter);
+            by_str.insert(node, (enter, span));
+            by_ustr.insert(ustr(node), (enter, span));
+        }
+        for root in roots {
+            dfs(root, &children, &mut by_str, &mut by_ustr, &mut next_id);
+        }
+        IsaTable { by_str, by_ustr }
+    })
+}
+
+/// `Instance:IsA` against the reflection database via O(1) DFS interval check.
+#[inline]
 pub fn is_a(class: &str, base: &str) -> bool {
     if class == base {
         return true;
     }
-    // Memoized: engine code asks this per part per frame in places, and
-    // every script property read or method call asks it many times (each
-    // engine domain checks the class). Keyed by the strings themselves,
-    // base first: interning both names for the key (two locked, hashed
-    // lookups in the global string table) was the single largest cost of
-    // a property read from Luau (Ustr::from: 10-14 % of a Play frame).
-    thread_local! {
-        static CACHE: std::cell::RefCell<rustc_hash::FxHashMap<Box<str>, rustc_hash::FxHashMap<Box<str>, bool>>> =
-            Default::default();
-    }
-    if let Some(v) = CACHE.with(|c| c.borrow().get(base).and_then(|m| m.get(class).copied())) {
-        return v;
-    }
-    let db = db();
-    let v = match db.classes.get(class) {
-        Some(c) => db.superclasses_iter(c).any(|d| d.name == base),
-        // Classes newer than the reflection database (UIBlur,
-        // ParticleEmitter2D…): the API dump's hierarchy.
-        None => crate::api::get().is_some_and(|a| a.is_a(class, base)),
+    let t = isa_table();
+    let Some(&(ce, _)) = t.by_str.get(class) else {
+        return false;
     };
-    CACHE.with(|c| c.borrow_mut().entry(base.into()).or_default().insert(class.into(), v));
-    v
+    let Some(&(be, bs)) = t.by_str.get(base) else {
+        return false;
+    };
+    ce.wrapping_sub(be) <= bs
+}
+
+/// Fast `Ustr` variant of [`is_a`] (avoids string hashing on interned class names).
+#[inline]
+pub fn is_a_ustr(class: Ustr, base: Ustr) -> bool {
+    if class == base {
+        return true;
+    }
+    let t = isa_table();
+    let Some(&(ce, _)) = t.by_ustr.get(&class) else {
+        return false;
+    };
+    let Some(&(be, bs)) = t.by_ustr.get(&base) else {
+        return false;
+    };
+    ce.wrapping_sub(be) <= bs
 }
 
 pub fn is_service(class: &str) -> bool {
@@ -4731,6 +4797,21 @@ mod implied_default_tests {
             .properties
             .insert(ustr("PhysicsRepRootPart"), Variant::Ref(other_body));
         assert_eq!(doc.rig_live_root(remote), Some(other_body));
+    }
+
+    #[test]
+    fn is_a_dfs_matches_reflection_and_api() {
+        assert!(is_a("Part", "BasePart"));
+        assert!(is_a("Part", "PVInstance"));
+        assert!(is_a("Part", "Instance"));
+        assert!(is_a("Part", "Part"));
+        assert!(!is_a("Part", "GuiObject"));
+        assert!(is_a("Frame", "GuiObject"));
+        assert!(is_a("TextButton", "GuiButton"));
+        assert!(is_a("SameCustom", "SameCustom"));
+        assert!(!is_a("UnknownClass", "Instance"));
+        assert!(is_a_ustr(ustr("Part"), ustr("BasePart")));
+        assert!(!is_a_ustr(ustr("Part"), ustr("GuiObject")));
     }
 
     /// RUSTUDIO_TEST_PLACE=<a .rbxl>: the same check over a real place

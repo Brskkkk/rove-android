@@ -322,6 +322,11 @@ pub struct Editor {
     pub stop_pressed: bool,
     /// … and its Studio button (`play_full_button`).
     pub full_pressed: bool,
+    /// … and its Logs export button (`play_logs_button`).
+    pub logs_pressed: bool,
+    /// Temporary floating notice for log exports inside full-screen views
+    /// (`LuaApp` and `play_full_frame`) where the status bar is hidden.
+    pub logs_notice: Option<(String, bool, Instant)>,
     /// View > Play Fills the Screen is on, but this Play's game was put
     /// back in the dock's 3D view by the Studio button at its top right
     /// (Output, Explorer, plugins and the ribbon's Stop around it); the
@@ -595,6 +600,8 @@ impl RustudioApp {
             last_work_ms: 0.0,
             stop_pressed: false,
             full_pressed: false,
+            logs_pressed: false,
+            logs_notice: None,
             play_full_exit: false,
             project: None,
             project_choice: None,
@@ -2715,11 +2722,22 @@ impl eframe::App for RustudioApp {
                 && self.ed.game.doc.id == self.ed.start.doc_id
                 && !self.ed.game.is_playing();
             crate::android::sync_orientation(start_page);
-            // Hardware safe insets (the cutout the editor pads by) and the
-            // display's physical size: UniversalApp reads both through
-            // GuiService / DeviceSafeInsets ScreenGuis.
+            // Hardware safe insets (the cutout) and the display's physical size:
+            // UniversalApp and edge-to-edge Play/Join read both through GuiService /
+            // ScreenInsets while rendering full-bleed into the cutout margins. When the
+            // root cutout crop is active (Studio editor / docked viewport), the Ui is
+            // already inset, so report zero device safe insets to avoid double-padding.
             let ppp = ui.ctx().pixels_per_point();
-            rustudio_engine::gui::set_device_safe_insets(self.cutout.margin_points(ppp));
+            #[cfg(feature = "live")]
+            let universal_app = self.ed.universal_app_active();
+            #[cfg(not(feature = "live"))]
+            let universal_app = false;
+            let edge_to_edge = self.play_fills_screen() || universal_app;
+            rustudio_engine::gui::set_device_safe_insets(if edge_to_edge {
+                self.cutout.margin_points(ppp)
+            } else {
+                [0.0; 4]
+            });
             if let Some(sr) = ui.ctx().input(|i| i.raw.screen_rect) {
                 crate::android::sync_viewport_mm((
                     (sr.width() * ppp) as u32,
@@ -2879,10 +2897,19 @@ impl RustudioApp {
             self.ed.keyboard_cover = self.keyboard.cover(&ctx);
             self.keyboard.shrink(ui);
         }
-        // And short of the display cutout (android/cutout.rs): the rest of
-        // the frame is laid out in a Ui that ends before the camera hole.
+        // Studio editor chrome stays short of the display cutout; full-screen
+        // Play/Join and UniversalApp draw edge-to-edge and let ScreenInsets /
+        // GuiService position safe elements inside the cutout.
         #[cfg(target_os = "android")]
-        let mut cutout_ui = self.cutout.child(ui);
+        let edge_to_edge = {
+            #[cfg(feature = "live")]
+            let universal_app = self.ed.universal_app_active();
+            #[cfg(not(feature = "live"))]
+            let universal_app = false;
+            self.play_fills_screen() || universal_app
+        };
+        #[cfg(target_os = "android")]
+        let mut cutout_ui = self.cutout.child_with_insets(ui, !edge_to_edge);
         #[cfg(target_os = "android")]
         let ui = &mut cutout_ui;
         let ed = &mut self.ed;
@@ -3149,6 +3176,10 @@ impl RustudioApp {
         let joining = ed.ui.play_full && ed.join_win.cover_until_played;
         #[cfg(not(feature = "live"))]
         let joining = false;
+        #[cfg(feature = "live")]
+        let universal_app = ed.universal_app_active();
+        #[cfg(not(feature = "live"))]
+        let universal_app = false;
         let game_scale = joining
             || ed
                 .ui
@@ -3158,7 +3189,25 @@ impl RustudioApp {
                     .play
                     .as_ref()
                     .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client);
-        let wanted = if game_scale { 1.0 } else { ed.ui.zoom };
+        let wanted = if universal_app {
+            let mm = rustudio_engine::gui::viewport_mm();
+            let is_phone = mm[0] > 0.0
+                && mm[1] > 0.0
+                && (mm[0].hypot(mm[1]) < 195.0 || mm[0].min(mm[1]) < 105.0);
+            let native = ctx.native_pixels_per_point().unwrap_or(1.0).max(0.5);
+            let ppp = ctx.pixels_per_point();
+            let dp_size = ctx
+                .input(|i| i.raw.screen_rect)
+                .map(|sr| [sr.width() * ppp / native, sr.height() * ppp / native]);
+            match dp_size {
+                Some([w, h]) if is_phone && h > w && w >= 580.0 => (w / 480.0).clamp(1.0, 1.5),
+                _ => 1.0,
+            }
+        } else if game_scale {
+            1.0
+        } else {
+            ed.ui.zoom
+        };
         if (ctx.zoom_factor() - wanted).abs() > 1e-3 {
             ctx.set_zoom_factor(wanted);
         }
@@ -3613,6 +3662,7 @@ impl RustudioApp {
         let ed = &mut self.ed;
         let mut stop = false;
         let mut dock = false;
+        let mut save_logs = false;
         // Keep a Stop escape hatch even in a live game: the real CoreGui menu
         // may fail to start, and phones otherwise have no reliable way out.
         // The separate Studio-dock button remains hidden over live games.
@@ -3630,6 +3680,7 @@ impl RustudioApp {
                 if !live_client {
                     dock = ed.play_full_button(ui, true);
                 }
+                save_logs = ed.play_logs_button(ui, if live_client { 1 } else { 2 });
             });
         // The editor frame that starts Play has no live viewport yet. Hand the
         // temporary join cover over only after this full-screen frame is drawn.
@@ -3644,7 +3695,11 @@ impl RustudioApp {
             // (`frame`), the game in the dock's 3D view until Fill the Screen.
             ed.play_full_exit = true;
             ctx.request_repaint();
+        } else if save_logs {
+            ed.export_logs_with_notice("Play");
         }
+        let toast_top = (ed.game.viewport_rect.min.y + mech::GUI_TOP_INSET + 10.0).max(16.0);
+        ed.draw_logs_toast(ctx, toast_top);
         ed.user_screenshot_tick(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
         ed.confirm_ui(ctx);
@@ -3820,6 +3875,100 @@ impl Editor {
         hit
     }
 
+    /// Top-right Logs export button over a played game (`slot` 1 in live client,
+    /// 2 beside Stop + Studio in Play Fills the Screen).
+    pub fn play_logs_button(&mut self, ui: &mut egui::Ui, slot: usize) -> bool {
+        use egui::{Color32, Pos2, Rect, Stroke};
+        let mut pressed = self.logs_pressed;
+        let hit = self.play_top_right_button(
+            ui,
+            slot,
+            "play_full_logs",
+            "Save runtime & logcat logs",
+            &mut pressed,
+            |painter, r| {
+                let stroke = Stroke::new(1.8, Color32::from_white_alpha(230));
+                let doc = Rect::from_center_size(r.center(), egui::vec2(14.0, 18.0));
+                painter.rect_stroke(doc, 2.0, stroke, egui::StrokeKind::Inside);
+                let x0 = doc.min.x + 3.0;
+                let x1 = doc.max.x - 3.0;
+                for dy in [5.0, 9.0, 13.0] {
+                    let y = doc.min.y + dy;
+                    painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], stroke);
+                }
+            },
+        );
+        self.logs_pressed = pressed;
+        hit
+    }
+
+    /// Exports runtime + logcat logs (to `Download/rustudio` on Android, or
+    /// opens the logs folder on desktop) and stores a short toast message.
+    #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+    pub fn export_logs_with_notice(&mut self, from: &'static str) {
+        let expires = Instant::now() + std::time::Duration::from_secs(5);
+        #[cfg(target_os = "android")]
+        match crate::android::logs::export(from) {
+            Ok(path) => {
+                let msg = format!("Logs saved to {path} (Download > rustudio)");
+                self.logs_notice = Some((msg.clone(), false, expires));
+                self.info(msg);
+            }
+            Err(e) => {
+                let msg = format!("Could not export logs: {e}");
+                self.logs_notice = Some((msg.clone(), true, expires));
+                self.error(msg);
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        match rustudio_core::diagnostics::open_folder() {
+            Ok(()) => {
+                let msg = "Opened logs folder".to_string();
+                self.logs_notice = Some((msg.clone(), false, expires));
+                self.info(msg);
+            }
+            Err(e) => {
+                let msg = format!("Could not open logs folder: {e}");
+                self.logs_notice = Some((msg.clone(), true, expires));
+                self.error(msg);
+            }
+        }
+    }
+
+    /// Renders the temporary log-export confirmation pill in full-screen
+    /// views (`LuaApp` and `play_full_frame`) where the status bar is hidden.
+    pub fn draw_logs_toast(&mut self, ctx: &egui::Context, top_y: f32) {
+        let Some((msg, is_err, expires)) = self.logs_notice.as_ref() else {
+            return;
+        };
+        if Instant::now() >= *expires {
+            self.logs_notice = None;
+            return;
+        }
+        let msg = msg.clone();
+        let is_err = *is_err;
+        egui::Area::new(egui::Id::new("logs_export_toast"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                let fill = if is_err {
+                    egui::Color32::from_rgba_unmultiplied(110, 32, 32, 230)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(24, 28, 36, 230)
+                };
+                egui::Frame::new()
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(45)))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(msg).size(12.0).color(theme::TEXT));
+                    });
+            });
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
     /// One of the top-right buttons over a played game, in `slot` (0 at the
     /// right edge, 1 beside it …): drawn as one of Roblox's top-bar
     /// IconButtons (iconBase under `glyph`), after the view so it is over
@@ -3849,8 +3998,9 @@ impl Editor {
         const GAP: f32 = 12.0; // between the bar's buttons (TopBar Constants Padding)
         const TOP_MARGIN: f32 = BAR_H - BUTTON - 2.0 * BUTTON_PAD; // TopBarTopMargin
         const SIDE: f32 = 16.0; // ScreenSideOffset
-        let y = rect.min.y + TOP_MARGIN + (BAR_H - TOP_MARGIN - BUTTON) * 0.5;
-        let x = rect.max.x - SIDE - BUTTON - slot as f32 * (BUTTON + GAP);
+        let safe = rustudio_engine::gui::device_safe_insets();
+        let y = rect.min.y + safe[1] + TOP_MARGIN + (BAR_H - TOP_MARGIN - BUTTON) * 0.5;
+        let x = rect.max.x - safe[2] - SIDE - BUTTON - slot as f32 * (BUTTON + GAP);
         let r = Rect::from_min_size(Pos2::new(x, y), egui::vec2(BUTTON, BUTTON));
         self.game.touch.zones.ui.push(r);
         let resp = ui.interact(r, ui.id().with(id), egui::Sense::click()).on_hover_text(tip);

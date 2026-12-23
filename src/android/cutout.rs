@@ -189,14 +189,16 @@ impl Cutout {
     }
 
     /// At the start of `App::ui`, after keyboard.rs's `shrink`: the `Ui`
-    /// the frame is laid out in — the root's area less the cutout's
-    /// insets, the strips given up painted the window's colour (nothing
-    /// else draws there). Always a child of the root, insets or none, so
-    /// the widgets' ids don't depend on the hole.
-    pub fn child(&self, ui: &mut egui::Ui) -> egui::Ui {
+    /// the frame is laid out in — when `apply_insets` is true, the root's
+    /// area less the cutout's insets, the strips given up painted the window's
+    /// colour (nothing else draws there); when false (edge-to-edge Play /
+    /// UniversalApp, where `ScreenInsets` handles the safe area inside the
+    /// engine), the full window rect. Always a child of the root so widget
+    /// ids don't depend on the hole or mode.
+    pub fn child_with_insets(&self, ui: &mut egui::Ui, apply_insets: bool) -> egui::Ui {
         let full = ui.available_rect_before_wrap();
         let mut rect = full;
-        if wanted() {
+        if apply_insets && wanted() {
             let m = self.margin(ui.ctx().pixels_per_point());
             rect = egui::Rect::from_min_max(
                 egui::pos2(full.min.x + m.left, full.min.y + m.top),
@@ -221,5 +223,9 @@ impl Cutout {
             }
         }
         ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("cutout"))
+    }
+
+    pub fn child(&self, ui: &mut egui::Ui) -> egui::Ui {
+        self.child_with_insets(ui, true)
     }
 }

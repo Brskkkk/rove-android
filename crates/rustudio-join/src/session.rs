@@ -4740,7 +4740,13 @@ fn encode_native_interaction(
 ) -> Result<Vec<u8>, &'static str> {
     if view.class_name(player) != Some("Player") { return Err("local player unavailable"); }
     let class = view.class_name(target).ok_or("target not received")?;
-    let (owner, name, types, arguments, parents) = if action == "DetectorClick" {
+    let (owner, name, types, arguments, parents) = if let Some(detector_action) = match action {
+        "DetectorClick" => Some(0i64),
+        "DetectorLeftUp" => Some(1i64),
+        "DetectorRightDown" => Some(2i64),
+        "DetectorRightUp" => Some(3i64),
+        _ => None,
+    } {
         if class != "ClickDetector" || !coords.is_empty() { return Err("invalid detector action"); }
         let mut current = target;
         let mut in_workspace = false;
@@ -4751,7 +4757,7 @@ fn encode_native_interaction(
         }
         if !in_workspace { return Err("detector not in Workspace"); }
         ("ClickDetector", "MouseActionReplicated", vec![28, 10],
-            vec![serde_json::json!({"$ref":player}), serde_json::json!(0)], std::collections::HashMap::new())
+            vec![serde_json::json!({"$ref":player}), serde_json::json!(detector_action)], std::collections::HashMap::new())
     } else if matches!(action, "ToolActivated" | "ToolDeactivated") {
         if class != "Tool" || !coords.is_empty() { return Err("invalid tool action"); }
         // Canonical replication may still show Backpack during a just-sent
@@ -5366,6 +5372,12 @@ mod worker_timing_tests {
         assert!(encode_native_interaction(&schema,&view,"1:1","1:3","MouseButton1Click",&[1]).is_err());
         assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorClick",&[]).unwrap(),
             vec![131,7,1,7,0,0,0,1,0,1,1,0,0,0,0,0]);
+        assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorLeftUp",&[]).unwrap(),
+            vec![131,7,1,7,0,0,0,1,0,1,1,1,0,0,0,0]);
+        assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorRightDown",&[]).unwrap(),
+            vec![131,7,1,7,0,0,0,1,0,1,1,2,0,0,0,0]);
+        assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorRightUp",&[]).unwrap(),
+            vec![131,7,1,7,0,0,0,1,0,1,1,3,0,0,0,0]);
         schema.events[1].arguments[1].type_id = 11;
         assert!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorClick",&[]).is_err());
     }

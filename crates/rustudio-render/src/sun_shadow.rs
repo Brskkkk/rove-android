@@ -543,9 +543,14 @@ impl SunShadows {
     pub fn plan(&mut self, cascades: &[Cascade; CASCADES], scene: u64, moving: bool) -> [bool; CASCADES] {
         self.frame += 1;
         let f = self.frame;
+        let schedule = if cfg!(target_os = "android") {
+            [true, f % 3 == 0, f % 6 == 1, f % 12 == 3]
+        } else {
+            [true, f % 2 == 0, f % 4 == 1, f % 8 == 3]
+        };
         std::array::from_fn(|i| {
             let now = Drawn { cascade: cascades[i], scene };
-            let turn = moving && [true, f % 2 == 0, f % 4 == 1, f % 8 == 3][i];
+            let turn = moving && schedule[i];
             let due = i == 0 || turn || self.drawn[i] != Some(now);
             if due {
                 self.drawn[i] = Some(now);
@@ -590,14 +595,18 @@ impl SunShadows {
     pub fn blur(&self, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
         let offset = [(i as u64 * PASS_STRIDE) as u32];
         let t = c.tile as f32;
-        fn begin<'a>(encoder: &'a mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'a> {
+        fn begin<'a>(
+            encoder: &'a mut wgpu::CommandEncoder,
+            view: &wgpu::TextureView,
+            load: wgpu::LoadOp<wgpu::Color>,
+        ) -> wgpu::RenderPass<'a> {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sun shadow blur"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -606,14 +615,14 @@ impl SunShadows {
             })
         }
         {
-            let mut pass = begin(encoder, &self.temp_view);
+            let mut pass = begin(encoder, &self.temp_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
             pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, c.tile, c.tile);
             pass.set_pipeline(&self.h_pipe);
             pass.set_bind_group(0, &self.h_bg, &offset);
             pass.draw(0..3, 0..1);
         }
-        let mut pass = begin(encoder, &self.atlas_view);
+        let mut pass = begin(encoder, &self.atlas_view, wgpu::LoadOp::Load);
         pass.set_viewport(c.origin[0] as f32, c.origin[1] as f32, t, t, 0.0, 1.0);
         pass.set_scissor_rect(c.origin[0], c.origin[1], c.tile, c.tile);
         pass.set_pipeline(&self.v_pipe);

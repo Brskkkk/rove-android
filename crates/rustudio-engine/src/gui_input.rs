@@ -877,12 +877,12 @@ impl Gui {
     }
 
     fn screen_root(&self, rect: Rect, insets: Option<u32>, inset: f32) -> (Target, [f32; 2], [f32; 2]) {
+        let s = crate::gui::device_safe_insets();
         // DeviceSafeInsets: the canvas is the host window's hardware-safe
         // area (display cutout / system bars); all zero on a desktop, which
         // makes this the plain full-screen root it replaces. Absolutes
         // count from the safe corner, 58 px above the top as for None.
         if insets == Some(1) {
-            let s = crate::gui::device_safe_insets();
             let w = (rect.width() - s[0] - s[2]).max(0.0);
             let h = (rect.height() - s[1] - s[3]).max(0.0);
             return (
@@ -895,16 +895,33 @@ impl Gui {
             let bar = self.topbar_inset.unwrap_or_else(|| {
                 crate::gui::fallback_topbar_inset(rect.width(), self.topbar_chat.unwrap_or(true))
             });
+            let min_x = bar.min.x.max(s[0]);
+            let max_x = bar.max.x.min((rect.width() - s[2]).max(min_x));
+            let min_y = bar.min.y.max(s[1]);
+            let max_y = bar.max.y.max(min_y);
             return (
-                Target::Screen(rect.min + egui::vec2(bar.min.x, bar.min.y)),
-                (bar.max - bar.min).to_array(),
-                [bar.min.x, bar.min.y - mech::GUI_TOP_INSET],
+                Target::Screen(rect.min + egui::vec2(min_x, min_y)),
+                [max_x - min_x, max_y - min_y],
+                [min_x, min_y - mech::GUI_TOP_INSET],
             );
         }
+        if insets == Some(0) {
+            return (
+                Target::Screen(Pos2::new(rect.left(), rect.top() + inset)),
+                [rect.width(), rect.height() - inset],
+                [0.0, inset - mech::GUI_TOP_INSET],
+            );
+        }
+        // CoreUISafeInsets (default, 2): below the top bar AND clear of the
+        // host's hardware safe insets (left/right/bottom cutouts, and top if
+        // taller than the top bar).
+        let top = inset.max(s[1]);
+        let w = (rect.width() - s[0] - s[2]).max(0.0);
+        let h = (rect.height() - top - s[3]).max(0.0);
         (
-            Target::Screen(Pos2::new(rect.left(), rect.top() + inset)),
-            [rect.width(), rect.height() - inset],
-            [0.0, inset - mech::GUI_TOP_INSET],
+            Target::Screen(Pos2::new(rect.left() + s[0], rect.top() + top)),
+            [w, h],
+            [s[0], top - mech::GUI_TOP_INSET],
         )
     }
 

@@ -981,10 +981,18 @@ impl Game {
     fn fire_with_player(&mut self, server_target: Ref, event: &str) {
         if self.play.as_ref().is_some_and(|p| p.mode == RunMode::Client)
             && self.doc.replicated_peer.contains_key(&server_target) {
-            let name = match event { "MouseClick" => Some("DetectorClick"), _ => None };
-            if let (Some(name), Some(play)) = (name, self.play.as_mut()) {
-                if play.game.live_interactions.len() < 256 {
-                    play.game.live_interactions.push((server_target, name, vec![]));
+            let actions: &[&str] = match event {
+                "MouseClick" => &["DetectorClick", "DetectorLeftUp"],
+                "RightMouseClick" => &["DetectorRightDown", "DetectorRightUp"],
+                _ => &[],
+            };
+            if !actions.is_empty() {
+                if let Some(play) = self.play.as_mut() {
+                    for &name in actions {
+                        if play.game.live_interactions.len() < 256 {
+                            play.game.live_interactions.push((server_target, name, vec![]));
+                        }
+                    }
                 }
             }
         }

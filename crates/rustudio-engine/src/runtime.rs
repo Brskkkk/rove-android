@@ -349,6 +349,8 @@ pub struct World {
     pub abs_seen: HashMap<Ref, ext::AbsBox>,
     pub scroll_seen: HashMap<Ref, ([f32; 2], [f32; 2])>,
     pub viewport_seen: Option<[f32; 2]>,
+    /// Physical display size in millimetres last observed by `fire_layout_changes`.
+    pub mm_seen: Option<[f32; 2]>,
     /// GUI instances with live connections or waiters.
     pub gui_listening: rustc_hash::FxHashSet<Ref>,
     pub layout_listening: rustc_hash::FxHashSet<Ref>,
@@ -749,6 +751,9 @@ struct Budget {
     timed_out: bool,
     /// ScriptContext:SetTimeout override (seconds); None = the setting.
     timeout: Option<f64>,
+    /// Live player sessions (`RunMode::Client`) need extra headroom over
+    /// Studio's 10s infinite-loop debugger cutoff when large scripts boot.
+    client_mode: bool,
 }
 
 pub(crate) fn set_script_timeout(lua: &Lua, seconds: f64) {
@@ -987,6 +992,7 @@ impl World {
             abs_seen: HashMap::new(),
             scroll_seen: HashMap::new(),
             viewport_seen: None,
+            mm_seen: None,
             gui_listening: Default::default(),
             layout_listening: Default::default(),
             listen_new: Default::default(),
@@ -6864,8 +6870,29 @@ local function current_actor()
     end
     return nil
 end
+local function caller_script_actor()
+    for level = 2, 64 do
+        local ok, env = pcall(getfenv, level)
+        if not ok then break end
+        if type(env) == "table" then
+            local s = rawget_(env, "script")
+            if typeof_(s) == "Instance" then
+                return s, actor_of_instance(s)
+            end
+        end
+    end
+    return nil, nil
+end
 function Signal:ConnectParallel(fn)
-    if current_actor() == nil then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
+    if actor_desync[running()] then
+        error("Function Event.ConnectParallel is not safe to call in parallel", 0)
+    end
+    local actor = current_actor()
+    if actor == nil then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
+    local s, s_actor = caller_script_actor()
+    if s ~= nil and not s:IsA("ModuleScript") and s_actor ~= actor then
+        error("The currently executing script thread is not associated with the script's Actor.", 0)
+    end
     return connect(self, fn, false)
 end
 if type(task) == "table" then
@@ -7444,7 +7471,7 @@ impl Runtime {
         sig_mt.raw_set("__mode", "vs").map_err(|e| e.to_string())?;
         sigs.set_metatable(Some(sig_mt)).map_err(|e| e.to_string())?;
         lua.set_app_data(Cache { weak: Some(weak), sigs: Some(sigs), ..Default::default() });
-        lua.set_app_data(Budget { start: None, timed_out: false, timeout: None });
+        lua.set_app_data(Budget { start: None, timed_out: false, timeout: None, client_mode: false });
         lua.set_app_data(ProfileDepth::default());
         security::install_thread_hook(&lua).map_err(|e| e.to_string())?;
         let callbacks = lua.interrupt_slot_ptr() as usize;
@@ -7460,16 +7487,22 @@ impl Runtime {
                 if let Some(s) = start {
                     // Studio Settings > Debugger > Script Timeout Length
                     // (0 or less: no limit; the default without the store).
-                    let limit = lua
+                    // Live player sessions (`RunMode::Client`) give large
+                    // modules (e.g. 70k-line scripts) at least 60s when not
+                    // explicitly overridden by ScriptContext:SetTimeout.
+                    let (override_limit, client_mode) = lua
                         .app_data_ref::<Budget>()
-                        .and_then(|b| b.timeout)
-                        .unwrap_or_else(|| {
-                            domains::settings_host::num(
-                                "Studio",
-                                "ScriptTimeoutLength",
-                                mech::SCRIPT_TIMEOUT_S as f64,
-                            )
-                        });
+                        .map_or((None, false), |b| (b.timeout, b.client_mode));
+                    let mut limit = override_limit.unwrap_or_else(|| {
+                        domains::settings_host::num(
+                            "Studio",
+                            "ScriptTimeoutLength",
+                            mech::SCRIPT_TIMEOUT_S as f64,
+                        )
+                    });
+                    if override_limit.is_none() && client_mode && limit > 0.0 {
+                        limit = limit.max(60.0);
+                    }
                     if limit > 0.0 && s.elapsed() > Duration::from_secs_f64(limit.min(1e9)) {
                         // Name the script and line that ran too long.
                         let at = (0..32)
@@ -7838,7 +7871,10 @@ impl Runtime {
         )?;
         let rs_load_module = lua.create_function(|lua, m: LInst| {
             let shared: Table = lua.named_registry_value("rustudio_shared")?;
-            compile_script(lua, m.0, &shared)
+            // Compiling and verifying large required modules (~70k lines)
+            // happens inside an active coroutine; exclude compile time from
+            // the running script's execution timeout budget.
+            outside_budget(lua, || compile_script(lua, m.0, &shared))
         })?;
         let rs_index = lua.create_function(|lua, (this, key, atom): (LInst, mlua::LuaString, Option<i32>)| {
             let key = key.to_str()?;
@@ -8382,12 +8418,19 @@ impl Runtime {
 
     /// Hands the play document (inside its World) to Lua for this frame.
     pub fn enter(&self, world: World) {
+        let is_client = world.mode == RunMode::Client;
+        if let Some(mut b) = self.lua.app_data_mut::<Budget>() {
+            b.client_mode = is_client;
+        }
         self.lua.set_app_data(world);
         domains::services::on_enter(&self.lua);
     }
 
     pub fn leave(&self) -> World {
         domains::services::on_leave(&self.lua);
+        if let Some(mut b) = self.lua.app_data_mut::<Budget>() {
+            b.client_mode = false;
+        }
         self.lua.remove_app_data::<World>().expect("world entered")
     }
 
@@ -10873,6 +10916,29 @@ impl Runtime {
         };
         if let Some(cmd) = cmd {
             if let Err(err) = ext::sound_ev(&self.lua, r, cmd, false) { report(&self.lua, &err); }
+        }
+    }
+
+    /// Apply a replicated `Sound.playbackActionSync(action)` event (0=Play,
+    /// 1=Pause, 2=Resume, 3=Stop) on a live client without duplicating
+    /// transitions already applied by `PlayingUpdatedFromServer`.
+    pub fn notify_live_sound_action(&self, r: Ref, action: i64) {
+        let cmd = {
+            let Ok(w) = world(&self.lua) else { return };
+            if w.mode != RunMode::Client || !w.d().replicated_peer.contains_key(&r)
+                || w.d().class_of(r).as_deref() != Some("Sound") { return; }
+            let playing = w.input.sound_playing.contains(&r);
+            let paused = w.input.sound_paused.contains(&r);
+            match action {
+                0 if !playing || paused => Some(ext::SoundCmd::Play),
+                1 if playing && !paused => Some(ext::SoundCmd::Pause),
+                2 if paused => Some(ext::SoundCmd::Resume),
+                3 if playing || paused => Some(ext::SoundCmd::Stop),
+                _ => None,
+            }
+        };
+        if let Some(cmd) = cmd {
+            if let Err(err) = ext::sound_ev(&self.lua, r, cmd, true) { report(&self.lua, &err); }
         }
     }
 
@@ -17094,6 +17160,124 @@ mod weld_offset_tests {
         assert!(msg.contains("[interface] bad value for Font:"), "{msg}");
         assert!(msg.contains("EnumItem expected, got Font"), "{msg}");
         assert!(!msg.contains("stack traceback"), "{msg}");
+    }
+
+    #[test]
+    fn client_mode_sets_budget_headroom_and_outside_budget_preserves_start() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Client));
+        assert!(rt.lua.app_data_ref::<Budget>().is_some_and(|b| b.client_mode));
+        if let Some(mut b) = rt.lua.app_data_mut::<Budget>() {
+            b.start = Some(Instant::now() - Duration::from_secs(5));
+        }
+        outside_budget(&rt.lua, || std::thread::sleep(Duration::from_millis(25)));
+        let elapsed = rt.lua.app_data_ref::<Budget>().and_then(|b| b.start).unwrap().elapsed();
+        assert!(elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(6), "{elapsed:?}");
+        rt.leave();
+        assert!(rt.lua.app_data_ref::<Budget>().is_some_and(|b| !b.client_mode));
+    }
+
+    #[test]
+    fn gui_service_display_size_and_resolution_scale_reflect_host_metrics() {
+        let prev_mm = crate::gui::viewport_mm();
+        let prev_scale = crate::gui::resolution_scale();
+        crate::gui::set_viewport_mm([72.0, 160.0]); // ~6.9" phone in portrait
+        crate::gui::set_resolution_scale(3.0);
+
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Client);
+        w.input.view_size = [412.0, 915.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua.load(r#"
+                local gs = game:GetService("GuiService")
+                local uis = game:GetService("UserInputService")
+                assert(gs:GetResolutionScale() == 3, "resolution scale")
+                assert(gs.IsWindows == (uis:GetPlatform() == Enum.Platform.Windows), "IsWindows")
+                assert(gs.ViewportDisplaySize == Enum.DisplaySize.Small, "phone should be Small, got " .. tostring(gs.ViewportDisplaySize))
+            "#).exec()
+        }).unwrap();
+        rt.leave();
+
+        crate::gui::set_viewport_mm([210.0, 297.0]); // ~14" tablet
+        let rt2 = Runtime::new().unwrap();
+        let mut w2 = World::new(Document::new_place(), RunMode::Client);
+        w2.input.view_size = [800.0, 1130.0];
+        rt2.enter(w2);
+        rt2.bind_globals().unwrap();
+        security::with_main_identity(&rt2.lua, security::CORE, || {
+            rt2.lua.load(r#"
+                local gs = game:GetService("GuiService")
+                assert(gs.ViewportDisplaySize == Enum.DisplaySize.Large or gs.ViewportDisplaySize == Enum.DisplaySize.Medium)
+            "#).exec()
+        }).unwrap();
+        rt2.leave();
+
+        crate::gui::set_viewport_mm(prev_mm);
+        crate::gui::set_resolution_scale(prev_scale);
+    }
+
+    #[test]
+    fn core_ui_safe_insets_and_connect_parallel_and_bind_render_step() {
+        let prev_insets = crate::gui::device_safe_insets();
+        crate::gui::set_device_safe_insets([36.0, 0.0, 12.0, 16.0]);
+
+        let rt = Runtime::new().unwrap();
+        let mut doc = Document::new_place();
+        let sg = doc.find_child(doc.dom.root_ref(), "StarterGui").unwrap();
+        let _ = doc.dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("SafeGui"));
+        let mut w = World::new(doc, RunMode::Client);
+        w.input.view_size = [800.0, 400.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local gs = game:GetService("GuiService")
+            local area = gs:GetInsetArea(Enum.ScreenInsets.CoreUISafeInsets)
+            assert(area.Min.X == 36 and area.Min.Y == 0, "CoreUISafeInsets left/top")
+            assert(area.Max.X == 788 and area.Max.Y == 400 - 16 - 58, "CoreUISafeInsets right/bottom")
+            local none = gs:GetInsetArea(Enum.ScreenInsets.None)
+            assert(none.Min.X == 0 and none.Max.X == 800, "None ignores device safe insets")
+
+            local g = game:GetService("StarterGui"):WaitForChild("SafeGui")
+            assert(g.AbsolutePosition.X == 36 and g.AbsolutePosition.Y == 0)
+            assert(g.AbsoluteSize.X == 800 - 36 - 12 and g.AbsoluteSize.Y == 400 - 58 - 16)
+
+            local rs = game:GetService("RunService")
+            _G.__test_order = {}
+            rs.RenderStepped:Connect(function() table.insert(_G.__test_order, "rs") end)
+            rs:BindToRenderStep("first", Enum.RenderPriority.First.Value, function()
+                table.insert(_G.__test_order, "bind")
+            end)
+        "#).exec().unwrap();
+        let rs = {
+            let w = world(&rt.lua).unwrap();
+            w.d().find_child(w.d().dom.root_ref(), "RunService").unwrap()
+        };
+        rt.spawn_global("__rs_fire_render_steps", vec![Value::Number(1.0 / 60.0)]);
+        rt.fire(rs, "RenderStepped", vec![Value::Number(1.0 / 60.0)]);
+        rt.dispatch();
+        rt.lua.load(r#"
+            assert(#_G.__test_order == 2, "expected 2 render callbacks, got " .. #_G.__test_order)
+            assert(_G.__test_order[1] == "bind" and _G.__test_order[2] == "rs", "BindToRenderStep must run before RenderStepped")
+
+            local actor = Instance.new("Actor")
+            actor.Parent = workspace
+            local scr = Instance.new("LocalScript")
+            scr.Parent = actor
+            local env = setmetatable({ script = scr }, { __index = _G })
+            local fn = setfenv(function()
+                task.desynchronize()
+                local ok, err = pcall(function()
+                    game:GetService("RunService").Heartbeat:ConnectParallel(function() end)
+                end)
+                assert(not ok and tostring(err):find("not safe to call in parallel"), tostring(err))
+                task.synchronize()
+            end, env)
+            fn()
+        "#).exec().unwrap();
+        rt.leave();
+        crate::gui::set_device_safe_insets(prev_insets);
     }
 }
 

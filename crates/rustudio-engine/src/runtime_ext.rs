@@ -4802,6 +4802,17 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             // Every box scaled from the screen may have moved.
             all = true;
         }
+        let mm = crate::gui::viewport_mm();
+        if mm[0] > 0.0 && mm[1] > 0.0 && w.mm_seen != Some(mm) {
+            let had = w.mm_seen.replace(mm).is_some();
+            if had {
+                let d = w.d();
+                if let Some(gs) = d.find_child(d.dom.root_ref(), "GuiService") {
+                    fires.push((gs, "ViewportSizeInMM"));
+                    fires.push((gs, "ViewportDisplaySize"));
+                }
+            }
+        }
         let marks = w.dm().marks_for(doc::Reader::Layout);
         // The delivered drawing covers the journal up to this pass. Later
         // script reads still detect any mutations that happen after it.
@@ -4821,6 +4832,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
 
         let mut boxes = Vec::new();
         let mut laid = std::mem::take(&mut w.abs_laid);
+        let has_roots = !roots.is_empty();
         for &r in &w.gui_listening {
             if let Some(now) = drawn_box(&w, r) {
                 laid.insert(r);
@@ -4829,10 +4841,15 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             } else {
                 let was_laid = laid.remove(&r);
-                if all || was_laid || w.listen_new.contains(&r) || layout_ancestor_dirty(w.d(), &roots, r) {
+                if all || was_laid || w.listen_new.contains(&r) || (has_roots && layout_ancestor_dirty(w.d(), &roots, r)) {
                     boxes.push((r, None));
                 }
             }
+        }
+        let listen_had_new = !w.listen_new.is_empty();
+        let mut box_changed_refs = rustc_hash::FxHashSet::default();
+        if !all && !has_roots && !boxes.is_empty() {
+            box_changed_refs.extend(boxes.iter().map(|(r, _)| *r));
         }
         w.listen_new.clear();
         w.abs_laid = laid;
@@ -4862,7 +4879,10 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // or the frame's own box changes either derived size (DeveloperFramework's
         // Grid / MaterialGrid resizes its wrapper from AbsoluteCanvasSize).
         let scroll_frames: Vec<Ref> = w.gui_listening.iter().copied()
-            .filter(|r| w.d().class_of(*r).as_deref() == Some("ScrollingFrame"))
+            .filter(|r| {
+                w.d().class_of(*r).as_deref() == Some("ScrollingFrame")
+                    && (all || has_roots || listen_had_new || box_changed_refs.contains(r) || !w.scroll_seen.contains_key(r))
+            })
             .collect();
         for r in scroll_frames {
             if w.scroll_seen.get(&r).is_some_and(|&(c, win)| c == [0.0; 2] && win == [0.0; 2])
@@ -4881,11 +4901,15 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             }
         }
 
-        let layouts: Vec<Ref> = w.layout_listening.iter().copied().filter(|r| {
-            let (parent, children) = layout_parent_and_children(w.d(), *r);
-            all || roots.contains(r) || w.layout_content.get(r)
-                .is_none_or(|deps| deps.dirty(&w, *r, parent, children, &roots))
-        }).collect();
+        let layouts: Vec<Ref> = if all || has_roots {
+            w.layout_listening.iter().copied().filter(|r| {
+                let (parent, children) = layout_parent_and_children(w.d(), *r);
+                all || roots.contains(r) || w.layout_content.get(r)
+                    .is_none_or(|deps| deps.dirty(&w, *r, parent, children, &roots))
+            }).collect()
+        } else {
+            w.layout_listening.iter().copied().filter(|r| !w.layout_content.contains_key(r)).collect()
+        };
         for r in layouts {
             let (parent, children) = layout_parent_and_children(w.d(), r);
             let deps = ContentDependencies::capture(&w, r, parent, children);
@@ -5015,10 +5039,25 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
             // TopbarSafeInsets: the bar's free area, GuiService.TopbarInset
             // (gui_input.rs roots; gui_input.luau topbar_inset).
             "ScreenGui" if inset > 0.0 && rustudio_render::scene::enum_u32(d.prop(r, "ScreenInsets")) == Some(3) => {
+                let s = w.device_safe_insets();
                 let bar = w.topbar_inset(screen[0]);
-                ([bar.min.x, bar.min.y - inset], (bar.max - bar.min).to_array())
+                let min_x = bar.min.x.max(s[0]);
+                let max_x = bar.max.x.min((screen[0] - s[2]).max(min_x));
+                let min_y = bar.min.y.max(s[1]);
+                let max_y = bar.max.y.max(min_y);
+                ([min_x, min_y - inset], [max_x - min_x, max_y - min_y])
             }
-            "ScreenGui" => ([0.0, 0.0], [screen[0], screen[1] - inset]),
+            // CoreUISafeInsets (default, 2): below the top bar and inside
+            // hardware safe insets so AbsolutePosition/AbsoluteSize agree
+            // with gui_input.rs's screen_root.
+            "ScreenGui" => {
+                let s = w.device_safe_insets();
+                let top = inset.max(s[1]);
+                (
+                    [s[0], top - inset],
+                    [(screen[0] - s[0] - s[2]).max(0.0), (screen[1] - top - s[3]).max(0.0)],
+                )
+            }
             "SurfaceGui" => match d.prop(r, "CanvasSize") {
                 Some(Variant::Vector2(v)) => ([0.0, 0.0], [v.x, v.y]),
                 _ => ([0.0, 0.0], [800.0, 600.0]),

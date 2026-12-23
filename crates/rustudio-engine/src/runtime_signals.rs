@@ -323,20 +323,33 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     let key = (r, name.to_string());
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
+        if !s.conns.contains_key(&key) && (core_only || !s.waiters.contains_key(&key)) {
+            return;
+        }
+        let mut has_once = false;
         let funcs: Vec<(Function, u8, Option<Ref>)> = s
             .conns
             .get(&key)
             .map(|v| {
                 v.iter()
                     .filter(|c| c.id <= seq && ((c.ident >= super::security::CORE) == core_only))
-                    .map(|c| (c.func.clone(), c.ident, c.actor))
+                    .map(|c| {
+                        if c.once {
+                            has_once = true;
+                        }
+                        (c.func.clone(), c.ident, c.actor)
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        let mut removed = s.remove_connections(&key, false, |c| {
-            c.once && c.id <= seq && ((c.ident >= super::security::CORE) == core_only)
-        });
-        let waiters = if !core_only {
+        let mut removed = if has_once {
+            s.remove_connections(&key, false, |c| {
+                c.once && c.id <= seq && ((c.ident >= super::security::CORE) == core_only)
+            })
+        } else {
+            false
+        };
+        let waiters = if !core_only && s.waiters.contains_key(&key) {
             let all = s.waiters.remove(&key).unwrap_or_default();
             let (now, later): (Vec<(u64, Thread)>, Vec<(u64, Thread)>) =
                 all.into_iter().partition(|(id, _)| *id <= seq);
@@ -372,42 +385,108 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
 
 /// Resumes the handlers connected (and waiters waiting) when the event fired.
 fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
-    let (funcs, waiters, removed) = {
+    let (single, funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let mut funcs: Vec<(Function, u8, Option<Ref>)> = s
-            .conns
-            .get(key)
-            .map(|v| v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.actor)).collect())
-            .unwrap_or_default();
-        let mut removed = s.remove_connections(key, false, |c| c.once && c.id <= seq);
-        if let Some((cutoff, v)) = s.destroyed_events.get(key) {
-            if seq <= *cutoff {
-                funcs.extend(v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.actor)));
-                s.remove_connections(key, true, |c| c.once && c.id <= seq);
+        let has_conns = s.conns.contains_key(key);
+        let has_destroyed = s.destroyed_events.contains_key(key);
+        let has_waiters = s.waiters.contains_key(key);
+        if !has_conns && !has_destroyed && !has_waiters {
+            return;
+        }
+        // Zero-alloc fast path: 1 non-once connection, no destroyed_events, no waiters.
+        if has_conns && !has_destroyed && !has_waiters {
+            if let Some(v) = s.conns.get(key) {
+                if v.len() == 1 {
+                    let c = &v[0];
+                    if c.id > seq {
+                        return;
+                    }
+                    if !c.once {
+                        let single = (c.func.clone(), c.ident, c.actor);
+                        (Some(single), Vec::new(), Vec::new(), false)
+                    } else {
+                        let single = (c.func.clone(), c.ident, c.actor);
+                        let removed = s.remove_connections(key, false, |c| c.once && c.id <= seq);
+                        (Some(single), Vec::new(), Vec::new(), removed)
+                    }
+                } else {
+                    let mut has_once = false;
+                    let mut funcs = Vec::with_capacity(v.len());
+                    for c in v {
+                        if c.id <= seq {
+                            if c.once {
+                                has_once = true;
+                            }
+                            funcs.push((c.func.clone(), c.ident, c.actor));
+                        }
+                    }
+                    let removed = if has_once {
+                        s.remove_connections(key, false, |c| c.once && c.id <= seq)
+                    } else {
+                        false
+                    };
+                    (None, funcs, Vec::new(), removed)
+                }
+            } else {
+                (None, Vec::new(), Vec::new(), false)
             }
-        }
-        let all = s.waiters.remove(key).unwrap_or_default();
-        let (now, later): (Vec<(u64, Thread)>, Vec<(u64, Thread)>) =
-            all.into_iter().partition(|(id, _)| *id <= seq);
-        if !later.is_empty() {
-            s.waiters.insert(key.clone(), later);
         } else {
-            removed |= !now.is_empty();
+            let mut has_once = false;
+            let mut funcs: Vec<(Function, u8, Option<Ref>)> = if let Some(v) = s.conns.get(key) {
+                let mut out = Vec::with_capacity(v.len());
+                for c in v {
+                    if c.id <= seq {
+                        if c.once {
+                            has_once = true;
+                        }
+                        out.push((c.func.clone(), c.ident, c.actor));
+                    }
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            let mut removed = if has_once {
+                s.remove_connections(key, false, |c| c.once && c.id <= seq)
+            } else {
+                false
+            };
+            if let Some((cutoff, v)) = s.destroyed_events.get(key) {
+                if seq <= *cutoff {
+                    let mut d_once = false;
+                    for c in v {
+                        if c.id <= seq {
+                            if c.once {
+                                d_once = true;
+                            }
+                            funcs.push((c.func.clone(), c.ident, c.actor));
+                        }
+                    }
+                    if d_once {
+                        s.remove_connections(key, true, |c| c.once && c.id <= seq);
+                    }
+                }
+            }
+            let waiters = if has_waiters {
+                let all = s.waiters.remove(key).unwrap_or_default();
+                let (now, later): (Vec<(u64, Thread)>, Vec<(u64, Thread)>) =
+                    all.into_iter().partition(|(id, _)| *id <= seq);
+                if !later.is_empty() {
+                    s.waiters.insert(key.clone(), later);
+                } else {
+                    removed |= !now.is_empty();
+                }
+                now.into_iter().map(|(_, t)| t).collect::<Vec<Thread>>()
+            } else {
+                Vec::new()
+            };
+            (None, funcs, waiters, removed)
         }
-        (funcs, now.into_iter().map(|(_, t)| t).collect::<Vec<Thread>>(), removed)
     };
     if removed {
         super::prune_layout_listener(lua, key.0);
     }
-    // The edit DataModel (plugins) runs the most recently connected handler
-    // first, as Studio's (measured in Studio, checks/plugins/ui/README.md U14:
-    // two Click handlers of one PluginToolbarButton).
-    let mut funcs = funcs;
-    if world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
-        funcs.reverse();
-    }
-    for (f, ident, actor) in funcs {
-        // A handler runs at its connector's identity, not the firer's.
+    let dispatch_one = |f: Function, ident: u8, actor: Option<Ref>| {
         let th = domains::assets_cloud::scene::create_thread(lua, f.clone())
             .inspect(|th| {
                 super::security::set(th, ident);
@@ -426,6 +505,20 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
             ),
             Err(e) => report(lua, &e),
         }
+    };
+    if let Some((f, ident, actor)) = single {
+        dispatch_one(f, ident, actor);
+        return;
+    }
+    // The edit DataModel (plugins) runs the most recently connected handler
+    // first, as Studio's (measured in Studio, checks/plugins/ui/README.md U14:
+    // two Click handlers of one PluginToolbarButton).
+    let mut funcs = funcs;
+    if funcs.len() > 1 && world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
+        funcs.reverse();
+    }
+    for (f, ident, actor) in funcs {
+        dispatch_one(f, ident, actor);
     }
     for th in waiters {
         if rustudio_core::bench::lua_prof_on() {

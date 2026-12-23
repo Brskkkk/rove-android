@@ -67,12 +67,102 @@ impl Editor {
         self.start.visible && self.game.doc.id == self.start.doc_id
     }
 
+    /// True while the UniversalApp (LuaApp) is ready, signed in, and driving
+    /// the start page instead of the native fallback.
+    pub fn universal_app_active(&self) -> bool {
+        self.player_home_visible()
+            && matches!(
+                self.start.player_app_loading.app_status(),
+                rustudio_engine::universal_app::Status::Ready
+            )
+            && self.game.account.user_id().is_some()
+    }
+
+    /// Compact floating `Logs | Editor` host bar shown over LuaApp so the
+    /// user can export runtime logs or switch into the Rustudio editor on
+    /// demand without cluttering the Roblox home view.
+    fn draw_lua_app_host_bar(&mut self, ctx: &egui::Context) -> egui::Rect {
+        let safe = rustudio_engine::gui::device_safe_insets();
+        let top = (safe[1] + 8.0).max(8.0);
+        let right = (safe[2] + 10.0).max(10.0);
+        let mut save_logs = false;
+        let mut open_editor = false;
+        let mut toggle_collapse = false;
+        let collapsed = self.start.host_bar_collapsed;
+        let area = egui::Area::new(egui::Id::new("lua_app_host_bar"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-right, top))
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(24, 26, 32, 205))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(36)))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if !collapsed {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Logs").size(12.0).color(theme::TEXT))
+                                            .fill(theme::PANEL_ALT)
+                                            .corner_radius(CornerRadius::same(10)),
+                                    )
+                                    .on_hover_text("Save runtime & logcat logs to Download/rustudio")
+                                    .clicked()
+                                {
+                                    save_logs = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Editor").size(12.0).color(theme::TEXT))
+                                            .fill(theme::PANEL_ALT)
+                                            .corner_radius(CornerRadius::same(10)),
+                                    )
+                                    .on_hover_text("Open the Rustudio editor UI")
+                                    .clicked()
+                                {
+                                    open_editor = true;
+                                }
+                            }
+                            let toggle_label = if collapsed { "☰" } else { "›" };
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(toggle_label).size(12.0).color(theme::TEXT_DIM))
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .corner_radius(CornerRadius::same(10)),
+                                )
+                                .on_hover_text(if collapsed { "Show Logs & Editor buttons" } else { "Collapse host bar" })
+                                .clicked()
+                            {
+                                toggle_collapse = true;
+                            }
+                        });
+                    });
+            });
+        if toggle_collapse {
+            self.start.host_bar_collapsed = !self.start.host_bar_collapsed;
+        }
+        if save_logs {
+            self.export_logs_with_notice("LuaApp");
+        }
+        if open_editor {
+            self.start.visible = false;
+            ctx.request_repaint();
+        }
+        self.draw_logs_toast(ctx, top + 38.0);
+        area.response.rect
+    }
+
     pub fn player_home_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut join_place: Option<u64> = None;
         let mut paste_cookie = false;
         let mut sign_in = false;
         let mut sign_out = false;
+        let mut save_logs = false;
+        let mut open_editor = false;
         let mut retry_network = false;
         let mut open_file = false;
         let mut new_place = false;
@@ -117,6 +207,22 @@ impl Editor {
                             .clicked()
                         {
                             sign_in = true;
+                        }
+                        ui.add_space(8.0);
+                        if ui
+                            .add(egui::Button::new(RichText::new("Editor").color(theme::TEXT)).fill(theme::PANEL_ALT))
+                            .on_hover_text("Open the Rustudio editor UI")
+                            .clicked()
+                        {
+                            open_editor = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add(egui::Button::new(RichText::new("Logs").color(theme::TEXT)).fill(theme::PANEL_ALT))
+                            .on_hover_text("Save runtime & logcat logs to Download/rustudio")
+                            .clicked()
+                        {
+                            save_logs = true;
                         }
                     });
                 });
@@ -328,6 +434,14 @@ impl Editor {
         if new_place {
             self.request(crate::app::PendingAction::New);
         }
+        if save_logs {
+            self.export_logs_with_notice("Home");
+        }
+        if open_editor {
+            self.start.visible = false;
+            ctx.request_repaint();
+        }
+        self.draw_logs_toast(&ctx, 64.0);
         // The lists behind the cards load on their own thread.
         if self.start.busy() || self.game.account.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
@@ -417,12 +531,21 @@ impl Editor {
             )
         };
         let identity = Identity { user_id, name, display_name };
+        let ctx = ui.ctx().clone();
+        let host_rect = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("lua_app_host_bar_rect")))
+            .unwrap_or(egui::Rect::NOTHING);
+        let on_host_bar = ctx.input(|i| {
+            i.pointer.interact_pos().is_some_and(|p| host_rect.contains(p))
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Touch { pos, .. } if host_rect.contains(*pos)))
+        });
         let outcome = {
             let Some(app) = self.start.player_app_loading.take_app(&identity) else {
                 return false;
             };
             app.step(1.0 / 60.0);
-            let ctx = ui.ctx().clone();
             let full = ui.available_rect_before_wrap();
             let painter = ui.painter().clone();
             // Full-window in both orientations: a rotated phone gets
@@ -445,7 +568,11 @@ impl Editor {
                 app.render_vfs(renderer, rs);
             }
             let resp = ui.interact(rect, ui.id().with("lua_app_home"), egui::Sense::all());
-            let events = app.input(&ctx, &resp, rect);
+            let events = if on_host_bar {
+                Vec::new()
+            } else {
+                app.input(&ctx, &resp, rect)
+            };
             let gui_service = app.gui_service_ref();
             crate::play::game::fire_gui_events(app.runtime(), events, gui_service);
             app.dispatch();
@@ -475,6 +602,8 @@ impl Editor {
         };
         let Some(outcome) = outcome else { return false };
         let (launches, magic_login) = outcome;
+        let drawn_host_rect = self.draw_lua_app_host_bar(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("lua_app_host_bar_rect"), drawn_host_rect));
         if let Some(place) = launches.first().copied().filter(|id| *id > 0) {
             self.join_place(place);
         }

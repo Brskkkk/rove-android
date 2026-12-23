@@ -6002,12 +6002,15 @@ impl Renderer {
                     continue;
                 }
                 let raw = to_raw(d, item.bias);
-                // (a skinned mesh's vertices can leave its box)
+                // (a skinned mesh's vertices can leave its bind box; bound
+                // conservatively around its transform instead of forcing a
+                // full-screen see-through pass over the whole viewport)
                 let see_bound = |b: &mut SeeBounds| {
                     if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) {
-                        b.set_full();
+                        b.add_sphere(d.xf.pos, (rad * 2.5).max(8.0));
+                    } else {
+                        b.add_sphere(d.xf.pos, rad);
                     }
-                    b.add_sphere(d.xf.pos, rad);
                 };
                 match pass_of(d) {
                     Some(Pass::Opaque) => dyn_opaque.push((draw_key(d), raw)),

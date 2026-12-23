@@ -1775,12 +1775,12 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                                 let in_front = delta.dot(cam_look) >= -6.0;
                                 if in_front && dist_sq <= 80.0 * 80.0 {
                                     0
-                                } else if (in_front && dist_sq <= 160.0 * 160.0)
-                                    || (!in_front && dist_sq <= 100.0 * 100.0)
-                                {
+                                } else if in_front && dist_sq <= 160.0 * 160.0 {
                                     1
-                                } else {
+                                } else if !in_front && dist_sq <= 80.0 * 80.0 {
                                     2
+                                } else {
+                                    3
                                 }
                             }
                             _ => 0,

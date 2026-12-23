@@ -485,27 +485,33 @@ pub(crate) fn apply_ordered(
     // chunk end, which the prefix applies already approximated.
     let mut deferred_slots: Vec<(Ref, usize)> = Vec::new();
     let mut deferred = false;
+    let is_playing = game.play.is_some();
     for (index, action) in actions.iter().enumerate() {
         let kind = action.get("kind").and_then(Value::as_str);
-        let name = action.get("name").and_then(Value::as_str);
-        let event = kind == Some("event") && name == Some("OnClientEvent");
-        let client_invoke = kind == Some("event") && name == Some("RemoteOnInvokeClient");
-        let animation = kind == Some("event") && matches!(name, Some("OnCombinedUpdate" | "OnCombinedUpdate2"));
-        let sound_event = kind == Some("event")
-            && matches!(name, Some("PlayingUpdatedFromServer" | "TimePositionUpdatedFromServer"));
-        let tool_event = kind == Some("event") && matches!(name, Some("Activated" | "Deactivated"));
+        let is_event = kind == Some("event");
+        let name = if is_event {
+            action.get("name").and_then(Value::as_str)
+        } else {
+            None
+        };
+        let event = is_event && name == Some("OnClientEvent");
+        let client_invoke = is_event && name == Some("RemoteOnInvokeClient");
+        let animation = is_event && matches!(name, Some("OnCombinedUpdate" | "OnCombinedUpdate2"));
+        let sound_event = is_event
+            && matches!(name, Some("PlayingUpdatedFromServer" | "TimePositionUpdatedFromServer" | "playbackActionSync"));
+        let tool_event = is_event && matches!(name, Some("Activated" | "Deactivated"));
         // A server's ParticleEmitter:Emit / :Clear replicate as their own
         // schema events (the wire name seen for Emit is OnEmitRequested;
         // 1,024+ arrived at one emote and were dropped as uninterpreted).
         // The viewport's effects queue plays them on the client copy.
-        let emit_event = kind == Some("event")
+        let emit_event = is_event
             && matches!(name, Some("OnEmitRequested" | "OnClearRequested" | "Emit" | "Clear"));
         let invoke_result = kind == Some("live_invoke_result");
         // Schema events other than remote invocations (Player appearance,
         // Part ownership, chat/safety config, ...): forward to the signal of
         // the same name on the instance instead of dropping them — scripts
         // waiting on Player.CharacterAppearanceLoaded otherwise stall.
-        let schema_event = kind == Some("event") && matches!(name, Some(
+        let schema_event = is_event && matches!(name, Some(
             "NetworkOwnerChanged" | "ServerApplyDescription" | "ServerUpdatedHead"
             | "PlayerCharacterLoaded" | "CharacterAppearanceLoaded"
             | "DeviceTrustLevelReplicated"
@@ -516,26 +522,26 @@ pub(crate) fn apply_ordered(
         // RemoteFunction replies: the worker correlates these into
         // `live_invoke_result` actions (session.rs observe_rpc_record), so
         // the original event action here is already handled — never warn.
-        let invoke_reply = kind == Some("event")
+        let invoke_reply = is_event
             && matches!(name, Some("RemoteOnInvokeSuccess" | "RemoteOnInvokeError"));
         // During play, dispatch each received attribute at its position, before
         // later writes can overwrite the value observed by its signal handler.
-        let attribute = game.play.is_some() && (kind == Some("attribute")
+        let attribute = is_playing && (kind == Some("attribute")
             || (kind == Some("set") && action.get("attribute_snapshot").is_some()));
         // Sound state transitions must reach the runtime in wire order, even
         // if a later write in this batch changes Playing or the asset again.
-        let sound_state = game.play.is_some() && kind == Some("set")
+        let sound_state = is_playing && kind == Some("set")
             && action.get("fields").is_some_and(|fields| fields.get("Playing").is_some() || fields.get("SoundId").is_some());
         // ValueBase.Changed carries the value, and handlers may also read it.
         // Flush each received Value before the next action overwrites it. Do
         // not require a resolved class here: the ValueBase may be created in
         // the unprocessed prefix of this same batch.
-        let value_state = game.play.is_some() && kind == Some("set")
+        let value_state = is_playing && kind == Some("set")
             && action.get("fields").is_some_and(|fields| fields.get("Value").is_some());
         // Player.Character / Humanoid.RigType / Humanoid.HipHeight changes
         // trigger CharacterAdded and character rig rebuilds; keep them ordered
         // at their exact point in the batch during play.
-        let character_state = game.play.is_some() && kind == Some("set")
+        let character_state = is_playing && kind == Some("set")
             && action.get("fields").is_some_and(|fields| {
                 fields.get("Character").is_some()
                     || fields.get("RigType").is_some()
@@ -546,7 +552,7 @@ pub(crate) fn apply_ordered(
         // schema event name. Bounded (first 16, then powers of two) so a
         // busy schema cannot flood the log; the name is a protocol event
         // name, not game data.
-        if kind == Some("event") && !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event && !schema_event && !invoke_reply {
+        if is_event && !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event && !schema_event && !invoke_reply {
             static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
@@ -858,6 +864,7 @@ impl AnimationEvent {
 enum SoundEvent {
     Playing { sound: Ref, playing: bool },
     Time { sound: Ref, time: f64 },
+    Action { sound: Ref, action: i64 },
 }
 impl SoundEvent {
     fn read(action: &Value, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document) -> Result<Self> {
@@ -880,6 +887,11 @@ impl SoundEvent {
                 if !time.is_finite() || time < 0.0 { return Err("invalid sound time position"); }
                 Ok(Self::Time { sound, time })
             }
+            "playbackActionSync" => {
+                if args.len() != 1 { return Err("invalid sound action argument count"); }
+                let act = args[0].as_i64().ok_or("invalid sound playback action")?;
+                Ok(Self::Action { sound, action: act })
+            }
             _ => Err("unknown sound sync event"),
         }
     }
@@ -893,6 +905,11 @@ impl SoundEvent {
             Self::Time { sound, time } => {
                 if rt.has(sound) {
                     rt.notify_live_sound_time(sound, time);
+                }
+            }
+            Self::Action { sound, action } => {
+                if rt.has(sound) {
+                    rt.notify_live_sound_action(sound, action);
                 }
             }
         }

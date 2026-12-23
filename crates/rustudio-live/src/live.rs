@@ -449,15 +449,18 @@ impl Live {
         out
     }
 
-    fn count_written(&mut self, class: &str, property: &str) {
-        let class_u = ustr(class);
-        let prop_u = ustr(property);
+    #[inline]
+    fn count_written_ustr(&mut self, class_u: Ustr, prop_u: Ustr) {
         *self
             .written_properties
             .entry(class_u)
             .or_default()
             .entry(prop_u)
             .or_insert(0) += 1;
+    }
+
+    fn count_written(&mut self, class: &str, property: &str) {
+        self.count_written_ustr(ustr(class), ustr(property));
     }
 
     /// Refusals by class, most-frequent first: "is this one property, or all of
@@ -518,16 +521,6 @@ impl Live {
         }
         for action in actions {
             stats.actions += 1;
-            // Team is NotReplicated: changes to these instances can change
-            // membership even if player and team arrive in separate batches.
-            let relevant = |class: &str| matches!(class, "Player" | "Players" | "Team" | "Teams");
-            let created_relevant = action.get("node").and_then(|n| n.get("class_name"))
-                .and_then(J::as_str).is_some_and(relevant);
-            let existing_relevant = action.get("id").and_then(J::as_str).and_then(|id| self.ids.get(id))
-                .and_then(|r| doc.class_of(*r)).is_some_and(|class| relevant(class.as_str()));
-            if created_relevant || existing_relevant {
-                self.teams_dirty = true;
-            }
             match action.get("kind").and_then(J::as_str) {
                 Some("create") => self.create(doc, action, conv, &mut stats),
                 Some("set") => self.set(doc, action, conv, &mut stats),
@@ -574,6 +567,9 @@ impl Live {
                 // later full receipt may carry authoritative properties and/or
                 // an attribute snapshot absent from an earlier placeholder.
                 let existing_class = existing.class.to_string();
+                if matches!(existing_class.as_str(), "Player" | "Players" | "Team" | "Teams") {
+                    self.teams_dirty = true;
+                }
                 let same_class = action.get("node").and_then(|n| {
                     n.get("class_name").or_else(|| n.get("class"))
                 }).and_then(J::as_str).is_some_and(|class| existing_class == class);
@@ -633,6 +629,9 @@ impl Live {
             *self.refused_classes.entry("<no class_name>".to_owned()).or_default() += 1;
             return;
         };
+        if matches!(class, "Player" | "Players" | "Team" | "Teams") {
+            self.teams_dirty = true;
+        }
         // The parent, if this delta brought one and the world has it; else the
         // root, with a note for `attach_waiting`.
         let wanted_parent = node.get("parent").and_then(parent_id);
@@ -762,7 +761,9 @@ impl Live {
         let Some(properties) = node.get("properties").and_then(J::as_object) else {
             return;
         };
-        let mut values: Vec<(String, Variant)> = Vec::with_capacity(properties.len());
+        let class_u = ustr(class);
+        let mut values: Vec<(Ustr, Variant)> = Vec::with_capacity(properties.len());
+        let has_pending_owner = self.pending_ref_owners.contains_key(id);
         for (property, value) in properties {
             if property == "Name" {
                 continue;
@@ -774,10 +775,10 @@ impl Live {
             }
             match self.convert(property, class, value, conv) {
                 Ok(v) => {
-                    if notify_changes && self.pending_ref_owners.contains_key(id) {
+                    if notify_changes && has_pending_owner {
                         self.remove_pending_ref(&(id.to_string(), property.to_string()));
                     }
-                    values.push((property.clone(), v));
+                    values.push((ustr(property), v));
                 }
                 // A `$ref` in a create's initial properties: resolve immediately
                 // when the target is already live in the document (e.g. a later
@@ -790,13 +791,13 @@ impl Live {
                         .copied()
                         .filter(|tr| doc.dom.get_by_ref(*tr).is_some())
                     {
-                        if self.pending_ref_owners.contains_key(id) {
+                        if has_pending_owner {
                             self.remove_pending_ref(&(id.to_string(), property.to_string()));
                         }
-                        values.push((property.clone(), Variant::Ref(target_ref)));
+                        values.push((ustr(property), Variant::Ref(target_ref)));
                         self.refs_bound += 1;
                     } else {
-                        values.push((property.clone(), Variant::Ref(Ref::none())));
+                        values.push((ustr(property), Variant::Ref(Ref::none())));
                         self.hold_ref(id, property, &target);
                     }
                 }
@@ -806,24 +807,28 @@ impl Live {
             }
         }
         if matches!(class, "Script" | "LocalScript" | "ModuleScript") {
-            for (property, value) in &values {
-                if matches!(property.as_str(), "Source" | "Bytecode" | "ScriptBytecode") {
-                    doc.note_received_code(r, ustr(property), value);
+            for (key, value) in &values {
+                if matches!(key.as_str(), "Source" | "Bytecode" | "ScriptBytecode") {
+                    doc.note_received_code(r, *key, value);
                 }
             }
         }
-        let has_explicit_cg = values.iter().any(|(p, _)| p == "CollisionGroup");
-        let has_explicit_angle = values.iter().any(|(p, _)| p == "CurrentAngle");
+        let cg_key = ustr("CollisionGroup");
+        let cg_rep_key = ustr("CollisionGroupReplicate");
+        let ang_key = ustr("CurrentAngle");
+        let ang_rep_key = ustr("ReplicateCurrentAngle");
+        let has_explicit_cg = values.iter().any(|(p, _)| *p == cg_key);
+        let has_explicit_angle = values.iter().any(|(p, _)| *p == ang_key);
         let mut derived_cg: Option<String> = None;
         let mut derived_angle: Option<f32> = None;
         let mut changed_keys: Vec<rbx_dom_weak::Ustr> = Vec::new();
         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
-            for (property, value) in values {
-                if !has_explicit_cg && property == "CollisionGroupReplicate" {
+            for (key, value) in values {
+                if !has_explicit_cg && key == cg_rep_key {
                     derived_cg = decode_replicated_collision_group(&value);
                 }
                 if !has_explicit_angle
-                    && property == "ReplicateCurrentAngle"
+                    && key == ang_rep_key
                     && matches!(class, "Motor" | "Motor6D")
                 {
                     if let Variant::Float32(a) = value {
@@ -832,9 +837,8 @@ impl Live {
                         }
                     }
                 }
-                let key = ustr(&property);
                 if notify_changes {
-                    clear_weld_script_shadow(instance, &property);
+                    clear_weld_script_shadow(instance, key.as_str());
                 }
                 // A bound singleton/container or duplicate full create already
                 // existed: report changed server writes just as `set` does so
@@ -853,7 +857,7 @@ impl Live {
                 // `Part.CFrame 0`, which reads as "the frames never
                 // arrived" when in fact every one did. That is the number
                 // the M3 report is read for.
-                self.count_written(class, &property);
+                self.count_written_ustr(class_u, key);
             }
             if let Some(group) = derived_cg {
                 let cg_key = ustr("CollisionGroup");
@@ -899,6 +903,9 @@ impl Live {
             return;
         };
         let class = class_u.as_str();
+        if matches!(class, "Player" | "Players" | "Team" | "Teams") {
+            self.teams_dirty = true;
+        }
         let physics_field_names = action.get("_physics_fields").and_then(J::as_array);
         let owner_has_pending_refs = self.pending_ref_owners.contains_key(id);
         stats.sets += 1;
@@ -1028,7 +1035,7 @@ impl Live {
                                 stats.changes.push(LiveChange::Property { instance: r, name: ang_key });
                             }
                         }
-                        self.count_written(class, property);
+                        self.count_written_ustr(class_u, key);
                     }
                     // The mark is what tells the scene, the physics and the
                     // Properties panel that this instance changed. Without it a
@@ -1068,7 +1075,7 @@ impl Live {
                             // A late resolution of something held earlier is a
                             // property written now, and the report's positive
                             // count should say so.
-                            self.count_written(class, property);
+                            self.count_written_ustr(class_u, key);
                         }
                         doc.mark_prop(r, key);
                     }
@@ -1271,6 +1278,11 @@ impl Live {
             }
         };
         for d in &doomed {
+            if let Some(inst) = doc.dom.get_by_ref(*d) {
+                if matches!(inst.class.as_str(), "Player" | "Players" | "Team" | "Teams") {
+                    self.teams_dirty = true;
+                }
+            }
             self.server_attributes.remove(d);
             if !self.retain_removed {
                 // Destroyed below: nothing may keep answering to its ref

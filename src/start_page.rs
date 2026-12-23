@@ -64,6 +64,9 @@ pub struct StartPage {
     pub doc_id: u64,
     #[cfg(feature = "live")]
     player_app_loading: player_app_loading::PlayerAppLoading,
+    /// Whether the floating `Logs | Editor` host bar over LuaApp is collapsed.
+    #[cfg(feature = "live")]
+    pub host_bar_collapsed: bool,
     /// Sections the person folded away (by key: recent, mine, shared,
     /// group:<id>, files).
     collapsed: HashSet<String>,
@@ -158,6 +161,8 @@ impl Default for StartPage {
             doc_id: 0,
             #[cfg(feature = "live")]
             player_app_loading: player_app_loading::PlayerAppLoading::default(),
+            #[cfg(feature = "live")]
+            host_bar_collapsed: false,
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
             jump: None,

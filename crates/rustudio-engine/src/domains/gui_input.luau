@@ -169,8 +169,34 @@ end
 get["GuiService.ReducedMotionEnabled"] = function()
     return (__rs_user_game_settings and __rs_user_game_settings.ReducedMotion) == true
 end
-get["GuiService.ViewportDisplaySize"] = function() return Enum.DisplaySize.Medium end
-get["GuiService.IsWindows"] = function() return true end
+get["GuiService.ViewportDisplaySize"] = function()
+    local uis = svc("UserInputService")
+    local plat = uis and uis:GetPlatform()
+    local is_mobile = plat == Enum.Platform.Android or plat == Enum.Platform.IOS
+    local x, y = G.viewport_mm()
+    if x and x > 0 and y and y > 0 then
+        local diag = math.sqrt(x * x + y * y)
+        local short_mm = math.min(x, y)
+        if (is_mobile and (diag < 195 or short_mm < 105)) or diag < 195 then
+            return Enum.DisplaySize.Small
+        elseif diag < 330 then
+            return Enum.DisplaySize.Medium
+        else
+            return Enum.DisplaySize.Large
+        end
+    end
+    if is_mobile then
+        local w, h = G.view()
+        if math.min(w or 0, h or 0) < 600 then
+            return Enum.DisplaySize.Small
+        end
+    end
+    return Enum.DisplaySize.Medium
+end
+get["GuiService.IsWindows"] = function()
+    local uis = svc("UserInputService")
+    return uis ~= nil and uis:GetPlatform() == Enum.Platform.Windows
+end
 get["GuiService.CoreGuiFolder"] = function() return svc("CoreGui") end
 get["GuiService.CoreEffectFolder"] = function() return svc("CoreGui") end
 get["GuiService.DisplayScalingMode"] = function()
@@ -205,7 +231,10 @@ set["GuiService.SelectedCoreObject"] = function(gs, _, v)
     return true
 end
 
-methods["GuiService.GetResolutionScale"] = function() return 1 end
+methods["GuiService.GetResolutionScale"] = function()
+    local s = G.resolution_scale and G.resolution_scale() or 1
+    return (type(s) == "number" and s > 0) and s or 1
+end
 methods["GuiService.GetSafeZoneOffsets"] = function()
     local l, t, r, b = G.device_safe()
     return { top = t or 0, bottom = b or 0, left = l or 0, right = r or 0 }
@@ -527,18 +556,23 @@ methods["GuiService.GetInsetArea"] = function(_, insets)
     end
     local w, h = G.view()
     local inset = (G.is_client() and not G.is_edit()) and 58 or 0
+    local l, t, r, b = G.device_safe()
+    l, t, r, b = l or 0, t or 0, r or 0, b or 0
     if insets == Enum.ScreenInsets.CoreUISafeInsets then
-        return Rect.new(0, 0, w, h - inset)
+        local top = math.max(0, t - inset)
+        return Rect.new(l, top, math.max(l, w - r), math.max(top, h - b - inset))
     end
     if insets == Enum.ScreenInsets.DeviceSafeInsets then
-        local l, t, r, b = G.device_safe()
-        l, t, r, b = l or 0, t or 0, r or 0, b or 0
-        return Rect.new(l, t - inset, w - r, h - b - inset)
+        return Rect.new(l, t - inset, math.max(l, w - r), math.max(t - inset, h - b - inset))
     end
     -- TopbarSafeInsets: the bar's free area (TopbarInset), above y = 0.
     if insets == Enum.ScreenInsets.TopbarSafeInsets and inset > 0 then
         local bar = G.topbar_inset()
-        return Rect.new(bar.Min.X, bar.Min.Y - inset, bar.Max.X, bar.Max.Y - inset)
+        local min_x = math.max(bar.Min.X, l)
+        local max_x = math.min(bar.Max.X, math.max(min_x, w - r))
+        local min_y = math.max(bar.Min.Y, t)
+        local max_y = math.max(bar.Max.Y, min_y)
+        return Rect.new(min_x, min_y - inset, max_x, max_y - inset)
     end
     return Rect.new(0, -inset, w, h - inset)
 end
@@ -2136,27 +2170,7 @@ local function step_styles()
         styles_dirty = false
         return
     end
-    local link_roots = {}
-    local watched_dead = false
-    for link in links do
-        if G.style_live(link) then
-            local p = link.Parent
-            if p then table.insert(link_roots, p) end
-        end
-    end
-    for link, old in watch.links do
-        if old.root then table.insert(link_roots, old.root) end
-        if not G.style_live(link) or not G.style_live(old.root) or not G.style_live(old.sheet) then
-            watched_dead = true
-        end
-    end
-    if not watched_dead and watch.sheets then
-        for sheet in watch.sheets do
-            if not G.style_live(sheet) then watched_dead = true break end
-        end
-    end
-    local full, marks = G.style_marks(link_roots)
-    full = full or styles_dirty or watched_dead
+    local rev_dirty = styles_dirty or G.style_rev_dirty()
     local query_changed = false
     local w, h, hover_sig = G.style_state(watch.states == true)
     if watch.queries then
@@ -2165,9 +2179,37 @@ local function step_styles()
         watch.motion = motion
     end
     local focus = watch.states and { focused or false, selected or false, gs_state.selected_core or false } or watch.focus
-    if not (full or marks or next(style_changed) or next(style_recheck) or query_changed
+    local state_dirty = query_changed
         or (watch.states and (hover_sig ~= watch.hover or focus[1] ~= watch.focus[1]
-        or focus[2] ~= watch.focus[2] or focus[3] ~= watch.focus[3]))) then return end
+        or focus[2] ~= watch.focus[2] or focus[3] ~= watch.focus[3]))
+    if not rev_dirty and not state_dirty and next(style_changed) == nil and next(style_recheck) == nil then
+        return
+    end
+    local full, marks = false, nil
+    if rev_dirty then
+        local link_roots = {}
+        local watched_dead = false
+        for link in links do
+            if G.style_live(link) then
+                local p = link.Parent
+                if p then table.insert(link_roots, p) end
+            end
+        end
+        for link, old in watch.links do
+            if old.root then table.insert(link_roots, old.root) end
+            if not G.style_live(link) or not G.style_live(old.root) or not G.style_live(old.sheet) then
+                watched_dead = true
+            end
+        end
+        if not watched_dead and watch.sheets then
+            for sheet in watch.sheets do
+                if not G.style_live(sheet) then watched_dead = true break end
+            end
+        end
+        full, marks = G.style_marks(link_roots)
+        full = full or styles_dirty or watched_dead
+    end
+    if not (full or marks or next(style_changed) or next(style_recheck) or state_dirty) then return end
     local seeds, moved = {}, {}
     if watch.states then
         if hover_sig ~= watch.hover then

@@ -10,6 +10,13 @@ const TARGET_MS: [f32; 21] = [
     34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 34., 29., 24., 19., 19., 19., 19.,
     19., 19.,
 ];
+// On Android mobile GPUs (TBDR), target 60 FPS (16.5 ms) across all levels so
+// Automatic quality stabilizes smoothly at 60 FPS instead of ramping into
+// 30+ ms GPU stalls.
+const TARGET_MS_ANDROID: [f32; 21] = [
+    16.5, 16.5, 16.5, 16.5, 16.5, 16.5, 16.5, 16.5, 16.5, 16.5, 16.5, 16.5, 16.5, 16.0, 15.5, 15.0,
+    15.0, 15.0, 15.0, 15.0, 15.0,
+];
 const DRAW_DISTANCE: [f32; 21] = [
     500., 800., 1200., 1600., 1600., 1600., 1600., 1600., 1600., 1600., 1600., 1600., 2200., 3000.,
     4000., 6000., 10000., 100000., 100000., 100000., 100000.,
@@ -234,9 +241,16 @@ impl Automatic {
         let average = self.times.mean();
         self.averages.push(average);
         let row = usize::from(self.level - 1);
+        let target_ms = if cfg!(target_os = "android") {
+            &TARGET_MS_ANDROID
+        } else {
+            &TARGET_MS
+        };
+        let fast_ms = if cfg!(target_os = "android") { 34.0 } else { 60.0 };
+        let render_floor = if cfg!(target_os = "android") { 9.5 } else { 17.5 };
         let render_average = self.render_times.mean();
         let render_bound = render_average > average * 0.625;
-        if self.level > 1 && average > 60.0 && render_bound {
+        if self.level > 1 && average > fast_ms && render_bound {
             self.over_budget = self.over_budget.saturating_add(1);
             if self.over_budget == 5 {
                 self.step(false, true);
@@ -254,9 +268,9 @@ impl Automatic {
         let steady = self.averages.variance() <= 5.0;
         if self.down_delay == 0
             && self.level > 1
-            && average > TARGET_MS[row] + 2.0
+            && average > target_ms[row] + 2.0
             && render_bound
-            && (steady || average > TARGET_MS[row] * 1.3)
+            && (steady || average > target_ms[row] * 1.3)
         {
             self.step(false, false);
         } else if self.up_delay == 0
@@ -265,8 +279,8 @@ impl Automatic {
             // A cheap scene is not a reason to add work when simulation,
             // UI, or presentation is already keeping the frame over budget.
             // This is a rustudio guard using the existing next-level target.
-            && average <= TARGET_MS[row + 1]
-            && render_average < (TARGET_MS[row + 1] * 0.8 - self.step_hill[row + 1]).max(17.5)
+            && average <= target_ms[row + 1]
+            && render_average < (target_ms[row + 1] * 0.8 - self.step_hill[row + 1]).max(render_floor)
         {
             self.step(true, false);
         }

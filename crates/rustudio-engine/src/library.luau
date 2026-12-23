@@ -1552,11 +1552,26 @@ function M.SetSharedTable(self, name, t) shared_tables[name] = t end
 ---------------------------------------------------------------- RunService
 -- Bound functions run every frame in priority order (lowest first), before
 -- RenderStepped's own connections; one that yields doesn't hold up the rest.
-local render_steps, render_order, render_conn = {}, {}, nil
+local render_steps, render_order, render_conn, render_used_explicit = {}, {}, nil, false
 local function render_sort()
     render_order = {}
     for name, e in render_steps do table.insert(render_order, { name = name, p = e.p, n = e.n, fn = e.fn, ident = e.ident }) end
     table.sort(render_order, function(a, b) if a.p ~= b.p then return a.p < b.p end return a.n < b.n end)
+end
+local function fire_render_steps(dt)
+    for _, e in render_order do
+        if render_steps[e.name] and render_steps[e.name].fn == e.fn then
+            if __rs_spawn_with_identity then
+                __rs_spawn_with_identity(e.name, e.ident, e.fn, dt)
+            else
+                task.spawn(e.fn, dt)
+            end
+        end
+    end
+end
+function __rs_fire_render_steps(dt)
+    render_used_explicit = true
+    fire_render_steps(dt)
 end
 local render_seq = 0
 function M.BindToRenderStep(self, name, priority, fn)
@@ -1565,17 +1580,16 @@ function M.BindToRenderStep(self, name, priority, fn)
     local ident = if __rs_get_identity then __rs_get_identity() else 2
     render_steps[name] = { p = p or 0, n = render_seq, fn = fn, ident = ident }
     render_sort()
-    if not render_conn then
+    if not render_conn and not render_used_explicit then
         render_conn = self.RenderStepped:Connect(function(dt)
-            for _, e in render_order do
-                if render_steps[e.name] and render_steps[e.name].fn == e.fn then
-                    if __rs_spawn_with_identity then
-                        __rs_spawn_with_identity(e.name, e.ident, e.fn, dt)
-                    else
-                        task.spawn(e.fn, dt)
-                    end
+            if render_used_explicit then
+                if render_conn then
+                    render_conn:Disconnect()
+                    render_conn = nil
                 end
+                return
             end
+            fire_render_steps(dt)
         end)
     end
 end

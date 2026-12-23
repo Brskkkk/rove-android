@@ -1284,6 +1284,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok((s[0], s[1]))
         })?,
     )?;
+    g.set(
+        "resolution_scale",
+        lua.create_function(|_, ()| Ok(crate::gui::resolution_scale()))?,
+    )?;
     // Whether the instance's class owns this property descriptor (the 0.751
     // StyleRule cascade checks the descriptor and silently skips the rest;
     // probing every instance raised a member error per TextLabel).
@@ -1794,7 +1798,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(!w.destroyed.contains(&r) && w.d().exists(r))
         })?,
     )?;
-    let style_position = std::cell::Cell::new(None);
+    let style_position = std::rc::Rc::new(std::cell::Cell::new(None));
+    let style_position_for_check = std::rc::Rc::clone(&style_position);
+    g.set(
+        "style_rev_dirty",
+        lua.create_function(move |lua, ()| {
+            let w = world(lua)?;
+            let d = w.d();
+            Ok(style_position_for_check.get() != Some((d.id, d.style_revision)))
+        })?,
+    )?;
     g.set(
         "style_marks",
         lua.create_function(move |lua, roots: Option<Vec<Value>>| {
