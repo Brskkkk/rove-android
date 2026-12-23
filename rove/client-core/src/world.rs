@@ -458,11 +458,11 @@ impl NodeRecord {
         self.name = name.into_value();
     }
 
-    fn parse_in_world<W: IdInternLookup>(
+    fn parse_in_world(
         value: &Value,
         pool: &mut InternPool,
         shared: Option<&SharedPayloadResolver<'_>>,
-        existing_world: Option<&W>,
+        existing_world: Option<&dyn IdInternLookup>,
     ) -> Result<Self, String> {
         let object = value.as_object().ok_or("world node must be an object")?;
         let id = required_str(object.get("id"), "node id")?;
@@ -2413,7 +2413,7 @@ impl WorldStore {
             };
             apply_set_to_record(
                 &mut staged[slot],
-                &self.data,
+                self.data.as_ref(),
                 &mut self.pool,
                 sequence,
                 fields,
@@ -2812,9 +2812,9 @@ impl IdInternLookup for StagedWorld<'_> {
     }
 }
 
-fn apply_set_to_record<'a, W: IdInternLookup>(
+fn apply_set_to_record<'a>(
     changed: &mut NodeRecord,
-    next: &W,
+    next: &dyn IdInternLookup,
     pool: &mut InternPool,
     sequence: u64,
     fields: &'a Map<String, Value>,
@@ -3497,10 +3497,10 @@ fn resolve_name_slot(
     }
 }
 
-fn resolve_parent_slot<W: IdInternLookup>(
+fn resolve_parent_slot(
     value: &Value,
     current_parent: Option<&Arc<str>>,
-    world: Option<&W>,
+    world: Option<&dyn IdInternLookup>,
     pool: &mut InternPool,
 ) -> Result<Slot<Arc<str>>, String> {
     match validate_parent_slot(value)? {

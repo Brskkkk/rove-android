@@ -2760,4 +2760,3 @@ mod tests {
         session.release(reader).unwrap();
     }
 }
-
