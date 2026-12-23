@@ -52,6 +52,13 @@ Mali-T760 GLES 3.2), material params moved to a storage buffer for the
   the deep fix is a two-phase validate-then-apply in
   `rove/client-core/src/world.rs`, still open. Normalizer JSON
   double-materialization likewise remains architectural.
+- Event-delivery dispatch: `deliver()` in `live_remote.rs` no longer calls
+  `rt.dispatch()` per event; `Pending::flush` dispatches once per drain and
+  delivered chunks mark `apply_ordered`'s boundary flush. Frame-rate asks
+  now also vote with `Window.setFrameRate` (API 30+) beside
+  `preferredRefreshRate`. The shader-cache rebuild switch was ported from
+  rustudio-android (`src/android/shader_cache.rs`; View > GPU Driver, or
+  `RUSTUDIO_SHADER_REBUILD=1` in `debug.rustudio.env`).
 
 Sandbox checkouts may reset to `be5dafa` with all branch work showing as
 uncommitted diffs; realign with `git fetch` + `git reset --mixed

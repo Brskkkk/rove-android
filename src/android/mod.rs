@@ -46,6 +46,7 @@ pub mod logs;
 pub mod memory;
 pub mod perf_hint;
 pub mod sensors;
+pub mod shader_cache;
 pub mod storage;
 pub mod system_bars;
 pub mod text_bar;
@@ -179,6 +180,9 @@ pub fn run(app: AndroidApp) {
     // signal there must still leave a report.
     rustudio_core::crash::install();
     export_env();
+    // A queued shader-cache rebuild (View > GPU Driver) clears the caches
+    // now, before any driver loads below.
+    shader_cache::apply_at_start();
     // The session log file (logcat.rs): the lines logged so far go in first.
     logcat::open_session();
     // The motion sensors behind UserInputService (sensors.rs), for the

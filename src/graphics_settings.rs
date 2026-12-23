@@ -65,7 +65,7 @@ impl Editor {
 /// on Mali (src/android/turnip.rs; takes effect at the next start).
 #[cfg(target_os = "android")]
 fn gpu_driver_section(ui: &mut egui::Ui) {
-    use crate::android::turnip;
+    use crate::android::{shader_cache, turnip};
     ui.separator();
     ui.label(RichText::new("Vulkan driver").strong());
     let st = turnip::status();
@@ -77,6 +77,17 @@ fn gpu_driver_section(ui: &mut egui::Ui) {
     let renderer = turnip::renderer();
     if !renderer.is_empty() {
         ui.small(format!("Renderer on: {renderer}."));
+    }
+    let mut rebuild = shader_cache::rebuild_wanted();
+    if ui
+        .checkbox(&mut rebuild, "Rebuild shader caches at the next start")
+        .on_hover_text("Deletes the wgpu pipeline cache and Mesa's disk shader cache so every shader recompiles afresh on this device \u2014 a slower first frame once, then they fill again. For stutter that appeared after a driver update.")
+        .changed()
+    {
+        shader_cache::set_rebuild(rebuild);
+    }
+    if let Some(rebuilt) = shader_cache::note() {
+        ui.small(rebuilt);
     }
     if !(st.available || st.active) {
         return;

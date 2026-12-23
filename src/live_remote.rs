@@ -593,22 +593,22 @@ pub(crate) fn apply_ordered(
                 // Event::read validated that the original tuple exists. Keep
                 // it borrowed until send knows whether a startup queue size
                 // is needed; immediate delivery never serializes it again.
-                Ok(event) => pending.send(game, event, &action["arguments"]),
+                Ok(event) => { pending.send(game, event, &action["arguments"]); deferred = true; }
                 Err(reason) => pending.refuse(reason),
             }
         } else if client_invoke {
             match ClientInvoke::read(action, live, &game.doc) {
-                Ok(invoke) => pending.send_client_invoke(game, invoke, &action["arguments"]),
+                Ok(invoke) => { pending.send_client_invoke(game, invoke, &action["arguments"]); deferred = true; }
                 Err(reason) => pending.refuse(reason),
             }
         } else if animation {
             match AnimationEvent::read(action, live, &game.doc) {
-                Ok(event) => pending.send_animation(game, event),
+                Ok(event) => { pending.send_animation(game, event); deferred = true; }
                 Err(reason) => pending.refuse(reason),
             }
         } else if sound_event {
             match SoundEvent::read(action, live, &game.doc) {
-                Ok(event) => pending.send_sound(game, event),
+                Ok(event) => { pending.send_sound(game, event); deferred = true; }
                 Err(reason) => pending.refuse(reason),
             }
         } else if tool_event {
@@ -616,6 +616,7 @@ pub(crate) fn apply_ordered(
             // with the exact zero-argument Tool event signature.
             if let Some(event) = ToolEvent::read(action, live, &game.doc) {
                 pending.send_tool(game, event);
+                deferred = true;
             }
         } else if emit_event {
             rustudio_core::bench::add("fx_emit_seen", 1.0, 1);
@@ -656,7 +657,7 @@ pub(crate) fn apply_ordered(
             }
         } else if schema_event {
             match SchemaEvent::read(action, live, &game.doc) {
-                Ok(event) => pending.send_schema_event(game, event),
+                Ok(event) => { pending.send_schema_event(game, event); deferred = true; }
                 Err(reason) => pending.refuse(reason),
             }
         } else if invoke_result {
@@ -736,7 +737,9 @@ impl Event {
         }
         rt.deliver_event(self.remote, "OnClientEvent", None, &self.args,
             &|r| rt.has(r).then_some(r));
-        rt.dispatch();
+        // No dispatch here: the caller owns it (apply_ordered flushes once
+        // per chunk; Pending::flush once per drain), so a chunk carrying
+        // many events does not dispatch the thread queue per event.
     }
 }
 
@@ -774,7 +777,6 @@ impl ClientInvoke {
         if !rt.has(self.remote) { return; }
         rt.serve_live_client_invoke(self.remote, self.request_id, &self.args,
             &|r| rt.has(r).then_some(r));
-        rt.dispatch();
     }
 }
 
@@ -806,7 +808,6 @@ impl SchemaEvent {
         if self.name == "ServerApplyDescription" {
             rt.deliver_event(self.target, "ApplyDescriptionFinished", None, &[], &|r| rt.has(r).then_some(r));
         }
-        rt.dispatch();
     }
 }
 
@@ -843,7 +844,6 @@ impl AnimationEvent {
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
         if !rt.has(self.animator) { return; }
         rustudio_engine::anim_replicate::queue_live_combined(&rt.lua, self.animator, self.update.clone());
-        rt.dispatch();
     }
     fn size(&self) -> usize { self.update.id.len() + 64 }
 }
@@ -888,13 +888,11 @@ impl SoundEvent {
             Self::Playing { sound, playing } => {
                 if rt.has(sound) {
                     rt.notify_live_sound_playing(sound, playing);
-                    rt.dispatch();
                 }
             }
             Self::Time { sound, time } => {
                 if rt.has(sound) {
                     rt.notify_live_sound_time(sound, time);
-                    rt.dispatch();
                 }
             }
         }
@@ -914,7 +912,6 @@ impl ToolEvent {
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
         if rt.has(self.tool) {
             rt.fire(self.tool, if self.active { "Activated" } else { "Deactivated" }, vec![]);
-            rt.dispatch();
         }
     }
 }
@@ -1029,6 +1026,9 @@ impl Pending {
                 self.bytes -= event.size();
                 event.deliver(rt);
             }
+            // One dispatch for the whole drained queue (deliveries queue
+            // their invocations; see Event::deliver).
+            rt.dispatch();
         });
     }
 
