@@ -45,6 +45,11 @@ struct MobilePlayer {
     /// Whether we asked the activity to show the soft keyboard for a
     /// focused game TextBox.
     kb_shown: bool,
+    /// Frames since the keyboard was asked up/down (the bridge's show is
+    /// re-asked for a frame or two after a focus change: the Java view
+    /// takes focus asynchronously, and a single ask can land before it
+    /// is ready and be lost).
+    kb_frames: u32,
     android_app: Option<android_activity::AndroidApp>,
 }
 
@@ -72,6 +77,7 @@ impl MobilePlayer {
             last_frame: Instant::now(),
             fullscreen: false,
             kb_shown: false,
+            kb_frames: 0,
             android_app: Some(app),
         }
     }
@@ -388,22 +394,48 @@ impl eframe::App for MobilePlayer {
         if self.join.has_session() || self.game.is_playing() {
             self.in_viewport = true;
         }
-        // The soft keyboard for a focused game TextBox (chat): egui-winit
-        // shows it only for egui fields, never for the engine GUI's focus,
-        // so without this the chat box takes taps but no typing. This is
-        // the fallback path (no Studio IME bridge in the player): key and
-        // text events then arrive through winit like desktop keystrokes.
-        let want_kb = self.in_viewport && self.game.gui.focus.is_some();
-        if want_kb != self.kb_shown {
-            if let Some(app) = &self.android_app {
-                if want_kb {
-                    app.show_soft_input(true);
-                } else {
-                    app.hide_soft_input(true);
+        // The soft keyboard, through the IME bridge (android/ime.rs, the
+        // same Java InputConnection view Studio loads): a focused egui
+        // field (the home screen's) or a game TextBox (chat). Without
+        // the bridge, NativeActivity has no InputConnection at all, so
+        // composed/swiped words never arrived and the chat box took
+        // taps but no typing; the bridge's `before_frame` (raw_input_hook)
+        // turns its operations into TextBox insertions / Text events.
+        // Fallback when the bridge failed to load: the activity's own
+        // show_soft_input (key events only), which still types plain
+        // keys. egui-winit's own showing is left alone: with the bridge
+        // up it also asks, and the editor's keyboard.rs suppresses that
+        // only to stop its flicker on focus moves; here the bridge's
+        // SHOWN flag keeps its own asks from fighting.
+        let textbox = self.in_viewport
+            && self.game.gui.focus.is_some()
+            && crate::android::ime::focused_text(ui.ctx()).is_none();
+        let want_kb = textbox || crate::android::ime::focused_text(ui.ctx()).is_some();
+        if want_kb != self.kb_shown || (want_kb && self.kb_frames < 3) {
+            let bridged = if want_kb {
+                crate::android::ime::show()
+            } else {
+                crate::android::ime::hide()
+            };
+            if !bridged {
+                if let Some(app) = &self.android_app {
+                    if want_kb {
+                        app.show_soft_input(true);
+                    } else {
+                        app.hide_soft_input(true);
+                    }
                 }
             }
-            self.kb_shown = want_kb;
+            if want_kb != self.kb_shown {
+                self.kb_shown = want_kb;
+                self.kb_frames = 0;
+            } else {
+                self.kb_frames += 1;
+            }
         }
+        // End of the frame's keyboard bookkeeping: the bridge's text
+        // sync (its session mirror follows the focused field/TextBox).
+        crate::android::ime::end_frame(ui.ctx(), textbox);
         if self.in_viewport {
             self.show_viewport(ui);
         } else {
@@ -420,6 +452,9 @@ impl eframe::App for MobilePlayer {
         // frame laid out -- frame_no has not advanced yet.
         self.game.touch.set_enabled(self.in_viewport, raw);
         self.game.touch.filter(ctx, raw, self.game.frame_no);
+        // What the soft keyboard typed (the IME bridge): composed text
+        // as TextBox insertions, held-back key characters resolved.
+        crate::android::ime::before_frame(ctx, raw);
         // Feed the existing Player/Game input path so touch gestures over the
         // viewport retain the same behavior as the standalone player.
         if self.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
@@ -455,6 +490,11 @@ fn init_android_dirs(app: &android_activity::AndroidApp) {
 
 /// Start eframe on android-activity's NativeActivity owned by the app crate.
 pub fn run(app: android_activity::AndroidApp) {
+    // The JNI helpers' handle and the IME bridge's view: both need the
+    // activity before anything else draws (the bridge logs and falls
+    // back to key-event typing if its dex fails to load).
+    crate::android::set_app(app.clone());
+    crate::android::ime::install();
     init_android_dirs(&app);
     rustudio_core::load_trace::init();
     let _ = rustudio_engine::runtime::process_start();

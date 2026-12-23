@@ -50,3 +50,8 @@ eframe = { version = "0.36", default-features = false, features = ["wgpu", "defa
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus"] }
+
+# The IME bridge's JNI helpers (src/android/mod.rs). Android only:
+# the module is compiled solely for the player APK.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
