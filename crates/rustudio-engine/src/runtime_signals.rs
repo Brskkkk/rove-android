@@ -323,13 +323,13 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     let key = (r, name.to_string());
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let funcs: Vec<(Function, u8)> = s
+        let funcs: Vec<(Function, u8, Option<Ref>)> = s
             .conns
             .get(&key)
             .map(|v| {
                 v.iter()
                     .filter(|c| c.id <= seq && ((c.ident >= super::security::CORE) == core_only))
-                    .map(|c| (c.func.clone(), c.ident))
+                    .map(|c| (c.func.clone(), c.ident, c.actor))
                     .collect()
             })
             .unwrap_or_default();
@@ -354,9 +354,12 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     if removed {
         super::prune_layout_listener(lua, key.0);
     }
-    for (f, ident) in funcs {
+    for (f, ident, actor) in funcs {
         let th = domains::assets_cloud::scene::create_thread(lua, f.clone())
-            .inspect(|th| super::security::set(th, ident));
+            .inspect(|th| {
+                super::security::set(th, ident);
+                super::bind_thread_actor(lua, th, actor);
+            });
         match th {
             Ok(th) => resume(lua, &th, args.to_vec()),
             Err(e) => report(lua, &e),
@@ -371,15 +374,15 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
 fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let mut funcs: Vec<(Function, u8)> = s
+        let mut funcs: Vec<(Function, u8, Option<Ref>)> = s
             .conns
             .get(key)
-            .map(|v| v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident)).collect())
+            .map(|v| v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.actor)).collect())
             .unwrap_or_default();
         let mut removed = s.remove_connections(key, false, |c| c.once && c.id <= seq);
         if let Some((cutoff, v)) = s.destroyed_events.get(key) {
             if seq <= *cutoff {
-                funcs.extend(v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident)));
+                funcs.extend(v.iter().filter(|c| c.id <= seq).map(|c| (c.func.clone(), c.ident, c.actor)));
                 s.remove_connections(key, true, |c| c.once && c.id <= seq);
             }
         }
@@ -403,10 +406,13 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
     if world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
         funcs.reverse();
     }
-    for (f, ident) in funcs {
+    for (f, ident, actor) in funcs {
         // A handler runs at its connector's identity, not the firer's.
         let th = domains::assets_cloud::scene::create_thread(lua, f.clone())
-            .inspect(|th| super::security::set(th, ident));
+            .inspect(|th| {
+                super::security::set(th, ident);
+                super::bind_thread_actor(lua, th, actor);
+            });
         match th {
             Ok(th) if rustudio_core::bench::lua_prof_on() => rustudio_core::bench::lua_timed(
                 f.to_pointer() as usize ^ name_key(&key.1),

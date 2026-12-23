@@ -9,12 +9,55 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     error::Error,
     fmt,
     mem::size_of,
     ops::{Deref, DerefMut},
     sync::{Arc, OnceLock},
 };
+
+/// Compact per-receipt pre-state snapshot containing only the sequence, node
+/// count, and class names of instances touched by a delta. Unlike holding a
+/// `WorldView`, this does not retain `Arc<WorldData>`, so `WorldStore` stays
+/// uniquely owned (`Arc::strong_count == 1`) across packet `131` commits.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreReceiptSnapshot {
+    pub sequence: u64,
+    pub node_count: usize,
+    pub classes: HashMap<Box<str>, Arc<str>>,
+}
+
+fn capture_pre_receipt(world: Option<&WorldStore>, compact: &Value) -> Arc<PreReceiptSnapshot> {
+    let Some(world) = world else {
+        return Arc::new(PreReceiptSnapshot::default());
+    };
+    let sequence = world.sequence();
+    let node_count = world.len();
+    let mut classes = HashMap::new();
+    if node_count > 0 {
+        if let Some(actions) = compact.get("actions").and_then(Value::as_array) {
+            for action in actions {
+                let Some(obj) = action.as_object() else { continue };
+                let id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| obj.get("node").and_then(|n| n.get("id")).and_then(Value::as_str));
+                let Some(id) = id else { continue };
+                if !classes.contains_key(id) {
+                    if let Some(cls) = world.class_name_arc(id) {
+                        classes.insert(Box::from(id), cls);
+                    }
+                }
+            }
+        }
+    }
+    Arc::new(PreReceiptSnapshot {
+        sequence,
+        node_count,
+        classes,
+    })
+}
 
 /// Immutable journal delta. Shared binary values stay in their canonical
 /// payloads until an eager JSON consumer actually asks for them. Dereferencing
@@ -24,6 +67,7 @@ pub struct SessionDelta {
     compact: Value,
     shared: Vec<crate::packed_properties::CompactSharedProperty>,
     creates: Vec<crate::packed_properties::CompactCreatedProperties>,
+    pre_receipt: Option<Arc<PreReceiptSnapshot>>,
     eager: OnceLock<Value>,
 }
 
@@ -33,12 +77,21 @@ impl From<Value> for SessionDelta {
             compact,
             shared: Vec::new(),
             creates: Vec::new(),
+            pre_receipt: None,
             eager: OnceLock::new(),
         }
     }
 }
 
 impl SessionDelta {
+    pub fn has_pre_receipt(&self) -> bool {
+        self.pre_receipt.is_some()
+    }
+
+    pub(crate) fn pre_receipt(&self) -> Option<&PreReceiptSnapshot> {
+        self.pre_receipt.as_deref()
+    }
+
     pub(crate) fn compact(&self) -> &Value {
         &self.compact
     }
@@ -425,10 +478,13 @@ impl SessionCore {
             .checked_add(1)
             .ok_or(SessionError::SequenceExhausted)?;
         let world_sequence = staged_world.sequence();
+        let pre_receipt = capture_pre_receipt(self.world.as_ref(), &globals.world_delta);
+        let mut world_delta: SessionDelta = std::mem::take(&mut globals.world_delta).into();
+        world_delta.pre_receipt = Some(pre_receipt);
         let record = Arc::new(SessionRecord {
             packet_kind: PACKET_GLOBALS,
             world_sequence,
-            world_delta: std::mem::take(&mut globals.world_delta).into(),
+            world_delta,
             events: Vec::new(),
             pings: Vec::new(),
             tags: Vec::new(),
@@ -575,6 +631,8 @@ impl SessionCore {
             .get("sequence")
             .and_then(Value::as_u64)
             .unwrap_or(prev_world_sequence);
+        let pre_receipt = (kind != PACKET_INSTANCE_STATE)
+            .then(|| capture_pre_receipt(self.world.as_ref(), &compact_delta));
         let record = Arc::new(SessionRecord {
             packet_kind: kind,
             world_sequence,
@@ -582,6 +640,7 @@ impl SessionCore {
                 compact: compact_delta,
                 shared,
                 creates,
+                pre_receipt,
                 eager: OnceLock::new(),
             },
             events,

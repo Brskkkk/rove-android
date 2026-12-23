@@ -71,6 +71,43 @@ fn build_transform_flags(index: &ClassPropertyTypeIndex) -> Arc<HashMap<String, 
     Arc::new(flags_map)
 }
 
+trait PreReceiptLookup {
+    fn sequence(&self) -> u64;
+    fn node_count(&self) -> usize;
+    fn contains(&self, id: &str) -> bool;
+    fn class_name(&self, id: &str) -> Option<&str>;
+}
+
+impl PreReceiptLookup for WorldView {
+    fn sequence(&self) -> u64 {
+        WorldView::sequence(self)
+    }
+    fn node_count(&self) -> usize {
+        WorldView::node_count(self)
+    }
+    fn contains(&self, id: &str) -> bool {
+        WorldView::contains(self, id)
+    }
+    fn class_name(&self, id: &str) -> Option<&str> {
+        WorldView::class_name(self, id)
+    }
+}
+
+impl PreReceiptLookup for crate::session::PreReceiptSnapshot {
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    fn node_count(&self) -> usize {
+        self.node_count
+    }
+    fn contains(&self, id: &str) -> bool {
+        self.classes.contains_key(id)
+    }
+    fn class_name(&self, id: &str) -> Option<&str> {
+        self.classes.get(id).map(Arc::as_ref)
+    }
+}
+
 impl RuntimeDeltaNormalizer {
     /// Build a shareable `Arc<ClassPropertyTypeIndex>` once from a validated schema.
     pub fn build_class_property_types(schema: &Schema) -> Result<Arc<ClassPropertyTypeIndex>, String> {
@@ -269,6 +306,21 @@ impl RuntimeDeltaNormalizer {
         )
     }
 
+    /// Normalize a committed record using the lightweight `PreReceiptSnapshot`
+    /// captured onto `SessionDelta` before `WorldStore` mutated in place.
+    pub fn normalize_worker_from_record(
+        &mut self,
+        record: &SessionRecord,
+        initial_replication_complete: bool,
+    ) -> Result<NormalizedWorkerDelta, String> {
+        if let Some(pre) = record.world_delta.pre_receipt() {
+            self.normalize_worker_record(pre, None, record, initial_replication_complete, false)
+        } else {
+            let empty = crate::session::PreReceiptSnapshot::default();
+            self.normalize_worker_record(&empty, None, record, initial_replication_complete, false)
+        }
+    }
+
     /// Normalize a pure-`set` record (such as an ISR 161 movement packet)
     /// against the post-receipt view. Because `set` actions never change an
     /// instance's class name or destroy/create nodes, the caller does not have
@@ -351,9 +403,9 @@ impl RuntimeDeltaNormalizer {
         })
     }
 
-    fn normalize_worker_record(
+    fn normalize_worker_record<P: PreReceiptLookup>(
         &mut self,
-        pre_receipt_view: &WorldView,
+        pre_receipt_view: &P,
         post_receipt_view: Option<&WorldView>,
         record: &SessionRecord,
         initial_replication_complete: bool,
@@ -2708,3 +2760,4 @@ mod tests {
         session.release(reader).unwrap();
     }
 }
+

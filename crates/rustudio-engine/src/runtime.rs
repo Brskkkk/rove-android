@@ -586,6 +586,8 @@ struct Conn {
     once: bool,
     /// The connecting thread's identity: handlers run at it (security.rs).
     ident: u8,
+    /// Inherited Actor context (`ExtraSpace->actor` in 0.751) captured at connect time.
+    actor: Option<Ref>,
 }
 
 /// Maximum pre-connect invocations buffered per `(RemoteEvent, event)` before
@@ -6792,8 +6794,9 @@ fn call_method_routed(
 
 /// Lua side of the runtime: everything that yields, plus the signal type.
 const PRELUDE: &str = r##"
-local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex = ...
+local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, thread_actor = ...
 local yield, running = coroutine.yield, coroutine.running
+local actor_desync = setmetatable({}, { __mode = "k" })
 
 -- Engine calls return (ok, ...) and errors are rethrown here without a
 -- position, like Roblox's own: pcall gets "X is not a valid member of …"
@@ -6835,28 +6838,46 @@ end
 function Signal:Connect(fn) return connect(self, fn, false) end
 function Signal:Once(fn) return connect(self, fn, true) end
 Signal.connect = Signal.Connect
--- The calling script (level 3: past this function and the named C method
--- function, cmeta) must sit under an Actor; checked before anything else.
+-- ExtraSpace->actor resolution (0.751 0x101458114): check the active
+-- coroutine's bound Actor first (inherited across require, task.spawn/defer/
+-- delay, and signal connections), then fall back to the call stack.
 local getfenv, rawget_, typeof_ = getfenv, rawget, typeof
-local function under_actor()
-    -- The thread's Actor, not the lexical script's: a ModuleScript required
-    -- by an Actor-rooted Script runs its functions on that Script's stack,
-    -- and Roblox accepts the connection (the check is on the calling
-    -- thread's Actor). Walk the stack for any Actor-rooted frame.
-    for level = 3, 16 do
+local function actor_of_instance(inst)
+    if typeof_(inst) ~= "Instance" then return nil end
+    local ok, a = pcall(function() return inst:FindFirstAncestorWhichIsA("Actor") end)
+    return ok and a or nil
+end
+local function current_actor()
+    local bound = thread_actor[running()]
+    if bound ~= nil then
+        if bound == false then return nil end
+        return bound
+    end
+    for level = 2, 64 do
         local ok, env = pcall(getfenv, level)
         if not ok then break end
-        local s = type(env) == "table" and env.script
-        if typeof_(s) == "Instance" then
-            local ok2, a = pcall(function() return s:FindFirstAncestorWhichIsA("Actor") end)
-            if ok2 and a ~= nil then return true end
+        if type(env) == "table" then
+            local s = rawget_(env, "script")
+            local a = actor_of_instance(s)
+            if a ~= nil then return a end
         end
     end
-    return false
+    return nil
 end
 function Signal:ConnectParallel(fn)
-    if not under_actor() then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
+    if current_actor() == nil then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
     return connect(self, fn, false)
+end
+if type(task) == "table" then
+    function task.desynchronize()
+        if current_actor() == nil then
+            error("task.desynchronize() can only be called from inside an Actor", 0)
+        end
+        actor_desync[running()] = true
+    end
+    function task.synchronize()
+        actor_desync[running()] = nil
+    end
 end
 function Signal:Wait()
     gate(self, "wait")
@@ -6991,10 +7012,17 @@ local function require_impl(m, script)
         error("Attempted to call require with invalid argument(s).", 0)
     end
     local ident = rs_identity()
-    local loaded, loading = loaded_by[ident], loading_by[ident]
+    local mod_actor = actor_of_instance(m) or current_actor()
+    local scope_key = mod_actor or false
+    local loaded_scopes, loading_scopes = loaded_by[ident], loading_by[ident]
+    if not loaded_scopes then
+        loaded_scopes, loading_scopes = {}, {}
+        loaded_by[ident], loading_by[ident] = loaded_scopes, loading_scopes
+    end
+    local loaded, loading = loaded_scopes[scope_key], loading_scopes[scope_key]
     if not loaded then
         loaded, loading = {}, {}
-        loaded_by[ident], loading_by[ident] = loaded, loading
+        loaded_scopes[scope_key], loading_scopes[scope_key] = loaded, loading
     end
     local v = loaded[m]
     if v == FAILED then error("Requested module experienced an error while loading", 0) end
@@ -7017,11 +7045,17 @@ local function require_impl(m, script)
         error(f, 0)
     end
     local memoryCategory = __ac_scene_mem_begin(m)
+    local th = running()
+    local prev_actor = thread_actor[th]
+    if mod_actor ~= nil then
+        thread_actor[th] = mod_actor
+    end
     local mod_tb = nil
     local res = table.pack(xpcall(f, function(err)
         mod_tb = debug.traceback(nil, 2)
         return err
     end))
+    thread_actor[th] = prev_actor
     __ac_scene_mem_restore(memoryCategory)
     loading[m] = nil
     local ok, r = res[1], res[2]
@@ -7241,10 +7275,78 @@ fn callback_origin(e: &mlua::Error) -> Option<(String, u32)> {
     None
 }
 
+fn actor_ancestor(lua: &Lua, r: Ref) -> Option<Ref> {
+    let w = world(lua).ok()?;
+    let d = w.d();
+    let mut cur = r;
+    while let Some(inst) = d.dom.get_by_ref(cur) {
+        let p = inst.parent();
+        if p.is_none() {
+            break;
+        }
+        if d.class_of(p).is_some_and(|c| doc::is_a(c.as_str(), "Actor")) {
+            return Some(p);
+        }
+        cur = p;
+    }
+    None
+}
+
+fn current_actor_ref(lua: &Lua, fallback_script: Option<Ref>) -> Option<Ref> {
+    if let Ok(tbl) = lua.named_registry_value::<Table>("rustudio_thread_actor") {
+        let cur = lua.current_thread();
+        if let Ok(Value::UserData(ud)) = tbl.raw_get::<Value>(cur) {
+            if let Ok(inst) = ud.borrow::<LInst>() {
+                if !inst.0.is_none() {
+                    return Some(inst.0);
+                }
+            }
+        }
+    }
+    if let Some(script) = fallback_script {
+        if let Some(actor) = actor_ancestor(lua, script) {
+            return Some(actor);
+        }
+    }
+    let th_ptr = lua.current_thread().to_pointer() as usize;
+    domains::assets_cloud::scene::thread_script(lua, th_ptr)
+        .and_then(|script| actor_ancestor(lua, script))
+}
+
+pub(crate) fn bind_thread_actor(lua: &Lua, target: &Thread, actor: Option<Ref>) {
+    let Some(actor) = actor else { return };
+    if actor.is_none() {
+        return;
+    }
+    let Ok(tbl) = lua.named_registry_value::<Table>("rustudio_thread_actor") else { return };
+    if let Ok(v) = opt_ref_value(lua, Some(actor)) {
+        let _ = tbl.raw_set(target.clone(), v);
+    }
+}
+
+fn propagate_thread_actor(lua: &Lua, target: &Thread, fallback_script: Option<Ref>) {
+    if let Ok(tbl) = lua.named_registry_value::<Table>("rustudio_thread_actor") {
+        if let Ok(existing) = tbl.raw_get::<Value>(target.clone()) {
+            if !existing.is_nil() {
+                return;
+            }
+        }
+    }
+    bind_thread_actor(lua, target, current_actor_ref(lua, fallback_script));
+}
+
 fn thread_arg(lua: &Lua, v: Option<Value>, what: &str) -> mlua::Result<Thread> {
     match v {
-        Some(Value::Function(f)) => domains::assets_cloud::scene::create_thread(lua,f),
-        Some(Value::Thread(t)) => Ok(t),
+        Some(Value::Function(f)) => {
+            let owner = script_of_function(&f);
+            let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+            propagate_thread_actor(lua, &th, owner);
+            Ok(th)
+        }
+        Some(Value::Thread(t)) => {
+            propagate_thread_actor(lua, &t, None);
+            Ok(t)
+        }
         _ => Err(rt_err(format!("{what} expects a function or thread"))),
     }
 }
@@ -7529,7 +7631,9 @@ impl Runtime {
         g.set(
             "spawn",
             lua.create_function(|lua, f: Function| {
+                let owner = script_of_function(&f);
                 let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+                propagate_thread_actor(lua, &th, owner);
                 let now = world(lua)?.time;
                 sched(lua)?.schedule(now, 0.0, th, Some(Vec::new()), true);
                 Ok(())
@@ -7538,7 +7642,9 @@ impl Runtime {
         g.set(
             "delay",
             lua.create_function(|lua, (t, f): (f64, Function)| {
-                let th = domains::assets_cloud::scene::create_thread(lua,f)?;
+                let owner = script_of_function(&f);
+                let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+                propagate_thread_actor(lua, &th, owner);
                 let now = world(lua)?.time;
                 sched(lua)?.schedule(now, t, th, Some(Vec::new()), true);
                 Ok(())
@@ -7685,7 +7791,8 @@ impl Runtime {
                     let list = s.conns.entry(key.clone()).or_default();
                     let first = list.is_empty();
                     let owner = script_of_function(&f);
-                    list.push(Conn { id, func: f, owner, once, ident: security::current(lua) });
+                    let actor = current_actor_ref(lua, owner);
+                    list.push(Conn { id, func: f, owner, once, ident: security::current(lua), actor });
                     s.note_connection(&key, owner);
                     if first {
                         s.note_name(inst.0, &name);
@@ -7758,6 +7865,11 @@ impl Runtime {
         lua.set_named_registry_value("rs_output", rs_output.clone())?;
         let (rs_index_raw, rs_newindex_raw) = (rs_index.clone(), rs_newindex.clone());
         security::install_globals(lua)?;
+        let thread_actor = lua.create_table()?;
+        let thread_actor_mt = lua.create_table()?;
+        thread_actor_mt.set("__mode", "k")?;
+        thread_actor.set_metatable(Some(thread_actor_mt))?;
+        lua.set_named_registry_value("rustudio_thread_actor", thread_actor.clone())?;
         let (inst_index, inst_newindex, wrap): (Function, Function, Function) =
             lua.load(PRELUDE).set_name("=rustudio.prelude").call((
                 rs_wait,
@@ -7767,6 +7879,7 @@ impl Runtime {
                 rs_load_module,
                 rs_index,
                 rs_newindex,
+                thread_actor,
             ))?;
         // Roblox's are C functions, and Adonis checks (crates/rustudio-engine/src/cmeta.rs); the
         // prelude's Lua shims stay for anything that calls them directly.

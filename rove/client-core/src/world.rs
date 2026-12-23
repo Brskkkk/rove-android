@@ -458,11 +458,11 @@ impl NodeRecord {
         self.name = name.into_value();
     }
 
-    fn parse_in_world(
+    fn parse_in_world<W: IdInternLookup>(
         value: &Value,
         pool: &mut InternPool,
         shared: Option<&SharedPayloadResolver<'_>>,
-        existing_world: Option<&WorldData>,
+        existing_world: Option<&W>,
     ) -> Result<Self, String> {
         let object = value.as_object().ok_or("world node must be an object")?;
         let id = required_str(object.get("id"), "node id")?;
@@ -535,8 +535,8 @@ impl NodeRecord {
             Slot::Missing => Slot::Missing,
             Slot::Null => Slot::Null,
             Slot::Value(s) => {
-                if let Some(parent_node) = existing_world.and_then(|world| world.get(s)) {
-                    Slot::Value(Arc::clone(&parent_node.id))
+                if let Some(parent_id) = existing_world.and_then(|world| world.get_id_arc(s)) {
+                    Slot::Value(parent_id)
                 } else {
                     Slot::Value(pool.get(s))
                 }
@@ -1632,8 +1632,18 @@ impl WorldStore {
             return Err("world delta sequence moved backwards".into());
         }
 
-        // Stage in a shallow COW copy. No mutation reaches `self` until every
-        // action validates, so malformed packets cannot leave partial state.
+        if Arc::strong_count(&self.data) == 1 {
+            return self.apply_delta_in_place_staged(
+                target_sequence,
+                actions,
+                shared,
+                compact_properties,
+                created_properties,
+            );
+        }
+
+        // Stage in a shallow COW copy when `self.data` is shared with a live
+        // WorldView. No mutation reaches `self` until every action validates.
         let mut next = self.data.as_ref().clone();
         let mut next_pending: Option<PendingSets> = None;
         let mut compact_by_action = HashMap::with_capacity(compact_properties.len());
@@ -1964,6 +1974,369 @@ impl WorldStore {
         Ok(())
     }
 
+    /// Two-phase atomic in-place delta path used when `self.data` is uniquely
+    /// owned (`Arc::strong_count == 1`). Phase 1 validates every action and
+    /// stages only touched `NodeRecord`s without cloning `WorldData`, its 2048
+    /// shards, or `ReceiptOrder`; Phase 2 commits infallibly in place.
+    fn apply_delta_in_place_staged(
+        &mut self,
+        target_sequence: u64,
+        actions: &[Value],
+        shared: Option<&SharedPayloadResolver<'_>>,
+        compact_properties: &[CompactSharedProperty],
+        created_properties: &[CompactCreatedProperties],
+    ) -> Result<(), String> {
+        let mut staged = StagedWorld::new(&self.data);
+        let mut next_pending: Option<PendingSets> = None;
+        let mut compact_by_action = HashMap::with_capacity(compact_properties.len());
+        for binding in compact_properties {
+            if compact_by_action
+                .insert(
+                    (binding.action_index, binding.property.as_str()),
+                    (Arc::clone(&binding.payload), binding.force_bytes),
+                )
+                .is_some()
+            {
+                return Err("duplicate compact shared-property binding".into());
+            }
+        }
+        let mut creates = HashMap::with_capacity(created_properties.len());
+        for binding in created_properties {
+            if creates.insert(binding.action_index, binding).is_some() {
+                return Err("duplicate compact create binding".into());
+            }
+        }
+        let mut ops = Vec::with_capacity(actions.len());
+        let mut last_action_sequence = self.data.sequence;
+        let mut removed_any = false;
+        for (action_index, action) in actions.iter().enumerate() {
+            let object = action
+                .as_object()
+                .ok_or("world delta action must be an object")?;
+            let sequence = object
+                .get("sequence")
+                .and_then(Value::as_u64)
+                .ok_or("world delta action sequence must be an unsigned integer")?;
+            if sequence <= self.data.sequence {
+                compact_by_action.retain(|(index, _), _| *index != action_index);
+                creates.remove(&action_index);
+                continue;
+            }
+            if sequence <= last_action_sequence || sequence > target_sequence {
+                return Err(
+                    "world delta action sequence is unordered or beyond its envelope".into(),
+                );
+            }
+            last_action_sequence = sequence;
+            let kind = object
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or("world delta action kind must be a string")?;
+            match kind {
+                "create" => {
+                    let node_value = object.get("node").ok_or("create action node is missing")?;
+                    let mut node = NodeRecord::parse_in_world(
+                        node_value,
+                        &mut self.pool,
+                        shared,
+                        Some(&staged),
+                    )?;
+                    if let Some(binding) = creates.remove(&action_index) {
+                        let headers = node_value
+                            .get("properties")
+                            .and_then(Value::as_object)
+                            .ok_or("compact create properties header must be an object")?;
+                        for (key, value) in headers {
+                            if binding.properties.get(key).as_ref() != Some(value) {
+                                return Err(
+                                    "compact create property header differs from backing".into(),
+                                );
+                            }
+                        }
+                        node.properties = if crate::lightweight::enabled() {
+                            binding
+                                .properties
+                                .filter_retained(|key| !crate::lightweight::omitted(key))?
+                        } else {
+                            binding.properties.as_ref().clone()
+                        };
+                        node.set_flags((node.flags() | PROPERTIES_PRESENT) & !PROPERTIES_NULL);
+                    }
+                    if let Some(properties) =
+                        node_value.get("properties").and_then(Value::as_object)
+                    {
+                        let mut shared_values = Vec::new();
+                        for property in properties.keys() {
+                            if let Some((payload, force_bytes)) =
+                                compact_by_action.remove(&(action_index, property.as_str()))
+                            {
+                                if crate::lightweight::omitted(property) {
+                                    continue;
+                                }
+                                shared_values.push(SharedPropertyValue {
+                                    key: intern_property_key(property),
+                                    payload,
+                                    force_bytes,
+                                });
+                            }
+                        }
+                        node.set_shared_properties(shared_values)?;
+                    }
+                    node.set_created_sequence(sequence)?;
+                    if let Some(value) = object.get("id") {
+                        let id = required_str(Some(value), "create id")?;
+                        if node.id.as_ref() != id {
+                            return Err("create action id differs from node id".into());
+                        }
+                    }
+                    let existing_present = if let Some(existing) = staged.get(&node.id) {
+                        if existing.class_name != node.class_name {
+                            return Err(format!("replicated instance {:?} changed class", node.id));
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    let attributes = crate::received_attributes::creation(
+                        node.property("AttributesReplicate").as_ref(),
+                        !existing_present
+                            && node_value.get("attributes_known").is_none()
+                            && node_value["received_creation_complete"] == Value::Bool(true),
+                    );
+                    let tags = crate::received_tags::creation(
+                        node.property("Tags").as_ref(),
+                        !existing_present
+                            && node_value.get("collection_tags_known").is_none()
+                            && node_value.get("collection_tags").is_none()
+                            && node_value["received_creation_complete"] == Value::Bool(true),
+                    );
+                    if !attributes.is_empty() || !tags.is_empty() {
+                        let mut metadata = node.metadata.unpack();
+                        metadata.extend(attributes);
+                        metadata.extend(tags);
+                        node.metadata = PackedMetadata::new(&metadata)?;
+                    }
+                    let node_id = Arc::clone(&node.id);
+                    staged.insert(node.clone());
+                    if staged.node_count > MAX_NODES {
+                        return Err("world delta exceeds 400000 nodes".into());
+                    }
+                    ops.push(StagedOp::Insert(node));
+                    let has_pending = next_pending
+                        .as_ref()
+                        .unwrap_or_else(|| self.pending_sets.as_ref())
+                        .contains(&node_id);
+                    if has_pending {
+                        let pending = next_pending
+                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
+                        if let Some(entries) = pending.take(&node_id) {
+                            if let Some(mut changed) = staged.get(&node_id).cloned() {
+                                for chunk in &entries.chunks {
+                                    for entry in chunk.iter() {
+                                        apply_set_to_record(
+                                            &mut changed,
+                                            &staged,
+                                            &mut self.pool,
+                                            entry.sequence,
+                                            &entry.fields,
+                                            shared,
+                                            &mut |key| {
+                                                find_shared_field(&entry.shared_fields, key)
+                                            },
+                                            entry.attribute_snapshot.as_ref(),
+                                            entry.tag_snapshot.as_ref(),
+                                        )?;
+                                    }
+                                }
+                                staged.replace_record(changed.clone());
+                                ops.push(StagedOp::Replace(changed));
+                            }
+                        }
+                    }
+                }
+                "set" => {
+                    let id = required_str(object.get("id"), "set id")?;
+                    let fields = object
+                        .get("fields")
+                        .and_then(Value::as_object)
+                        .ok_or("set action fields must be an object")?;
+                    let Some(mut changed) = staged.get(id).cloned() else {
+                        let attribute_snapshot = validate_optional_object_snapshot(
+                            object.get("attribute_snapshot"),
+                            "attribute snapshot must be an object",
+                        )?;
+                        let tag_snapshot = validate_optional_object_snapshot(
+                            object.get("tag_snapshot"),
+                            "tag snapshot must be an object",
+                        )?;
+                        let mut pending_fields = Map::new();
+                        let mut shared_fields = Vec::new();
+                        for (key, value) in fields {
+                            if crate::lightweight::omitted(key) {
+                                compact_by_action.remove(&(action_index, key.as_str()));
+                                continue;
+                            }
+                            let stored_value = match key.as_str() {
+                                "Parent" => {
+                                    validate_parent_slot(value)?;
+                                    value.clone()
+                                }
+                                "Name" => {
+                                    validate_name_slot(value)?;
+                                    value.clone()
+                                }
+                                _ => {
+                                    if let Some((payload, force_bytes)) =
+                                        compact_by_action.remove(&(action_index, key.as_str()))
+                                    {
+                                        shared_fields.push(SharedPropertyValue {
+                                            key: intern_property_key(key),
+                                            payload,
+                                            force_bytes,
+                                        });
+                                        Value::Null
+                                    } else if let Some(resolved) = shared.and_then(|resolver| {
+                                        crate::packed_properties::resolve_shared_property(
+                                            key, value, resolver,
+                                        )
+                                    }) {
+                                        shared_fields.push(resolved);
+                                        Value::Null
+                                    } else {
+                                        value.clone()
+                                    }
+                                }
+                            };
+                            pending_fields.insert(key.clone(), stored_value);
+                        }
+                        PackedProperties::validate_map(&pending_fields)?;
+                        if pending_fields.is_empty()
+                            && attribute_snapshot.is_none()
+                            && tag_snapshot.is_none()
+                        {
+                            continue;
+                        }
+                        let pending = next_pending
+                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
+                        pending.push(
+                            id,
+                            sequence,
+                            pending_fields,
+                            shared_fields,
+                            attribute_snapshot,
+                            tag_snapshot,
+                        );
+                        continue;
+                    };
+                    apply_set_to_record(
+                        &mut changed,
+                        &staged,
+                        &mut self.pool,
+                        sequence,
+                        fields,
+                        shared,
+                        &mut |key| compact_by_action.remove(&(action_index, key)),
+                        object.get("attribute_snapshot"),
+                        object.get("tag_snapshot"),
+                    )?;
+                    staged.replace_record(changed.clone());
+                    ops.push(StagedOp::Replace(changed));
+                }
+                "remove" => {
+                    let id = required_str(object.get("id"), "remove id")?;
+                    let has_pending = next_pending
+                        .as_ref()
+                        .unwrap_or_else(|| self.pending_sets.as_ref())
+                        .contains(id);
+                    if has_pending {
+                        let pending = next_pending
+                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
+                        pending.remove_id(id);
+                    }
+                    if staged.get(id).is_some() {
+                        staged.remove_subtree(id);
+                        ops.push(StagedOp::RemoveSubtree(Box::from(id)));
+                        removed_any = true;
+                    }
+                }
+                "attribute" => {
+                    let id = required_str(object.get("id"), "attribute id")?;
+                    let update = object
+                        .get("attribute_update")
+                        .and_then(Value::as_object)
+                        .ok_or("attribute update must be an object")?;
+                    let name = required_string(update.get("name"), "attribute name")?;
+                    let known = update
+                        .get("known")
+                        .and_then(Value::as_bool)
+                        .ok_or("attribute known flag must be a boolean")?;
+                    if let Some(mut changed) = staged.get(id).cloned() {
+                        let mut metadata = changed.metadata.unpack();
+                        let mut attributes = metadata
+                            .get("attributes")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        let was_known = metadata
+                            .get("attributes_known")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if known {
+                            let value = update.get("value").ok_or("known attribute lacks value")?;
+                            if value.is_null() && was_known {
+                                attributes.remove(&name);
+                            } else {
+                                attributes.insert(name, value.clone());
+                            }
+                        } else {
+                            attributes.remove(&name);
+                        }
+                        metadata.insert("attributes".into(), Value::Object(attributes));
+                        metadata.insert("attributes_known".into(), Value::Bool(was_known && known));
+                        changed.metadata = PackedMetadata::new(&metadata)?;
+                        staged.replace_record(changed.clone());
+                        ops.push(StagedOp::Replace(changed));
+                    }
+                }
+                "event" => {
+                    if staged.events_len() >= MAX_PENDING_EVENTS {
+                        return Err("pending world event queue is full".into());
+                    }
+                    staged.extra_events += 1;
+                    ops.push(StagedOp::Event(Arc::new(action.clone())));
+                }
+                _ => return Err(format!("unsupported world delta action kind {kind:?}")),
+            }
+        }
+        if !compact_by_action.is_empty() {
+            return Err("compact shared-property binding did not match an action field".into());
+        }
+        if !creates.is_empty() {
+            return Err("compact create binding did not match an action".into());
+        }
+
+        // Phase 2: all validation succeeded; mutate `self.data` in place.
+        let data = Arc::get_mut(&mut self.data)
+            .expect("unique WorldData verified before staged delta");
+        for op in ops {
+            match op {
+                StagedOp::Insert(node) => data.insert(node),
+                StagedOp::Replace(record) => data.replace_record(record),
+                StagedOp::RemoveSubtree(id) => remove_subtree(data, &id),
+                StagedOp::Event(ev) => Arc::make_mut(&mut data.events).push(ev),
+            }
+        }
+        if removed_any {
+            data.compact_if_sparse();
+        }
+        data.sequence = target_sequence;
+        if let Some(pending) = next_pending {
+            self.pending_sets = Arc::new(pending);
+        }
+        self.prune_interns();
+        Ok(())
+    }
+
     /// Fast in-place path for validated pure-`set` instance-state (161) deltas
     /// when `self.data` is uniquely owned (`Arc::strong_count == 1`).
     ///
@@ -2084,6 +2457,9 @@ impl WorldStore {
     }
     pub fn len(&self) -> usize {
         self.data.node_count
+    }
+    pub(crate) fn class_name_arc(&self, id: &str) -> Option<Arc<str>> {
+        self.data.get(id).map(|node| Arc::clone(&node.class_name))
     }
     pub fn is_empty(&self) -> bool {
         self.data.node_count == 0
@@ -2311,9 +2687,134 @@ fn is_revision_tracked_property(key: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_set_to_record<'a>(
+trait IdInternLookup {
+    fn get_id_arc(&self, id: &str) -> Option<Arc<str>>;
+}
+
+impl IdInternLookup for WorldData {
+    fn get_id_arc(&self, id: &str) -> Option<Arc<str>> {
+        self.get(id).map(|node| Arc::clone(&node.id))
+    }
+}
+
+enum StagedOp {
+    Insert(NodeRecord),
+    Replace(NodeRecord),
+    RemoveSubtree(Box<str>),
+    Event(Arc<Value>),
+}
+
+struct StagedWorld<'a> {
+    base: &'a WorldData,
+    overrides: HashMap<Box<str>, Option<NodeRecord>>,
+    extra_children: HashMap<Box<str>, Vec<Arc<str>>>,
+    node_count: usize,
+    extra_events: usize,
+}
+
+impl<'a> StagedWorld<'a> {
+    fn new(base: &'a WorldData) -> Self {
+        Self {
+            base,
+            overrides: HashMap::new(),
+            extra_children: HashMap::new(),
+            node_count: base.node_count,
+            extra_events: 0,
+        }
+    }
+
+    fn events_len(&self) -> usize {
+        self.base.events.len() + self.extra_events
+    }
+
+    fn get(&self, id: &str) -> Option<&NodeRecord> {
+        match self.overrides.get(id) {
+            Some(Some(node)) => Some(node),
+            Some(None) => None,
+            None => self.base.get(id).map(Arc::as_ref),
+        }
+    }
+
+    fn insert(&mut self, node: NodeRecord) {
+        if self.get(&node.id).is_none() {
+            self.node_count += 1;
+        }
+        if let Some(parent) = &node.parent {
+            self.extra_children
+                .entry(Box::from(parent.as_ref()))
+                .or_default()
+                .push(Arc::clone(&node.id));
+        }
+        self.overrides.insert(Box::from(node.id.as_ref()), Some(node));
+    }
+
+    fn replace_record(&mut self, record: NodeRecord) {
+        if let Some(parent) = &record.parent {
+            self.extra_children
+                .entry(Box::from(parent.as_ref()))
+                .or_default()
+                .push(Arc::clone(&record.id));
+        }
+        self.overrides.insert(Box::from(record.id.as_ref()), Some(record));
+    }
+
+    fn child_ids(&self, parent: &str) -> Vec<Arc<str>> {
+        let mut result = Vec::new();
+        for child_id in self.base.child_ids(parent) {
+            let live_here = match self.overrides.get(child_id.as_ref()) {
+                Some(Some(node)) => node.parent.as_deref() == Some(parent),
+                Some(None) => false,
+                None => true,
+            };
+            if live_here {
+                result.push(Arc::clone(child_id));
+            }
+        }
+        if let Some(extra) = self.extra_children.get(parent) {
+            for child_id in extra {
+                if let Some(Some(node)) = self.overrides.get(child_id.as_ref()) {
+                    if node.parent.as_deref() == Some(parent) {
+                        result.push(Arc::clone(child_id));
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn remove_subtree(&mut self, root: &str) {
+        let Some(root_record) = self.get(root) else {
+            return;
+        };
+        let mut pending = vec![Arc::clone(&root_record.id)];
+        let mut seen = HashSet::new();
+        let mut cursor = 0;
+        while cursor < pending.len() {
+            let parent = Arc::clone(&pending[cursor]);
+            cursor += 1;
+            if !seen.insert(Arc::clone(&parent)) {
+                continue;
+            }
+            pending.extend(self.child_ids(&parent));
+        }
+        for id in pending {
+            if self.get(&id).is_some() {
+                self.node_count = self.node_count.saturating_sub(1);
+                self.overrides.insert(Box::from(id.as_ref()), None);
+            }
+        }
+    }
+}
+
+impl IdInternLookup for StagedWorld<'_> {
+    fn get_id_arc(&self, id: &str) -> Option<Arc<str>> {
+        self.get(id).map(|node| Arc::clone(&node.id))
+    }
+}
+
+fn apply_set_to_record<'a, W: IdInternLookup>(
     changed: &mut NodeRecord,
-    next: &WorldData,
+    next: &W,
     pool: &mut InternPool,
     sequence: u64,
     fields: &'a Map<String, Value>,
@@ -2996,10 +3497,10 @@ fn resolve_name_slot(
     }
 }
 
-fn resolve_parent_slot(
+fn resolve_parent_slot<W: IdInternLookup>(
     value: &Value,
     current_parent: Option<&Arc<str>>,
-    world: Option<&WorldData>,
+    world: Option<&W>,
     pool: &mut InternPool,
 ) -> Result<Slot<Arc<str>>, String> {
     match validate_parent_slot(value)? {
@@ -3009,8 +3510,8 @@ fn resolve_parent_slot(
             Ok(Slot::Value(Arc::clone(current_parent.unwrap())))
         }
         Slot::Value(id) => {
-            if let Some(parent_node) = world.and_then(|data| data.get(id)) {
-                Ok(Slot::Value(Arc::clone(&parent_node.id)))
+            if let Some(parent_id) = world.and_then(|data| data.get_id_arc(id)) {
+                Ok(Slot::Value(parent_id))
             } else {
                 Ok(Slot::Value(pool.get(id)))
             }

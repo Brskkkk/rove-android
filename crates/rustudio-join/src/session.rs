@@ -503,12 +503,7 @@ pub struct Session {
     pub program_answered: u64,
     /// **The world view before the receipt about to be drained.**
     ///
-    /// `RuntimeDeltaNormalizer` refuses a record whose first action sequence is
-    /// at or below the view's sequence — it needs the world as it stood *before*
-    /// the delta, to know a `set`'s class and to prove a create is unambiguous.
-    /// The committed world is read *after* the packet, so this is captured at
-    /// ingest and consumed by the next drain.
-    pre_view: Option<rove_client_core::world::WorldView>,
+
     /// rove's per-record normaliser. Built once the schema is installed: it
     /// holds the class → property → type index that turns a raw wire value
     /// (`ReplicationPV` type 57, `CFrame` type 27/51 without its tag, a
@@ -695,7 +690,6 @@ impl Session {
             unreadable_datagrams: 0,
             program_challenges: 0,
             program_answered: 0,
-            pre_view: None,
             normalizer: None,
             initial_tag: false,
             normalize_refused: 0,
@@ -1641,11 +1635,6 @@ impl Session {
     /// `ingest_instance_state` rather than `ingest`.
     fn feed_instance_state(&mut self, payload: &[u8]) -> bool {
         self.ingested.packets += 1;
-        // Drop any lingering pre_view BEFORE ingest_instance_state so `WorldData`
-        // stays uniquely owned (`Arc::strong_count == 1`) and `WorldStore` can
-        // apply pure-set ISR 161 updates in place with zero WorldData/shard CoW
-        // clones. `drain_batch` normalizes ISR 161 via `normalize_worker_post_set`.
-        self.pre_view = None;
         let cpu_start = self.worker_timing.decode_cpu_start();
         let started = std::time::Instant::now();
         let result = self.core.ingest_instance_state(payload);
@@ -1734,7 +1723,6 @@ impl Session {
     /// included in refusals, without logging packet bytes or user content.
     fn feed_inner_on(&mut self, application: u8, channel: u32, payload: &[u8]) -> bool {
         self.ingested.packets += 1;
-        self.pre_view = self.core.world_view();
         let cpu_start = self.worker_timing.decode_cpu_start();
         let started = std::time::Instant::now();
         let result = self.core.ingest(payload);
@@ -1749,7 +1737,6 @@ impl Session {
                 self.note_rpc_ingest(outcome);
                 if matches!(outcome, IngestOutcome::SchemaInstalled { .. }) {
                     // A schema installs the decoder and journals no world delta.
-                    self.pre_view = None;
                     self.ingested.without_actions += 1;
                 } else {
                     self.drain();
@@ -1760,7 +1747,6 @@ impl Session {
                 true
             }
             Err(error) => {
-                self.pre_view = None;
                 self.ingested.refused += 1;
                 log::warn!(
                     "session: packet refused: {error}; application {application}, channel {channel}, packet kind {:?}, bytes {}",
@@ -1779,10 +1765,6 @@ impl Session {
     /// that is always a few hundred instances short of what arrived.
     fn drain(&mut self) {
         while self.drain_batch() == DRAIN_BATCH {}
-        // Release the pre-receipt `WorldView` as soon as the drain finishes so
-        // `WorldStore`'s `Arc<WorldData>` drops back to strong_count == 1
-        // before the next datagram arrives.
-        self.pre_view = None;
         // The overlay's numbers, whether or not anything was applied: a second
         // in which the world did not change is not a stuck session, and the
         // only way to tell those apart is for the counters to keep moving.
@@ -2012,16 +1994,15 @@ impl Session {
             let normalization_started = std::time::Instant::now();
             let normalized = match &mut self.normalizer {
                 Some(normalizer) => {
-                    let result = if row.value.packet_kind == 161 && self.pre_view.is_none() {
+                    let result = if row.value.packet_kind == 161 {
                         let view = post_view.get_or_insert_with(|| {
                             self.core.world_view().unwrap_or_else(empty_world_view)
                         });
                         normalizer.normalize_worker_post_set(view, &row.value, self.initial_tag)
+                    } else if row.value.world_delta.has_pre_receipt() {
+                        normalizer.normalize_worker_from_record(&row.value, self.initial_tag)
                     } else {
-                        let view = match self.pre_view.as_ref() {
-                            Some(view) => view,
-                            None => fallback_pre_view.get_or_insert_with(empty_world_view),
-                        };
+                        let view = fallback_pre_view.get_or_insert_with(empty_world_view);
                         normalizer.normalize_worker(view, &row.value, self.initial_tag)
                     };
                     match result {

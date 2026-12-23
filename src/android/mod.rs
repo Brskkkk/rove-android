@@ -36,6 +36,7 @@
 mod assets;
 pub mod clipboard;
 pub mod cutout;
+pub mod frame_rate;
 pub mod ime;
 pub mod intent;
 pub mod jni;

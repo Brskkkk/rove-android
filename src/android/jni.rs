@@ -206,6 +206,10 @@ pub fn preferred_display_rate(rate: f32) {
     if !rate.is_finite() || rate <= 0.0 {
         return;
     }
+    // ANativeWindow_setFrameRate (API 30+, libnativewindow.so) is the real
+    // per-surface vote SurfaceFlinger honours for NativeActivity; Android's
+    // Java android.view.Window has no setFrameRate method.
+    let _ = super::frame_rate::vote(rate);
     let Some(app) = super::app() else {
         log::warn!("display: no activity to request refresh rate");
         return;
@@ -217,20 +221,6 @@ pub fn preferred_display_rate(rate: f32) {
             ), &[])?.l()?;
             if window.is_null() {
                 return Ok(());
-            }
-            // Window.setFrameRate (API 30+) is the per-surface vote
-            // SurfaceFlinger honours for a NativeActivity's SurfaceView;
-            // preferredRefreshRate below is the pre-30 fallback and is
-            // harmless alongside. A refusal clears its exception so the
-            // fallback still runs.
-            if sdk_int() >= 30 {
-                if env
-                    .call_method(&window, jni_str!("setFrameRate"), jni_sig!("(FI)V"), &[JValue::Float(rate), JValue::Int(0)])
-                    .is_err()
-                {
-                    let _ = env.exception_clear();
-                    log::warn!("display: Window.setFrameRate refused; preferredRefreshRate only");
-                }
             }
             let params = env.call_method(&window, jni_str!("getAttributes"), jni_sig!(
                 "()Landroid/view/WindowManager$LayoutParams;"
