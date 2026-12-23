@@ -37,7 +37,7 @@ use crate::game::Game;
 /// A no-op unless a `RunMode::Client` session is playing: before `start_play`
 /// there is no client runtime to tell, and in any other mode the join's window
 /// is not the thing owning the document.
-pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
+pub fn replay(game: &mut Game, changes: &[LiveChange]) {
     let _scope = rustudio_core::bench::scope("live_replay");
     if changes.is_empty() {
         return;

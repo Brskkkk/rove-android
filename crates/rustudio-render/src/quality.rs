@@ -143,6 +143,7 @@ impl History {
 
 pub struct Automatic {
     level: u8,
+    max_level: u8,
     times: History,
     averages: History,
     render_times: History,
@@ -171,12 +172,15 @@ impl Default for Automatic {
         // session can be read without guessing what it chose (`step` and
         // `drop_to_floor` log every later change).
         let level = if rustudio_core::rustudio_settings::weak_gpu() { WEAK_START_LEVEL } else { START_LEVEL };
+        let max_level = crate::gpu_caps::android_auto_quality_cap(rustudio_core::rustudio_settings::weak_gpu())
+            .unwrap_or(MAX_LEVEL);
         log::info!(
             "render quality: automatic from level {level} ({})",
             if rustudio_core::rustudio_settings::weak_gpu() { "weak-GPU mode" } else { "capable GPU" },
         );
         Self {
             level,
+            max_level,
             times: History::default(),
             averages: History::default(),
             render_times: History::default(),
@@ -261,7 +265,7 @@ impl Automatic {
             self.step(false, false);
         } else if self.up_delay == 0
             && steady
-            && self.level < MAX_LEVEL
+            && self.level < self.max_level
             // A cheap scene is not a reason to add work when simulation,
             // UI, or presentation is already keeping the frame over budget.
             // This is a rustudio guard using the existing next-level target.
@@ -381,6 +385,17 @@ mod tests {
             automatic.observe(16.0, Some(14.0));
         }
         assert_eq!(automatic.level, WEAK_START_LEVEL + 1);
+    }
+
+    #[test]
+    fn automatic_quality_does_not_exceed_weak_gpu_ceiling() {
+        let mut automatic = Automatic::default();
+        automatic.level = 4;
+        automatic.max_level = 4;
+        for _ in 0..500 {
+            automatic.observe(16.0, Some(8.0));
+        }
+        assert_eq!(automatic.level, 4);
     }
 
     #[test]

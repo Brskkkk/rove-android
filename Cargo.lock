@@ -4905,6 +4905,7 @@ dependencies = [
 name = "rustudio-player"
 version = "0.5.2"
 dependencies = [
+ "android-activity",
  "bytemuck",
  "chrono",
  "eframe",
@@ -4922,12 +4923,26 @@ dependencies = [
  "rustudio-account",
  "rustudio-core",
  "rustudio-engine",
+ "rustudio-join",
+ "rustudio-live",
  "rustudio-physics",
  "rustudio-profiler-ui",
  "rustudio-render",
  "rustudio-vm",
  "serde_json",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rustudio-player-android"
+version = "0.5.2"
+dependencies = [
+ "android-activity",
+ "android_logger",
+ "eframe",
+ "log",
+ "rustudio-engine",
+ "rustudio-player",
 ]
 
 [[package]]

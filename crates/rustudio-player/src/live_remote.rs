@@ -125,7 +125,7 @@ fn cframe_to_wire_json(cf: rbx_dom_weak::types::CFrame) -> Result<Value> {
 
 /// Transfer client events and invocations to the session worker in VM order.
 /// A call stays yielded until a correlated server reply or an explicit failure.
-pub(crate) fn flush_outgoing_events(
+pub fn flush_outgoing_events(
     game: &mut crate::game::Game,
     live: &mut rustudio_live::live::Live,
     handover: &rustudio_join::live_world::LiveWorld,
@@ -298,7 +298,7 @@ pub(crate) fn flush_outgoing_events(
 /// Enqueue locally played tracks only for this session's current, owned
 /// character. The worker independently revalidates the received hierarchy and
 /// event signature; enqueue/write are not evidence of server acceptance.
-pub(crate) fn flush_character_animations(
+pub fn flush_character_animations(
     game: &mut crate::game::Game,
     live: &rustudio_live::live::Live,
     handover: &rustudio_join::live_world::LiveWorld,
@@ -330,7 +330,7 @@ pub(crate) fn flush_character_animations(
 }
 
 /// Unblock live calls if the session ended or its world stream lost ordering.
-pub(crate) fn fail_active_invokes(game: &mut crate::game::Game, reason: &'static str) {
+pub fn fail_active_invokes(game: &mut crate::game::Game, reason: &'static str) {
     game.with_live_client(|rt| {
         let error = [Xfer::Str(reason.as_bytes().to_vec())];
         for id in rt.active_invoke_ids() { rt.finish_invoke(id, false, &error, &|_| None); }
@@ -459,7 +459,7 @@ pub(crate) fn server_fx_request(
 /// Apply each interval through a remote event before dispatching it. `changes`
 /// also carries unsignalled changes from earlier batches in the same frame;
 /// the caller replays any remaining changes after the final batch.
-pub(crate) fn apply_ordered(
+pub fn apply_ordered(
     game: &mut crate::game::Game,
     live: &mut rustudio_live::live::Live,
     converter: &mut rustudio_live::snapshot::ValueConverter,
@@ -861,7 +861,7 @@ const STARTUP_EVENT_BYTES: usize = 4 * 1024 * 1024;
 /// Startup buffer until the client's runtime exists. Reliable events are
 /// bounded globally; unreliable events are deliberately dropped before Play.
 #[derive(Default)]
-pub(crate) struct Pending {
+pub struct Pending {
     queue: VecDeque<BufferedEvent>,
     bytes: usize,
     dropped: usize,
@@ -928,7 +928,7 @@ impl Pending {
 
     /// Dispatch in receipt order; if there is no live runtime, retain the
     /// queue intact rather than dropping it during handover.
-    pub(crate) fn flush(&mut self, game: &mut crate::game::Game) {
+    pub fn flush(&mut self, game: &mut crate::game::Game) {
         if self.queue.is_empty() { return; }
         game.with_live_client(|rt| {
             while let Some(event) = self.queue.pop_front() {

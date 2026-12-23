@@ -57,7 +57,7 @@ statement is: the *runtime* client path is small, the *binary* is not.
    login packets, the WebTransport session, the replication decoder.
 2. **World** (`crates/rustudio-live`): rove ids → refs, `$`-tagged values →
    Variants, applied directly to the document.
-3. **Signals and scripts** (`src/live_bridge.rs`): a batch's `LiveChange`s are
+3. **Signals and scripts** (`crates/rustudio-player/src/live_bridge.rs`): a batch's `LiveChange`s are
    replayed through the client runtime so `ChildAdded`, `AncestryChanged`,
    `CharacterAdded`, sounds and scripts behave as in a real join. The document
    was already written; nothing here writes it twice.

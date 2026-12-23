@@ -40,8 +40,8 @@ pub mod join_ui;
 #[cfg(feature = "live")]
 pub mod join_window;
 #[cfg(feature = "live")]
-mod live_remote;
-pub mod live_bridge;
+pub use rustudio_player::live_remote;
+pub use rustudio_player::live_bridge;
 pub mod app;
 #[cfg(not(target_os = "android"))]
 mod native_loop;

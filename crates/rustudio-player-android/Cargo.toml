@@ -1,0 +1,28 @@
+[package]
+name = "rustudio-player-android"
+description = "Standalone Android app for the Rustudio gameplay player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["live"]
+live = ["rustudio-player/live"]
+luaur-jit = ["rustudio-player/luaur-jit"]
+default-luaur = ["rustudio-player/default-luaur"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rustudio-player = { path = "../rustudio-player", default-features = false, features = ["live"] }
+rustudio-engine = { path = "../rustudio-engine" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.15"
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "android-native-activity"] }
+log = "0.4"
+
+[package.metadata.android]
+# xbuild reads manifest.yaml from this package directory.

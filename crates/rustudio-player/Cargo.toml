@@ -5,12 +5,27 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Real-server join transport (rustudio-join/live): sign-in allocation,
+# QUIC/WebTransport, replication handover. The standalone player APK and
+# the root Studio build both enable this.
+live = ["rustudio-join/live"]
+# Same VM choices the root crate offers, so the player APK builds with the
+# same `--features live,luaur-jit,default-luaur` selection as Studio.
+luaur-jit = ["mlua/native-codegen", "rustudio-engine/luaur-jit"]
+default-luaur = ["mlua/default-luaur", "rustudio-engine/default-luaur"]
+
 [dependencies]
 rustudio-account = { path = "../rustudio-account" }
 rustudio-core = { path = "../rustudio-core" }
 rustudio-physics = { path = "../rustudio-physics" }
 rustudio-render = { path = "../rustudio-render" }
 rustudio-engine = { path = "../rustudio-engine" }
+rustudio-live = { path = "../rustudio-live" }
+# The player join: allocation, login packets, WebTransport session. The
+# `live` feature below turns on its transport, exactly as the root crate does.
+rustudio-join = { path = "../rustudio-join" }
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
 egui = "0.36"
 rustudio-profiler-ui = { path = "../rustudio-profiler-ui" }
@@ -28,6 +43,10 @@ rustc-hash = "2"
 chrono = { version = "0.4.35", default-features = false, features = ["clock"] }
 libc = "0.2"
 log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "android-native-activity"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus"] }

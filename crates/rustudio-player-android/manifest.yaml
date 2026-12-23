@@ -1,0 +1,29 @@
+android:
+  manifest:
+    package: dev.rove.player
+    sdk:
+      min_sdk_version: 26
+      target_sdk_version: 33
+    uses_permission:
+      - name: android.permission.INTERNET
+      - name: android.permission.ACCESS_NETWORK_STATE
+    uses_feature:
+      - name: android.hardware.vulkan.level
+        version: 0
+        required: false
+      - name: android.hardware.vulkan.version
+        version: 4194307
+        required: false
+      - name: android.hardware.touchscreen.multitouch
+        required: false
+    application:
+      label: Rove Player
+      theme: "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+      activities:
+        - orientation: sensorLandscape
+          launch_mode: standard
+          config_changes: orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode|touchscreen|navigation|mcc|mnc|colorMode|fontWeightAdjustment
+          window_soft_input_mode: adjustResize
+          meta_data:
+            - name: android.app.func_name
+              value: rove_player_on_create

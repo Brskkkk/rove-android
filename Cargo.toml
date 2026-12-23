@@ -1,7 +1,7 @@
 [workspace]
 # The root package is a member by itself (Cargo adds it); listing it as "."
 # as well makes xbuild refuse the workspace ("Did not expect a [workspace]").
-members = ["crates/rustudio-vm", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-live", "crates/rustudio-join", "crates/rustudio-android", "rove/client-core"]
+members = ["crates/rustudio-vm", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-player-android", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-live", "crates/rustudio-join", "crates/rustudio-android", "rove/client-core"]
 resolver = "2"
 
 [workspace.package]
@@ -37,7 +37,7 @@ default = ["live"]
 # Joining an official Roblox server (M2c): the join window, the player path and
 # rustudio-join's live transport. Android explicitly selects this feature in
 # .github/workflows/android.yml; its dependency disables default features.
-live = ["rustudio-join/live"]
+live = ["rustudio-join/live", "rustudio-player/live"]
 # Make pure-Rust luaur the default game VM when RUSTUDIO_VM is unset.
 default-luaur = ["mlua/default-luaur", "rustudio-engine/default-luaur"]
 # Enable native JIT codegen for the pure-Rust luaur VM (x86_64 and arm64,

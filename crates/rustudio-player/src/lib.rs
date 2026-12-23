@@ -2,12 +2,18 @@
 
 pub mod account;
 pub mod asset_report;
+#[cfg(target_os = "android")]
+pub mod android_app;
 pub mod edit_audio;
 pub mod emote_wheel;
 pub mod game;
 pub mod game_view;
 pub mod keys;
 pub mod luau_eval;
+pub mod live_bridge;
+pub mod live_remote;
+#[cfg(feature = "live")]
+pub mod live_join;
 mod live_remote_presentation;
 mod live_physics_presentation;
 mod live_prediction;
