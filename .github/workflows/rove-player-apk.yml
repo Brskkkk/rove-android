@@ -1,0 +1,131 @@
+name: Rove Player APK
+
+# Builds the standalone player app (crates/rustudio-player-android,
+# package dev.rove.player): its own NativeActivity entry, no Studio shell,
+# and NO bundled Turnip/PanVK/libadrenotools — the device's system Vulkan
+# loader/driver is used. Deliberately separate from android.yml, which
+# builds the Studio APK (rustudio-android) with the Mesa drivers.
+
+on:
+  push:
+    branches: [rove-player-playable]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  XBUILD_REV: e67b501cbe0e9ca5436c223aa7ec0fe5e27544d1
+
+jobs:
+  apk:
+    name: Player APK arm64 release
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Android SDK (for x doctor)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-33 build-tools;33.0.2"
+
+      - name: Rust toolchain with Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Build dependencies (clang / lld for the NDK targets, ALSA headers for host build scripts, zstd for xbuild's sysroot tarball)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm pkg-config libasound2-dev libudev-dev zstd
+
+      - name: Cache cargo registry and build dirs
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rove-player
+          key: player-arm64-release
+          cache-on-failure: true
+          cache-all-crates: true
+          cache-workspace-crates: true
+          workspaces: ". -> target/x/release/android/arm64/cargo"
+          cache-directories: |
+            ~/.cache/x
+
+      - name: Restore xbuild binary
+        id: xbuild-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/x
+          key: xbuild-${{ runner.os }}-${{ env.XBUILD_REV }}
+
+      - name: Install xbuild
+        if: steps.xbuild-cache.outputs.cache-hit != 'true'
+        run: cargo install --force --git https://github.com/rust-mobile/xbuild --rev "$XBUILD_REV" xbuild
+
+      - name: Save xbuild binary
+        if: steps.xbuild-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/x
+          key: xbuild-${{ runner.os }}-${{ env.XBUILD_REV }}
+
+      - name: x doctor
+        run: x doctor
+
+      # Host-side proof of the extracted join controller and the moved
+      # live_remote/live_bridge, plus the root Studio shim still compiling.
+      - name: Host check and player tests
+        run: |
+          set -euo pipefail
+          cargo check -p rustudio-player --features live 2>&1 | tee hostcheck.log
+          cargo check -p rustudio --features live 2>&1 | tee rootcheck.log
+          cargo test -p rustudio-player --features live --lib -- live_join live_remote 2>&1 | tee tests.log
+
+      - name: Build player APK (arm64 release, system Vulkan only)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+        run: |
+          set -euo pipefail
+          set +e
+          x build -p rustudio-player-android --features live,luaur-jit,default-luaur --platform android --arch arm64 --format apk --release 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "=== where the build stopped"
+            grep -nE "(^| )error(\[|:)|^Error|panicked|FAILED" build.log | tail -30 || true
+            echo "=== the last 40 lines"
+            tail -40 build.log || true
+            exit "$status"
+          fi
+          apk="target/x/release/android/rustudio-player-android.apk"
+          test -f "$apk"
+          mkdir -p dist
+          cp "$apk" dist/rove-player-arm64-release.apk
+          (cd dist && sha256sum rove-player-arm64-release.apk > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+          echo "=== APK contents"
+          unzip -l dist/rove-player-arm64-release.apk | tail -30
+          echo "=== forbidden driver libraries (must be empty)"
+          if unzip -l dist/rove-player-arm64-release.apk | grep -iE 'turnip|panvk|panfrost|freedreno|adrenotools|libvulkan_|mesa'; then
+            echo "ERROR: custom Vulkan driver library found in player APK" >&2
+            exit 1
+          fi
+          echo "=== native library arch"
+          mkdir -p verify && unzip -o -q dist/rove-player-arm64-release.apk 'lib/arm64-v8a/*' -d verify
+          for so in verify/lib/arm64-v8a/*.so; do
+            echo "-- $so"
+            llvm-readobj --file-headers "$so" | grep -E 'Machine|Arch' || true
+          done
+
+      - name: Upload player APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rove-player-arm64-release
+          path: |
+            dist/rove-player-arm64-release.apk
+            dist/SHA256SUMS.txt
+          retention-days: 30
+          if-no-files-found: error
