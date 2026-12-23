@@ -3214,7 +3214,7 @@ impl Game {
         // the dedupe below walks the document and the walk after it needs
         // `self.play` mutable, and holding both is what made the borrow checker
         // want a clone of a 4,887-entry set every frame.
-        let (mut roots, mut owner_changed, need_prune) = {
+        let (mut roots, owner_changed, need_prune) = {
             let Some(s) = self.play.as_ref() else { return false };
             if !s.live_claimed_tree.is_some_and(|(id, old_ws, _)| id == self.doc.id && old_ws == ws) {
                 return false;
@@ -3222,13 +3222,14 @@ impl Game {
             let Some(marks) = self.doc.marks_since(s.live_claimed_journal) else { return false };
             let mut roots = Vec::new();
             let mut owner_changed = Vec::new();
+            let mut owner_seen = HashSet::new();
             let mut need_prune = false;
             let k_owner = ustr("NetworkOwnerV3");
             let k_anchored = ustr("Anchored");
             for mark in marks {
                 match *mark {
                     doc::Mark::Prop(r, name) if name == k_owner || name == k_anchored => {
-                        if s.live_claimed.contains(&r) && self.doc.exists(r) {
+                        if s.live_claimed.contains(&r) && self.doc.exists(r) && owner_seen.insert(r) {
                             owner_changed.push(r);
                         }
                     }
@@ -3282,8 +3283,6 @@ impl Game {
                     .retain(|r| doc.exists(*r) && (*r == ws || doc.is_ancestor(ws, *r)));
             }
         }
-        owner_changed.sort_unstable();
-        owner_changed.dedup();
         if roots.is_empty() {
             if !owner_changed.is_empty() {
                 let s = self.play.as_mut().expect("live session checked above");
@@ -3356,8 +3355,6 @@ impl Game {
             let _scope = rustudio_core::bench::scope("p1_streamed_claim");
             if !owner_changed.is_empty() {
                 fresh.extend(owner_changed);
-                fresh.sort_unstable();
-                fresh.dedup();
             }
             s.physics.claim_owned(&mut self.doc, owner, &fresh);
             s.live_claimed_parts += count as u64;

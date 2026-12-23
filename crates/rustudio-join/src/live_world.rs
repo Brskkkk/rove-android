@@ -479,9 +479,9 @@ fn effective_batch_backlog() -> usize {
 /// duplicate `serde_json::Map`s and triggering Android Scudo OOM.
 fn coalesce_backlog_threshold() -> usize {
     if rustudio_core::heap::memory_tier() == rustudio_core::heap::MemoryTier::UltraLow {
-        6
+        4
     } else {
-        10
+        6
     }
 }
 
