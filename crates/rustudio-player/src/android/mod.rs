@@ -11,11 +11,12 @@
 //! `android/mod.rs` does.
 
 pub mod ime;
+pub mod perf_hint;
 
 use std::sync::OnceLock;
 
-use jni::objects::JObject;
-use jni::{Env, JavaVM};
+use jni::objects::{JObject, JValue};
+use jni::{jni_sig, jni_str, Env, JavaVM};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -97,5 +98,45 @@ pub unsafe fn with_java_activity<T>(
         // SAFETY: the caller's live reference; Cast never deletes it.
         let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
         f(env, &activity)
+    })
+}
+
+/// `Build.VERSION.SDK_INT` (android-activity's associated function,
+/// the same one the editor's jni helpers use).
+pub fn sdk_int() -> i32 {
+    android_activity::AndroidApp::sdk_version()
+}
+
+/// `context.getSystemService(name)` (null when the device has none).
+pub fn system_service<'l>(env: &mut Env<'l>, context: &JObject, name: &str) -> jni::errors::Result<JObject<'l>> {
+    let name = env.new_string(name)?;
+    env.call_method(
+        context,
+        jni_str!("getSystemService"),
+        jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+        &[JValue::Object(&name)],
+    )?
+    .l()
+}
+
+/// The display's refresh rate in Hz (`Display.getRefreshRate`: what the
+/// panel runs at now, 60 or 120 on a phone that switches; 0 when unknown).
+pub fn display_refresh_rate() -> Result<f32> {
+    with_activity(|env, activity| {
+        // Context.getDisplay from API 30; the WindowManager's default
+        // display before (deprecated there, still answered).
+        let display = if sdk_int() >= 30 {
+            env.call_method(activity, jni_str!("getDisplay"), jni_sig!("()Landroid/view/Display;"), &[])?.l()?
+        } else {
+            let wm = env.call_method(activity, jni_str!("getWindowManager"), jni_sig!("()Landroid/view/WindowManager;"), &[])?.l()?;
+            if wm.is_null() {
+                return Ok(0.0);
+            }
+            env.call_method(&wm, jni_str!("getDefaultDisplay"), jni_sig!("()Landroid/view/Display;"), &[])?.l()?
+        };
+        if display.is_null() {
+            return Ok(0.0);
+        }
+        env.call_method(&display, jni_str!("getRefreshRate"), jni_sig!("()F"), &[])?.f()
     })
 }

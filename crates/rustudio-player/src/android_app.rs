@@ -51,6 +51,13 @@ struct MobilePlayer {
     /// is ready and be lost).
     kb_frames: u32,
     android_app: Option<android_activity::AndroidApp>,
+    /// The panel's current refresh rate in Hz (0 = unknown, taken
+    /// as 60 where the hint session needs a budget). The standalone
+    /// player never asks the window for another rate (that needs the
+    /// Java main thread the editor's winit wrapper has and
+    /// android-activity's AndroidApp does not), so this only feeds
+    /// the frame-thread hint target, like the editor's refresh_hz.
+    refresh_hz: f32,
 }
 
 impl MobilePlayer {
@@ -66,6 +73,17 @@ impl MobilePlayer {
             game.account.restore();
         }
         game.info("Rove Player ready. Sign in, enter a place ID, tap Join.");
+        let refresh_hz = match crate::android::display_refresh_rate() {
+            Ok(hz) if hz > 1.0 => {
+                log::info!("display: {hz:.0} Hz");
+                hz
+            }
+            Ok(_) => 0.0,
+            Err(e) => {
+                log::info!("display refresh rate unknown: {e}");
+                0.0
+            }
+        };
         Self {
             game,
             host: PlayerHost::default(),
@@ -79,6 +97,7 @@ impl MobilePlayer {
             kb_shown: false,
             kb_frames: 0,
             android_app: Some(app),
+            refresh_hz,
         }
     }
 
@@ -384,7 +403,18 @@ impl MobilePlayer {
 }
 
 impl eframe::App for MobilePlayer {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // Frame-thread hints (android/perf_hint.rs, the editor's ADPF
+        // session + display priority + fast-core pinning): report how
+        // long the last frame's work took against the panel period so
+        // the governor raises clocks instead of idling between vsyncs.
+        if let Some(cpu) = frame.info().cpu_usage {
+            let hz = if self.refresh_hz > 1.0 { self.refresh_hz } else { 60.0 };
+            crate::android::perf_hint::frame(
+                std::time::Duration::from_secs_f32(cpu.max(0.0)),
+                std::time::Duration::from_secs_f32(1.0 / hz),
+            );
+        }
         rustudio_render::gpu_health::check();
         rustudio_core::sim_clock::advance();
         self.game.frame_no += 1;
@@ -511,7 +541,7 @@ pub fn run(app: android_activity::AndroidApp) {
         viewport: egui::ViewportBuilder::default().with_fullscreen(true),
         ..Default::default()
     };
-    if let Err(err) = eframe::run_native(
+    let result = eframe::run_native(
         "Rove Player",
         options,
         Box::new(move |cc| {
@@ -521,7 +551,9 @@ pub fn run(app: android_activity::AndroidApp) {
                 player_app.clone(),
             )))
         }),
-    ) {
+    );
+    crate::android::perf_hint::stop();
+    if let Err(err) = result {
         log::error!("player Android window failed: {err}");
     }
 }
