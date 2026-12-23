@@ -81,7 +81,7 @@ fn gpu_driver_section(ui: &mut egui::Ui) {
     let mut rebuild = shader_cache::rebuild_wanted();
     if ui
         .checkbox(&mut rebuild, "Rebuild shader caches at the next start")
-        .on_hover_text("Deletes the wgpu pipeline cache and Mesa's disk shader cache so every shader recompiles afresh on this device \u2014 a slower first frame once, then they fill again. For stutter that appeared after a driver update.")
+        .on_hover_text("Deletes the wgpu pipeline cache and Mesa's disk shader cache so every shader recompiles afresh on this device \u{2014} a slower first frame once, then they fill again. For stutter that appeared after a driver update.")
         .changed()
     {
         shader_cache::set_rebuild(rebuild);
