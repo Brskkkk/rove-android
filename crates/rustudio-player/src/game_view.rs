@@ -3763,6 +3763,34 @@ impl Game {
         } else {
             self.release_game_mouse(&ctx);
         }
+        // Where fingers land this frame (touch_input.rs; src/viewport.rs
+        // sets the same zones for the editor viewport): with touch
+        // identity the game has the fingers on the view (its thumbstick,
+        // jump and GUI touches, drained below into draw_view_gui); without
+        // it the fallback stick/jump zones apply. The standalone player
+        // never set these, so no finger ever became a game touch on the
+        // phone: no thumbstick, GUI taps lost their held-pointer handling,
+        // and camera drags fell back to egui-winit's pointer stand-ins.
+        {
+            let menu_open = self.play.as_ref().is_some_and(|s| s.game.menu_open);
+            let driving = self.play_game_input();
+            let game = driving && !menu_open && rustudio_engine::touch_input::game_touch();
+            let (stick, jump) = if driving && !game && !menu_open {
+                rustudio_engine::touch_input::play_zones(rect)
+            } else {
+                (None, None)
+            };
+            self.touch.zones = rustudio_engine::touch_input::Zones {
+                viewport: if menu_open { egui::Rect::NOTHING } else { rect.intersect(ui.clip_rect()) },
+                playing: driving,
+                game,
+                ui: Vec::with_capacity(if game { 8 } else { 0 }),
+                stick,
+                jump,
+                handle_hover: false,
+                frame: self.frame_no,
+            };
+        }
         {
             let _scope = rustudio_core::bench::scope("vp_scene_sync");
             self.scene.sync(&mut self.doc);
@@ -3779,7 +3807,8 @@ impl Game {
         let presentation_dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt).min(0.1));
         self.apply_remote_presentation(presentation_dt);
         self.draw_world(&ctx, &painter, rect, Vec::new(), &[], started);
-        let gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true, &[]);
+        let fingers = self.touch.take_game_events();
+        let gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true, &fingers);
         self.render_viewport_frames(&Default::default());
         let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt).min(0.1));
         self.finish_view_gui(&ctx, rect, dt);

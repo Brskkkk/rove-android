@@ -2073,11 +2073,18 @@ local function step_ui(dt)
 	if active then last_activity_t = now end
 	local want_bg = (active or (now - last_activity_t) < 3.5) and 1 or 0
 	local want_text = (active or (now - last_message_t) < 30.0) and 1 or 0
-	local fade_speed = dt * 5.0
-	if want_bg > bg_alpha then bg_alpha = math.min(1, bg_alpha + fade_speed * 2)
-	else bg_alpha = math.max(0, bg_alpha - fade_speed) end
-	if want_text > text_alpha then text_alpha = math.min(1, text_alpha + fade_speed * 2)
-	else text_alpha = math.max(0, text_alpha - fade_speed * 0.5) end
+	-- Cap the per-frame alpha step: at a phone's low fps, dt (clamped to
+	-- 0.25 above) moved alpha a full 0->1 in a single frame, so the chat
+	-- box blinked away and back instead of fading (the player report
+	-- "chat box keeps flickering"). The cap keeps the fade smooth at any
+	-- frame rate; at desktop fps the rates below are unchanged in feel.
+	local function fade_toward(cur, target, rate)
+		local step = math.min(rate * dt, 0.08)
+		if target > cur then return math.min(target, cur + step) end
+		return math.max(target, cur - step)
+	end
+	bg_alpha = fade_toward(bg_alpha, want_bg, want_bg > bg_alpha and 6.0 or 2.5)
+	text_alpha = fade_toward(text_alpha, want_text, want_text > text_alpha and 6.0 or 1.2)
 
 	local cwc_bg_t = (cwc and cwc.BackgroundTransparency) or 0.3
 	local cib_bg_t = (cib and cib.BackgroundTransparency) or 0.2

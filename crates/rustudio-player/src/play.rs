@@ -1109,6 +1109,11 @@ pub struct PlaySession {
     live_camera_follow: Option<LiveCameraFollow>,
     /// The authoritative character is bound, but its camera awaits a root pose.
     live_camera_pending: Option<Ref>,
+    /// The first character bound in this session took the default camera
+    /// (`bind_live_camera_subject`): a pre-spawn Scriptable/spectator
+    /// camera does not strand the client with no body in view. Later
+    /// respawns keep the game's camera choices.
+    live_camera_first_bound: bool,
     /// Last bound local Humanoid, kept over the nil gap to distinguish its
     /// stale camera subject from an intentional spectator subject.
     live_previous_humanoid: Option<Ref>,
@@ -1258,6 +1263,7 @@ impl PlaySession {
             live_notified_character: None,
             live_camera_follow: None,
             live_camera_pending: None,
+            live_camera_first_bound: false,
             live_previous_humanoid: None,
             live_templates: None,
             live_wait_logged: false,
@@ -2764,36 +2770,75 @@ impl Game {
 
     /// Bind a newly received local Humanoid even when its root CFrame is
     /// still streaming. This is a one-time lifecycle action, not a per-frame
-    /// override: Scriptable and an unrelated spectator subject keep control.
+    /// override: Scriptable and an unrelated spectator subject keep control
+    /// -- except on this session's first character, which takes the default
+    /// camera the way Studio Play's first spawn does. A joined place's
+    /// loading script can leave the camera Scriptable, or pointed at a
+    /// lobby part, before the server spawns us; without the handover the
+    /// client stays in that pre-spawn view with the character bound but
+    /// never seen (the phone report: world loaded, no body, spectator-like
+    /// look-around).
     fn bind_live_camera_subject(&mut self, humanoid: Ref) {
         let Some(camera) = ensure_live_camera(&mut self.doc) else { return };
-        if rustudio_render::scene::enum_u32(self.doc.prop(camera, "CameraType")) != Some(mech::CAMERA_TYPE_CUSTOM) {
+        let custom = rustudio_render::scene::enum_u32(self.doc.prop(camera, "CameraType"))
+            == Some(mech::CAMERA_TYPE_CUSTOM);
+        let first = self
+            .play
+            .as_ref()
+            .is_some_and(|s| !s.live_camera_first_bound);
+        if !first && !custom {
             return;
         }
         let previous = self.play.as_ref().and_then(|s| s.live_previous_humanoid);
         let subject = self.doc.prop(camera, "CameraSubject");
-        let replace = match &subject {
+        let replace = first || match &subject {
             None => true,
             Some(Variant::Ref(r)) => r.is_none() || Some(*r) == previous,
             _ => false,
         };
-        if !replace || subject == Some(Variant::Ref(humanoid)) { return; }
+        if subject == Some(Variant::Ref(humanoid)) && custom {
+            // Already the default camera on this humanoid. On the first
+            // bind, still spend the first-bind so a later respawn's
+            // spectator camera is respected.
+            if first {
+                if let Some(s) = self.play.as_mut() {
+                    s.live_camera_first_bound = true;
+                }
+            }
+            return;
+        }
+        if !replace { return; }
         // Retain our seeded fallback only when both the old frame and subject
         // still match it. A game camera that took over must never be retargeted.
         let keep_fallback = self.play.as_ref().and_then(|s| s.live_camera_follow.as_ref())
             .is_some_and(|f| f.camera == camera
                 && subject == Some(Variant::Ref(f.humanoid))
                 && self.doc.prop(camera, "CFrame") == Some(Variant::CFrame(f.camera_frame.clone())));
-        if self.with_live_client(|rt| {
-            rt.set(camera, "CameraSubject", rt.inst(humanoid));
+        let applied = self.with_live_client(|rt| {
+            if first && !custom {
+                rt.apply_prop(
+                    camera,
+                    "CameraType",
+                    Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_CUSTOM)),
+                );
+            }
+            if subject != Some(Variant::Ref(humanoid)) {
+                rt.set(camera, "CameraSubject", rt.inst(humanoid));
+            }
             rt.dispatch();
-        }).is_some() {
-            if keep_fallback {
-                if let Some(follow) = self.play.as_mut().and_then(|s| s.live_camera_follow.as_mut()) {
-                    follow.humanoid = humanoid;
+        }).is_some();
+        if applied {
+            if let Some(s) = self.play.as_mut() {
+                if first {
+                    s.live_camera_first_bound = true;
+                }
+                if keep_fallback {
+                    if let Some(follow) = s.live_camera_follow.as_mut() {
+                        follow.humanoid = humanoid;
+                    }
                 }
             }
-            log::info!("Live: character camera subject assigned (root pose not required)");
+            log::info!("Live: character camera subject assigned (root pose not required, first_bind={first})");
         }
     }
 
@@ -10390,6 +10435,54 @@ mod character_set_tests {
         game.doc.set_prop_live(camera, ustr("CameraType"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(6)));
         let _ = spawn(&mut game);
         assert_eq!(game.doc.prop(camera, "CameraSubject"), Some(Variant::Ref(Ref::none())), "Scriptable keeps control");
+    }
+
+    #[test]
+    fn live_first_character_takes_default_camera_from_prespawn_scriptable() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let ws = game.doc.workspace().unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        // A loading script left the camera Scriptable at a lobby part
+        // before the server spawns us.
+        let lobby_part = game.doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let camera = game.doc.dom.insert(ws, InstanceBuilder::new("Camera")
+            .with_property("CameraType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(6)))
+            .with_property("CameraSubject", Variant::Ref(lobby_part))
+            .with_property("CFrame", CFrame::new(Vector3::new(1.0, 2.0, 3.0), Matrix3::identity())));
+        game.doc.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(camera));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        if let Some(session) = game.play.as_mut() { session.player = player; session.live_bound = true; }
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let humanoid = game.doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        game.doc.mark_tree(model);
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(model));
+        game.bind_live_character();
+        assert_eq!(
+            rustudio_render::scene::enum_u32(game.doc.prop(camera, "CameraType")),
+            Some(rustudio_core::mech::CAMERA_TYPE_CUSTOM),
+            "first spawn resets a pre-spawn Scriptable camera to Custom"
+        );
+        assert_eq!(
+            game.doc.prop(camera, "CameraSubject"),
+            Some(Variant::Ref(humanoid)),
+            "first spawn puts the camera on our character"
+        );
+        // A later respawn keeps the game's spectator choice.
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(Ref::none()));
+        game.bind_live_character();
+        game.doc.set_prop_live(camera, ustr("CameraSubject"), Variant::Ref(lobby_part));
+        let model2 = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let _humanoid2 = game.doc.dom.insert(model2, InstanceBuilder::new("Humanoid"));
+        game.doc.mark_tree(model2);
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(model2));
+        game.bind_live_character();
+        assert_eq!(
+            game.doc.prop(camera, "CameraSubject"),
+            Some(Variant::Ref(lobby_part)),
+            "respawn spectator camera kept"
+        );
     }
 
     #[test]

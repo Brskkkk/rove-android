@@ -20,6 +20,33 @@ use rustudio_engine::runtime::RunMode;
 use crate::game::{Game, GameHost};
 use crate::live_remote;
 
+/// The place ID from the join field: a plain number, a pasted place link
+/// (`.../games/<id>/...`), or a `placeId=<id>` query value. None for
+/// anything else, so the home screen can say what it expected.
+pub(crate) fn parse_place_id(text: &str) -> Option<u64> {
+    let t = text.trim();
+    if let Ok(n) = t.parse::<u64>() {
+        return Some(n);
+    }
+    let digits_after = |rest: &str| -> Option<u64> {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().ok()
+    };
+    if let Some(idx) = t.find("/games/") {
+        if let Some(n) = digits_after(&t[idx + "/games/".len()..]) {
+            return Some(n);
+        }
+    }
+    for key in ["placeId=", "placeid=", "PlaceId="] {
+        if let Some(idx) = t.find(key) {
+            if let Some(n) = digits_after(&t[idx + key.len()..]) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 /// How long replication must be quiet before Play starts on the world.
 /// `start_play` for a client is seconds of synchronous work on the frame
 /// thread; doing it during the initial patch freezes the join and lets
@@ -294,6 +321,40 @@ impl Default for LiveJoin {
     }
 }
 
+/// One short character/camera line for the status bar, so a phone report
+/// can say which half is missing when the world loads but no body is in
+/// view: no character bound yet, a character bound with the camera on
+/// something else, or the default camera on our own Humanoid.
+fn character_camera_line(game: &Game) -> String {
+    let doc = &game.doc;
+    let bound = game
+        .play
+        .as_ref()
+        .and_then(|s| s.character.as_ref())
+        .map(|c| c.humanoid);
+    let char_text = if bound.is_some() { "char bound" } else { "char waiting" };
+    let camera = doc.workspace().and_then(|ws| match doc.prop(ws, "CurrentCamera") {
+        Some(Variant::Ref(c)) if doc.exists(c) => Some(c),
+        _ => None,
+    });
+    let Some(camera) = camera else {
+        return format!("{char_text} · no camera");
+    };
+    let cam_type = match rustudio_render::scene::enum_u32(doc.prop(camera, "CameraType")) {
+        Some(5) => "Custom".to_string(),
+        Some(6) => "Scriptable".to_string(),
+        Some(n) => format!("type {n}"),
+        None => "type ?".to_string(),
+    };
+    let subject = match doc.prop(camera, "CameraSubject") {
+        Some(Variant::Ref(r)) if Some(r) == bound => "subj self",
+        Some(Variant::Ref(r)) if r.is_none() => "subj none",
+        Some(Variant::Ref(_)) => "subj other",
+        _ => "subj ?",
+    };
+    format!("{char_text} · cam {cam_type} · {subject}")
+}
+
 impl LiveJoin {
     pub fn new() -> Self {
         Self {
@@ -377,6 +438,9 @@ impl LiveJoin {
         }
         if self.applied > 0 {
             text.push_str(&format!("\n{} writes applied here", self.applied));
+        }
+        if playing {
+            text.push_str(&format!("\n{}", character_camera_line(game)));
         }
         if self.join.is_some() && !self.initial_tag {
             text.push_str("\nWaiting for the initial world…");
@@ -1093,6 +1157,34 @@ mod tests {
         assert_eq!(parse_wire_id("17"), Err(()));
         assert_eq!(parse_wire_id("a:17"), Err(()));
         assert_eq!(parse_wire_id("3:b"), Err(()));
+    }
+
+    #[test]
+    fn place_id_plain_number() {
+        assert_eq!(parse_place_id("1818"), Some(1818));
+        assert_eq!(parse_place_id("  92058734  "), Some(92058734));
+        assert_eq!(parse_place_id("0"), Some(0));
+    }
+
+    #[test]
+    fn place_id_from_links() {
+        assert_eq!(
+            parse_place_id("https://www.roblox.com/games/1818/Classic-Place"),
+            Some(1818)
+        );
+        assert_eq!(parse_place_id("roblox://placeId=12345"), Some(12345));
+        assert_eq!(
+            parse_place_id("https://www.roblox.com/games/2753915549?privateServerLinkCode=x"),
+            Some(2753915549)
+        );
+    }
+
+    #[test]
+    fn place_id_rejects_garbage() {
+        assert_eq!(parse_place_id(""), None);
+        assert_eq!(parse_place_id("abc"), None);
+        assert_eq!(parse_place_id("https://www.roblox.com/games/"), None);
+        assert_eq!(parse_place_id("-5"), None);
     }
 
     #[test]

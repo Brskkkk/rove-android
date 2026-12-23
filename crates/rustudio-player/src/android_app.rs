@@ -17,7 +17,7 @@ use std::time::Instant;
 use rustudio_core::log::LogLine;
 
 use crate::game::{Game, GameHost};
-use crate::live_join::LiveJoin;
+use crate::live_join::{LiveJoin, parse_place_id};
 
 #[derive(Default)]
 struct PlayerHost {
@@ -39,10 +39,17 @@ struct MobilePlayer {
     in_viewport: bool,
     started: Instant,
     last_frame: Instant,
+    /// Immersive play: the top bar hides; the floating pills are the way
+    /// back and the way out (see `show_viewport`).
+    fullscreen: bool,
+    /// Whether we asked the activity to show the soft keyboard for a
+    /// focused game TextBox.
+    kb_shown: bool,
+    android_app: Option<android_activity::AndroidApp>,
 }
 
 impl MobilePlayer {
-    fn new(ctx: &egui::Context, rs: Option<egui_wgpu::RenderState>) -> Self {
+    fn new(ctx: &egui::Context, rs: Option<egui_wgpu::RenderState>, app: android_activity::AndroidApp) -> Self {
         rustudio_engine::ti::install(ctx);
         rustudio_engine::theme::apply(ctx);
         ctx.options_mut(|o| o.quit_shortcuts.clear());
@@ -63,10 +70,16 @@ impl MobilePlayer {
             in_viewport: false,
             started: Instant::now(),
             last_frame: Instant::now(),
+            fullscreen: false,
+            kb_shown: false,
+            android_app: Some(app),
         }
     }
 
     fn show_home(&mut self, ui: &mut egui::Ui) {
+        // Scrollable: a phone in landscape is short, and the sign-in block
+        // plus the graphics settings below it must all be reachable.
+        egui::ScrollArea::vertical().show(ui, |ui| {
         let width = ui.available_width().min(440.0);
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.05).max(16.0));
@@ -151,7 +164,7 @@ impl MobilePlayer {
             ui.add_sized(
                 [width, 56.0],
                 egui::TextEdit::singleline(&mut self.place_id)
-                    .hint_text("Place ID")
+                    .hint_text("Place ID or place link")
                     .font(egui::TextStyle::Heading),
             );
             ui.add_space(8.0);
@@ -168,8 +181,8 @@ impl MobilePlayer {
                 .add_sized([width, 64.0], egui::Button::new("Join place"))
                 .clicked()
             {
-                match self.place_id.trim().parse::<u64>() {
-                    Ok(place) if place > 0 => {
+                match parse_place_id(&self.place_id) {
+                    Some(place) if place > 0 => {
                         if !self.game.account.signed_in() {
                             self.notice =
                                 "Sign in first — a join uses your Roblox session.".into();
@@ -183,7 +196,7 @@ impl MobilePlayer {
                             }
                         }
                     }
-                    _ => self.notice = "Enter a numeric place ID.".into(),
+                    _ => self.notice = "Enter a numeric place ID or paste a place link.".into(),
                 }
             }
             ui.add_space(10.0);
@@ -195,20 +208,82 @@ impl MobilePlayer {
                 self.notice =
                     "Offline viewport: no place is loaded until you join one.".into();
             }
+
+            // Graphics & performance: the same persisted choices the
+            // desktop Performance settings write (rustudio_settings).
+            // 3D resolution is the biggest frame-cost lever: a lower
+            // percent draws a smaller scene while UI stays sharp.
+            ui.add_space(18.0);
+            ui.heading("Graphics & performance");
+            ui.label("Saved on this device. Lower 3D resolution = faster, softer 3D.");
+            for key in [
+                "resolution",
+                "quality",
+                "detail",
+                "shadows",
+                "ssao",
+                "bloom",
+                "grass",
+                "game_fps_on",
+                "game_fps",
+            ] {
+                let Some(opt) = rustudio_core::rustudio_settings::OPTS
+                    .iter()
+                    .find(|o| o.key == key)
+                else {
+                    continue;
+                };
+                let rustudio_core::rustudio_settings::OptKind::Choice(items) = opt.kind else {
+                    continue;
+                };
+                ui.label(opt.label);
+                let current = rustudio_core::rustudio_settings::performance_choice(key);
+                ui.horizontal_wrapped(|ui| {
+                    for (i, (id, shown)) in items.iter().enumerate() {
+                        if ui.selectable_label(i == current, *shown).clicked() {
+                            rustudio_core::rustudio_settings::set_choice(
+                                key,
+                                id,
+                                items.first().map(|f| f.0).unwrap_or(""),
+                            );
+                            rustudio_core::rustudio_settings::flush();
+                        }
+                    }
+                });
+            }
+        });
         });
     }
 
     fn show_viewport(&mut self, ui: &mut egui::Ui) {
+        // The in-game menu (or a Luau UserGameSettings change) may have
+        // flipped the game's own fullscreen flag; stay in step with it.
+        self.fullscreen = self.game.fullscreen;
         let mut leave = false;
-        egui::Panel::top("mobile-player-status").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_sized([96.0, 48.0], egui::Button::new("Leave")).clicked() {
-                    leave = true;
-                }
-                ui.label(egui::RichText::new(self.join.status(&self.game)).small());
+        let mut want_fullscreen: Option<bool> = None;
+        if !self.fullscreen {
+            egui::Panel::top("mobile-player-status").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_sized([96.0, 48.0], egui::Button::new("Leave")).clicked() {
+                        leave = true;
+                    }
+                    ui.label(egui::RichText::new(self.join.status(&self.game)).small());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized([128.0, 48.0], egui::Button::new("Fullscreen"))
+                            .clicked()
+                        {
+                            want_fullscreen = Some(true);
+                        }
+                    });
+                });
             });
-        });
+        }
+        if let Some(on) = want_fullscreen {
+            self.apply_fullscreen(ui.ctx(), on);
+        }
         if leave {
+            self.apply_fullscreen(ui.ctx(), false);
             self.join.leave(&mut self.game, &mut self.host);
             self.in_viewport = false;
             return;
@@ -232,6 +307,7 @@ impl MobilePlayer {
                 // session running would either restart Play on the next
                 // handover frame or strand a connected session with no
                 // game behind it.
+                self.apply_fullscreen(&ctx, false);
                 self.join.leave(&mut self.game, &mut self.host);
                 self.in_viewport = false;
                 self.notice = "Left the place.".into();
@@ -240,6 +316,7 @@ impl MobilePlayer {
             if self.game.poll_teleport() {
                 // A live session has no second place to teleport to in this
                 // build: leave cleanly rather than restart a local copy.
+                self.apply_fullscreen(&ctx, false);
                 self.join.leave(&mut self.game, &mut self.host);
                 self.notice = "That teleport left this build without a joined destination, so the session ended.".into();
                 self.in_viewport = false;
@@ -249,12 +326,54 @@ impl MobilePlayer {
         self.game.scene.sync(&mut self.game.doc);
         self.game.game_keys(&ctx, true);
         self.game.player_viewport(ui, self.started);
+        // Fullscreen is hiding the top bar: these two pills at the upper
+        // right are the way back (Exit fullscreen restores the bar) and
+        // the way out (Leave ends the session without opening anything).
+        let mut fs_leave = false;
+        let mut fs_exit = false;
+        if self.fullscreen {
+            let out = egui::Area::new(egui::Id::new("mobile-player-fs"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
+                .show(&ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Leave").clicked() {
+                            fs_leave = true;
+                        }
+                        if ui.button("Exit fullscreen").clicked() {
+                            fs_exit = true;
+                        }
+                    });
+                });
+            // A finger landing on the pills stays egui's (touch_input.rs
+            // Zones::ui), not a game touch behind them.
+            self.game.touch.zones.ui.push(out.response.rect);
+        }
+        if fs_exit {
+            self.apply_fullscreen(&ctx, false);
+        }
+        if fs_leave {
+            self.apply_fullscreen(&ctx, false);
+            self.join.leave(&mut self.game, &mut self.host);
+            self.in_viewport = false;
+            self.notice = "Left the place.".into();
+            return;
+        }
         // After a Client viewport frame is drawn, Loaded may fire.
         self.join.mark_presented(&self.game);
         if self.host.end_value.is_some() {
             let _ = self.host.end_value.take();
         }
         ui.ctx().request_repaint();
+    }
+
+    fn apply_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        if self.fullscreen == on && self.game.fullscreen == on {
+            return;
+        }
+        self.fullscreen = on;
+        self.game.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 }
 
@@ -269,6 +388,22 @@ impl eframe::App for MobilePlayer {
         if self.join.has_session() || self.game.is_playing() {
             self.in_viewport = true;
         }
+        // The soft keyboard for a focused game TextBox (chat): egui-winit
+        // shows it only for egui fields, never for the engine GUI's focus,
+        // so without this the chat box takes taps but no typing. This is
+        // the fallback path (no Studio IME bridge in the player): key and
+        // text events then arrive through winit like desktop keystrokes.
+        let want_kb = self.in_viewport && self.game.gui.focus.is_some();
+        if want_kb != self.kb_shown {
+            if let Some(app) = &self.android_app {
+                if want_kb {
+                    app.show_soft_input(true);
+                } else {
+                    app.hide_soft_input(true);
+                }
+            }
+            self.kb_shown = want_kb;
+        }
         if self.in_viewport {
             self.show_viewport(ui);
         } else {
@@ -277,6 +412,14 @@ impl eframe::App for MobilePlayer {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Fingers first (touch_input.rs, the Studio Android hook): in the
+        // viewport the touch layer classifies every finger (stick, jump,
+        // look, GUI taps) before egui or the game's key path sees the raw
+        // events; on the home screen it stays off and egui gets plain
+        // touches (scroll, tap). The zones are the ones the last viewport
+        // frame laid out -- frame_no has not advanced yet.
+        self.game.touch.set_enabled(self.in_viewport, raw);
+        self.game.touch.filter(ctx, raw, self.game.frame_no);
         // Feed the existing Player/Game input path so touch gestures over the
         // viewport retain the same behavior as the standalone player.
         if self.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
@@ -286,12 +429,42 @@ impl eframe::App for MobilePlayer {
     }
 }
 
+/// Tell the core crate the app's own folders before anything reads a
+/// path, and export the same folders as the environment desktop code and
+/// the `dirs` crate read (rustudio-account's config/cache folders,
+/// `TMPDIR`). Studio does this in `src/android/mod.rs`; the standalone
+/// player must do it too, or `android_dirs` falls back to
+/// `/data/local/tmp/rustudio` (not writable by the app) and the account
+/// store falls back to `.` under an unset `HOME` — sign-in would work
+/// only in memory and every path-based cache would fail on a device.
+fn init_android_dirs(app: &android_activity::AndroidApp) {
+    let files = app
+        .internal_data_path()
+        .unwrap_or_else(|| std::path::PathBuf::from("/data/local/tmp/rustudio"));
+    rustudio_core::android_dirs::init(files, app.external_data_path());
+    let set = |k: &str, v: &std::path::Path| std::env::set_var(k, v);
+    set("HOME", &rustudio_core::android_dirs::files_dir());
+    set("XDG_CONFIG_HOME", &rustudio_core::android_dirs::config_dir());
+    set("XDG_STATE_HOME", &rustudio_core::android_dirs::state_dir());
+    set("XDG_CACHE_HOME", &rustudio_core::android_dirs::cache_dir());
+    set("XDG_DATA_HOME", &rustudio_core::android_dirs::data_dir());
+    let tmp = rustudio_core::android_dirs::cache_dir().join("tmp");
+    let _ = std::fs::create_dir_all(&tmp);
+    set("TMPDIR", &tmp);
+}
+
 /// Start eframe on android-activity's NativeActivity owned by the app crate.
 pub fn run(app: android_activity::AndroidApp) {
+    init_android_dirs(&app);
     rustudio_core::load_trace::init();
     let _ = rustudio_engine::runtime::process_start();
     rustudio_engine::runtime::luau_flags();
-    rustudio_core::rustudio_settings::init(false);
+    // init(true): load the saved settings file and let `flush` write it, so
+    // the home screen's graphics choices persist across relaunches. With
+    // init(false) every choice lived only in memory (Studio Android calls
+    // init(true) the same way).
+    rustudio_core::rustudio_settings::init(true);
+    let player_app = app.clone();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         android_app: Some(app),
@@ -301,7 +474,13 @@ pub fn run(app: android_activity::AndroidApp) {
     if let Err(err) = eframe::run_native(
         "Rove Player",
         options,
-        Box::new(|cc| Ok(Box::new(MobilePlayer::new(&cc.egui_ctx, cc.wgpu_render_state.clone())))),
+        Box::new(move |cc| {
+            Ok(Box::new(MobilePlayer::new(
+                &cc.egui_ctx,
+                cc.wgpu_render_state.clone(),
+                player_app.clone(),
+            )))
+        }),
     ) {
         log::error!("player Android window failed: {err}");
     }
