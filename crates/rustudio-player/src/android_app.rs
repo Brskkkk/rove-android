@@ -220,11 +220,23 @@ impl MobilePlayer {
         // The Studio frame order, on a bare Game: next-tick play gate, then
         // the live drain (so this frame's deltas are in the frame drawn),
         // then the client tick, then the viewport.
+        let was_playing = self.game.is_playing();
         self.join.tick_play_gate(&mut self.game, &mut self.host, &ctx);
         self.join.frame(&mut self.game);
         if self.game.is_playing() {
             let step = self.game.play_step(dt);
             self.game.play_tick(&ctx, step, &mut self.host, true, false);
+            if was_playing && !self.game.is_playing() {
+                // The in-game menu's Leave (or EndTest) stopped Play inside
+                // play_tick. End the live session with it: leaving the
+                // session running would either restart Play on the next
+                // handover frame or strand a connected session with no
+                // game behind it.
+                self.join.leave(&mut self.game, &mut self.host);
+                self.in_viewport = false;
+                self.notice = "Left the place.".into();
+                return;
+            }
             if self.game.poll_teleport() {
                 // A live session has no second place to teleport to in this
                 // build: leave cleanly rather than restart a local copy.
