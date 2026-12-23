@@ -475,6 +475,16 @@ pub(crate) fn apply_ordered(
     }));
     let mut written = 0;
     let mut start = 0;
+    // Splits below replay their changes at their exact wire position (the
+    // signals queue in order), but the animator sync + Luau dispatch that
+    // replay ends with are deferred to one flush per chunk: during a join
+    // backlog a chunk splits dozens of times, and dispatching the whole
+    // thread queue at every split turns catch-up into a multi-second
+    // frame. Handler execution order is unchanged (fire order is queue
+    // order); only the doc state a handler reads shifts from mid-chunk to
+    // chunk end, which the prefix applies already approximated.
+    let mut deferred_slots: Vec<(Ref, usize)> = Vec::new();
+    let mut deferred = false;
     for (index, action) in actions.iter().enumerate() {
         let kind = action.get("kind").and_then(Value::as_str);
         let name = action.get("name").and_then(Value::as_str);
@@ -556,7 +566,12 @@ pub(crate) fn apply_ordered(
                 written += stats.created + stats.properties + stats.removed;
                 changes.extend_from_slice(&stats.changes);
             }
-            if !changes.is_empty() { crate::live_bridge::replay(game, changes); }
+            if !changes.is_empty() {
+                if let Some(slots) = crate::live_bridge::replay_queued(game, changes) {
+                    deferred_slots.extend(slots);
+                    deferred = true;
+                }
+            }
             changes.clear();
             start = index;
         }
@@ -567,7 +582,10 @@ pub(crate) fn apply_ordered(
         written += stats.created + stats.properties + stats.removed;
         changes.extend_from_slice(&stats.changes);
         if !changes.is_empty() && game.play.is_some() {
-            crate::live_bridge::replay(game, changes);
+            if let Some(slots) = crate::live_bridge::replay_queued(game, changes) {
+                deferred_slots.extend(slots);
+                deferred = true;
+            }
         }
         changes.clear();
         if event {
@@ -642,9 +660,18 @@ pub(crate) fn apply_ordered(
                 Err(reason) => pending.refuse(reason),
             }
         } else if invoke_result {
+            // The resumed coroutine must see earlier handlers run first,
+            // as the per-slice dispatch did before deferral.
+            if deferred {
+                crate::live_bridge::flush_live(game, std::mem::take(&mut deferred_slots));
+                deferred = false;
+            }
             finish_live_invoke(game, live, action);
         }
         start = index + 1;
+    }
+    if deferred {
+        crate::live_bridge::flush_live(game, std::mem::take(&mut deferred_slots));
     }
     let stats = live.apply(&mut game.doc, &actions[start..], converter);
     written += stats.created + stats.properties + stats.removed;

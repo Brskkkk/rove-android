@@ -37,17 +37,17 @@ use crate::game::Game;
 /// A no-op unless a `RunMode::Client` session is playing: before `start_play`
 /// there is no client runtime to tell, and in any other mode the join's window
 /// is not the thing owning the document.
-pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
+fn replay_inner(game: &mut Game, changes: &[LiveChange]) -> Option<Vec<(Ref, usize)>> {
     let _scope = rustudio_core::bench::scope("live_replay");
     if changes.is_empty() {
-        return;
+        return None;
     }
     let live = game
         .play
         .as_ref()
         .is_some_and(|s| s.mode == rustudio_engine::runtime::RunMode::Client);
     if !live {
-        return;
+        return None;
     }
     // Collect departing subtrees first only if this batch contains any Removals.
     let mut departing = std::collections::HashSet::new();
@@ -241,8 +241,6 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
         // it also retries deferred `OnCombinedUpdate` / slot mirrors once a
         // rig finishes parenting into Workspace, releases destroyed animators,
         // and stops remote mirrors once `LocalPlayer.Character` arrives.
-        rustudio_engine::anim_replicate::sync_live(&rt.lua, animation_slots);
-        rt.dispatch();
     });
     // A Sound that is already `Playing = true` when it replicates reports no
     // `Playing` change, so nothing starts it: the world's music and ambience
@@ -253,4 +251,41 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
             game.note_live_sound(child);
         }
     }
+    Some(animation_slots)
+}
+
+/// Replay one batch's worth of document changes through the client runtime,
+/// ending with the animator sync and Luau dispatch.
+pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
+    if let Some(slots) = replay_inner(game, changes) {
+        flush_live(game, slots);
+    }
+}
+
+/// Replay's firing half only: signals queue in wire order, but no animator
+/// sync or dispatch runs. Returns the animator slots `flush_live` owes the
+/// runtime (`None` when nothing fired), so a caller splitting a chunk at
+/// many signal positions — a join backlog — dispatches once at the chunk
+/// boundary instead of at every split.
+pub(crate) fn replay_queued(
+    game: &mut Game,
+    changes: &[LiveChange],
+) -> Option<Vec<(Ref, usize)>> {
+    replay_inner(game, changes)
+}
+
+/// The deferred half of `replay`: animator sync (always, even with no slots
+/// — it also retries deferred mirrors), then the Luau dispatch.
+pub(crate) fn flush_live(game: &mut Game, animation_slots: Vec<(Ref, usize)>) {
+    let live = game
+        .play
+        .as_ref()
+        .is_some_and(|s| s.mode == rustudio_engine::runtime::RunMode::Client);
+    if !live {
+        return;
+    }
+    game.with_live_client(|rt| {
+        rustudio_engine::anim_replicate::sync_live(&rt.lua, animation_slots);
+        rt.dispatch();
+    });
 }

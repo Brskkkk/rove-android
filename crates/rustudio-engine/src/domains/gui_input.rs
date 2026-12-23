@@ -1271,6 +1271,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     g.set(
+        "set_device_safe",
+        lua.create_function(|_, (l, t, r, b): (f32, f32, f32, f32)| {
+            crate::gui::set_device_safe_insets([l, t, r, b]);
+            Ok(())
+        })?,
+    )?;
+    g.set(
         "viewport_mm",
         lua.create_function(|_, ()| {
             let s = crate::gui::viewport_mm();

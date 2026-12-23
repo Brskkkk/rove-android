@@ -215,6 +215,14 @@ methods["GuiService.GetHardwareSafeViewport"] = function()
     local l, t, r, b = G.device_safe()
     return Vector2.new(w - (l or 0) - (r or 0), h - (t or 0) - (b or 0))
 end
+-- LuaApp computes the hardware safe area itself and reports it here; store
+-- it where GetSafeZoneOffsets / GetInsetArea(DeviceSafeInsets) read. The
+-- host feed (Android cutout, app.rs) re-asserts the same thread-local every
+-- frame, so on device the two agree by construction.
+methods["GuiService.SetHardwareSafeAreaInsets"] = function(gs, left, top, right, bottom)
+    G.set_device_safe(tonumber(left) or 0, tonumber(top) or 0, tonumber(right) or 0, tonumber(bottom) or 0)
+    fire(gs, "SafeZoneOffsetsChanged")
+end
 local topbar_seen
 methods["GuiService.SetTopbarInset"] = function(gs, rect)
     if typeof(rect) ~= "Rect" then error("Unable to cast value to Rect", 0) end
@@ -325,7 +333,7 @@ methods["GuiService.CloseStatsBasedOnInputString"] = function() return false end
 methods["GuiService.ShowStatsBasedOnInputString"] = function() return false end
 for _, n in {
     "ClearError", "ForceTenFootInterface", "AddKey", "RemoveKey", "AddSpecialKey", "RemoveSpecialKey",
-    "SetHardwareSafeAreaInsets", "SetPurchasePromptIsShown", "SetSafeZoneOffsets", "SetUIScaleMultiplier",
+    "SetPurchasePromptIsShown", "SetSafeZoneOffsets", "SetUIScaleMultiplier",
     "SetUiMessage", "ToggleGuiIsVisibleForCaptures", "ToggleGuiIsVisibleIfAllowed",
     "OnNotificationDisplayed", "OnNotificationInteraction", "OpenBrowserWindow", "OpenNativeOverlay",
     "SendUIOcclusionMetricsForQueryRegion", "InspectPlayerFromUserIdWithCtx",

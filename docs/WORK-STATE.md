@@ -37,6 +37,21 @@ Mali-T760 GLES 3.2), material params moved to a storage buffer for the
   local arm32 builds rebuild it when a JDK is present).
 - Streaming/GCJob region eviction: not implemented (removals apply via
   replication).
+- Join-drain dispatch storms (`06ab55a` follow-up): `live_bridge::replay`
+  split into firing (`replay_queued`) + one `flush_live` animator-sync/
+  dispatch per `apply_ordered` chunk, flushed before `finish_live_invoke`
+  and at chunk end; signal fire order unchanged. `SetHardwareSafeAreaInsets`
+  now stores into the device-safe thread-local (the per-frame host cutout
+  feed re-asserts the same values on Android). Verified against a
+  `be5dafa`-based external analysis: ConnectParallel stack walk, GUI press
+  gate removal, `""` anim-id coercion, StyleRule guard, schema-event
+  forwarding, frame-rate JNI and exit-to-shell routing were already in
+  `8c85ae0`/`04ff39c`/`d9881b6`. The `pre_view` CoW claim did not survive
+  checking: `WorldStore::apply_delta_internal` staging clones touched
+  shards per packet by design (1024 shards) whether or not a view is held;
+  the deep fix is a two-phase validate-then-apply in
+  `rove/client-core/src/world.rs`, still open. Normalizer JSON
+  double-materialization likewise remains architectural.
 
 Sandbox checkouts may reset to `be5dafa` with all branch work showing as
 uncommitted diffs; realign with `git fetch` + `git reset --mixed
