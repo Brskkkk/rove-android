@@ -4,6 +4,7 @@ pub mod account;
 pub mod asset_report;
 #[cfg(target_os = "android")]
 pub mod android_app;
+#[cfg(target_os = "android")]
 pub mod android;
 pub mod edit_audio;
 pub mod emote_wheel;
