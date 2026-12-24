@@ -192,6 +192,98 @@ fn player_module(root: &Path) -> Option<InstanceBuilder> {
     )
 }
 
+/// The vendored classic PlayerModule tree, embedded so a player with no
+/// Studio content download still gets real camera/controls. Disk content
+/// stays preferred wherever Studio content exists (see the callers).
+fn embedded_player_module() -> InstanceBuilder {
+    script(
+        "ModuleScript",
+        "PlayerModule",
+        include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module.lua").to_string(),
+    )
+    .with_children(vec![
+        script("ModuleScript", "CameraModule", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule.lua").to_string()).
+        with_children(vec![
+         script("ModuleScript", "BaseCamera", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/BaseCamera.lua").to_string()),
+         script("ModuleScript", "BaseOcclusion", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/BaseOcclusion.lua").to_string()),
+         script("ModuleScript", "CameraInput", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/CameraInput.lua").to_string()),
+         script("ModuleScript", "CameraToggleStateController", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/CameraToggleStateController.lua").to_string()),
+         script("ModuleScript", "CameraUI", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/CameraUI.lua").to_string()),
+         script("ModuleScript", "CameraUtils", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/CameraUtils.lua").to_string()),
+         script("ModuleScript", "ClassicCamera", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/ClassicCamera.lua").to_string()),
+         script("ModuleScript", "Invisicam", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/Invisicam.lua").to_string()),
+         script("ModuleScript", "LegacyCamera", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/LegacyCamera.lua").to_string()),
+         script("ModuleScript", "MouseLockController", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/MouseLockController.lua").to_string()),
+         script("ModuleScript", "OrbitalCamera", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/OrbitalCamera.lua").to_string()),
+         script("ModuleScript", "Poppercam", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/Poppercam.lua").to_string()),
+         script("ModuleScript", "TransparencyController", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/TransparencyController.lua").to_string()),
+         script("ModuleScript", "VRBaseCamera", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/VRBaseCamera.lua").to_string()),
+         script("ModuleScript", "VRCamera", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/VRCamera.lua").to_string()),
+         script("ModuleScript", "VRCameraTeleportDetector", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/VRCameraTeleportDetector.lua").to_string()),
+         script("ModuleScript", "VRVehicleCamera", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/VRVehicleCamera.lua").to_string()),
+         script("ModuleScript", "VehicleCamera", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/VehicleCamera.lua").to_string()).
+         with_children(vec![
+          script("ModuleScript", "VehicleCameraConfig", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/VehicleCamera/VehicleCameraConfig.lua").to_string()),
+          script("ModuleScript", "VehicleCameraCore", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/VehicleCamera/VehicleCameraCore.lua").to_string()),
+         ]),
+         script("ModuleScript", "ZoomController", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/ZoomController.lua").to_string()).
+         with_children(vec![
+          script("ModuleScript", "Popper", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CameraModule/ZoomController/Popper.lua").to_string()),
+         ]),
+        ]),
+        InstanceBuilder::new("Folder").with_name("CommonUtils").with_children(vec![
+         script("ModuleScript", "CameraWrapper", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CommonUtils/CameraWrapper.lua").to_string()),
+         script("ModuleScript", "CharacterUtil", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CommonUtils/CharacterUtil.lua").to_string()),
+         script("ModuleScript", "ConnectionUtil", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CommonUtils/ConnectionUtil.lua").to_string()),
+         script("ModuleScript", "FlagUtil", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/CommonUtils/FlagUtil.lua").to_string()),
+        ]),
+        script("ModuleScript", "ControlModule", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule.lua").to_string()).
+        with_children(vec![
+         script("ModuleScript", "AvatarAbilitiesInterface", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/AvatarAbilitiesInterface.lua").to_string()),
+         script("ModuleScript", "BaseCharacterController", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/BaseCharacterController.lua").to_string()),
+         script("ModuleScript", "ClickToMoveController", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/ClickToMoveController.lua").to_string()),
+         script("ModuleScript", "ClickToMoveDisplay", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/ClickToMoveDisplay.lua").to_string()),
+         script("ModuleScript", "DynamicThumbstick", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/DynamicThumbstick.lua").to_string()),
+         script("ModuleScript", "Gamepad", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/Gamepad.lua").to_string()),
+         script("ModuleScript", "Keyboard", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/Keyboard.lua").to_string()),
+         script("ModuleScript", "PathDisplay", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/PathDisplay.lua").to_string()),
+         script("ModuleScript", "TouchJump", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/TouchJump.lua").to_string()),
+         script("ModuleScript", "TouchThumbstick", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/TouchThumbstick.lua").to_string()),
+         script("ModuleScript", "VRNavigation", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/VRNavigation.lua").to_string()),
+         script("ModuleScript", "VehicleController", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerModule.module/ControlModule/VehicleController.lua").to_string()),
+        ]),
+    ])
+}
+
+fn embedded_player_scripts_loader() -> InstanceBuilder {
+    script("LocalScript", "PlayerScriptsLoader", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScripts/PlayerScriptsLoader.lua").to_string())
+}
+
+fn embedded_rbx_character_sounds() -> InstanceBuilder {
+    script("LocalScript", "RbxCharacterSounds", include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScriptsCommon/RbxCharacterSounds.lua").to_string()).with_child(script(
+        "ModuleScript",
+        "AtomicBinding",
+        include_str!("../../../rove/vendor/roblox-player-scripts-745/StarterPlayerScriptsCommon/RbxCharacterSounds/AtomicBinding.lua").to_string(),
+    ))
+}
+
+/// Whether a usable PlayerModule is already in the tree: place fork in
+/// StarterPlayerScripts / the live target, or the IA layout's
+/// StarterPlayer.PlayerModule.
+fn has_player_module(doc: &Document, target: Option<Ref>) -> bool {
+    if target.is_some_and(|t| child_named(doc, t, "PlayerModule").is_some()) {
+        return true;
+    }
+    let root = doc.dom.root_ref();
+    let Some(sp) = doc.find_child(root, "StarterPlayer") else {
+        return false;
+    };
+    child_named(doc, sp, "PlayerModule").is_some()
+        || doc
+            .find_child(sp, "StarterPlayerScripts")
+            .is_some_and(|sps| child_named(doc, sps, "PlayerModule").is_some())
+}
+
 /// An instance of the install's PlayerScripts project (PlayerScripts.rbxp).
 struct Node {
     name: String,
@@ -389,19 +481,33 @@ fn input_action_system_on(doc: &Document) -> bool {
 /// the names inserted.
 pub fn insert_player_scripts(doc: &mut Document) -> Result<Vec<&'static str>, String> {
     let Some(root_dir) = studio_dir() else {
-        return Ok(insert_own_loader(doc));
+        // No Studio content: a place fork keeps its own loader, and the
+        // embedded classic scripts fill whatever is still missing.
+        let mut added = insert_own_loader(doc);
+        added.extend(insert_embedded_classic(doc, None));
+        return Ok(added);
     };
-    insert_player_scripts_from(doc, &root_dir)
+    let mut added = insert_player_scripts_from(doc, &root_dir)?;
+    if !has_player_module(doc, None) {
+        added.extend(insert_embedded_classic(doc, None));
+    }
+    Ok(added)
 }
 
 /// Prepare player templates for a live client's existing PlayerScripts. A
 /// same-named child already in that container wins, just as a place-provided
 /// template does. This only prepares templates; the live caller must decide
 /// when replication is sufficiently complete and handle subsequent arrivals.
-/// Unlike the solo fallback, missing Studio content is reported explicitly.
+/// Missing Studio content falls back to the embedded classic scripts.
 pub fn insert_live_player_scripts(doc: &mut Document, target: Ref) -> Result<Vec<&'static str>, String> {
-    let root_dir = studio_dir().ok_or_else(|| "Studio player script content is unavailable".to_string())?;
-    insert_player_scripts_from_with_target(doc, &root_dir, Some(target))
+    let Some(root_dir) = studio_dir() else {
+        return Ok(insert_embedded_classic(doc, Some(target)));
+    };
+    let mut added = insert_player_scripts_from_with_target(doc, &root_dir, Some(target))?;
+    if !has_player_module(doc, Some(target)) {
+        added.extend(insert_embedded_classic(doc, Some(target)));
+    }
+    Ok(added)
 }
 
 /// Roblox's PlayerScriptsLoader in rustudio's words: the client puts this
@@ -435,6 +541,57 @@ fn insert_own_loader(doc: &mut Document) -> Vec<&'static str> {
     let r = doc.dom.insert(sps, script("LocalScript", "PlayerScriptsLoader", PLAYER_SCRIPTS_LOADER.to_string()));
     doc.mark_tree(r);
     vec!["PlayerScriptsLoader"]
+}
+
+/// Installs the embedded classic PlayerScripts (loader, PlayerModule,
+/// RbxCharacterSounds) where nothing of the same name already wins. The
+/// classic layout only: a place fork keeps its module (and the own-loader
+/// above), and a place's own character sounds keep theirs.
+pub fn insert_embedded_classic(doc: &mut Document, target: Option<Ref>) -> Vec<&'static str> {
+    let root = doc.dom.root_ref();
+    let sp = doc.find_child(root, "StarterPlayer").unwrap_or_else(|| {
+        doc.dom.insert(
+            root,
+            InstanceBuilder::new("StarterPlayer").with_name("StarterPlayer"),
+        )
+    });
+    let sps = doc
+        .find_child(sp, "StarterPlayerScripts")
+        .unwrap_or_else(|| {
+            doc.dom.insert(
+                sp,
+                InstanceBuilder::new("StarterPlayerScripts").with_name("StarterPlayerScripts"),
+            )
+        });
+    let mut added = Vec::new();
+    let mut add = |doc: &mut Document, name: &'static str, b: InstanceBuilder| {
+        if child_named(doc, sps, name).is_some()
+            || target.is_some_and(|t| child_named(doc, t, name).is_some())
+        {
+            return;
+        }
+        let r = doc.dom.insert(sps, b);
+        doc.mark_tree(r);
+        added.push(name);
+    };
+    add(doc, "PlayerScriptsLoader", embedded_player_scripts_loader());
+    add(doc, "PlayerModule", embedded_player_module());
+    // The loader file embedded above exists, so this only fires when a
+    // same-named loader was already there but the module was missing from
+    // StarterPlayerScripts by then -- mirrors the classic branch.
+    if child_named(doc, sps, "PlayerModule").is_some()
+        || target.is_some_and(|t| child_named(doc, t, "PlayerModule").is_some())
+    {
+        add(
+            doc,
+            "PlayerScriptsLoader",
+            script("LocalScript", "PlayerScriptsLoader", PLAYER_SCRIPTS_LOADER.to_string()),
+        );
+    }
+    if !own_character_sounds(doc, sp, sps) {
+        add(doc, "RbxCharacterSounds", embedded_rbx_character_sounds());
+    }
+    added
 }
 
 fn insert_player_scripts_from(doc: &mut Document, root_dir: &Path) -> Result<Vec<&'static str>, String> {
@@ -1031,5 +1188,37 @@ mod tests {
         let anim = child_named(&d, ch, "Animate").unwrap();
         assert_eq!(len(&d, anim), 28802);
         assert!(child_named(&d, anim, "walk").is_some());
+    }
+
+    #[test]
+    fn embedded_classic_player_scripts_insert_without_studio_content() {
+        let mut d = Document::empty();
+        let added = insert_embedded_classic(&mut d, None);
+        assert_eq!(
+            added,
+            vec!["PlayerScriptsLoader", "PlayerModule", "RbxCharacterSounds"]
+        );
+        let root = d.dom.root_ref();
+        let sp = d.find_child(root, "StarterPlayer").unwrap();
+        let sps = d.find_child(sp, "StarterPlayerScripts").unwrap();
+        let class = |r: Ref| d.class_of(r).map(|c| c.to_string()).unwrap_or_default();
+        assert_eq!(
+            class(child_named(&d, sps, "PlayerScriptsLoader").unwrap()),
+            "LocalScript"
+        );
+        let pm = child_named(&d, sps, "PlayerModule").unwrap();
+        assert_eq!(class(pm), "ModuleScript");
+        let cam = child_named(&d, pm, "CameraModule").unwrap();
+        assert!(
+            child_named(&d, child_named(&d, cam, "ZoomController").unwrap(), "Popper").is_some()
+        );
+        let utils = child_named(&d, pm, "CommonUtils").unwrap();
+        assert_eq!(class(utils), "Folder");
+        assert_eq!(class(child_named(&d, utils, "CharacterUtil").unwrap()), "ModuleScript");
+        assert!(child_named(&d, cam, "VRCameraTeleportDetector.spec").is_none());
+        let sounds = child_named(&d, sps, "RbxCharacterSounds").unwrap();
+        assert_eq!(class(sounds), "LocalScript");
+        assert!(child_named(&d, sounds, "AtomicBinding").is_some());
+        assert!(insert_embedded_classic(&mut d, None).is_empty());
     }
 }

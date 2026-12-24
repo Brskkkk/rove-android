@@ -577,6 +577,11 @@ pub fn run(app: android_activity::AndroidApp) {
     // init(false) every choice lived only in memory (Studio Android calls
     // init(true) the same way).
     rustudio_core::rustudio_settings::init(true);
+    // Studio's built-in content (the CDN download) in the background when
+    // it isn't there yet, as Studio Android does: disk scripts stay
+    // preferred once downloaded, and the embedded classics cover the
+    // first launches meanwhile.
+    rustudio_core::studio_content::spawn_background_install_if_missing();
     let player_app = app.clone();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,

@@ -639,6 +639,9 @@ local function build_topbar()
 	lh_c.Parent = logo_hover
 	logo_btn.MouseEnter:Connect(function() logo_hover.BackgroundTransparency = 0.92 end)
 	logo_btn.MouseLeave:Connect(function() logo_hover.BackgroundTransparency = 1 end)
+	if R.request_menu then
+		logo_btn.Activated:Connect(function() R.request_menu() end)
+	end
 
 	-- Tilted Roblox square-with-hole logo
 	local logo_outer = Instance.new("Frame")

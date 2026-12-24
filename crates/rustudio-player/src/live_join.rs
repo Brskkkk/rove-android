@@ -412,7 +412,55 @@ fn character_camera_line(game: &Game) -> String {
         Some(Variant::Ref(_)) => "subj other",
         _ => "subj ?",
     };
-    format!("{char_text} · cam {cam_type} · {subject}")
+    let mut held = String::new();
+    for (k, label) in [
+        (egui::Key::W, "W"),
+        (egui::Key::A, "A"),
+        (egui::Key::S, "S"),
+        (egui::Key::D, "D"),
+        (egui::Key::Space, "_"),
+    ] {
+        if game.phys.down(k) {
+            held.push_str(label);
+        }
+    }
+    let keys_text = if held.is_empty() {
+        "keys -".to_string()
+    } else {
+        format!("keys {held}")
+    };
+    let stick_text = match game.touch.stick {
+        Some(s) => format!("stick {:+.0},{:+.0}", s.pos.x - s.center.x, s.pos.y - s.center.y),
+        None => "stick -".to_string(),
+    };
+    let mv_text = match bound.and_then(|b| doc.prop(b, "MoveDirection")) {
+        Some(Variant::Vector3(v)) => format!("mv {:.1},{:.1},{:.1}", v.x, v.y, v.z),
+        _ => "mv ?".to_string(),
+    };
+    let root = doc.dom.root_ref();
+    let sp_pm = doc.find_child(root, "StarterPlayer").is_some_and(|sp| {
+        rustudio_core::default_scripts::child_named(doc, sp, "PlayerModule").is_some()
+            || doc
+                .find_child(sp, "StarterPlayerScripts")
+                .is_some_and(|sps| {
+                    rustudio_core::default_scripts::child_named(doc, sps, "PlayerModule").is_some()
+                })
+    });
+    let ps_pm = doc
+        .find_child(root, "Players")
+        .and_then(|p| match doc.prop(p, "LocalPlayer") {
+            Some(Variant::Ref(r)) if doc.exists(r) => Some(r),
+            _ => None,
+        })
+        .and_then(|lp| doc.find_child(lp, "PlayerScripts"))
+        .is_some_and(|ps| {
+            rustudio_core::default_scripts::child_named(doc, ps, "PlayerModule").is_some()
+        });
+    format!(
+        "{char_text} · cam {cam_type} · {subject} · {keys_text} · {stick_text} · {mv_text} · pm ps:{} sp:{}",
+        if ps_pm { "y" } else { "n" },
+        if sp_pm { "y" } else { "n" },
+    )
 }
 
 impl LiveJoin {

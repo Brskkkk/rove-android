@@ -561,7 +561,7 @@ impl Game {
         };
         let max_slope = self.owned_humanoid_f32(humanoid, "MaxSlopeAngle", mech::MAX_SLOPE_DEG);
         let (move_dir, auto_rotate) = self.client_move_request(humanoid);
-        let (target, jump_req, at) = self
+        let (target, mut jump_req, at) = self
             .play
             .as_mut()
             .map(|s| {
@@ -596,6 +596,50 @@ impl Game {
             } else {
                 dir = to.normalize();
                 mag = 1.0;
+            }
+        }
+        // Live-client stand-in (v9): on Android the PlayerModule selects
+        // its touch controller, so while the real CoreScripts top bar is
+        // unmounted (the fallback HUD regime) its keyboard path never
+        // fires and MoveDirection/Jump stay unset -- the character stands
+        // still whatever the stick does. Fill only what is still zero,
+        // from the held physical keys (the fallback stick/jump synthesize
+        // WASD/Space), converted through the camera heading exactly as
+        // Humanoid:Move does (world = right*x - look*z, Keyboard forward
+        // z = -1). Fill-if-zero means a working PlayerModule controller
+        // is never double-driven. Blocked like capture_play_keys: a
+        // focused TextBox (chat), the native core menu, or the game menu.
+        let input_blocked = self.gui.focus.is_some()
+            || self.play.as_ref().is_some_and(|s| s.game.menu_open)
+            || rustudio_engine::gui::share().core_menu_open;
+        if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) && !input_blocked {
+            if self.phys.down(egui::Key::Space) {
+                jump_req = true;
+            }
+            let move_dead = Vec3::new(dir.x, 0.0, dir.z) == Vec3::ZERO
+                && self.play.as_ref().is_some_and(|s| s.game.move_target.is_none());
+            if move_dead {
+                let look = self
+                    .client_camera_heading()
+                    .unwrap_or_else(|| self.cam.forward());
+                let mut f = Vec3::new(look.x, 0.0, look.z);
+                if f.length_squared() > 1e-6 {
+                    f = f.normalize();
+                    let r = Vec3::new(-f.z, 0.0, f.x);
+                    let ix = (self.phys.down(egui::Key::D) || self.phys.down(egui::Key::ArrowRight)) as i32
+                        as f32
+                        - (self.phys.down(egui::Key::A) || self.phys.down(egui::Key::ArrowLeft)) as i32
+                            as f32;
+                    let iz = (self.phys.down(egui::Key::S) || self.phys.down(egui::Key::ArrowDown)) as i32
+                        as f32
+                        - (self.phys.down(egui::Key::W) || self.phys.down(egui::Key::ArrowUp)) as i32
+                            as f32;
+                    let w = r * ix - f * iz;
+                    if w != Vec3::ZERO {
+                        dir = w.normalize();
+                        mag = 1.0;
+                    }
+                }
             }
         }
         // ChangeState from scripts.

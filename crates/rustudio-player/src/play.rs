@@ -3932,6 +3932,8 @@ impl Game {
         let player_display_name = self.player_display_name();
         let mut no_player_yet = false;
         let mut live_templates = None;
+        let mut live_added: Vec<&'static str> = Vec::new();
+        let mut live_insert_note: Option<String> = None;
         //
         // `'bind` is a *labelled block*, not the function: a bare `return` in
         // here returns from `setup_live_client_player`, which is E0308 (the
@@ -4064,6 +4066,18 @@ impl Game {
                 player,
                 InstanceBuilder::new("PlayerScripts").with_name("PlayerScripts"),
             );
+            // Default player templates (PlayerModule/camera/controls) into
+            // StarterPlayerScripts first, so the copy below clones them
+            // into this PlayerScripts. Without Studio content this is the
+            // embedded classic set; a place fork of the same name wins.
+            match rustudio_core::default_scripts::insert_live_player_scripts(doc, scripts) {
+                Ok(added) => {
+                    if !added.is_empty() {
+                        live_added = added;
+                    }
+                }
+                Err(e) => live_insert_note = Some(e),
+            }
             if let Some(sps) = doc
                 .find_child(root, "StarterPlayer")
                 .and_then(|sp| doc.find_child(sp, "StarterPlayerScripts"))
@@ -4274,6 +4288,15 @@ impl Game {
             }
         }
         self.sync_view_size();
+        if !live_added.is_empty() {
+            self.info(format!(
+                "Live: inserted default PlayerScripts templates: {}",
+                live_added.join(", ")
+            ));
+        }
+        if let Some(note) = &live_insert_note {
+            self.warn(format!("Live: default PlayerScripts insert failed: {note}"));
+        }
         // Start them on the client side. `start_collected` is idempotent per
         // ref, so a re-entry after a respawn starts nothing twice.
         let started = local.len();
