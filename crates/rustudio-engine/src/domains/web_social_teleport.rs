@@ -41,7 +41,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?)?;
     ctx.set("poll",lua.globals().get::<mlua::Function>("__ws_poll")?)?;
     ctx.set("busy",lua.create_function(|_,()| Ok(crate::play_teleport::in_flight()))?)?;
-    ctx.set("request",lua.create_function(|lua,(place,universe,data,reserved,users):(u64,u64,Option<String>,bool,Vec<u64>)| {
+    ctx.set("request",lua.create_function(|lua,(place,universe,data,reserved,code,users):(u64,u64,Option<String>,bool,Option<String>,Vec<u64>)| {
         let (source_place_id,source_universe_id)={
             let w=world(lua)?;let d=w.d();let root=d.dom.root_ref();
             let id=|k:&str|match d.dom.get_by_ref(root).and_then(|i|i.properties.get(&ustr(k))) {
@@ -49,7 +49,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             (id("PlaceId"),id("GameId"))
         };
         Ok(crate::play_teleport::request(crate::play_teleport::Request{
-            place_id:place,universe_id:universe,source_place_id,source_universe_id,data_json:data,reserved,user_ids:users}))
+            place_id:place,universe_id:universe,source_place_id,source_universe_id,data_json:data,reserved,user_ids:users,reserved_server_access_code:code}))
     })?)?;
     // TeleportAsyncResult for a reserved server (its access code; the
     // PrivateServerId stays empty during play testing, measured).
@@ -195,7 +195,8 @@ module.methods.TeleportAsync=function(service,id,players,options)
     if options and options.ReservedServerAccessCode~='' then result=ctx.result(options.ReservedServerAccessCode)
     elseif options and options.ShouldReserveServer then result=ctx.result(game:GetService('HttpService'):GenerateGUID(false))end
     local users={};for _,p in players do table.insert(users,p.UserId)end
-    if not ctx.request(id,universe,json,result~=nil,users) then error('All players in teleport request are already in progress or throttled.',0)end
+    local code=result and result.ReservedServerAccessCode or nil
+    if not ctx.request(id,universe,json,result~=nil,code,users) then error('All players in teleport request are already in progress or throttled.',0)end
     if ctx.peer() then for _,p in players do __ws_send(service,'__teleport','started',p,id)end end
     return result
 end

@@ -219,6 +219,33 @@ pub fn start_live(
     cookie: impl FnOnce() -> Option<String> + Send + 'static,
     handover: Option<crate::live_world::LiveWorld>,
 ) -> Join {
+    start_live_inner(JoinTarget::place(place_id), seconds, cookie, handover)
+}
+
+/// Join again as the continuation of a server teleport/redirect (Phase E):
+/// same session shape, `isTeleport: true` in the allocation.
+pub fn start_live_teleport(
+    place_id: u64,
+    seconds: u64,
+    cookie: impl FnOnce() -> Option<String> + Send + 'static,
+    handover: Option<crate::live_world::LiveWorld>,
+    reserved_server_access_code: Option<String>,
+) -> Join {
+    start_live_inner(
+        JoinTarget::teleport(place_id, reserved_server_access_code),
+        seconds,
+        cookie,
+        handover,
+    )
+}
+
+fn start_live_inner(
+    target: JoinTarget,
+    seconds: u64,
+    cookie: impl FnOnce() -> Option<String> + Send + 'static,
+    handover: Option<crate::live_world::LiveWorld>,
+) -> Join {
+    let place_id = target.place_id;
     let shared = Arc::new(Mutex::new(Shared {
         report: Report::begin(place_id),
         stats: Stats::default(),
@@ -228,10 +255,11 @@ pub fn start_live(
     let worker_shared = Arc::clone(&shared);
     let worker_document = Arc::clone(&document);
     let worker_handover = handover.clone();
+    let worker_target = target.clone();
 
     std::thread::spawn(move || {
         let outcome = run(
-            place_id,
+            worker_target,
             seconds,
             cookie,
             &worker_shared,
@@ -261,13 +289,14 @@ pub fn start_live(
 }
 
 fn run(
-    place_id: u64,
+    target: JoinTarget,
     seconds: u64,
     cookie: impl FnOnce() -> Option<String>,
     shared: &Mutex<Shared>,
     document: &Mutex<Option<rustudio_core::doc::Document>>,
     handover: Option<crate::live_world::LiveWorld>,
 ) -> Result<(), String> {
+    let place_id = target.place_id;
     // 1. Sign in. The value is used here and nowhere else.
     let mut account = match cookie() {
         // A value that cannot go into a header is a sign-in problem, not a
@@ -313,7 +342,8 @@ fn run(
         .enable_all()
         .build()
         .map_err(|_| "the transport runtime could not be started".to_owned())?;
-    let target = JoinTarget::place(place_id);
+    // `target` comes from the caller: a plain place join, or a teleport
+    // rejoin built by JoinTarget::teleport (Phase E).
 
     let mut world = session::Session::new();
     let mut ran: Result<Stage, session::RunError> = Err("connect did not start".into());

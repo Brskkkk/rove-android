@@ -21,6 +21,8 @@ pub struct Teleport {
     pub place_id: u64,
     pub universe_id: u64,
     pub arrival: Arrival,
+    /// Reserved-server code carried from the teleport request, if any.
+    pub reserved_server_access_code: Option<String>,
 }
 
 /// A destination being loaded.
@@ -44,6 +46,26 @@ impl Game {
                 play_teleport::set_in_flight(false);
             }
             return false;
+        }
+        // Phase E: a joined live client has no local destination place to
+        // download or play. Hand the host the target place (with an empty
+        // placeholder document) so it can tear down and rejoin live.
+        if self.client_mode.is_live_client() && self.teleport_job.is_none() {
+            if let Some(req) = play_teleport::take_request() {
+                play_teleport::set_in_flight(true);
+                self.info(format!(
+                    "Teleport requested to place {}; rejoining live",
+                    req.place_id
+                ));
+                self.teleport_to = Some(Teleport {
+                    doc: Document::empty(),
+                    place_id: req.place_id,
+                    universe_id: req.universe_id,
+                    arrival: Arrival::of(&req),
+                    reserved_server_access_code: req.reserved_server_access_code.clone(),
+                });
+                return true;
+            }
         }
         if self.teleport_job.is_none() {
             let Some(req) = play_teleport::take_request() else { return false };
@@ -69,6 +91,7 @@ impl Game {
                     place_id: job.req.place_id,
                     universe_id: job.req.universe_id,
                     arrival: Arrival::of(&job.req),
+                    reserved_server_access_code: job.req.reserved_server_access_code.clone(),
                 });
                 true
             }

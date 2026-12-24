@@ -7,6 +7,24 @@ use rbx_dom_weak::{InstanceBuilder, types::{Ref, Variant}};
 use rustudio_core::{doc::{self, Document}, log::{Level, LogLine, tee_log}, mech};
 use rustudio_render::{camera::Camera, render::Renderer, scene::Scene};
 
+/// Who owns this Game: editable Studio, or standalone live player.
+/// Phase A (docs/LIVE-CLIENT-REFACTOR.md): RunMode::Client says the
+/// session is a joined client; only host mode says whether an edit
+/// DataModel/camera/selection exists to restore on stop. LiveClient
+/// has no editor, so stop never resurrects pre-join editor state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClientMode {
+    #[default]
+    StudioLocal,
+    LiveClient,
+}
+
+impl ClientMode {
+    pub fn is_live_client(self) -> bool {
+        matches!(self, ClientMode::LiveClient)
+    }
+}
+
 /// State shared by Studio and the player.
 pub struct Game {
     pub phys: crate::keys::PhysicalKeys,
@@ -27,6 +45,8 @@ pub struct Game {
     pub assets: rustudio_core::assets::AssetStore,
     pub log: Vec<LogLine>,
     pub account: crate::account::Account,
+    /// Host mode: StudioLocal (default) or the standalone LiveClient.
+    pub client_mode: ClientMode,
     /// The running Play / Run session, if any.
     pub play: Option<crate::play::PlaySession>,
     /// Edit-mode on-demand Sound loading and preview playback.
@@ -191,6 +211,7 @@ impl Game {
             assets: Default::default(),
             log: Vec::new(),
             account: crate::account::Account::new(),
+            client_mode: ClientMode::StudioLocal,
             play: None,
             edit_audio: Default::default(),
             play_thread: None,

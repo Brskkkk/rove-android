@@ -333,9 +333,15 @@ pub fn player_join_info(
             insert_or_replace(&mut result, target, value.clone());
         }
     }
-    // The client's own platform, which is what this build is.
+    // The client's own platform, which is what this build is. A teleport
+    // rejoin stamps IsTeleportedIn into the issued fields (allocation.rs);
+    // respect it instead of forcing false (Phase E).
+    let is_teleported_in = source
+        .get("IsTeleportedIn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     for (key, value) in [
-        ("IsTeleportedIn", Value::Bool(false)),
+        ("IsTeleportedIn", Value::Bool(is_teleported_in)),
         ("VrDevice", Value::String(String::new())),
         ("UserAgentStr", Value::String(USER_AGENT.to_owned())),
         ("OsPlatform", Value::String(OS_PLATFORM.to_owned())),

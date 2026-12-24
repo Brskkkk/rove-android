@@ -26,6 +26,9 @@ pub struct Request {
     pub reserved: bool,
     /// The teleported players' user ids.
     pub user_ids: Vec<u64>,
+    /// ReservedServerAccessCode when the teleport targeted a reserved
+    /// server; carried for the live rejoin/logging, never printed.
+    pub reserved_server_access_code: Option<String>,
 }
 
 /// How the player came into the running Play session.
@@ -35,6 +38,7 @@ pub struct Arrival {
     pub source_universe_id: u64,
     pub data_json: Option<String>,
     pub members: Option<Vec<u64>>,
+    pub reserved_server_access_code: Option<String>,
 }
 
 impl Arrival {
@@ -44,6 +48,7 @@ impl Arrival {
             source_universe_id: r.source_universe_id,
             data_json: r.data_json.clone(),
             members: r.reserved.then(|| r.user_ids.clone()),
+            reserved_server_access_code: r.reserved_server_access_code.clone(),
         }
     }
 
@@ -116,6 +121,7 @@ mod tests {
             data_json: data.map(str::to_string),
             reserved,
             user_ids: vec![42],
+            reserved_server_access_code: None,
         }
     }
 

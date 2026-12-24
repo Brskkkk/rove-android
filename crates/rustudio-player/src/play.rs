@@ -2585,15 +2585,21 @@ impl Game {
         }
         self.edit_audio.stop_playback();
         self.doc.discard_marks_for(doc::Reader::EditAudio);
-        self.doc.selection = s.saved_sel.clone();
-        self.cam = s.saved_cam.clone();
+        if self.client_mode.is_live_client() {
+            // Phase A: the live player has no edit DataModel/camera to
+            // restore; that state belongs to StudioLocal only.
+            self.doc.selection = Vec::new();
+        } else {
+            self.doc.selection = s.saved_sel.clone();
+            self.cam = s.saved_cam.clone();
+        }
         self.scene = rustudio_render::scene::Scene::default();
         host.document_changed(&self.doc);
         if !teleporting {
             rustudio_engine::play_teleport::clear_request();
             rustudio_engine::play_teleport::set_in_flight(false);
         }
-        if s.presentation.is_none() && !teleporting {
+        if s.presentation.is_none() && !teleporting && !self.client_mode.is_live_client() {
             self.info(format!(
                 "■ Stopped after {:.1} s; the edit DataModel is back as it was",
                 s.time

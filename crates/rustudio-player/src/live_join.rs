@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use rbx_dom_weak::types::{Ref, Variant};
 use rustudio_engine::runtime::RunMode;
 
-use crate::game::{Game, GameHost};
+use crate::game::{ClientMode, Game, GameHost};
 use crate::live_remote;
 
 /// The place ID from the join field: a plain number, a pasted place link
@@ -280,6 +280,35 @@ fn wait_for_universe(pending: bool, elapsed: Duration) -> bool {
     pending && elapsed < UNIVERSE_LOOKUP_GRACE
 }
 
+/// Per-frame drain diagnostics (Phase F): what one frame's replication
+/// application cost, so a phone report can separate a slow join from a
+/// slow frame instead of guessing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DrainStats {
+    pub actions: usize,
+    pub chunks: usize,
+    pub queued_batches: usize,
+    pub drain_ms: f64,
+    pub budget_ms: f64,
+}
+
+impl DrainStats {
+    pub fn line(&self) -> String {
+        format!(
+            "drain: {} acts/{} chunks · {} queued · {:.1}/{:.1} ms",
+            self.actions, self.chunks, self.queued_batches, self.drain_ms, self.budget_ms
+        )
+    }
+}
+
+/// `RUSTUDIO_LIVE_DRAIN_SCALE`: clamp a tuning multiplier so a bad env
+/// value cannot starve replication (0) or freeze the frame thread.
+fn drain_scale_from_env_value(raw: Option<&str>) -> f32 {
+    raw.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(1.0, |v| v.clamp(0.25, 4.0))
+}
+
 /// One live join, from the tap on Join to Leave. Owns the session handle and
 /// every piece of handover state the Studio window keeps, minus the window:
 /// cover, reports and recent-places are the caller's chrome, not the join's.
@@ -312,6 +341,12 @@ pub struct LiveJoin {
     /// first attempt retries inside the gate's bounded wait, throttled).
     core_retry_at: Option<Instant>,
     applied: usize,
+    drain_scale: f32,
+    drain_last: DrainStats,
+    /// Teleport rejoins used for this manual join (bounded, Phase E).
+    teleport_rejoins: u32,
+    teleport_rejoin_pending: bool,
+    last_teleport_code: Option<String>,
     counters: Option<rustudio_join::live_world::Counters>,
     last_focus_at: Option<Instant>,
     error: Option<String>,
@@ -402,6 +437,13 @@ impl LiveJoin {
             play_started_at: None,
             core_retry_at: None,
             applied: 0,
+            drain_scale: drain_scale_from_env_value(
+                std::env::var("RUSTUDIO_LIVE_DRAIN_SCALE").ok().as_deref(),
+            ),
+            drain_last: DrainStats::default(),
+            teleport_rejoins: 0,
+            teleport_rejoin_pending: false,
+            last_teleport_code: None,
             counters: None,
             last_focus_at: None,
             error: None,
@@ -422,6 +464,52 @@ impl LiveJoin {
 
     pub fn place(&self) -> u64 {
         self.place
+    }
+
+    /// Reserved-server code from the last teleport rejoin, if any.
+    pub fn last_teleport_code(&self) -> Option<&str> {
+        self.last_teleport_code.as_deref()
+    }
+
+    /// Consume a pending teleport-end rejoin (Phase E-1 heuristic: a
+    /// loaded live session ended while playing). Bounded per manual
+    /// join by the caller-visible counter; `leave` keeps the count,
+    /// a fresh manual `start` resets it.
+    pub fn take_teleport_rejoin(&mut self) -> Option<u64> {
+        if !self.teleport_rejoin_pending || self.place == 0 {
+            return None;
+        }
+        self.teleport_rejoin_pending = false;
+        self.teleport_rejoins += 1;
+        Some(self.place)
+    }
+
+    fn mark_teleport_rejoin_if_ended(
+        &mut self,
+        game: &Game,
+        live: &rustudio_join::live_world::LiveWorld,
+    ) {
+        if self.teleport_rejoin_pending || self.teleport_rejoins >= 3 {
+            return;
+        }
+        if game.play.is_none() || !self.loaded || !self.initial_tag {
+            return;
+        }
+        if self.running() || live.stop_requested() || self.error.is_some() {
+            return;
+        }
+        let stage = self
+            .join
+            .as_ref()
+            .map(|join| join.stats().stage_name().to_string())
+            .unwrap_or_else(|| "ended".into());
+        log::warn!(
+            "player join: live session ended while playing (stage {stage}); bounded teleport rejoin {}/3 to place {}",
+            self.teleport_rejoins + 1,
+            self.place
+        );
+        self.teleport_rejoin_pending = true;
+        self.note = Some(format!("Server ended ({stage}); rejoining..."));
     }
 
     /// `DataModel.Loaded` has fired on the joined client.
@@ -461,6 +549,12 @@ impl LiveJoin {
         if self.applied > 0 {
             text.push_str(&format!("\n{} writes applied here", self.applied));
         }
+        if self.drain_last.chunks > 0 {
+            text.push_str(&format!("\n{}", self.drain_last.line()));
+        }
+        if self.teleport_rejoin_pending {
+            text.push_str("\nteleport rejoin pending...");
+        }
         if playing {
             text.push_str(&format!("\n{}", character_camera_line(game)));
             // Which UI half is live, in the same phone-reportable terms: the
@@ -486,6 +580,26 @@ impl LiveJoin {
     /// Start joining `place`. Refuses while Play or another join is live:
     /// replacing the document under either would lose the session's world.
     pub fn start(&mut self, game: &mut Game, place: u64) -> Result<(), String> {
+        self.start_inner(game, place, None, false)
+    }
+
+    /// Rejoin as a server teleport continuation (Phase E).
+    pub fn start_teleport(
+        &mut self,
+        game: &mut Game,
+        place: u64,
+        reserved_server_access_code: Option<String>,
+    ) -> Result<(), String> {
+        self.start_inner(game, place, reserved_server_access_code, true)
+    }
+
+    fn start_inner(
+        &mut self,
+        game: &mut Game,
+        place: u64,
+        teleport_code: Option<String>,
+        is_teleport: bool,
+    ) -> Result<(), String> {
         if place == 0 {
             return Err("Enter a place ID first.".into());
         }
@@ -523,6 +637,17 @@ impl LiveJoin {
         self.live_local = Some(Default::default());
         self.converter = Default::default();
         self.applied = 0;
+        self.drain_last = DrainStats::default();
+        self.drain_scale = drain_scale_from_env_value(
+            std::env::var("RUSTUDIO_LIVE_DRAIN_SCALE").ok().as_deref(),
+        );
+        self.teleport_rejoin_pending = false;
+        if is_teleport {
+            self.last_teleport_code = teleport_code;
+        } else {
+            self.teleport_rejoins = 0;
+            self.last_teleport_code = None;
+        }
         self.initial_tag = false;
         self.pending = Default::default();
         self.animation_sent = Default::default();
@@ -539,16 +664,22 @@ impl LiveJoin {
         // A new session's deltas describe a world built from nothing, so the
         // document they are applied to starts from nothing too. And the
         // place context is set before the live world can request assets.
+        game.client_mode = ClientMode::LiveClient;
         game.doc = rustudio_core::doc::Document::empty();
         rustudio_account::session::set_place_context(place);
         rustudio_core::assets::forget_refusals();
         game.assets.retry_failed();
-        self.join = Some(rustudio_join::join::start_live(
-            place,
-            seconds,
-            cookie_source(),
-            Some(live),
-        ));
+        self.join = Some(if is_teleport {
+            rustudio_join::join::start_live_teleport(
+                place,
+                seconds,
+                cookie_source(),
+                Some(live),
+                self.last_teleport_code.clone(),
+            )
+        } else {
+            rustudio_join::join::start_live(place, seconds, cookie_source(), Some(live))
+        });
         self.started = Some(Instant::now());
         log::info!("player join {place}: signing in (the place arrives while it runs)");
         Ok(())
@@ -573,6 +704,11 @@ impl LiveJoin {
         self.live_local = None;
         self.converter = Default::default();
         self.applied = 0;
+        self.drain_last = DrainStats::default();
+        self.teleport_rejoin_pending = false;
+        // teleport_rejoins/last_teleport_code survive leave() so a
+        // teleport rejoin right after it stays bounded; a fresh
+        // manual start resets them.
         self.presented = false;
         self.installed = false;
         self.play_next_tick = false;
@@ -587,6 +723,8 @@ impl LiveJoin {
         if game.play.is_some() {
             game.stop_play(host);
         }
+        game.client_mode = ClientMode::StudioLocal;
+        game.cam = Default::default();
         // Asset delivery answers for the open place again.
         let place = game.doc.cloud.as_ref().map_or(0, |o| o.place_id);
         rustudio_account::session::set_place_context(place);
@@ -784,6 +922,7 @@ impl LiveJoin {
             if rpc_unavailable {
                 live_remote::fail_active_invokes(game, "Live RPC session ended or lost world updates");
             }
+            self.mark_teleport_rejoin_if_ended(game, &live);
             self.counters = Some(live.counters());
             self.advance_handover(game);
             self.tick_overlay(game, &live);
@@ -791,10 +930,13 @@ impl LiveJoin {
         }
         let apply_started = Instant::now();
         let playing = game.play.is_some();
-        let budget = live_drain_budget_for_age(playing, live.pending(), live.oldest_batch_age());
+        let budget =
+            live_drain_budget_for_age(playing, live.pending(), live.oldest_batch_age())
+                .mul_f32(self.drain_scale);
         let deadline = apply_started + budget;
         let chunk_limit = if playing { 128 } else { 256 };
         let mut drained_actions = 0usize;
+        let mut drained_chunks = 0usize;
         // Taken out for the loop and put back, so `game.doc` can be written
         // while the `Live` that writes into it is in hand.
         let mut live_local = self.live_local.take().unwrap_or_default();
@@ -805,6 +947,7 @@ impl LiveJoin {
         let mut physics_parts_seen: std::collections::HashSet<Ref> = std::collections::HashSet::new();
         loop {
             let Some(chunk) = live.take_replication_chunk(deadline, chunk_limit) else { break };
+            drained_chunks += 1;
             drained_actions += chunk.actions.len();
             let before = if game.play.is_some() {
                 physics_parts.clear();
@@ -838,10 +981,10 @@ impl LiveJoin {
                 &mut changes,
                 &chunk.actions,
             );
-            if !changes.is_empty() && game.play.is_some() {
-                crate::live_bridge::replay(game, &changes);
-            }
-            changes.clear();
+            // Phase C: accumulate LiveChanges across this frame's chunks
+            // and replay once below, instead of replaying per chunk.
+            // Document writes above stay in chunk order; physics
+            // before/after stays per chunk.
             if let Some(before) = before {
                 game.live_physics_after(&before, chunk.published_at);
             }
@@ -857,6 +1000,17 @@ impl LiveJoin {
                 self.counters = Some(counters);
             }
         }
+        if !changes.is_empty() && game.play.is_some() {
+            crate::live_bridge::replay(game, &changes);
+        }
+        changes.clear();
+        self.drain_last = DrainStats {
+            actions: drained_actions,
+            chunks: drained_chunks,
+            queued_batches: live.pending(),
+            drain_ms: apply_started.elapsed().as_secs_f64() * 1000.0,
+            budget_ms: budget.as_secs_f64() * 1000.0,
+        };
         self.live_local = Some(live_local);
         self.converter = converter;
         if drained_actions > 0 && game.play.is_some() {
@@ -1168,6 +1322,29 @@ mod tests {
         assert!(!core_retry_due(&Status::Preparing, Duration::from_secs(5), None, now));
         assert!(!core_retry_due(&Status::Ready, Duration::from_secs(5), None, now));
         assert!(!core_retry_due(&Status::NotStarted, Duration::from_secs(5), None, now));
+    }
+
+    #[test]
+    fn drain_scale_clamps_and_defaults() {
+        assert_eq!(drain_scale_from_env_value(None), 1.0);
+        assert_eq!(drain_scale_from_env_value(Some("2")), 2.0);
+        assert_eq!(drain_scale_from_env_value(Some(" 0.5 ")), 0.5);
+        assert_eq!(drain_scale_from_env_value(Some("0")), 0.25);
+        assert_eq!(drain_scale_from_env_value(Some("99")), 4.0);
+        assert_eq!(drain_scale_from_env_value(Some("junk")), 1.0);
+        assert_eq!(drain_scale_from_env_value(Some("NaN")), 1.0);
+    }
+
+    #[test]
+    fn drain_stats_line_reports_frame_cost() {
+        let d = DrainStats { actions: 1200, chunks: 9, queued_batches: 4, drain_ms: 6.26, budget_ms: 8.0 };
+        assert_eq!(d.line(), "drain: 1200 acts/9 chunks \u{00b7} 4 queued \u{00b7} 6.3/8.0 ms");
+    }
+
+    #[test]
+    fn client_mode_defaults_to_studio_local() {
+        assert!(!ClientMode::default().is_live_client());
+        assert!(ClientMode::LiveClient.is_live_client());
     }
 
     #[test]

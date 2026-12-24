@@ -165,6 +165,11 @@ pub struct JoinTarget {
     pub selection: Selection,
     /// The job id for `UserSelectedPlace`; `None` for the matchmaker.
     pub job_id: Option<String>,
+    /// Continues a server teleport (Phase E): sent as `isTeleport`.
+    pub is_teleport: bool,
+    /// Reserved-server code carried for a teleport join (Secret: never
+    /// Debug-printed, not sent as a gamejoin field without device proof).
+    pub reserved_server_access_code: Option<Secret>,
 }
 
 impl JoinTarget {
@@ -175,6 +180,22 @@ impl JoinTarget {
             is_playable: true,
             selection: Selection::UserSelectedPlace,
             job_id: None,
+            is_teleport: false,
+            reserved_server_access_code: None,
+        }
+    }
+
+    /// Rejoin after a server teleport/redirect to the same place.
+    pub fn teleport(place_id: u64, reserved_server_access_code: Option<String>) -> Self {
+        Self {
+            place_id,
+            is_playable: true,
+            selection: Selection::UserSelectedPlace,
+            job_id: None,
+            is_teleport: true,
+            reserved_server_access_code: reserved_server_access_code
+                .filter(|c| !c.is_empty())
+                .map(Secret::new),
         }
     }
 
@@ -185,6 +206,8 @@ impl JoinTarget {
             is_playable: true,
             selection: Selection::UserSelectedPlace,
             job_id: Some(job_id.into()),
+            is_teleport: false,
+            reserved_server_access_code: None,
         }
     }
 }
@@ -431,7 +454,7 @@ fn request_shape(
     let mut payload = json!({
         "placeId": target.place_id,
         "gameJoinAttemptId": attempt_id,
-        "isTeleport": false
+        "isTeleport": target.is_teleport
     });
     let mut path = if private {
         "/v1/join-private-game"
@@ -517,6 +540,16 @@ pub fn classify(
 /// Every field that decides where the client dials is checked here, against
 /// what was asked for: a response that names another place, another account or
 /// another server is refused rather than dialled.
+fn stamped_join_fields(join: &serde_json::Map<String, Value>, is_teleport: bool) -> Value {
+    let mut fields = crate::login::retain_issued_game_fields(join);
+    if is_teleport {
+        if let Some(map) = fields.as_object_mut() {
+            map.insert("IsTeleportedIn".to_owned(), Value::Bool(true));
+        }
+    }
+    fields
+}
+
 pub fn parse_allocation(
     http_status: u16,
     data: Option<&serde_json::Map<String, Value>>,
@@ -654,7 +687,7 @@ pub fn parse_allocation(
         session_id,
         token,
         private_server_routing_id,
-        join_fields: crate::login::retain_issued_game_fields(join),
+        join_fields: stamped_join_fields(join, target.is_teleport),
         join_ticket_value: data.and_then(|d| d.get("joinTicket")).cloned(),
     }))
 }

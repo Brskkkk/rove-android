@@ -349,12 +349,45 @@ impl MobilePlayer {
                 return;
             }
             if self.game.poll_teleport() {
-                // A live session has no second place to teleport to in this
-                // build: leave cleanly rather than restart a local copy.
+                // Phase E: a server teleport/redirect rejoins live to the
+                // destination place instead of ending the session.
+                let teleport = self.game.teleport_to.take();
+                let target = teleport.as_ref().map(|t| t.place_id);
+                let code = teleport
+                    .and_then(|t| t.reserved_server_access_code.clone())
+                    .or_else(|| self.join.last_teleport_code().map(|c| c.to_owned()));
                 self.apply_fullscreen(&ctx, false);
                 self.join.leave(&mut self.game, &mut self.host);
-                self.notice = "That teleport left this build without a joined destination, so the session ended.".into();
-                self.in_viewport = false;
+                match target {
+                    Some(place) if place > 0 => {
+                        match self.join.start_teleport(&mut self.game, place, code) {
+                            Ok(()) => self.in_viewport = true,
+                            Err(error) => {
+                                self.notice = error;
+                                self.in_viewport = false;
+                            }
+                        }
+                    }
+                    _ => {
+                        self.notice = "That teleport carried no place, so the session ended.".into();
+                        self.in_viewport = false;
+                    }
+                }
+                return;
+            }
+            if let Some(place) = self.join.take_teleport_rejoin() {
+                // The live session ended while playing (what a server
+                // teleport does on the wire): bounded rejoin, Phase E-1.
+                let code = self.join.last_teleport_code().map(|c| c.to_owned());
+                self.apply_fullscreen(&ctx, false);
+                self.join.leave(&mut self.game, &mut self.host);
+                match self.join.start_teleport(&mut self.game, place, code) {
+                    Ok(()) => self.in_viewport = true,
+                    Err(error) => {
+                        self.notice = error;
+                        self.in_viewport = false;
+                    }
+                }
                 return;
             }
         }
