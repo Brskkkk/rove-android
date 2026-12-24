@@ -4365,9 +4365,9 @@ impl Game {
             match started {
                 Some(Ok(())) => {
                     if let Some(s) = self.play.as_mut() {
-                        s.game.core_scripts_active = true;
+                        s.game.core_scripts_started = true;
                     }
-                    self.info("Live: CoreScripts started on the client (PlayerModule, TopBar, chat, settings)");
+                    self.info("Live: CoreScripts started on the client (fallback HUD stays until the real TopBar mounts)");
                 }
                 Some(Err(e)) => self.error(format!("Live: CoreScripts: {e}")),
                 None => self.warn("Live: CoreScripts could not be started (no client runtime)"),
@@ -4517,7 +4517,7 @@ impl Game {
                 match started {
                     Some(Ok(())) => {
                         if let Some(s) = self.play.as_mut() {
-                            s.game.core_scripts_active = true;
+                            s.game.core_scripts_started = true;
                         }
                     }
                     Some(Err(e)) => self.error(format!("CoreScripts: {e}")),
@@ -8444,6 +8444,17 @@ impl Game {
     }
 
     /// The chat button state and free rectangle of the client's top bar.
+    /// Whether Roblox's real CoreScripts TopBar has verifiably mounted:
+    /// the StarterScript started AND the TopBar called
+    /// GuiService:SetTopbarInset (raw `World.topbar_inset` is Some). A
+    /// hollow load (patch installed, scripts present, nothing mounted)
+    /// returns false, so the native fallback top bar/chat/menu and the
+    /// fallback stick/jump stay alive and the game stays playable.
+    pub fn core_scripts_mounted(&self) -> bool {
+        let Some(s) = self.play.as_ref() else { return false };
+        s.game.core_scripts_started && self.play_topbar().1.is_some()
+    }
+
     pub(crate) fn play_topbar(&self) -> (bool, Option<rustudio_engine::ltypes::LRect>) {
         let Some(s) = self.play.as_ref() else {
             return (true, None);

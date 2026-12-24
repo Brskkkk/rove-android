@@ -3752,7 +3752,18 @@ pub fn wheel_notches(ctx: &egui::Context) -> f32 {
 
 impl Game {
     pub fn player_viewport(&mut self, ui: &mut egui::Ui, started: std::time::Instant) {
-        let rect = ui.available_rect_before_wrap();
+        // Fill the full width: on some Android panels the available rect
+        // starts inset from the left edge (safe-area/cutout insets),
+        // which left a black bar down the left side and pushed
+        // right-anchored game GUI off the edge. The 3D view and its GUI
+        // canvas span the whole panel width; vertical placement (below
+        // the Leave bar) is unchanged.
+        let avail = ui.available_rect_before_wrap();
+        let screen = ui.ctx().input(|i| i.raw.screen_rect).unwrap_or(avail);
+        let rect = egui::Rect::from_min_max(
+            Pos2::new(screen.min.x, avail.min.y),
+            Pos2::new(screen.max.x, avail.max.y),
+        );
         self.viewport_rect = rect;
         let ctx = ui.ctx().clone();
         rustudio_render::grass_temporal::tick(&mut self.cam, &ctx);
@@ -3779,7 +3790,7 @@ impl Game {
             // this layer paints nothing — right when they run, a dead end
             // (no controls at all) when their StarterScript failed or the
             // Player patch never installed on this device.
-            let core_on = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
+            let core_on = self.core_scripts_mounted();
             let game = driving && !menu_open && rustudio_engine::touch_input::game_touch() && core_on;
             let (stick, jump) = if driving && !game && !menu_open {
                 rustudio_engine::touch_input::play_zones(rect)

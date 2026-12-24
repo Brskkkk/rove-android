@@ -342,7 +342,7 @@ impl Game {
     /// menu, and no editor shortcut (F5, Shift+F5, F8) comes first.
     pub fn game_keys(&mut self, ctx: &egui::Context, no_ui: bool) {
         if self.play_game_input() {
-            let core_scripts = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
+            let core_scripts = self.core_scripts_mounted();
             let esc = ctx.input(|i| {
                 i.events.iter().any(|e| {
                     matches!(

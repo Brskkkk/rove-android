@@ -1580,7 +1580,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     r.set(
         "core_scripts_active",
-        lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| !w.core_scripts.scripts.is_empty())))?,
+        // Mounted, not merely loaded: the real TopBar calls
+        // GuiService:SetTopbarInset when it mounts. A hollow patch load
+        // (scripts present, inset never set) must keep the fallback
+        // top bar/chat alive instead of suppressing them into nothing.
+        lua.create_function(|lua, ()| {
+            Ok(world(lua).is_ok_and(|w| !w.core_scripts.scripts.is_empty() && w.topbar_inset.is_some()))
+        })?,
     )?;
     // The fallback TopBar's hamburger asks the client to open its menu. With no
     // CoreScripts there is no SettingsHub to draw one, so the request goes to

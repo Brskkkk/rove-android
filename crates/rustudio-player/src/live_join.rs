@@ -622,11 +622,21 @@ impl LiveJoin {
             text.push_str(&format!("\n{}", character_camera_line(game)));
             // Which UI half is live, in the same phone-reportable terms: the
             // CoreScripts' top bar/chat/thumbstick, or the native fallback's.
-            let core_on = game.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
+            let core_on = game.core_scripts_mounted();
+            let core_started = game
+                .play
+                .as_ref()
+                .is_some_and(|s| s.game.core_scripts_started);
             let touch = if game.touch.zones.game { "game touch" } else { "fallback touch" };
             text.push_str(&format!(
                 "\ncore gui: {} · touch: {touch}",
-                if core_on { "on" } else { "off (fallback)" }
+                if core_on {
+                    "on"
+                } else if core_started {
+                    "started, topbar not mounted (fallback)"
+                } else {
+                    "off (fallback)"
+                }
             ));
         }
         if self.join.is_some() && !self.initial_tag {

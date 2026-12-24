@@ -827,7 +827,10 @@ impl Publication {
                 clickable: s.game.clickable,
                 kicked: s.game.kicked.clone(),
                 close_done: s.close_done,
-                core_scripts_active: s.game.core_scripts_active,
+                // Mounted, not merely started: a hollow CoreScripts load
+                // (StarterScript Ok, topbar_inset still None) must not
+                // suppress the fallback HUD/touch on the main thread.
+                core_scripts_active: s.game.core_scripts_started && topbar_inset.is_some(),
                 flashes: s.game.flashes.clone(),
             })
         };

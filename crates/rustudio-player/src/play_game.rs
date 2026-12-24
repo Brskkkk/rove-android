@@ -236,8 +236,14 @@ pub struct GameState {
     local_plays: u64,
     pub flashes: Vec<Flash>,
     pub chat_open: bool,
-    /// True once Roblox's real CoreScripts started in this Play session
-    /// (suppresses rustudio's native fallback HUD / Escape menu / hotbar).
+    /// True once Roblox's real CoreScripts StarterScript returned Ok.
+    /// Started is NOT mounted: the patch can load hollow (scripts exist,
+    /// nothing draws), so this alone must never suppress the fallback.
+    pub core_scripts_started: bool,
+    /// True only once the real CoreScripts TopBar verifiably mounted
+    /// (started AND it called GuiService:SetTopbarInset). This is the
+    /// flag that suppresses rustudio's native fallback HUD / Escape
+    /// menu / hotbar / fallback touch controls.
     pub core_scripts_active: bool,
     /// Frames the playtest view had chat available but closed: where the
     /// old "Press / to chat" hint was drawn (the self-test checks none is).
@@ -3247,9 +3253,9 @@ impl Game {
             }
         }
 
-        let core_scripts = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
+        let core_scripts = self.core_scripts_mounted();
 
-        // Hotbar (native fallback only when CoreScripts aren't running).
+        // Hotbar (native fallback only when CoreScripts aren't mounted).
         let info = self.play_hotbar();
         if !core_scripts && self.show_core_gui && backpack_on && !info.is_empty() {
             let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
