@@ -1190,10 +1190,10 @@ impl Editor {
                 &mut self.game, &mut live_local, &mut converter,
                 &mut self.join_win.live_remote_pending, &mut changes, &chunk.actions,
             );
-            if !changes.is_empty() && self.game.play.is_some() {
-                crate::live_bridge::replay(&mut self.game, &changes);
-            }
-            changes.clear();
+            // Phase C (mirrored from the player driver): accumulate
+            // LiveChanges across this frame's chunks and replay once
+            // after the loop, instead of per chunk. Document writes and
+            // physics before/after stay per chunk, in order.
             if let Some(before) = before {
                 self.game.live_physics_after(&before, chunk.published_at);
             }
@@ -1210,6 +1210,10 @@ impl Editor {
                 self.join_win.live = Some(counters);
             }
         }
+        if !changes.is_empty() && self.game.play.is_some() {
+            crate::live_bridge::replay(&mut self.game, &changes);
+        }
+        changes.clear();
         let drain_wall = apply_started.elapsed();
         if !self.join_win.loaded {
             self.join_win.live_apply_time += drain_wall;

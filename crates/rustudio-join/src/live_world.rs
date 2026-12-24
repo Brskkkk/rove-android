@@ -360,6 +360,67 @@ struct PoseSlot {
     unsent: bool,
 }
 
+/// A server-initiated end/redirect signal (Phase E-2).
+///
+/// Published by the session worker when the server closes an application
+/// (application-close packet) or the connection ends while a loaded world is
+/// playing. Only numeric fields are carried today: the wire signals proven in
+/// rove's own reader (`parse_application_close`) contain a reason
+/// class/code, not a place id, and close metadata is `(kind, code)`. The
+/// target fields stay `None` until a device capture proves a key for them;
+/// the player falls back to the bounded same-place teleport rejoin.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Redirect {
+    pub place_id: Option<u64>,
+    pub job_id: Option<String>,
+    /// Reserved-server code if a future proven field carries one. Never
+    /// log it: `summary()` deliberately excludes it.
+    pub reserved_server_access_code: Option<String>,
+    pub private_server_id: Option<String>,
+    pub application: Option<u8>,
+    pub reason_class: Option<u32>,
+    pub reason_code: Option<u32>,
+    pub close_kind: Option<String>,
+    pub close_code: Option<u64>,
+}
+
+impl Redirect {
+    pub fn application_close(application: u8, reason_class: u32, reason_code: u32) -> Self {
+        Self {
+            application: Some(application),
+            reason_class: Some(reason_class),
+            reason_code: Some(reason_code),
+            ..Self::default()
+        }
+    }
+
+    pub fn connection_closed(kind: &str, code: Option<u64>) -> Self {
+        Self {
+            close_kind: Some(kind.to_owned()),
+            close_code: code,
+            ..Self::default()
+        }
+    }
+
+    /// One phone-reportable line, numeric fields only (never a code).
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(place) = self.place_id {
+            parts.push(format!("place {place}"));
+        }
+        if let (Some(class), Some(code)) = (self.reason_class, self.reason_code) {
+            parts.push(format!("app-close class {class} code {code}"));
+        }
+        if let Some(kind) = &self.close_kind {
+            match self.close_code {
+                Some(code) => parts.push(format!("{kind} {code}")),
+                None => parts.push(kind.clone()),
+            }
+        }
+        if parts.is_empty() { "redirect".to_owned() } else { parts.join(" · ") }
+    }
+}
+
 /// The channel between the join's worker thread and the editor.
 ///
 /// Cloneable and `Arc`-shared: the editor holds one, the worker holds one, and
@@ -423,6 +484,8 @@ struct LiveWorldInner {
     /// staleness rule does not depend on two clocks with different origins
     /// agreeing about what "now" is.
     pose: Mutex<Option<PoseSlot>>,
+    /// Latest server redirect/end signal (Phase E-2), consumed once.
+    redirect: Mutex<Option<Redirect>>,
 }
 
 /// How old a character pose may be before the session stops sending it.
@@ -859,6 +922,35 @@ impl LiveWorld {
     /// *us* from one that names the server or another player.
     pub fn self_peer(&self) -> Option<u64> {
         Some(self.counters().self_peer).filter(|v| *v != 0)
+    }
+
+    /// Publish a server redirect/end signal (Phase E-2). Latest wins: an
+    /// exact target, when a future proven field provides one, replaces a
+    /// bare close signal; a bare signal never erases a known target.
+    pub fn publish_redirect(&self, redirect: Redirect) {
+        if let Ok(mut slot) = self.inner.redirect.lock() {
+            let replaces = match &*slot {
+                None => true,
+                Some(old) => {
+                    redirect.place_id.is_some()
+                        || redirect.job_id.is_some()
+                        || redirect.reserved_server_access_code.is_some()
+                        || (old.place_id.is_none() && old.job_id.is_none())
+                }
+            };
+            if replaces {
+                *slot = Some(redirect);
+            }
+        }
+    }
+
+    /// Consume the pending redirect signal, if any.
+    pub fn take_redirect(&self) -> Option<Redirect> {
+        self.inner
+            .redirect
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     /// Publish a batch of actions for the editor to apply.
@@ -1427,6 +1519,22 @@ impl std::fmt::Debug for LiveWorld {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn redirect_publish_take_once_and_summary_is_numeric_only() {
+        let live = LiveWorld::new();
+        assert!(live.take_redirect().is_none());
+        let mut r = Redirect::application_close(4, 12, 34);
+        r.reserved_server_access_code = Some("secret-code".into());
+        live.publish_redirect(r);
+        let taken = live.take_redirect().expect("redirect stored");
+        assert_eq!(taken.reason_class, Some(12));
+        assert_eq!(taken.reason_code, Some(34));
+        assert_eq!(taken.summary(), "app-close class 12 code 34");
+        assert!(live.take_redirect().is_none(), "consumed once");
+        let closed = Redirect::connection_closed("peer_application_close", Some(7));
+        assert_eq!(closed.summary(), "peer_application_close 7");
+    }
     use super::*;
 
     fn create(id: &str) -> J {

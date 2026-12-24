@@ -48,6 +48,21 @@ use rove_client_core::transport::{
     SessionConnection as Connection, TransportKind, RBX_TRANSPORT_CAPABILITY_CANDIDATES,
 };
 
+/// Parse an application-close packet (Phase E-2): rove's own reader
+/// (`live_session.rs` `parse_application_close`). Layout: `1, len>=8,
+/// reason_class u32be, reason_code u32be, reason bytes...`. Only the numeric
+/// class/code are returned; any reason text is deliberately not carried.
+pub(crate) fn parse_application_close(payload: &[u8], application: u8) -> Option<(u8, u32, u32)> {
+    if payload.len() < 10 || payload[0] != 1 || payload[1] < 8 {
+        return None;
+    }
+    Some((
+        application,
+        u32::from_be_bytes(payload[2..6].try_into().ok()?),
+        u32::from_be_bytes(payload[6..10].try_into().ok()?),
+    ))
+}
+
 /// The application and channel a join's login packets and replication stream
 /// travel on. Verified against rove's own live session (`live_session.rs`):
 /// control opens on applications 0, 4 and 6, and the five login packets go out
@@ -343,6 +358,11 @@ pub struct Session {
     pub features: usize,
     /// Markers the server acknowledged.
     pub markers: usize,
+    /// Application-close signals seen (Phase E-2): the server ending an
+    /// application with a numeric reason class/code. The first one is kept
+    /// verbatim for the report.
+    pub application_closes: usize,
+    pub application_close: Option<(u8, u32, u32)>,
     /// Marker requests that could not be answered (an unreadable one).
     pub marker_refused: usize,
     /// Marker replies held until the client has a scope **and** the initial
@@ -640,6 +660,8 @@ impl Session {
             pings: 0,
             features: 0,
             markers: 0,
+            application_closes: 0,
+            application_close: None,
             marker_refused: 0,
             markers_queue: rove_client_core::replication_out::MarkerQueue::new(),
             marker_replies: 0,
@@ -757,6 +779,24 @@ impl Session {
     ///
     /// A refusal is counted and returned as `false`; it never aborts the
     /// session.
+    /// Record an application-close signal and publish it as a redirect
+    /// (Phase E-2). Numeric fields only are ever logged.
+    fn note_application_close(&mut self, close: (u8, u32, u32)) {
+        let (application, class, code) = close;
+        self.application_closes += 1;
+        if self.application_close.is_none() {
+            self.application_close = Some(close);
+        }
+        log::warn!(
+            "session: application close on {application} (class {class}, code {code}); server redirect/end signal"
+        );
+        if let Some(handover) = &self.handover {
+            handover.publish_redirect(crate::live_world::Redirect::application_close(
+                application, class, code,
+            ));
+        }
+    }
+
     pub fn feed(&mut self, payload: &[u8]) -> bool {
         // A replay has no channel of its own; the world's is the one it stands
         // for. Routed through the dispatch so a recording takes the same path
@@ -810,6 +850,14 @@ impl Session {
             // calling it here as well drained the marker queue twice for a
             // control packet and made "markers sent" double-count.
             return self.control_channel(application, payload);
+        }
+        // Application 0 carries close signals (rove routes them there);
+        // an application-close here ends the old server session.
+        if application == 0 {
+            if let Some(close) = parse_application_close(payload, application) {
+                self.note_application_close(close);
+                return false;
+            }
         }
         let kind = payload.first().copied().unwrap_or(0);
         match (application, channel, kind) {
@@ -969,6 +1017,13 @@ impl Session {
                     false
                 }
             },
+            // An application-close on the control channel: the server is
+            // ending this application (rove's session ends on it too).
+            _ if parse_application_close(payload, application).is_some() => {
+                let close = parse_application_close(payload, application).expect("checked above");
+                self.note_application_close(close);
+                false
+            }
             // The empty open (`[0, 0]`) a client sends, or anything else: not
             // world state either way.
             _ => {
@@ -3119,6 +3174,14 @@ pub async fn run(
                         // Still read what is already queued: a server that
                         // opened its streams and then closed the connection
                         // leaves its packets behind.
+                        if let Some(handover) = &session.handover {
+                            let (kind, code) = connection
+                                .current_close_metadata()
+                                .unwrap_or(("connection_closed", None));
+                            handover.publish_redirect(
+                                crate::live_world::Redirect::connection_closed(kind, code),
+                            );
+                        }
                         end = Some("no further stream could be accepted");
                         break;
                     }
@@ -3374,6 +3437,14 @@ pub async fn run(
                     connection.current_close_metadata(),
                     connection.driver_notes(),
                 );
+                if let Some(handover) = &session.handover {
+                    let (kind, code) = connection
+                        .current_close_metadata()
+                        .unwrap_or(("connection_closed", None));
+                    handover.publish_redirect(crate::live_world::Redirect::connection_closed(
+                        kind, code,
+                    ));
+                }
                 end = Some("the connection ended");
                 break;
             }
@@ -5233,6 +5304,19 @@ fn empty_world_view() -> rove_client_core::world::WorldView {
 
 #[cfg(test)]
 mod worker_timing_tests {
+
+    #[test]
+    fn application_close_parses_numeric_reason_only() {
+        let mut payload = vec![1, 8];
+        payload.extend(12u32.to_be_bytes());
+        payload.extend(34u32.to_be_bytes());
+        payload.extend(b"private peer reason");
+        assert_eq!(super::parse_application_close(&payload, 4), Some((4, 12, 34)));
+        for end in 0..10 {
+            assert!(super::parse_application_close(&payload[..end], 4).is_none());
+        }
+        assert!(super::parse_application_close(&[2, 8, 0, 0, 0, 0, 0, 0, 0, 0], 4).is_none());
+    }
     use super::WorkerTiming;
     use super::{Session, TransportMode, BYTECODE_RANGE_CAPABILITY};
     use std::time::Duration;

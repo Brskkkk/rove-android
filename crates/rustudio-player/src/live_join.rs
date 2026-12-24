@@ -346,6 +346,10 @@ pub struct LiveJoin {
     /// Teleport rejoins used for this manual join (bounded, Phase E).
     teleport_rejoins: u32,
     teleport_rejoin_pending: bool,
+    /// Exact redirect target place from a Phase E-2 signal, if one was proven.
+    redirect_place: Option<u64>,
+    /// Last consumed redirect summary (numeric fields only) for status().
+    last_redirect_line: Option<String>,
     last_teleport_code: Option<String>,
     counters: Option<rustudio_join::live_world::Counters>,
     last_focus_at: Option<Instant>,
@@ -443,6 +447,8 @@ impl LiveJoin {
             drain_last: DrainStats::default(),
             teleport_rejoins: 0,
             teleport_rejoin_pending: false,
+            redirect_place: None,
+            last_redirect_line: None,
             last_teleport_code: None,
             counters: None,
             last_focus_at: None,
@@ -481,7 +487,52 @@ impl LiveJoin {
         }
         self.teleport_rejoin_pending = false;
         self.teleport_rejoins += 1;
-        Some(self.place)
+        Some(
+            self.redirect_place
+                .take()
+                .filter(|place| *place > 0)
+                .unwrap_or(self.place),
+        )
+    }
+
+    /// Consume a Phase E-2 redirect signal from the session worker. This
+    /// is the proven signal path (application-close / connection close),
+    /// ahead of the ended-session heuristic below. Same bound: max 3
+    /// rejoins per manual join. Exact target fields are used only when
+    /// present; today the signal is numeric-only, so the rejoin stays
+    /// same-place with `isTeleport` (the backend routes the reserved
+    /// server), and the summary line tells a device report which it was.
+    fn mark_redirect_rejoin_if_signaled(
+        &mut self,
+        game: &Game,
+        live: &rustudio_join::live_world::LiveWorld,
+    ) {
+        let Some(redirect) = live.take_redirect() else { return };
+        self.last_redirect_line = Some(redirect.summary());
+        if redirect.place_id.is_some() {
+            self.redirect_place = redirect.place_id;
+        }
+        if self.last_teleport_code.is_none() {
+            self.last_teleport_code = redirect.reserved_server_access_code.clone();
+        }
+        if self.teleport_rejoin_pending
+            || self.teleport_rejoins >= 3
+            || live.stop_requested()
+            || self.error.is_some()
+        {
+            return;
+        }
+        if game.play.is_none() || !self.loaded || !self.initial_tag {
+            return;
+        }
+        log::warn!(
+            "player join: server redirect signaled ({}); bounded teleport rejoin {}/3 to place {}",
+            self.last_redirect_line.as_deref().unwrap_or("redirect"),
+            self.teleport_rejoins + 1,
+            self.redirect_place.unwrap_or(self.place)
+        );
+        self.teleport_rejoin_pending = true;
+        self.note = Some("Server redirect; rejoining...".into());
     }
 
     fn mark_teleport_rejoin_if_ended(
@@ -551,6 +602,18 @@ impl LiveJoin {
         }
         if self.drain_last.chunks > 0 {
             text.push_str(&format!("\n{}", self.drain_last.line()));
+        }
+        if let Some(line) = &self.last_redirect_line {
+            text.push_str(&format!("\nredirect: {line}"));
+        }
+        if let Some(renderer) = game.renderer.as_ref() {
+            let st = &renderer.stats;
+            if st.draw_calls > 0 || st.items > 0 {
+                text.push_str(&format!(
+                    "\nrender: {} draws \u{00b7} {} culled \u{00b7} {} items \u{00b7} {} drawn",
+                    st.draw_calls, st.culled_batches, st.items, st.drawn_instances
+                ));
+            }
         }
         if self.teleport_rejoin_pending {
             text.push_str("\nteleport rejoin pending...");
@@ -642,6 +705,8 @@ impl LiveJoin {
             std::env::var("RUSTUDIO_LIVE_DRAIN_SCALE").ok().as_deref(),
         );
         self.teleport_rejoin_pending = false;
+        self.redirect_place = None;
+        self.last_redirect_line = None;
         if is_teleport {
             self.last_teleport_code = teleport_code;
         } else {
@@ -706,6 +771,7 @@ impl LiveJoin {
         self.applied = 0;
         self.drain_last = DrainStats::default();
         self.teleport_rejoin_pending = false;
+        self.redirect_place = None;
         // teleport_rejoins/last_teleport_code survive leave() so a
         // teleport rejoin right after it stays bounded; a fresh
         // manual start resets them.
@@ -794,6 +860,7 @@ impl LiveJoin {
         if live.stop_requested() {
             return;
         }
+        self.mark_redirect_rejoin_if_signaled(game, &live);
         // The handover is an ordered delta stream, not a snapshot. Once a
         // batch is lost, a create or the JoinData marker may never arrive
         // again: waiting hangs forever, and proceeding on an incomplete
@@ -922,6 +989,7 @@ impl LiveJoin {
             if rpc_unavailable {
                 live_remote::fail_active_invokes(game, "Live RPC session ended or lost world updates");
             }
+            self.mark_redirect_rejoin_if_signaled(game, &live);
             self.mark_teleport_rejoin_if_ended(game, &live);
             self.counters = Some(live.counters());
             self.advance_handover(game);

@@ -122,10 +122,11 @@ of it. Findings, file by file:
 `start_live` spawns the worker thread (`join.rs`); the handover is
 `LiveWorld`, a bounded `Mutex` queue with coalescing and drop-counting.
 No protocol/sign-in/join code changes in this increment except the
-Phase E allocation/login flags. Remaining work (later increment):
-audit that no lock is held across network waits on the frame thread
-(`take_replication_chunk` deadline path), and mirror Phase C's
-once-per-frame replay into `src/join_window.rs` for the Studio driver.
+Phase E allocation/login flags. Follow-up done in the E-2 increment:
+Phase C's once-per-frame replay mirrored into the Studio driver
+(`src/join_window.rs` `live_join_frame`); the take-chunk deadline path
+holds the queue lock only for the take itself (no network wait under
+lock in the drain loop).
 
 ### Phase C — dirty-flag / frame budget / streaming (this increment, player driver)
 - One `live_bridge::replay` per frame: `live_join::frame` now
@@ -144,13 +145,17 @@ once-per-frame replay into `src/join_window.rs` for the Studio driver.
   moving-part GPU buffers are renderer work (`game_view::sync_draws_of`
   draw cache already exists) — Phase D, with device FPS evidence.
 
-### Phase D — renderer/UI batching (later, evidence-gated)
-Cache/batching hooks exist (`sync_draws_of`, `DrawCache`, mesh cull
-slots, terrain dirty flags, `automatic_quality` + settings-driven
-resolution/quality in `android_app`). Next step is measurement:
-Brookhaven (mass spawn) and Natural Disaster Survival (mass moving
-parts) reports with the Phase F counters on device; no FPS claims
-from host/CI runs.
+### Phase D — renderer/UI batching (audit: mostly already in the tree)
+The wgpu renderer already caches pipelines/bind groups, pools meshes
+(`MeshPool`, `upload_pooled`), reuses per-frame cull/batch scratch,
+frustum- and occlusion-culls (`RenderStats.draw_calls` /
+`culled_batches` / `drawn_instances`), and terrain has dirty flags;
+`android_app` already has settings-driven resolution/quality. This
+increment surfaces those counters in the player `status()` line
+(Phase F) instead of inventing a second batching path. Remaining
+work is measurement, not structure: Brookhaven (mass spawn) and
+Natural Disaster Survival (mass moving parts) device reports with
+the counters on; no FPS claims from host/CI runs.
 
 ### Phase E — server teleport/redirect (this increment: E-1)
 - `allocation.rs`: `JoinTarget.is_teleport` + `JoinTarget::teleport()`;
@@ -172,20 +177,28 @@ from host/CI runs.
   causes), `LiveJoin` marks a bounded auto-rejoin (max 3 per manual
   join, stage logged) and `android_app` performs the same
   leave → teleport-rejoin, preserving sign-in/account state.
-- E-2 (next, needs a device capture): wire-level redirect parsing in
-  `session.rs` (close metadata / any redirect packet) →
-  `LiveWorld::publish_redirect` → `LiveJoin` consequences the exact
-  target (`placeId`/`jobId`/`reservedServerAccessCode`/
-  `privateServerId`) instead of the same-place heuristic above; then
-  remove the heuristic bound. The stage/reason is already logged
-  (`session: the connection ended (close=…)`) so one device teleport
-  attempt identifies the real signal.
+- E-2 (done, numeric signal): `session.rs` ports rove's own
+  `parse_application_close` (control channel / application 0:
+  `1, len>=8, reason_class u32be, reason_code u32be`) and publishes
+  `LiveWorld::publish_redirect(Redirect)`; the connection-closed and
+  no-further-stream arms publish `close_kind`/`close_code` too.
+  `LiveJoin` consumes it ahead of the ended-session heuristic (same
+  max-3 bound) and uses an exact `place_id`/`job_id`/
+  `reserved_server_access_code`/`private_server_id` when present.
+  Proven today: the close signals carry numeric fields only, no
+  place id — so the rejoin is same-place `isTeleport` (backend
+  routes the reserved server) and the status line/log name the
+  signal (`redirect: app-close class … code …`). Removing the
+  heuristic bound and exact-target routing stay gated on a device
+  teleport capture that proves a target field.
 
 ### Phase F — diagnostics (this increment, player)
 `LiveJoin` drain stats (actions, chunks, batches still queued, drain
 ms/budget ms) shown in `status()` next to the existing
 `core gui: on/off (fallback) · touch: game/fallback` line; join timing
-logs from v6 remain. Renderer draw-call counters are Phase D.
+logs from v6 remain. The E-2 increment adds the consumed redirect
+summary and the renderer counters (`draws · culled · items · drawn`
+from `RenderStats`) to the same status block.
 
 ## Verification
 Host: `cargo test` for the touched crates if the box allows (it has
