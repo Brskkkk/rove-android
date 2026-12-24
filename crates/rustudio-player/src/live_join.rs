@@ -308,6 +308,9 @@ pub struct LiveJoin {
     loading_guard_at: Option<Instant>,
     play_next_tick: bool,
     play_started_at: Option<Instant>,
+    /// Last Player CoreGui preparation restart from the play gate (a failed
+    /// first attempt retries inside the gate's bounded wait, throttled).
+    core_retry_at: Option<Instant>,
     applied: usize,
     counters: Option<rustudio_join::live_world::Counters>,
     last_focus_at: Option<Instant>,
@@ -319,6 +322,24 @@ impl Default for LiveJoin {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether Player CoreGui preparation should be restarted while the play
+/// gate waits: it failed, the join is still inside its bounded wait, and
+/// the last restart was long enough ago that a slow download is not being
+/// restarted underneath itself. A phone that dropped the 29 MB Player
+/// download once (network switch, a 60 s read timeout) otherwise joined
+/// with no CoreGui at all for the whole session.
+fn core_retry_due(
+    status: &rustudio_engine::player_experience::Status,
+    elapsed: Duration,
+    last_retry: Option<Instant>,
+    now: Instant,
+) -> bool {
+    use rustudio_engine::player_experience::Status;
+    matches!(status, Status::Failed(_))
+        && elapsed < Duration::from_secs(90)
+        && last_retry.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10))
 }
 
 /// One short character/camera line for the status bar, so a phone report
@@ -379,6 +400,7 @@ impl LiveJoin {
             loading_guard_at: None,
             play_next_tick: false,
             play_started_at: None,
+            core_retry_at: None,
             applied: 0,
             counters: None,
             last_focus_at: None,
@@ -441,6 +463,14 @@ impl LiveJoin {
         }
         if playing {
             text.push_str(&format!("\n{}", character_camera_line(game)));
+            // Which UI half is live, in the same phone-reportable terms: the
+            // CoreScripts' top bar/chat/thumbstick, or the native fallback's.
+            let core_on = game.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
+            let touch = if game.touch.zones.game { "game touch" } else { "fallback touch" };
+            text.push_str(&format!(
+                "\ncore gui: {} · touch: {touch}",
+                if core_on { "on" } else { "off (fallback)" }
+            ));
         }
         if self.join.is_some() && !self.initial_tag {
             text.push_str("\nWaiting for the initial world…");
@@ -489,6 +519,7 @@ impl LiveJoin {
         self.last_batch = None;
         self.play_next_tick = false;
         self.play_started_at = None;
+        self.core_retry_at = None;
         self.live_local = Some(Default::default());
         self.converter = Default::default();
         self.applied = 0;
@@ -818,7 +849,8 @@ impl LiveJoin {
                 if marker {
                     self.initial_tag = true;
                     log::info!(
-                        "player join: initial JoinData tag applied; dropped batches={}",
+                        "player join: initial JoinData tag applied in {} ms; dropped batches={}",
+                        self.started.map_or(0, |s| s.elapsed().as_millis()),
                         live.dropped()
                     );
                 }
@@ -959,18 +991,28 @@ impl LiveJoin {
             self.play_next_tick = true;
             return;
         }
-        if rustudio_core::rustudio_settings::core_scripts()
-            && matches!(
-                rustudio_engine::player_experience::status(),
-                rustudio_engine::player_experience::Status::Preparing
-            )
-            && self.started.is_some_and(|started| started.elapsed() < Duration::from_secs(90))
-        {
-            // Keep applying replication while Player content downloads and
-            // validates. Bounded, so a broken CDN cannot trap a join.
-            self.play_next_tick = true;
-            ctx.request_repaint_after(Duration::from_millis(150));
-            return;
+        if rustudio_core::rustudio_settings::core_scripts() {
+            use rustudio_engine::player_experience::Status;
+            let status = rustudio_engine::player_experience::status();
+            let elapsed = self.started.map_or(Duration::ZERO, |s| s.elapsed());
+            if core_retry_due(&status, elapsed, self.core_retry_at, Instant::now()) {
+                log::warn!(
+                    "player join: Player CoreGui preparation failed ({status:?}) after {} ms; restarting it while the gate waits",
+                    elapsed.as_millis()
+                );
+                self.core_retry_at = Some(Instant::now());
+                rustudio_engine::player_experience::start();
+                self.play_next_tick = true;
+                ctx.request_repaint_after(Duration::from_millis(150));
+                return;
+            }
+            if matches!(status, Status::Preparing) && elapsed < Duration::from_secs(90) {
+                // Keep applying replication while Player content downloads and
+                // validates. Bounded, so a broken CDN cannot trap a join.
+                self.play_next_tick = true;
+                ctx.request_repaint_after(Duration::from_millis(150));
+                return;
+            }
         }
         if self.waiting_for_universe(Instant::now()) {
             // Early scripts may read game.GameId once and never retry.
@@ -981,6 +1023,11 @@ impl LiveJoin {
         if self.universe.is_none() {
             log::warn!("player join: universe ID unavailable at client startup; game.GameId may be 0 until resolved");
         }
+        // Studio's Client start_play forces the CoreGui on for the session
+        // (studio_hooks.rs; restored on leave): a saved layout must not hide
+        // a joined place's top bar/chat. The player has no layout to restore
+        // from, but mirror the force so nothing upstream can hide it.
+        game.show_core_gui = true;
         // `RunMode::Client`, never `start_play_threaded` and never Play Solo:
         // a joined place's server is elsewhere, the replicated document
         // stays the one on this thread, and a local server copy would be a
@@ -998,6 +1045,15 @@ impl LiveJoin {
             return;
         }
         self.play_started_at = Some(Instant::now());
+        if let Some(started) = self.started {
+            log::info!(
+                "player join timing: place {} reached the play gate in {} ms (coregui {:?}, first batch {:?} ms)",
+                self.place,
+                started.elapsed().as_millis(),
+                rustudio_engine::player_experience::status(),
+                self.first_batch.map(|t| t.duration_since(started).as_millis())
+            );
+        }
         // After Play has had the document, does the join's id map still name
         // this document's instances? If it does not, later deltas would be
         // written into refs that belong to nothing.
@@ -1095,6 +1151,24 @@ fn place_universe(place: u64) -> Option<u64> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn core_retry_due_only_after_failure_throttled_and_bounded() {
+        use rustudio_engine::player_experience::Status;
+        let now = Instant::now();
+        let failed = Status::Failed("download".into());
+        // Failed, never retried, inside the bound: retry now.
+        assert!(core_retry_due(&failed, Duration::from_secs(5), None, now));
+        // Throttled: a restart 3 s ago waits; one 10 s ago goes again.
+        assert!(!core_retry_due(&failed, Duration::from_secs(20), Some(now - Duration::from_secs(3)), now));
+        assert!(core_retry_due(&failed, Duration::from_secs(20), Some(now - Duration::from_secs(10)), now));
+        // Past the gate's 90 s bound a failure no longer traps the join.
+        assert!(!core_retry_due(&failed, Duration::from_secs(90), None, now));
+        // Preparing/Ready/never-started never restart.
+        assert!(!core_retry_due(&Status::Preparing, Duration::from_secs(5), None, now));
+        assert!(!core_retry_due(&Status::Ready, Duration::from_secs(5), None, now));
+        assert!(!core_retry_due(&Status::NotStarted, Duration::from_secs(5), None, now));
+    }
 
     #[test]
     fn replication_budget_grows_with_backlog_and_is_bounded() {

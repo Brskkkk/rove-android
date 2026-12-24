@@ -8214,11 +8214,25 @@ impl Runtime {
                 }
             }
         }
-        match start_core_script(&self.lua, "StarterScript", Ref::none()) {
+        let started = match start_core_script(&self.lua, "StarterScript", Ref::none()) {
             Ok(Some(_)) => Ok(()),
             Ok(None) => Err("the data model patch has no StarterScript".into()),
             Err(e) => Err(describe_error(&e)),
+        };
+        if started.is_err() {
+            // The fallback chat/top bar decides from `core_scripts` being
+            // non-empty (`core_scripts_active` in players_chat_ui.luau). A
+            // patch whose StarterScript failed installed its scripts but
+            // mounts no TopBar, chat or thumbstick: leaving them registered
+            // would suppress the fallback and show none of either. Clear the
+            // registry so the fallback comes back (the patch's instances stay
+            // in the DataModel; its dead RobloxGui draws nothing interactive
+            // the fallback does not cover).
+            if let Ok(mut w) = world(&self.lua) {
+                w.core_scripts = Default::default();
+            }
         }
+        started
     }
 
     /// Starts a script Play collected, if it is still somewhere it runs, as
@@ -11637,6 +11651,26 @@ mod tests {
         let _ = rt.start_core_scripts(installed);
         let w = rt.leave();
         assert!(w.output.iter().any(|(_, text)| text.contains("loading place") && text.matches("12345").count() == 2), "{:?}", w.output);
+    }
+
+    #[test]
+    fn failed_starter_script_clears_core_scripts_so_fallback_ui_stays() {
+        // No StarterScript in the patch: the start fails, and the registry
+        // must be cleared with it — players_chat's fallback top bar/chat is
+        // suppressed while `core_scripts.scripts` is non-empty, so a failed
+        // start that left it filled showed neither the CoreScripts' top bar
+        // nor the fallback (the phone report: no menu icon, no chat).
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let mut installed = rustudio_core::core_scripts::Installed::default();
+        let bytecode = crate::bytecode_cache::compiler().compile("return").unwrap();
+        installed.scripts.insert("BogusScript".into(), std::sync::Arc::from(bytecode));
+        assert!(rt.start_core_scripts(installed).is_err());
+        let w = rt.leave();
+        assert!(w.core_scripts.scripts.is_empty(), "failed StarterScript must not suppress fallback UI");
     }
 
     fn run(src: &str) -> Vec<(Level, String)> {

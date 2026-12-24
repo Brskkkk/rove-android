@@ -66,6 +66,16 @@ impl MobilePlayer {
         rustudio_engine::theme::apply(ctx);
         ctx.options_mut(|o| o.quit_shortcuts.clear());
         let mut game = Game::new(rs);
+        // Studio's joined-client path forces the CoreGui on for the session
+        // (studio_hooks.rs); Game::new already defaults it on, but say so
+        // here so no saved/default drift can hide the top bar and chat.
+        game.show_core_gui = true;
+        // Prepare the Player CoreGui now, while the person signs in and
+        // types a place ID: its download+verify otherwise sits inside the
+        // join, in the play gate's bounded wait (first-join latency).
+        if rustudio_core::rustudio_settings::core_scripts() {
+            rustudio_engine::player_experience::start();
+        }
         // The same account restore the desktop player does: a saved session,
         // or a browser sign-in Android stopped mid-flow. Nothing is joined
         // until the person taps Join.

@@ -3774,7 +3774,13 @@ impl Game {
         {
             let menu_open = self.play.as_ref().is_some_and(|s| s.game.menu_open);
             let driving = self.play_game_input();
-            let game = driving && !menu_open && rustudio_engine::touch_input::game_touch();
+            // Fallback stick/jump when the CoreScripts never started: with
+            // `game` on, fingers go to the CoreScripts' thumbstick/GUI and
+            // this layer paints nothing — right when they run, a dead end
+            // (no controls at all) when their StarterScript failed or the
+            // Player patch never installed on this device.
+            let core_on = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
+            let game = driving && !menu_open && rustudio_engine::touch_input::game_touch() && core_on;
             let (stick, jump) = if driving && !game && !menu_open {
                 rustudio_engine::touch_input::play_zones(rect)
             } else {
