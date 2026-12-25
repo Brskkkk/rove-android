@@ -1,21 +1,42 @@
 #pragma once
 // Draw-list construction from the live World (the host-testable half of
 // rendering): pick renderable parts, cull by distance, sort far-to-near.
-// The GPU half (system Vulkan on Android — no custom Turnip/PanVK/Mesa
-// drivers, per scope) consumes this list; it is an Android milestone,
-// not faked here. Spec refs: rustudio-render scene collection.
+// The GPU half is system Vulkan on Android (no custom drivers, no other
+// graphics API), consuming this list through cpp-player/android's
+// pipeline: one unit cube per DrawCommand, transformed by modelMatrix
+// and shaded with its Color. Spec refs: rustudio-render scene collection.
 #include "roveplayer/instance.hpp"
 #include <string>
 #include <vector>
 
 namespace rove {
+// Column-major 4x4 (m[col*4+row]), matching GLSL mat4 push constants.
+struct Mat4 {
+    float m[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    float at(int col, int row) const { return m[col * 4 + row]; }
+};
+// a*b: applying the result to a point applies b first, then a.
+Mat4 matMul(const Mat4& a, const Mat4& b);
+// Right-handed perspective for Vulkan clip space (NDC z in [0,1], y down
+// is handled by the -f term). Camera looks down view-space -Z.
+Mat4 perspectiveMatrix(double fovYRadians, double aspect, double nearZ, double farZ);
+// World->view for a Roblox-style camera frame (right=X, up=Y, look=-Z):
+// rows are the frame axes, translation is -dot(axis, eye).
+Mat4 viewMatrix(const CFrame& cameraFrame);
 struct DrawCommand {
     InstanceId instance = 0;
     std::string className;
     Vec3 position{};
     Vec3 size{1, 1, 1};
+    // Orientation basis copied from the part's CFrame (identity default).
+    Vec3 right{1, 0, 0}, up{0, 1, 0}, look{0, 0, -1};
+    Vec3 color{0.64, 0.64, 0.66};   // Part.Color ($color3), Roblox grey default
+    double transparency = 0.0;      // Part.Transparency [0,1]
     double distance = 0.0;
 };
+// Model matrix for one draw: unit cube scaled by size, rotated by the
+// basis, translated to position. Columns are right/up/back scaled.
+Mat4 modelMatrix(const DrawCommand& cmd);
 std::vector<DrawCommand> buildRenderList(const World& world, const Vec3& cameraPos,
                                          double maxDistance = 512.0);
 bool isRenderableClass(const std::string& className);

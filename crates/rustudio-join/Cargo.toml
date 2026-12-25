@@ -5,6 +5,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# Also built as a cdylib (librustudio_join) for the C++ player bridge:
+# CI builds --features bridge for aarch64-linux-android and links the
+# resulting .so into the C++ app. rlib stays so dependents are unchanged.
+[lib]
+name = "rustudio_join"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 log = "0.4"
 serde = { version = "1", features = ["derive"] }

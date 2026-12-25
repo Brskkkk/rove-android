@@ -30,3 +30,14 @@ add_library(roveplayer SHARED
 target_include_directories(roveplayer PRIVATE ../include)
 target_compile_options(roveplayer PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(roveplayer native_app_glue android log vulkan)
+# Rove bridge (existing Rust networking as-is): CI builds
+# librustudio_join.so with --features bridge for aarch64-linux-android,
+# renames it librove_bridge.so (SONAME set at Rust link time), and passes
+# -DROVE_BRIDGE_SO=<path>. When present it is linked for real, so the
+# weak rove_bridge_* symbols in bridge_native.cpp resolve on device.
+if(DEFINED ROVE_BRIDGE_SO AND EXISTS "${ROVE_BRIDGE_SO}")
+  message(STATUS "Linking Rove bridge library: ${ROVE_BRIDGE_SO}")
+  target_link_libraries(roveplayer "${ROVE_BRIDGE_SO}")
+else()
+  message(WARNING "ROVE_BRIDGE_SO not set/found: building with weak bridge symbols only (connect will fail honestly)")
+endif()

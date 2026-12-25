@@ -152,3 +152,54 @@ but that is not device proof; it must still pass on Jr's phone in m5.
   (arm64) now compiles AND links in CI; its NEEDED check needed the NDK's
   llvm-readelf by path (fixed in the workflow). Still no device/server
   proof and no APK per the delivery gate.
+
+## m3+m4 corrections (cpp-player-m2, commits 47fac04..9b038b7)
+
+- m3 replication ingest: the bridge returns one budgeted
+  `LiveWorld::take_replication_chunk` as JSON per poll
+  (`rove_bridge_take_chunk_json`); C++ `ReplicationJsonConverter` maps wire
+  actions to typed Ops (waiting-parent creates, `$ref/$string/$number/$int/
+  $enum/$vector3/$color3/$cframe`, attribute snapshots only when known).
+  Events are counted+skipped for the Luau milestone; unconverted shapes are
+  counted, never invented.
+- m4 input uplink plumbing: `rove_bridge_set_character_pose` /
+  `clear_character_pose` / `queue_humanoid_state` over the same session, and
+  `CharacterPoseInput` on the C++ Transport. Nothing calls the uplink in
+  real play yet — the character controller is the Luau milestone.
+- CI: run5 host job green (139 C++ + 6 Rust bridge tests); run6 compiled
+  `libroveplayer.so` for arm64 but failed finding llvm-readelf; run7 host
+  job green (159 C++ + Rust bridge) and Android again linked, failing only
+  at the readelf/nm resolution step (`find | head -1` under pipefail).
+
+## m5+m6 (this commit)
+
+- m5 bridge packaging: `crates/rustudio-join` now also builds a cdylib
+  (`[lib] crate-type = ["cdylib", "rlib"]`, crate name unchanged). CI cross-
+  builds it for `aarch64-linux-android` with `--features bridge`, SONAME
+  `librove_bridge.so` set via `-Wl,-soname` at Rust link time, stages it as
+  `cpp-player/android/bridge-lib/librove_bridge.so`, and links it into
+  `libroveplayer` via `-DROVE_BRIDGE_SO`. CI then proves: NEEDED contains
+  `libvulkan.so` + `librove_bridge.so`, no GLES/EGL linkage anywhere, no
+  undefined `rove_bridge_*` symbols left in the player lib, and the bridge
+  exports `rove_bridge_*`. The .so is a CI artifact, never committed.
+- m6 renderer: `DrawCommand` now carries the CFrame basis, `Color`
+  (`$color3` -> Vec3 in the converter) and `Transparency`; host-tested
+  `Mat4` math (`perspectiveMatrix` Vulkan clip, `viewMatrix`, `modelMatrix`,
+  `matMul`). Android shell builds a real Vulkan pipeline — unit cube with
+  normals, depth attachment, 80-byte push constants (MVP + RGBA, inside the
+  128-byte guarantee), embedded SPIR-V generated from
+  `android/shaders/cube.{vert,frag}` by glslangValidator and validated with
+  spirv-val (committed header, sources kept). The frame loop polls the
+  bridge session, builds the render list from the live world, and draws it;
+  MotionEvents route GUI-first into the InputRouter (pointer 0 only for
+  now). Still not wired: place-ID entry UI (so no join is issued yet from
+  the shell), Luau character/camera-focus binding, meshes/textures (parts
+  draw as sized cubes), and any device proof.
+- CI readelf step rewritten: direct NDK `llvm-readelf`/`llvm-nm` path first,
+  `find -print -quit` fallback, no `find | head` under pipefail.
+
+Host verification for m5+m6 core changes: `make -C cpp-player clean test`
+169 passed, 0 failed (159 + 10 new rotation/color/matrix/$color3 checks).
+`main_android.cpp` + `bridge_native.cpp` syntax-checked locally against
+stub Android headers with `-Werror`; the real compile/link + bridge proof
+is CI run8 on this commit. No APK packaged (delivery gate), no FPS claim.

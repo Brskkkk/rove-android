@@ -49,6 +49,30 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;26.3.11579264"
+      - name: Rust toolchain (bridge cdylib)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build Rove bridge library (existing networking as-is)
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ] || [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
+            NDK="$(find "$ANDROID_SDK_ROOT/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort | tail -1)"
+          fi
+          echo "NDK: $NDK"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android-clang"
+          export CC_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android-clang"
+          export AR_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          # SONAME librove_bridge.so so the C++ lib's DT_NEEDED matches the
+          # file we stage into the app; filename alone does not set NEEDED.
+          export RUSTFLAGS="-C link-arg=-Wl,-soname,librove_bridge.so"
+          cargo build -p rustudio-join --features bridge --target aarch64-linux-android --release 2>&1 | tee bridge-android-build.log
+          src_so="target/aarch64-linux-android/release/librustudio_join.so"
+          test -f "$src_so"
+          mkdir -p cpp-player/android/bridge-lib
+          cp "$src_so" cpp-player/android/bridge-lib/librove_bridge.so
+          ls -la cpp-player/android/bridge-lib/
       - name: Build arm64 Vulkan library
         run: |
           set -euo pipefail
@@ -64,13 +88,20 @@ jobs:
             -DANDROID_NDK="$NDK" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-26 \
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=Release \
+            -DROVE_BRIDGE_SO="$PWD/cpp-player/android/bridge-lib/librove_bridge.so"
           cmake --build build-android --parallel 2 2>&1 | tee android-build.log
-          so="$(find build-android -name 'libroveplayer.so' | head -1)"
+          so="$(find build-android -name 'libroveplayer.so' -print -quit)"
           test -n "$so"
           file "$so"
-          READELF="$(command -v llvm-readelf || find "$NDK/toolchains" -name llvm-readelf -type f | head -1)"
-          NM="$(command -v llvm-nm || find "$NDK/toolchains" -name llvm-nm -type f | head -1)"
+          # NOTE: no `find | head -1` here: under `set -o pipefail` head closing
+          # the pipe SIGPIPEs find and the assignment fails the step (run7 bug).
+          READELF="$(command -v llvm-readelf || true)"
+          [ -n "$READELF" ] || READELF="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          [ -f "$READELF" ] || READELF="$(find "$NDK/toolchains" -name llvm-readelf -type f -print -quit)"
+          NM="$(command -v llvm-nm || true)"
+          [ -n "$NM" ] || NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          [ -f "$NM" ] || NM="$(find "$NDK/toolchains" -name llvm-nm -type f -print -quit)"
           test -n "$READELF"
           echo "=== NEEDED libraries"
           "$READELF" -d "$so" | grep NEEDED || true
@@ -81,5 +112,19 @@ jobs:
             echo "ERROR: non-Vulkan graphics library linked" >&2
             exit 1
           fi
-          echo "=== bridge symbols (weak until librove_bridge links in)"
-          "$NM" -u "$so" | grep rove_bridge || echo "(none required yet)"
+          echo "=== must link the Rove bridge by SONAME"
+          "$READELF" -d "$so" | grep -q "librove_bridge.so" || { echo "ERROR: librove_bridge.so not in NEEDED" >&2; exit 1; }
+          echo "=== no undefined rove_bridge symbols may remain"
+          if "$NM" -u "$so" | grep rove_bridge; then
+            echo "ERROR: undefined rove_bridge symbols (bridge not really linked)" >&2; exit 1
+          fi
+          echo "=== bridge library itself: exports + Vulkan-only"
+          bso="cpp-player/android/bridge-lib/librove_bridge.so"
+          "$READELF" -d "$bso" | grep -E 'SONAME|NEEDED' || true
+          if "$READELF" -d "$bso" | grep -iE 'gles|egl'; then
+            echo "ERROR: bridge links non-Vulkan graphics" >&2; exit 1
+          fi
+          "$NM" -D --defined-only "$bso" > bridge-exports.txt || true
+          grep rove_bridge_ bridge-exports.txt | head -20 || true
+          "$NM" -D --defined-only "$bso" | grep -q rove_bridge_create || { echo "ERROR: bridge exports missing" >&2; exit 1; }
+          echo "=== bridge packaging proof OK"

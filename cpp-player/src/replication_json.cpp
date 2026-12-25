@@ -266,6 +266,11 @@ std::optional<Value> ReplicationJsonConverter::convertValue(const Json& v) {
             if (inner.type == Json::Type::Num) return Value(static_cast<int64_t>(inner.num));
             if (auto* num = inner.get("value")) if (num->type == Json::Type::Num)
                 return Value(static_cast<int64_t>(num->num));
+        } else if (key == "$color3" || key == "$color3uint8") {
+            // rove sends both as 0..1 float triples; stored as Vec3 until a
+            // dedicated Color3 type exists (render_list reads it as color).
+            double a[3];
+            if (numArr(&inner, 3, a)) return Value(Vec3{a[0], a[1], a[2]});
         } else if (key == "$vector3") {
             double a[3];
             if (numArr(&inner, 3, a)) return Value(Vec3{a[0], a[1], a[2]});

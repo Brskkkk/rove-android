@@ -1,19 +1,62 @@
 // Android entry for the focused C++ player. Rendering is Vulkan only,
 // through the device system loader (libvulkan.so): there is deliberately
-// no second graphics path in this app. This milestone compiles and runs
-// a clear/present shell on the window; the game draw list (render_list)
-// is consumed by the renderer milestone that follows.
+// no second graphics path in this app.
+//
+// Milestone m6: a real pipeline (unit cube, depth, push-constant MVP +
+// color) drawing buildRenderList(session.world(), camera) every frame,
+// with the Rove bridge session polled on the frame loop and MotionEvents
+// routed GUI-first -> joystick / look into OrbitCamera. Not yet wired:
+// place-ID entry UI (cookie + join button, next milestone), the Luau
+// character controller that binds camera focus and publishes poses, and
+// mesh/texture assets (every renderable draws as its sized cube for now).
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
+#include <android/input.h>
 #include "android_native_app_glue.h"
 #include <android/log.h>
 #include <android/native_window.h>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <vector>
+#include "cube_spv.h"
+#include "roveplayer/bridge.hpp"
+#include "roveplayer/camera.hpp"
+#include "roveplayer/gui.hpp"
+#include "roveplayer/input.hpp"
+#include "roveplayer/render_list.hpp"
+#include "roveplayer/session.hpp"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "roveplayer", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "roveplayer", __VA_ARGS__)
 #define VK_CALL(x) do { VkResult _r = (x); if (_r != VK_SUCCESS) { LOGE("vk failed %d at %s:%d", (int)_r, __FILE__, __LINE__); } } while (0)
+
+namespace {
+struct Vertex { float pos[3]; float norm[3]; };
+// Unit cube, 36 vertices, faces +X -X +Y -Y +Z -Z.
+const Vertex kCube[36] = {
+    // +X
+    {{ .5f,-.5f,-.5f},{1,0,0}}, {{ .5f, .5f,-.5f},{1,0,0}}, {{ .5f, .5f, .5f},{1,0,0}},
+    {{ .5f,-.5f,-.5f},{1,0,0}}, {{ .5f, .5f, .5f},{1,0,0}}, {{ .5f,-.5f, .5f},{1,0,0}},
+    // -X
+    {{-.5f,-.5f, .5f},{-1,0,0}}, {{-.5f, .5f, .5f},{-1,0,0}}, {{-.5f, .5f,-.5f},{-1,0,0}},
+    {{-.5f,-.5f, .5f},{-1,0,0}}, {{-.5f, .5f,-.5f},{-1,0,0}}, {{-.5f,-.5f,-.5f},{-1,0,0}},
+    // +Y
+    {{-.5f, .5f,-.5f},{0,1,0}}, {{-.5f, .5f, .5f},{0,1,0}}, {{ .5f, .5f, .5f},{0,1,0}},
+    {{-.5f, .5f,-.5f},{0,1,0}}, {{ .5f, .5f, .5f},{0,1,0}}, {{ .5f, .5f,-.5f},{0,1,0}},
+    // -Y
+    {{-.5f,-.5f, .5f},{0,-1,0}}, {{-.5f,-.5f,-.5f},{0,-1,0}}, {{ .5f,-.5f,-.5f},{0,-1,0}},
+    {{-.5f,-.5f, .5f},{0,-1,0}}, {{ .5f,-.5f,-.5f},{0,-1,0}}, {{ .5f,-.5f, .5f},{0,-1,0}},
+    // +Z
+    {{-.5f,-.5f, .5f},{0,0,1}}, {{ .5f,-.5f, .5f},{0,0,1}}, {{ .5f, .5f, .5f},{0,0,1}},
+    {{-.5f,-.5f, .5f},{0,0,1}}, {{ .5f, .5f, .5f},{0,0,1}}, {{-.5f, .5f, .5f},{0,0,1}},
+    // -Z
+    {{ .5f,-.5f,-.5f},{0,0,-1}}, {{-.5f,-.5f,-.5f},{0,0,-1}}, {{-.5f, .5f,-.5f},{0,0,-1}},
+    {{ .5f,-.5f,-.5f},{0,0,-1}}, {{-.5f, .5f,-.5f},{0,0,-1}}, {{ .5f, .5f,-.5f},{0,0,-1}},
+};
+struct Push { rove::Mat4 mvp; float color[4]; };
+static_assert(sizeof(Push) == 80, "push constants must stay within the 128-byte guarantee");
+} // namespace
 
 struct VkShell {
     VkInstance inst = VK_NULL_HANDLE;
@@ -28,13 +71,29 @@ struct VkShell {
     std::vector<VkImage> images;
     std::vector<VkImageView> views;
     std::vector<VkFramebuffer> fbs;
+    VkImage depthImage = VK_NULL_HANDLE;
+    VkDeviceMemory depthMem = VK_NULL_HANDLE;
+    VkImageView depthView = VK_NULL_HANDLE;
     VkRenderPass rp = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
+    VkBuffer vbuf = VK_NULL_HANDLE;
+    VkDeviceMemory vbufMem = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore semA = VK_NULL_HANDLE, semD = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     ANativeWindow* window = nullptr;
     bool ready = false;
+
+    uint32_t findMemType(uint32_t typeBits, VkMemoryPropertyFlags want) {
+        VkPhysicalDeviceMemoryProperties props{};
+        vkGetPhysicalDeviceMemoryProperties(phys, &props);
+        for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+            if ((typeBits & (1u << i)) && (props.memoryTypes[i].propertyFlags & want) == want) return i;
+        }
+        return 0;
+    }
 
     bool init(ANativeWindow* win) {
         teardown();
@@ -63,7 +122,6 @@ struct VkShell {
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(phys, &props);
         LOGI("vulkan device: %s", props.deviceName);
-        // First graphics queue family that can also present to our surface.
         std::vector<VkQueueFamilyProperties> qprops;
         uint32_t qn = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(phys, &qn, nullptr);
@@ -90,7 +148,7 @@ struct VkShell {
         if (!makeSwapchain()) { teardown(); return false; }
         VkFenceCreateInfo fenceInfo{};
         fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;  // first frame waits on a signaled fence
+        fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         VK_CALL(vkCreateFence(dev, &fenceInfo, nullptr, &fence));
         VkSemaphoreCreateInfo semInfo{};
         semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
@@ -99,6 +157,124 @@ struct VkShell {
         ready = true;
         LOGI("vulkan shell ready %ux%u", extent.width, extent.height);
         return true;
+    }
+
+    VkShaderModule makeModule(const uint32_t* code, uint32_t words) {
+        VkShaderModule m = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        ci.codeSize = words * sizeof(uint32_t);
+        ci.pCode = code;
+        if (vkCreateShaderModule(dev, &ci, nullptr, &m) != VK_SUCCESS) return VK_NULL_HANDLE;
+        return m;
+    }
+
+    bool makePipelineAndCube() {
+        VkShaderModule vs = makeModule(kCubeVertSpv, kCubeVertSpvCount);
+        VkShaderModule fs = makeModule(kCubeFragSpv, kCubeFragSpvCount);
+        if (!vs || !fs) { LOGE("shader module create failed"); return false; }
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = vs; stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = fs; stages[1].pName = "main";
+        VkVertexInputBindingDescription bind{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[2]{};
+        attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, pos)};
+        attrs[1] = {0, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, norm)};
+        VkPipelineVertexInputStateCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vi.vertexBindingDescriptionCount = 1; vi.pVertexBindingDescriptions = &bind;
+        vi.vertexAttributeDescriptionCount = 2; vi.pVertexAttributeDescriptions = attrs;
+        VkPipelineInputAssemblyStateCreateInfo ia{};
+        ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{};
+        vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vp.viewportCount = 1; vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{};
+        ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        ds.depthTestEnable = VK_TRUE; ds.depthWriteEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_LESS;
+        VkPipelineColorBlendAttachmentState blend{};
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                               VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb{};
+        cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cb.attachmentCount = 1; cb.pAttachments = &blend;
+        VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dynInfo{};
+        dynInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dynInfo.dynamicStateCount = 2; dynInfo.pDynamicStates = dyn;
+        VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push)};
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pli.setLayoutCount = 0; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &range;
+        if (vkCreatePipelineLayout(dev, &pli, nullptr, &pipeLayout) != VK_SUCCESS) return false;
+        VkGraphicsPipelineCreateInfo gpi{};
+        gpi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpi.stageCount = 2; gpi.pStages = stages;
+        gpi.pVertexInputState = &vi; gpi.pInputAssemblyState = &ia;
+        gpi.pViewportState = &vp; gpi.pRasterizationState = &rs;
+        gpi.pMultisampleState = &ms; gpi.pDepthStencilState = &ds;
+        gpi.pColorBlendState = &cb; gpi.pDynamicState = &dynInfo;
+        gpi.layout = pipeLayout; gpi.renderPass = rp; gpi.subpass = 0;
+        VkResult pr = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpi, nullptr, &pipeline);
+        vkDestroyShaderModule(dev, vs, nullptr);
+        vkDestroyShaderModule(dev, fs, nullptr);
+        if (pr != VK_SUCCESS) { LOGE("pipeline create failed %d", (int)pr); return false; }
+        // Unit-cube vertex buffer (host-visible; milestone-cheap upload).
+        VkBufferCreateInfo vbi{};
+        vbi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        vbi.size = sizeof(kCube); vbi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        vbi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(dev, &vbi, nullptr, &vbuf) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(dev, vbuf, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = findMemType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (vkAllocateMemory(dev, &mai, nullptr, &vbufMem) != VK_SUCCESS) return false;
+        void* mapped = nullptr;
+        vkMapMemory(dev, vbufMem, 0, sizeof(kCube), 0, &mapped);
+        if (mapped) { std::memcpy(mapped, kCube, sizeof(kCube)); vkUnmapMemory(dev, vbufMem); }
+        vkBindBufferMemory(dev, vbuf, vbufMem, 0);
+        return true;
+    }
+
+    bool makeDepth() {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_D32_SFLOAT;
+        ii.extent = {extent.width, extent.height, 1};
+        ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL; ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(dev, &ii, nullptr, &depthImage) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(dev, depthImage, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = findMemType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (vkAllocateMemory(dev, &mai, nullptr, &depthMem) != VK_SUCCESS) return false;
+        vkBindImageMemory(dev, depthImage, depthMem, 0);
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = depthImage; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_D32_SFLOAT;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        return vkCreateImageView(dev, &vi, nullptr, &depthView) == VK_SUCCESS;
     }
 
     bool makeSwapchain() {
@@ -142,26 +318,34 @@ struct VkShell {
             vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             VK_CALL(vkCreateImageView(dev, &vi, nullptr, &views[i]));
         }
-        VkAttachmentDescription att{};
-        att.format = fmt; att.samples = VK_SAMPLE_COUNT_1_BIT;
-        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-        VkSubpassDescription sub{}; sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-        sub.colorAttachmentCount = 1; sub.pColorAttachments = &ref;
+        if (!makeDepth()) { LOGE("depth target failed"); return false; }
+        VkAttachmentDescription atts[2]{};
+        atts[0].format = fmt; atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; atts[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        atts[1].format = VK_FORMAT_D32_SFLOAT; atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; atts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference cref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference dref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1; sub.pColorAttachments = &cref; sub.pDepthStencilAttachment = &dref;
         VkRenderPassCreateInfo rpi{};
         rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-        rpi.attachmentCount = 1; rpi.pAttachments = &att;
+        rpi.attachmentCount = 2; rpi.pAttachments = atts;
         rpi.subpassCount = 1; rpi.pSubpasses = &sub;
         if (vkCreateRenderPass(dev, &rpi, nullptr, &rp) != VK_SUCCESS) return false;
         fbs.resize(n);
         for (uint32_t i = 0; i < n; ++i) {
+            VkImageView fbViews[2] = {views[i], depthView};
             VkFramebufferCreateInfo fi{};
             fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-            fi.renderPass = rp; fi.attachmentCount = 1; fi.pAttachments = &views[i];
+            fi.renderPass = rp; fi.attachmentCount = 2; fi.pAttachments = fbViews;
             fi.width = extent.width; fi.height = extent.height; fi.layers = 1;
             VK_CALL(vkCreateFramebuffer(dev, &fi, nullptr, &fbs[i]));
         }
+        if (!makePipelineAndCube()) { LOGE("pipeline/cube failed"); return false; }
         VkCommandPoolCreateInfo cpi{};
         cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         cpi.queueFamilyIndex = qfam;
@@ -173,7 +357,7 @@ struct VkShell {
         return true;
     }
 
-    void drawFrame() {
+    void drawFrame(const rove::PlayerSession& session, const rove::OrbitCamera& camera) {
         if (!ready) return;
         uint32_t img = 0;
         VkResult r = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, semA, VK_NULL_HANDLE, &img);
@@ -185,14 +369,39 @@ struct VkShell {
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         VK_CALL(vkBeginCommandBuffer(cmd, &bi));
-        VkClearValue clear{};
-        clear.color = {{0.05f, 0.08f, 0.12f, 1.0f}};
+        double aspect = extent.height ? (double)extent.width / (double)extent.height : 1.0;
+        rove::Mat4 proj = rove::perspectiveMatrix(1.2217, aspect, 0.1, 1000.0);
+        rove::Mat4 view = rove::viewMatrix(camera.frame());
+        rove::Mat4 vp = rove::matMul(proj, view);
+        std::vector<rove::DrawCommand> draws = rove::buildRenderList(session.world(), camera.eyePosition());
+        VkClearValue clears[2]{};
+        clears[0].color = {{0.45f, 0.62f, 0.82f, 1.0f}};
+        clears[1].depthStencil = {1.0f, 0};
         VkRenderPassBeginInfo rbi{};
         rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         rbi.renderPass = rp; rbi.framebuffer = fbs[img];
         rbi.renderArea = {{0, 0}, extent};
-        rbi.clearValueCount = 1; rbi.pClearValues = &clear;
+        rbi.clearValueCount = 2; rbi.pClearValues = clears;
         vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        VkViewport viewport{0.0f, 0.0f, (float)extent.width, (float)extent.height, 0.0f, 1.0f};
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        VkRect2D scissor{{0, 0}, extent};
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf, &offset);
+        for (const auto& d : draws) {
+            Push push{};
+            push.mvp = rove::matMul(vp, rove::modelMatrix(d));
+            auto clampf = [](double v) { return (float)(v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v)); };
+            push.color[0] = clampf(d.color.x);
+            push.color[1] = clampf(d.color.y);
+            push.color[2] = clampf(d.color.z);
+            double a = 1.0 - d.transparency;
+            push.color[3] = clampf(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a));
+            vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push), &push);
+            vkCmdDraw(cmd, 36, 1, 0, 0);
+        }
         vkCmdEndRenderPass(cmd);
         VK_CALL(vkEndCommandBuffer(cmd));
         VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -222,7 +431,14 @@ struct VkShell {
         if (dev) {
             vkDeviceWaitIdle(dev);
             if (pool) vkDestroyCommandPool(dev, pool, nullptr);
+            if (pipeline) vkDestroyPipeline(dev, pipeline, nullptr);
+            if (pipeLayout) vkDestroyPipelineLayout(dev, pipeLayout, nullptr);
+            if (vbuf) vkDestroyBuffer(dev, vbuf, nullptr);
+            if (vbufMem) vkFreeMemory(dev, vbufMem, nullptr);
             for (auto fb : fbs) if (fb) vkDestroyFramebuffer(dev, fb, nullptr);
+            if (depthView) vkDestroyImageView(dev, depthView, nullptr);
+            if (depthImage) vkDestroyImage(dev, depthImage, nullptr);
+            if (depthMem) vkFreeMemory(dev, depthMem, nullptr);
             for (auto v : views) if (v) vkDestroyImageView(dev, v, nullptr);
             if (rp) vkDestroyRenderPass(dev, rp, nullptr);
             if (swap) vkDestroySwapchainKHR(dev, swap, nullptr);
@@ -237,15 +453,24 @@ struct VkShell {
         }
         inst = VK_NULL_HANDLE; phys = VK_NULL_HANDLE; dev = VK_NULL_HANDLE;
         queue = VK_NULL_HANDLE; surf = VK_NULL_HANDLE; swap = VK_NULL_HANDLE;
-        rp = VK_NULL_HANDLE; pool = VK_NULL_HANDLE; cmd = VK_NULL_HANDLE;
+        rp = VK_NULL_HANDLE; pipeline = VK_NULL_HANDLE; pipeLayout = VK_NULL_HANDLE;
+        vbuf = VK_NULL_HANDLE; vbufMem = VK_NULL_HANDLE;
+        depthImage = VK_NULL_HANDLE; depthMem = VK_NULL_HANDLE; depthView = VK_NULL_HANDLE;
+        pool = VK_NULL_HANDLE; cmd = VK_NULL_HANDLE;
         fence = VK_NULL_HANDLE; semA = VK_NULL_HANDLE; semD = VK_NULL_HANDLE;
         images.clear(); views.clear(); fbs.clear();
     }
 };
 
-static void handleCmd(android_app* app, int32_t cmd) {
-    auto* shell = (VkShell*)app->userData;
-    switch (cmd) {
+struct MainCtx {
+    VkShell* shell = nullptr;
+    rove::InputRouter* input = nullptr;
+};
+
+static void handleCmd(android_app* app, int32_t command) {
+    auto* ctx = (MainCtx*)app->userData;
+    VkShell* shell = ctx ? ctx->shell : nullptr;
+    switch (command) {
         case APP_CMD_INIT_WINDOW:
             if (app->window && shell) shell->init(app->window);
             break;
@@ -260,10 +485,45 @@ static void handleCmd(android_app* app, int32_t cmd) {
     }
 }
 
+// MotionEvents -> InputRouter (GUI tap first, then joystick / look).
+// Pointer index 0 only in this milestone; multi-touch goes with the
+// home/input milestone. Camera focus binding to the character is the
+// Luau milestone; the orbit camera itself rotates from these events.
+static int32_t handleInput(android_app* app, AInputEvent* event) {
+    auto* ctx = (MainCtx*)app->userData;
+    if (!ctx || !ctx->input || AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return 0;
+    int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+    int32_t pointerId = AMotionEvent_getPointerId(event, 0);
+    double x = AMotionEvent_getX(event, 0);
+    double y = AMotionEvent_getY(event, 0);
+    rove::TouchEvent::Type type = rove::TouchEvent::Type::Move;
+    if (action == AMOTION_EVENT_ACTION_DOWN) type = rove::TouchEvent::Type::Down;
+    else if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL) type = rove::TouchEvent::Type::Up;
+    uint64_t tapsBefore = ctx->input->guiTapCount;
+    ctx->input->onTouch(rove::TouchEvent{type, pointerId, x, y});
+    if (ctx->input->guiTapCount != tapsBefore) {
+        LOGI("gui tap id=%llu", (unsigned long long)ctx->input->lastGuiTap.value_or(0));
+    }
+    return 1;
+}
+
 void android_main(android_app* app) {
     VkShell shell;
-    app->userData = &shell;
+    rove::RoveBridgeTransport transport(rove::nativeBridgeApi());
+    rove::PlayerSession session(transport);
+    rove::OrbitCamera camera;
+    rove::GuiScreen gui;
+    gui.viewport = {0, 0, 800, 450};
+    rove::InputRouter input(camera, &gui, 800, 450);
+    MainCtx ctx{&shell, &input};
+    app->userData = &ctx;
     app->onAppCmd = handleCmd;
+    app->onInputEvent = handleInput;
+    if (rove::nativeBridgeApi().complete()) {
+        LOGI("rove bridge linked; session idle until place-ID entry (next milestone)");
+    } else {
+        LOGE("rove bridge NOT linked in this build (nativeBridgeApi incomplete)");
+    }
     LOGI("roveplayer android_main start");
     while (!app->destroyRequested) {
         int events = 0;
@@ -274,8 +534,17 @@ void android_main(android_app* app) {
             source->process(app, source);
             continue;
         }
-        if (shell.ready) shell.drawFrame();
+        if (shell.ready) {
+            if (shell.extent.width && shell.extent.height) {
+                gui.viewport = {0, 0, (double)shell.extent.width, (double)shell.extent.height};
+                gui.layout();
+                input.setViewport((double)shell.extent.width, (double)shell.extent.height);
+            }
+            session.frame();
+            shell.drawFrame(session, camera);
+        }
     }
+    session.leave();
     shell.teardown();
     LOGI("roveplayer android_main exit");
 }

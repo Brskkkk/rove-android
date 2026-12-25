@@ -182,6 +182,41 @@ static void testRenderList() {
     CHECK(list.size() == 2);
     CHECK(list.size() == 2 && list[0].distance >= list[1].distance);  // far first
     CHECK(isRenderableClass("MeshPart") && !isRenderableClass("Folder"));
+    // Rotation + Color + Transparency ride along into the draw command.
+    CFrame rot; rot.position = {0, 0, 0}; rot.right = {0,0,-1}; rot.up = {0,1,0}; rot.look = {-1,0,0};
+    InstanceId tinted = w.create("Part", "Tinted", ws);
+    w.setProperty(tinted, "CFrame", Value(rot));
+    w.setProperty(tinted, "Size", Value(Vec3{2, 2, 2}));
+    w.setProperty(tinted, "Color", Value(Vec3{1.0, 0.25, 0.5}));
+    w.setProperty(tinted, "Transparency", Value(0.25));
+    auto list2 = buildRenderList(w, {0, 0, 0}, 512.0);
+    const DrawCommand* tc = nullptr;
+    for (auto& d : list2) if (d.instance == tinted) tc = &d;
+    CHECK(tc != nullptr);
+    CHECK(tc && near(tc->color.y, 0.25) && near(tc->color.z, 0.5));
+    CHECK(tc && near(tc->transparency, 0.25));
+    CHECK(tc && near(tc->look.x, -1.0) && near(tc->right.z, -1.0));
+    // Model matrix: unit-cube corner (0.5,0.5,0.5) -> pos + R*(size/2)
+    if (tc) {
+        Mat4 model = modelMatrix(*tc);
+        // world = col0*0.5 + col1*0.5 + col2*0.5 + col3 ; col2 = -look*size.z
+        double wx = model.at(0,0)*0.5 + model.at(1,0)*0.5 + model.at(2,0)*0.5 + model.at(3,0);
+        double wy = model.at(0,1)*0.5 + model.at(1,1)*0.5 + model.at(2,1)*0.5 + model.at(3,1);
+        double wz = model.at(0,2)*0.5 + model.at(1,2)*0.5 + model.at(2,2)*0.5 + model.at(3,2);
+        CHECK(near(wx, 1.0, 1e-6) && near(wy, 1.0, 1e-6) && near(wz, -1.0, 1e-6));
+    }
+    // View matrix: camera at (0,0,10) looking at origin maps origin to (0,0,-10).
+    CFrame cam = CFrame::lookAt({0,0,10}, {0,0,0});
+    Mat4 view = viewMatrix(cam);
+    double vx = view.at(0,0)*0 + view.at(1,0)*0 + view.at(2,0)*0 + view.at(3,0);
+    double vz = view.at(0,2)*0 + view.at(1,2)*0 + view.at(2,2)*0 + view.at(3,2);
+    CHECK(near(vx, 0.0, 1e-6) && near(vz, -10.0, 1e-6));
+    // Perspective: point in front (-Z) lands in [0,1] clip z after divide.
+    Mat4 proj = perspectiveMatrix(1.2, 16.0/9.0, 0.1, 1000.0);
+    Mat4 mvp = matMul(proj, view);
+    double cz = mvp.at(0,2)*0 + mvp.at(1,2)*0 + mvp.at(2,2)*0 + mvp.at(3,2);
+    double cw = mvp.at(0,3)*0 + mvp.at(1,3)*0 + mvp.at(2,3)*0 + mvp.at(3,3);
+    CHECK(cw > 0 && cz/cw > 0.0 && cz/cw < 1.0);
 }
 static void testHonestStubs() {
     NullVm vm; std::string err;
@@ -388,6 +423,15 @@ static void testReplicationJson() {
     CHECK(cf2 && cf2->as<CFrame>() && near(cf2->as<CFrame>()->position.x, 7.0));
     CHECK(cf2 && near(cf2->as<CFrame>()->up.y, 1.0) && near(cf2->as<CFrame>()->look.z, -1.0));
 
+    // $color3 converts to a Vec3 color (render_list reads it as Part.Color).
+    {
+        Batch bc; std::string e2;
+        // part was removed below in older flow? No: still present here.
+        CHECK(conv.convertChunk(R"JSON({"actions":[{"kind":"set","id":"1:10","fields":{"Color":{"$color3":[0.2,0.4,0.6]}}}],"completed":true})JSON", bc, e2));
+        CHECK(applier.applyBatch(bc));
+        const Value* col = w.getProperty(part, "Color");
+        CHECK(col && col->as<Vec3>() && near(col->as<Vec3>()->y, 0.4));
+    }
     // Remove destroys; malformed chunks fail without producing a batch.
     Batch b3;
     CHECK(conv.convertChunk(R"JSON({"actions":[{"kind":"remove","id":"1:10"}],"completed":true})JSON", b3, err));
