@@ -74,6 +74,24 @@ Mat4 modelMatrix(const DrawCommand& cmd) {
     r.m[15] = 1.0f;
     return r;
 }
+namespace {
+// Non-empty string content prop (MeshId/TextureID/... arrive as plain
+// std::string Values via the converter's $string/plain-string paths).
+const std::string* contentStringProp(const World& w, InstanceId id, const char* name) {
+    const Value* v = w.getProperty(id, name);
+    if (!v) return nullptr;
+    const std::string* s = v->as<std::string>();
+    return (s && !s->empty()) ? s : nullptr;
+}
+// Enum prop (Shape/MeshType arrive as int64 via $enum).
+bool enumProp(const World& w, InstanceId id, const char* name, int64_t& out) {
+    const Value* v = w.getProperty(id, name);
+    if (!v) return false;
+    if (const int64_t* i = v->as<int64_t>()) { out = *i; return true; }
+    if (const double* d = v->as<double>()) { out = static_cast<int64_t>(*d); return true; }
+    return false;
+}
+} // namespace
 std::vector<DrawCommand> buildRenderList(const World& world, const Vec3& cameraPos, double maxDistance) {
     std::vector<DrawCommand> out;
     for (const Instance* n : world.all()) {
@@ -99,6 +117,59 @@ std::vector<DrawCommand> buildRenderList(const World& world, const Vec3& cameraP
         if (const Value* t = world.getProperty(n->id, "Transparency")) {
             if (const double* d = t->as<double>()) cmd.transparency = *d;
             else if (const int64_t* i = t->as<int64_t>()) cmd.transparency = static_cast<double>(*i);
+        }
+        // Shape kind (v9 scene.rs): wedge classes first, then the
+        // Part.Shape enum (0 Ball, 2 Cylinder, 3 Wedge, 4 CornerWedge,
+        // anything else Block).
+        if (cmd.className == "WedgePart") cmd.shape = ShapeKind::Wedge;
+        else if (cmd.className == "CornerWedgePart") cmd.shape = ShapeKind::CornerWedge;
+        else {
+            int64_t shapeEnum = 1;
+            if (enumProp(world, n->id, "Shape", shapeEnum)) {
+                if (shapeEnum == 0) cmd.shape = ShapeKind::Ball;
+                else if (shapeEnum == 2) cmd.shape = ShapeKind::Cylinder;
+                else if (shapeEnum == 3) cmd.shape = ShapeKind::Wedge;
+                else if (shapeEnum == 4) cmd.shape = ShapeKind::CornerWedge;
+            }
+        }
+        // Mesh/texture asset ids (v9 scene.rs content props). Carried on
+        // the draw command now; the Vulkan shell still draws the sized
+        // cube until the geometry/texture upload slice lands.
+        auto firstContent = [&](InstanceId owner, const char* a, const char* b) -> std::string {
+            if (const std::string* s = contentStringProp(world, owner, a)) return *s;
+            if (const std::string* s = contentStringProp(world, owner, b)) return *s;
+            return std::string();
+        };
+        if (cmd.className == "MeshPart") {
+            cmd.meshId = firstContent(n->id, "MeshId", "MeshContent");
+            cmd.textureId = firstContent(n->id, "TextureID", "TextureContent");
+            cmd.meshFitToPart = !cmd.meshId.empty();
+        }
+        for (InstanceId childId : n->children) {
+            const Instance* child = world.find(childId);
+            if (!child || child->className != "SpecialMesh") continue;
+            if (cmd.meshId.empty()) {
+                cmd.meshId = firstContent(childId, "MeshId", "MeshContent");
+                if (!cmd.meshId.empty()) {
+                    cmd.meshFitToPart = false;
+                    if (const Value* sc = world.getProperty(childId, "Scale")) {
+                        if (const Vec3* v = sc->as<Vec3>()) cmd.meshScale = *v;
+                    }
+                    if (const Value* oc = world.getProperty(childId, "Offset")) {
+                        if (const Vec3* v = oc->as<Vec3>()) cmd.meshOffset = *v;
+                    }
+                }
+            }
+            if (cmd.textureId.empty())
+                cmd.textureId = firstContent(childId, "TextureId", "TextureContent");
+            int64_t meshType = -1;
+            if (enumProp(world, childId, "MeshType", meshType)) {
+                if (meshType == 2) cmd.shape = ShapeKind::Wedge;
+                else if (meshType == 3) cmd.shape = ShapeKind::Ball;
+                else if (meshType == 4) cmd.shape = ShapeKind::Cylinder;
+                else if (meshType == 11) cmd.shape = ShapeKind::CornerWedge;
+            }
+            break;
         }
         cmd.distance = (cmd.position - cameraPos).length();
         if (cmd.distance <= maxDistance) out.push_back(cmd);

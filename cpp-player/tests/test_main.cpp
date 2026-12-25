@@ -215,6 +215,56 @@ static void testRenderList() {
     double vx = view.at(0,0)*0 + view.at(1,0)*0 + view.at(2,0)*0 + view.at(3,0);
     double vz = view.at(0,2)*0 + view.at(1,2)*0 + view.at(2,2)*0 + view.at(3,2);
     CHECK(near(vx, 0.0, 1e-6) && near(vz, -10.0, 1e-6));
+    // Shape kind + mesh/texture ids ride into the draw command (v9
+    // scene.rs semantics; the Vulkan shell still draws sized cubes).
+    auto shapePart = [&](const char* name, const char* cls, int64_t shapeEnum) {
+        InstanceId id = w.create(cls, name, ws);
+        w.setProperty(id, "CFrame", Value(CFrame::identity({0, 0, 0})));
+        w.setProperty(id, "Size", Value(Vec3{2, 2, 2}));
+        if (shapeEnum >= 0) w.setProperty(id, "Shape", Value(shapeEnum));
+        return id;
+    };
+    InstanceId ball = shapePart("BallP", "Part", 0);
+    InstanceId cyl = shapePart("CylP", "Part", 2);
+    InstanceId wedgeProp = shapePart("WedgeProp", "Part", 3);
+    InstanceId blockP = shapePart("BlockP", "Part", 1);
+    InstanceId wedgeCls = shapePart("WedgeCls", "WedgePart", -1);
+    InstanceId cornerCls = shapePart("CornerCls", "CornerWedgePart", -1);
+    InstanceId meshPart = shapePart("MeshP", "MeshPart", -1);
+    w.setProperty(meshPart, "MeshId", Value(std::string("rbxassetid://111")));
+    w.setProperty(meshPart, "TextureID", Value(std::string("rbxassetid://222")));
+    InstanceId meshPart2 = shapePart("MeshP2", "MeshPart", -1);
+    w.setProperty(meshPart2, "MeshContent", Value(std::string("rbxassetid://333")));
+    w.setProperty(meshPart2, "TextureContent", Value(std::string("rbxassetid://444")));
+    w.setProperty(meshPart2, "MeshId", Value(std::string("")));
+    InstanceId smParent = shapePart("SmParent", "Part", -1);
+    InstanceId sm = w.create("SpecialMesh", "SpecialMesh", smParent);
+    w.setProperty(sm, "MeshId", Value(std::string("rbxassetid://555")));
+    w.setProperty(sm, "TextureId", Value(std::string("rbxassetid://666")));
+    w.setProperty(sm, "MeshType", Value(int64_t{3}));
+    w.setProperty(sm, "Scale", Value(Vec3{2, 3, 4}));
+    w.setProperty(sm, "Offset", Value(Vec3{1, 0, -1}));
+    auto list3 = buildRenderList(w, {0, 0, 0}, 512.0);
+    auto findCmd = [&](InstanceId id) -> const DrawCommand* {
+        for (auto& d : list3) if (d.instance == id) return &d;
+        return nullptr;
+    };
+    CHECK(findCmd(ball) && findCmd(ball)->shape == ShapeKind::Ball);
+    CHECK(findCmd(cyl) && findCmd(cyl)->shape == ShapeKind::Cylinder);
+    CHECK(findCmd(wedgeProp) && findCmd(wedgeProp)->shape == ShapeKind::Wedge);
+    CHECK(findCmd(blockP) && findCmd(blockP)->shape == ShapeKind::Block);
+    CHECK(findCmd(wedgeCls) && findCmd(wedgeCls)->shape == ShapeKind::Wedge);
+    CHECK(findCmd(cornerCls) && findCmd(cornerCls)->shape == ShapeKind::CornerWedge);
+    const DrawCommand* mp = findCmd(meshPart);
+    CHECK(mp && mp->meshId == "rbxassetid://111" && mp->textureId == "rbxassetid://222" && mp->meshFitToPart);
+    const DrawCommand* mp2 = findCmd(meshPart2);
+    CHECK(mp2 && mp2->meshId == "rbxassetid://333" && mp2->textureId == "rbxassetid://444");
+    const DrawCommand* smc = findCmd(smParent);
+    CHECK(smc && smc->meshId == "rbxassetid://555" && smc->textureId == "rbxassetid://666" && !smc->meshFitToPart);
+    CHECK(smc && smc->shape == ShapeKind::Ball);
+    CHECK(smc && near(smc->meshScale.y, 3.0) && near(smc->meshScale.z, 4.0) && near(smc->meshOffset.x, 1.0) && near(smc->meshOffset.z, -1.0));
+    const DrawCommand* bp = findCmd(blockP);
+    CHECK(bp && bp->shape == ShapeKind::Block && bp->meshId.empty() && bp->textureId.empty() && !bp->meshFitToPart);
     // Perspective: point in front (-Z) lands in [0,1] clip z after divide.
     Mat4 proj = perspectiveMatrix(1.2, 16.0/9.0, 0.1, 1000.0);
     Mat4 mvp = matMul(proj, view);

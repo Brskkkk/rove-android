@@ -280,3 +280,27 @@ is CI run8 on this commit. No APK packaged (delivery gate), no FPS claim.
   Still nothing device- or server-tested from the C++ shell; no FPS
   claim. Remaining after CI: meshes/textures beyond sized cubes.
   No APK packaged (delivery gate: first APK is the finished client).
+
+## m9/m10 CI fix + meshes/textures slice 1 (2026-12-25)
+
+- CI run14 (3cfe7d7): host job SUCCESS in CI (C++ tests + Rust bridge
+  tests); Android job failed at `luau_vm.cpp:2128` with clang
+  `-Werror,-Wunused-value` (bare `static_cast<...>(lua_newuserdata(...))`
+  discarded; g++ host tests did not flag it). Fixed in 93f05b9 by
+  assigning the userdata pointer and placement-new, matching every
+  other push site. Host clang++ syntax checks (`-Wall -Wextra -Werror
+  -fsyntax-only` against stub Android headers) are clean on the
+  Android-target sources after the fix.
+- Meshes/textures slice 1 (host half only): `DrawCommand` now carries
+  `ShapeKind` (Block/Ball/Cylinder/Wedge/CornerWedge from class,
+  `Part.Shape`, or a SpecialMesh child's `MeshType`), `meshId` /
+  `textureId` content strings (MeshPart `MeshId|MeshContent` +
+  `TextureID|TextureContent`; SpecialMesh child `MeshId|MeshContent` +
+  `TextureId|TextureContent`, with `Scale`/`Offset` and
+  `meshFitToPart=false`), mirroring v9 rustudio-render `scene.rs`.
+  Empty content strings count as absent.
+- Still missing: asset fetch/decode for `rbxassetid://` content, mesh
+  vertex/index geometry, texture decode + Vulkan buffers/samplers —
+  the shell still draws every command as a sized cube. CSG/union
+  geometry also remains. Nothing device-tested; no APK (delivery gate).
+- Host verification for this slice: 336 passed, 0 failed (324 + 12).

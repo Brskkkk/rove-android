@@ -3,8 +3,12 @@
 // rendering): pick renderable parts, cull by distance, sort far-to-near.
 // The GPU half is system Vulkan on Android (no custom drivers, no other
 // graphics API), consuming this list through cpp-player/android's
-// pipeline: one unit cube per DrawCommand, transformed by modelMatrix
-// and shaded with its Color. Spec refs: rustudio-render scene collection.
+// pipeline: one unit cube per DrawCommand (geometry/texture-asset
+// upload is a later slice; DrawCommand already carries the mesh and
+// texture ids plus the shape kind from the replicated properties,
+// using v9 rustudio-render scene.rs semantics), transformed by
+// modelMatrix and shaded with its Color.
+// Spec refs: rustudio-render scene collection.
 #include "roveplayer/instance.hpp"
 #include <string>
 #include <vector>
@@ -26,6 +30,10 @@ Mat4 viewMatrix(const CFrame& cameraFrame);
 // Screen-space ortho for home/entry UI: viewport pixels (top-left
 // origin, y down) map to NDC x[-1,1], y[-1,1] with Vulkan's y flip.
 Mat4 orthoMatrix(double width, double height);
+// Procedural shape of a part before any mesh asset arrives (v9
+// MeshKind): Block is the cube fallback every command still draws as
+// until the geometry slice lands.
+enum class ShapeKind { Block, Ball, Cylinder, Wedge, CornerWedge };
 struct DrawCommand {
     InstanceId instance = 0;
     std::string className;
@@ -36,6 +44,12 @@ struct DrawCommand {
     Vec3 color{0.64, 0.64, 0.66};   // Part.Color ($color3), Roblox grey default
     double transparency = 0.0;      // Part.Transparency [0,1]
     double distance = 0.0;
+    ShapeKind shape = ShapeKind::Block;  // class / Part.Shape / SpecialMesh MeshType
+    std::string meshId;                  // MeshPart MeshId|MeshContent, or SpecialMesh child's; empty = procedural
+    std::string textureId;               // MeshPart TextureID|TextureContent, or SpecialMesh child's TextureId; empty = untextured
+    bool meshFitToPart = false;          // MeshPart meshes fit the Size box; SpecialMesh keeps its own Scale/Offset
+    Vec3 meshScale{1, 1, 1};             // SpecialMesh Scale (MeshPart: unused)
+    Vec3 meshOffset{};                   // SpecialMesh Offset (MeshPart: unused)
 };
 // Model matrix for one draw: unit cube scaled by size, rotated by the
 // basis, translated to position. Columns are right/up/back scaled.
