@@ -2125,7 +2125,8 @@ int userSettingsIndex(lua_State* L) {
     luaL_error(L, "UserSettings has no field '%s'", key);
 }
 int userSettingsNew(lua_State* L) {
-    static_cast<UserSettingsUD*>(lua_newuserdata(L, sizeof(UserSettingsUD)));
+    auto* ud = static_cast<UserSettingsUD*>(lua_newuserdata(L, sizeof(UserSettingsUD)));
+    new (ud) UserSettingsUD();
     luaL_getmetatable(L, "UserSettings");
     lua_setmetatable(L, -2);
     return 1;
