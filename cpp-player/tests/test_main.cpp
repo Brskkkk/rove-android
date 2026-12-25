@@ -663,12 +663,53 @@ static void testLuauVm() {
     CHECK(!nullVm.runChunk("return 1", err));
 }
 
+
+static void testLuauInstanceBridge() {
+    World w;
+    InstanceId dm = w.create("DataModel", "Place");
+    InstanceId ws = w.create("Workspace", "Workspace", dm);
+    InstanceId part = w.create("Part", "Spawn", ws);
+    w.setProperty(part, "CFrame", Value(CFrame::identity({5, 0, 0})));
+    w.setProperty(part, "Color", Value(Vec3{1, 0.5, 0}));
+    NativeLuauVm vm;
+    vm.attachWorld(w);
+    std::string err;
+    double v = 0;
+    // game/workspace globals, child-by-name indexing, Position shortcut.
+    CHECK(vm.runChunkNumber("return game.Workspace.Spawn.Position.X", v, err) && near(v, 5));
+    CHECK(vm.runChunkNumber("return workspace.Spawn.Position.X", v, err) && near(v, 5));
+    CHECK(vm.runChunkNumber("return game.Workspace.Spawn.Color.G", v, err) && near(v, 0.5));
+    CHECK(vm.runChunkNumber("return game.ClassName == 'DataModel' and 1 or 0", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber("return game.Workspace.Spawn:IsA('BasePart') and 1 or 0", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber("return #game.Workspace:GetChildren()", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber(
+        "return game.Workspace:FindFirstChild('Spawn') ~= nil and 1 or 0", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber(
+        "return game.Workspace:FindFirstChild('Missing') == nil and 1 or 0", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber("return tostring(game.Workspace.Spawn) == 'Spawn' and 1 or 0", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber("return typeof(game) == 'Instance' and 1 or 0", v, err) && near(v, 1));
+    // Writes land in the World: Name, Position (over CFrame), properties.
+    CHECK(vm.runChunk("game.Workspace.Spawn.Name = 'Base'", err));
+    const Instance* sp = w.find(part);
+    CHECK(sp && sp->name == "Base");
+    CHECK(vm.runChunk("game.Workspace.Base.Position = Vector3.new(9, 8, 7)", err));
+    const Value* cf = w.getProperty(part, "CFrame");
+    CHECK(cf && cf->as<CFrame>() && near(cf->as<CFrame>()->position.x, 9) &&
+          near(cf->as<CFrame>()->position.z, 7));
+    CHECK(vm.runChunk("game.Workspace.Base.Color = Color3.new(0, 0, 1)", err));
+    const Value* col = w.getProperty(part, "Color");
+    CHECK(col && col->as<Vec3>() && near(col->as<Vec3>()->z, 1));
+    // Honest errors: unknown member, read-only ClassName.
+    CHECK(!vm.runChunk("return game.Workspace.Base.Nope", err) && !err.empty());
+    CHECK(!vm.runChunk("game.Workspace.Base.ClassName = 'MeshPart'", err) && !err.empty());
+}
+
 int main() {
     testPlaceId(); testWorld(); testReplication(); testJoinTarget();
     testCamera(); testGuiAndInput(); testRenderList(); testHonestStubs();
     testBridgeAndTeleport(); testBridgeTransportFakeApi();
     testReplicationJson(); testBridgeChunkPoll();
-    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi(); testPlaceEntry(); testLuauVm();
+    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi(); testPlaceEntry(); testLuauVm(); testLuauInstanceBridge();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

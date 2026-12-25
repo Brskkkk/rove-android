@@ -68,6 +68,7 @@ struct Value {
     Value(std::string s) : v(std::move(s)) {}
     Value(Vec3 p) : v(p) {}
     Value(CFrame c) : v(c) {}
+    Value(RefValue r) : v(r) {}
     bool isNull() const { return std::holds_alternative<std::monostate>(v); }
     template <typename T> const T* as() const { return std::get_if<T>(&v); }
     std::string typeName() const {

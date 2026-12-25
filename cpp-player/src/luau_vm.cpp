@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 
 // NOTE: this vendored Luau declares its C API as C++ functions (the
@@ -290,7 +291,267 @@ void registerDatatypes(lua_State* L) {
     lua_setfield(L, -2, "new");
     lua_pop(L, 1);
 }
+
+// ---- Instance <-> World bridge (m8b) ----
+// Instance userdata wraps (World*, InstanceId). Field reads resolve in
+// Roblox order: special fields (Name/ClassName/Parent), methods,
+// child-by-name, the BasePart Position shortcut over the CFrame
+// property, then replicated properties. Writes go to the same places.
+struct InstanceUD { World* world; InstanceId id; };
+
+InstanceUD* checkInstance(lua_State* L, int idx) {
+    return static_cast<InstanceUD*>(luaL_checkudata(L, idx, "Instance"));
+}
+void pushInstance(lua_State* L, World* world, InstanceId id) {
+    auto* ud = static_cast<InstanceUD*>(lua_newuserdata(L, sizeof(InstanceUD)));
+    ud->world = world;
+    ud->id = id;
+    luaL_getmetatable(L, "Instance");
+    lua_setmetatable(L, -2);
+}
+std::string metatableName(lua_State* L, int idx) {
+    std::string name;
+    if (lua_getmetatable(L, idx)) {
+        lua_getfield(L, -1, "__name");
+        if (lua_isstring(L, -1)) name = lua_tostring(L, -1);
+        lua_pop(L, 2);
+    }
+    return name;
+}
+void valueToLua(lua_State* L, World* world, const Value& v) {
+    if (const bool* b = v.as<bool>()) lua_pushboolean(L, *b);
+    else if (const int64_t* i = v.as<int64_t>()) lua_pushnumber(L, (double)*i);
+    else if (const double* d = v.as<double>()) lua_pushnumber(L, *d);
+    else if (const std::string* st = v.as<std::string>()) lua_pushstring(L, st->c_str());
+    else if (const Vec3* p = v.as<Vec3>()) pushVec3(L, *p);
+    else if (const CFrame* c = v.as<CFrame>()) pushCFrame(L, *c);
+    else if (const RefValue* r = v.as<RefValue>()) {
+        if (r->id == 0) lua_pushnil(L);
+        else pushInstance(L, world, r->id);
+    } else lua_pushnil(L);
+}
+bool luaToValue(lua_State* L, int idx, Value& out) {
+    int t = lua_type(L, idx);
+    if (t == LUA_TNUMBER) { out = Value(lua_tonumber(L, idx)); return true; }
+    if (t == LUA_TSTRING) { out = Value(std::string(lua_tostring(L, idx))); return true; }
+    if (t == LUA_TBOOLEAN) { out = Value(lua_toboolean(L, idx) != 0); return true; }
+    if (t == LUA_TNIL) { out = Value(); return true; }
+    if (t == LUA_TUSERDATA) {
+        std::string mt = metatableName(L, idx);
+        if (mt == "Vector3") {
+            Vec3UD* u = checkVec3(L, idx);
+            out = Value(Vec3{u->x, u->y, u->z});
+            return true;
+        }
+        if (mt == "Color3") {
+            ColorUD* u = checkColor(L, idx);
+            out = Value(Vec3{u->r, u->g, u->b});  // World stores $color3 as Vec3
+            return true;
+        }
+        if (mt == "CFrame") {
+            out = Value(checkCFrame(L, idx)->cf);
+            return true;
+        }
+        if (mt == "Instance") {
+            out = Value(RefValue{checkInstance(L, idx)->id});
+            return true;
+        }
+    }
+    return false;
+}
+bool classIsA(const std::string& cls, const std::string& query) {
+    if (cls == query || query == "Instance") return true;
+    static const std::map<std::string, std::vector<std::string>> kAliases = {
+        {"BasePart", {"Part", "MeshPart", "WedgePart", "CornerWedgePart",
+                      "UnionOperation", "SpawnLocation"}},
+        {"GuiObject", {"GuiButton", "TextButton", "TextLabel", "Frame",
+                       "ImageButton", "ImageLabel", "ScrollingFrame", "TextBox"}},
+        {"GuiButton", {"TextButton", "ImageButton"}},
+    };
+    auto it = kAliases.find(query);
+    if (it == kAliases.end()) return false;
+    for (const auto& c : it->second) if (cls == c) return true;
+    return false;
+}
+// Colon-call convention: obj:Method(x) passes obj as arg 1, x as arg 2
+// (the upvalue copy from __index is only a fallback identity source).
+int instFindFirstChild(lua_State* L) {
+    InstanceUD* self = checkInstance(L, 1);
+    const char* name = luaL_checkstring(L, 2);
+    Instance* child = self->world ? self->world->findChild(self->id, name) : nullptr;
+    if (!child) lua_pushnil(L);
+    else pushInstance(L, self->world, child->id);
+    return 1;
+}
+int instGetChildren(lua_State* L) {
+    InstanceUD* self = checkInstance(L, 1);
+    lua_newtable(L);
+    if (self->world) {
+        if (const Instance* inst = self->world->find(self->id)) {
+            std::vector<InstanceId> kids = inst->children;
+            for (size_t i = 0; i < kids.size(); ++i) {
+                pushInstance(L, self->world, kids[i]);
+                lua_rawseti(L, -2, (int)(i + 1));
+            }
+        }
+    }
+    return 1;
+}
+int instIsA(lua_State* L) {
+    InstanceUD* self = checkInstance(L, 1);
+    const char* q = luaL_checkstring(L, 2);
+    bool ok = false;
+    if (self->world) {
+        if (const Instance* inst = self->world->find(self->id)) ok = classIsA(inst->className, q);
+    }
+    lua_pushboolean(L, ok);
+    return 1;
+}
+int instanceIndex(lua_State* L) {
+    InstanceUD* self = checkInstance(L, 1);
+    const char* key = luaL_checkstring(L, 2);
+    Instance* inst = self->world ? self->world->find(self->id) : nullptr;
+    if (!inst) luaL_error(L, "instance no longer exists");
+    if (!std::strcmp(key, "Name")) { lua_pushstring(L, inst->name.c_str()); return 1; }
+    if (!std::strcmp(key, "ClassName")) { lua_pushstring(L, inst->className.c_str()); return 1; }
+    if (!std::strcmp(key, "Parent")) {
+        if (inst->parent == 0) lua_pushnil(L);
+        else pushInstance(L, self->world, inst->parent);
+        return 1;
+    }
+    struct Method { const char* name; lua_CFunction fn; };
+    static const Method methods[] = {
+        {"FindFirstChild", instFindFirstChild},
+        {"GetChildren", instGetChildren},
+        {"IsA", instIsA},
+    };
+    for (const auto& m : methods) {
+        if (!std::strcmp(key, m.name)) {
+            lua_pushvalue(L, 1);
+            lua_pushcclosure(L, m.fn, nullptr, 1);
+            return 1;
+        }
+    }
+    if (Instance* child = self->world->findChild(self->id, key)) {
+        pushInstance(L, self->world, child->id);
+        return 1;
+    }
+    if (!std::strcmp(key, "Position")) {
+        if (const Value* cf = self->world->getProperty(self->id, "CFrame")) {
+            if (const CFrame* c = cf->as<CFrame>()) {
+                pushVec3(L, c->position);
+                return 1;
+            }
+        }
+    }
+    if (const Value* prop = self->world->getProperty(self->id, key)) {
+        // Schema stub: well-known Color3 properties are stored as Vec3
+        // in the World ($color3) but read back as Color3, as in Roblox.
+        static const char* const kColorProps[] = {
+            "Color", "BackgroundColor3", "TextColor3", "BorderColor3",
+            "ShadowColor3", "Color3Tint"};
+        if (const Vec3* rgb = prop->as<Vec3>()) {
+            for (const char* cp : kColorProps) {
+                if (!std::strcmp(key, cp)) {
+                    pushColor(L, rgb->x, rgb->y, rgb->z);
+                    return 1;
+                }
+            }
+        }
+        valueToLua(L, self->world, *prop);
+        return 1;
+    }
+    luaL_error(L, "%s \"%s\" is not a valid member of %s",
+                      key, inst->name.c_str(), inst->className.c_str());
+}
+int instanceNewindex(lua_State* L) {
+    InstanceUD* self = checkInstance(L, 1);
+    const char* key = luaL_checkstring(L, 2);
+    World* world = self->world;
+    if (!world || !world->find(self->id)) luaL_error(L, "instance no longer exists");
+    if (!std::strcmp(key, "Name")) {
+        const char* n = luaL_checkstring(L, 3);
+        if (!world->setName(self->id, n)) luaL_error(L, "setName failed");
+        return 0;
+    }
+    if (!std::strcmp(key, "ClassName")) luaL_error(L, "ClassName is read-only");
+    if (!std::strcmp(key, "Parent")) {
+        InstanceId parent = 0;
+        if (lua_type(L, 3) == LUA_TUSERDATA) parent = checkInstance(L, 3)->id;
+        else if (lua_type(L, 3) != LUA_TNIL) luaL_error(L, "Parent must be an Instance or nil");
+        if (!world->reparent(self->id, parent)) luaL_error(L, "Parent assignment failed");
+        return 0;
+    }
+    if (!std::strcmp(key, "Position")) {
+        Vec3UD* v = checkVec3(L, 3);
+        CFrame cf = CFrame::identity({v->x, v->y, v->z});
+        if (const Value* cur = world->getProperty(self->id, "CFrame")) {
+            if (const CFrame* c = cur->as<CFrame>()) cf = *c;
+        }
+        cf.position = {v->x, v->y, v->z};
+        if (!world->setProperty(self->id, "CFrame", Value(cf))) luaL_error(L, "Position assignment failed");
+        return 0;
+    }
+    Value v;
+    if (!luaToValue(L, 3, v)) luaL_error(L, "cannot assign %s to property '%s'", lua_typename(L, lua_type(L, 3)), key);
+    if (!world->setProperty(self->id, key, v)) luaL_error(L, "property assignment failed");
+    return 0;
+}
+int instanceEq(lua_State* L) {
+    lua_pushboolean(L, checkInstance(L, 1)->id == checkInstance(L, 2)->id);
+    return 1;
+}
+int instanceTostring(lua_State* L) {
+    InstanceUD* self = checkInstance(L, 1);
+    std::string s = self->id ? "" : "";
+    if (self->world) {
+        if (const Instance* inst = self->world->find(self->id)) s = inst->name;
+    }
+    lua_pushstring(L, s.c_str());
+    return 1;
+}
+void registerInstanceMetatable(lua_State* L) {
+    luaL_newmetatable(L, "Instance");
+    lua_pushstring(L, "Instance");
+    lua_setfield(L, -2, "__name");
+    lua_pushstring(L, "Instance");
+    lua_setfield(L, -2, "__type");
+    lua_pushcfunction(L, instanceIndex, nullptr);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, instanceNewindex, nullptr);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushcfunction(L, instanceEq, nullptr);
+    lua_setfield(L, -2, "__eq");
+    lua_pushcfunction(L, instanceTostring, nullptr);
+    lua_setfield(L, -2, "__tostring");
+    lua_pop(L, 1);
+}
 } // namespace
+
+void NativeLuauVm::attachWorld(World& world) {
+    world_ = &world;
+    refreshGlobals();
+}
+
+void NativeLuauVm::refreshGlobals() {
+    if (!state_ || !world_) return;
+    Instance* dm = nullptr;
+    for (Instance* inst : world_->all()) {
+        if (inst->className == "DataModel") { dm = inst; break; }
+    }
+    if (!dm) {
+        lua_pushnil(state_);
+        lua_setglobal(state_, "game");
+        lua_pushnil(state_);
+        lua_setglobal(state_, "workspace");
+        return;
+    }
+    pushInstance(state_, world_, dm->id);
+    lua_setglobal(state_, "game");
+    if (Instance* ws = world_->findChild(dm->id, "Workspace")) pushInstance(state_, world_, ws->id);
+    else lua_pushnil(state_);
+    lua_setglobal(state_, "workspace");
+}
 
 NativeLuauVm::NativeLuauVm() {
     state_ = lua_newstate(luauAlloc, nullptr);
@@ -306,6 +567,7 @@ NativeLuauVm::NativeLuauVm() {
     lua_pushcfunction(state_, typeofCapture, nullptr);
     lua_setglobal(state_, "typeof");
     registerDatatypes(state_);
+    registerInstanceMetatable(state_);
 }
 
 NativeLuauVm::~NativeLuauVm() {
