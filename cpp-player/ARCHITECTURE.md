@@ -1,0 +1,112 @@
+# Focused C++ player — cut-list and module map
+
+Direction (user pivot, 25 Dec 2026): read the Rustudio/Rove Rust source as a
+behaviour spec only. Do NOT transliterate Rustudio files. Build a new,
+focused native C++ player that works like the official Roblox player for
+live play, cut down to only what joining and playing a place needs —
+place-ID join in, live world out. Native Luau VM in-process (no JVM, no
+GC pauses in the frame path). System Vulkan only on Android (no
+Turnip/PanVK/adrenotools/Mesa/custom drivers). The Rust v9 APK
+(A2159788, dev.rove.player) stays untouched as fallback.
+
+Source inspected on rove-player-build in rove-android-gh @ c6b03d8
+(branch refactor/live-client-decoupling; v9 delivered state). Rust tree
+accounting (wc -l at inspection): src 133,786; rustudio-engine 124,444;
+rustudio-player 40,526; rustudio-core 40,342; rustudio-render 35,721;
+rustudio-physics 32,372; rustudio-join 18,206; rustudio-net 12,554;
+rustudio-account 10,041; rustudio-vm 7,668; rove/client-core 47,358;
+rove/rust-client/src 49,538. Total counted 563,716 lines — most of it is
+Studio/editor and is dropped below, not ported.
+
+## Keep the behaviour, rewrite it in C++ (module map)
+
+| Rust behaviour (spec source) | C++ module | Status |
+|---|---|---|
+| Place-ID home entry: parse_place_id (rustudio-player live_join.rs) | place_id.hpp/cpp | DONE m1, tested |
+| Join allocation shape: JoinTarget/PrivateInvite/request_shape, isTeleport (rustudio-join allocation.rs, login.rs) | join_target.hpp/cpp | DONE m1 shape+tests; HTTP/TLS in m3 |
+| Replicated instance tree: Document world (rustudio-core, rove/client-core world/instance_state) | instance.hpp/cpp (live-only World) | DONE m1 minimal, tested |
+| Ordered replication apply, once-per-frame budget drain (live_remote::apply_ordered, live_join frame driver) | replication.hpp/cpp | DONE m1 op model+budget, tested; full wire codec m3 |
+| Session/allocation/login/WebTransport + integrity/program-check (rustudio-join session.rs, live_world.rs, program_check.rs; rove/client-core session/wire/transport) | bridge.rs C ABI over the existing path (m2, done in this branch) | allocation/sign-in/session stay in Rust as-is; C++ drives them via RoveBridgeTransport |
+| Server teleport/redirect → rejoin target (allocation teleport, session redirect gap fixed in Rust v7) | transport.hpp Redirect + join_target.teleport | MODEL DONE m1; triggers when wire lands m3 |
+| Orbit camera bound to own Humanoid (play_humanoid.rs camera subject, engine camera) | camera.hpp/cpp | DONE m1 invariants tested (drag always rotates, pitch clamped, focus-follow) |
+| Touch zones/filter + joystick/jump (engine touch_input.rs, player raw_input_hook) | input.hpp/cpp InputRouter | DONE m1 routing tested (GUI tap consumed first, left=stick, right=look) |
+| Gui layout + topbar inset + Activated (engine gui_walk, rustudio-core mech GUI_TOP_INSET) | gui.hpp/cpp | DONE m1 layout/hit-test; full widget rendering m4 |
+| Scene collection for rendering (rustudio-render) | render_list.hpp/cpp | DONE m1 draw-list/cull/sort; Vulkan backend m4 |
+| Character prediction / server CFrame trust (live_prediction, physics_codec uplink) | (planned) character.hpp | m5: light controller only, server-authoritative world |
+| Luau game scripts + PlayerModule/CoreScripts (rustudio-vm, engine runtime, default_scripts) | vm.hpp interface | INTERFACE ONLY m1 (NullVm); vendor official luau-lang/luau C++ in m5 |
+| Sign-in cookie handling (rustudio-account session/quick_login) | transport cookieRef handle | Boundary only m1; sign-in UI m2/m3, cookie never logged |
+
+## Drop entirely (never ported)
+
+- Root Studio shell src/ (133,786 lines): editor app, start page, dock,
+  viewport editing, join_window Studio harness (read as spec, not reused).
+- StudioLocal/Playtest: fake local server, edit-mode DataModel copy and
+  restore (saved_doc/sel/cam), gizmos, selection, undo, play_drag.
+- Place/model file I/O: .rbxl/.rbxm open/save/serialization, place upload.
+- Editor/cloud systems in rustudio-account: asset upload, plugins, cloud
+  editing, examples/probes.
+- egui/winit editor chrome, profiler-ui, desktop-only backends.
+- Rapier physics world (rustudio-physics 32,372 lines): a joined client
+  trusts server replication; it predicts only its own character.
+  Porting the whole physics engine is exactly the heaviness being cut.
+
+## Replaced technology
+
+| Was (Rust tree) | Now (C++) |
+|---|---|
+| mlua pure-Rust luaur (rustudio-vm) | Official Luau C++ VM linked natively (m5) |
+| wgpu abstraction | Direct Vulkan, system driver only — NO OpenGL ES/EGL path anywhere in the C++ player or its Android shell |
+| egui home/editor UI | Native Android home (place ID + sign-in + settings), in-world Gui via draw commands |
+| Rust threads/channels everywhere | One network thread feeding ordered batches; frame thread drains under budget (same shape as live_join, native) |
+
+## Milestones
+
+- m1 (this run, DONE on host): C++ core above — place ID, live World,
+  replication drain, join-target shapes, camera, GUI hit-test, touch
+  router, render list. 884 core lines + 194 test lines + 59 demo lines.
+  Verified: `make test` 66/66 pass under g++ and clang++; ASan/UBSan
+  (g++) clean. No network, GPU, Luau or APK yet.
+- m2: Android shell — NDK/CMake build of the core, NativeActivity +
+  ANativeWindow, home screen (place-ID join, sign-in entry, graphics
+  settings), Vulkan clear/triangle on the system driver, CI on a new
+  branch (never rove-player-playable until an artifact is secured).
+- m3: Wire — allocation HTTP, the five login packets, WebTransport
+  session, integrity/program check, replication codec, teleport
+  redirect loop. Host replay tests against recorded captures first.
+- m4: Rendering + assets — mesh/texture fetch/decode, Vulkan renderer
+  consuming the render list, terrain, sky/lighting basics.
+- m5: Luau + play — vendored Luau VM with Instance bindings/signals,
+  CoreScripts/PlayerModule, character controller + prediction, chat/
+  menu, game PlayerGui Activated → Luau events. Device test is Jr's
+  phone: camera orbit, game-UI taps, stick/jump movement, chat typing,
+  teleport (Survive the Apocalypse Play), clean leave.
+
+## Honest status
+
+Written: ~884 C++ core lines, all host-tested. Verified-exact against a
+live server: 0% — the C++ side drives Rove's existing session through bridge.rs, but no device/server run of the C++ build has happened yet,
+run Luau (NullVm), or draw on device (no Vulkan backend, no APK).
+Whole playable client: early single-digit percent written. Camera and
+game-UI tap routing — the two v9 device failures — are fixed as tested
+host logic in m1 (camera.hpp invariants, InputRouter GUI-first routing),
+but that is not device proof; it must still pass on Jr's phone in m5.
+
+
+## m2 corrections (branch cpp-player-m2)
+
+- Networking is NOT reimplemented in C++. `crates/rustudio-join/src/bridge.rs`
+  (feature `bridge`) wraps the exact v9 path — `start_live` /
+  `start_live_teleport` into a `LiveWorld` — behind a small C ABI.
+  `RoveBridgeTransport` is the C++ transport. `NullTransport` remains only
+  as an honest fail-fast stub for tests/host builds without the bridge.
+- Teleport: `PlayerSession` mirrors LiveJoin Phase E — validate the
+  redirect (place and/or reserved code; bare signal rejoins the current
+  place), tear down world/replication seq/GPU generation, preserve
+  auth reference + settings + teleport code, fresh teleport join
+  (new ticket inside the Rust path), max 3 rejoins per manual join,
+  no app close, no Studio. Same-place + new-code (sea switch) covered
+  by host tests.
+- Rendering: Vulkan only, system loader/driver. No GLES/EGL fallback
+  path is built or linked (CI greps the sources and the .so NEEDED list).
+- Delivery gate: no shell/intermediate APK is packaged or sent. The
+  first APK dropped in chat is the finished playable client.

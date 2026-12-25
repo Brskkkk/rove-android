@@ -1,0 +1,265 @@
+//! C ABI bridge used by the focused C++ player (`cpp-player/`).
+//!
+//! Thin adapter over the exact join path the v9 Rust player uses:
+//! `crate::join::start_live` / `start_live_teleport` feeding a
+//! `crate::live_world::LiveWorld`. No allocation/sign-in/session wire
+//! behaviour is reimplemented here; the C++ frontend drives this boundary
+//! and the Rust session does the networking as-is.
+//!
+//! Teleport/redirection: the session publishes server redirects on the
+//! LiveWorld (Phase E-2). `rove_bridge_take_redirect` consumes one pending
+//! redirect; the C++ session driver validates it, tears the old place
+//! down, and calls `rove_bridge_join` again with `is_teleport = 1`, a fresh
+//! ticket being obtained inside `start_live_teleport` exactly as in v9.
+//!
+//! Secrets: the cookie is handed in once per join, moved into the `FnOnce`
+//! the join worker calls on its own thread, and never stored on this
+//! struct, logged, or returned. A reserved-server code from a redirect is
+//! returned as a freshly allocated C string the caller frees with
+//! `rove_bridge_free_string`; it is never logged here.
+
+use crate::join::{start_live, start_live_teleport};
+use crate::live_world::LiveWorld;
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int};
+use std::ptr;
+
+/// One live join, as `LiveJoin` in the v9 player holds it: the worker
+/// handle plus the world handover it publishes replication/redirects into.
+struct RoveBridge {
+    join: Option
+crate::join::Join>,
+    live: Option<LiveWorld>,
+}
+
+fn cstr_owned(ptr: *const c_char) -> Result<Option<String>, ()> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: caller guarantees a NUL-terminated string for the call.
+    let text = unsafe { CStr::from_ptr(ptr) };
+    text.to_str().map(|s| Some(s.to_owned())).map_err(|_| ())
+}
+
+/// Bridge ABI version string (static storage; do not free).
+#[no_mangle]
+pub extern "C" fn rove_bridge_version() -> *const c_char {
+    const VERSION: &[u8] = b"rove-bridge-m2\0";
+    VERSION.as_ptr() as *const c_char
+}
+
+/// Create an empty bridge. Returns null only if allocation fails.
+#[no_mangle]
+pub extern "C" fn rove_bridge_create() -> *mut RoveBridge {
+    Box::into_raw(Box::new(RoveBridge { join: None, live: None }))
+}
+
+/// Destroy a bridge: ask the session to stop, then drop worker + world.
+#[no_mangle]
+pub extern "C" fn rove_bridge_destroy(handle: *mut RoveBridge) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: handle came from rove_bridge_create and is destroyed once.
+    let bridge = unsafe { Box::from_raw(handle) };
+    if let Some(live) = bridge.live.as_ref() {
+        live.request_stop();
+    }
+    drop(bridge);
+}
+
+/// Free a string returned by rove_bridge_take_redirect. Null is a no-op.
+#[no_mangle]
+pub extern "C" fn rove_bridge_free_string(ptr: *mut c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: ptr came from CString::into_raw on this bridge.
+    unsafe {
+        drop(CString::from_raw(ptr));
+    }
+}
+
+/// Start a live join through the existing v9 session path.
+/// `is_teleport != 0` selects `start_live_teleport` (fresh ticket,
+/// `isTeleport` in the allocation). `reserved_code`/`cookie` may be null.
+/// Returns 0 ok, -1 null handle, -2 place_id 0, -3 already running,
+/// -4 a C string was not valid UTF-8.
+#[no_mangle]
+pub extern "C" fn rove_bridge_join(
+    handle: *mut RoveBridge,
+    place_id: u64,
+    is_teleport: c_int,
+    reserved_code: *const c_char,
+    cookie: *const c_char,
+) -> c_int {
+    if handle.is_null() {
+        return -1;
+    }
+    if place_id == 0 {
+        return -2;
+    }
+    let code = match cstr_owned(reserved_code) {
+        Ok(v) => v,
+        Err(()) => return -4,
+    };
+    let cookie = match cstr_owned(cookie) {
+        Ok(v) => v,
+        Err(()) => return -4,
+    };
+    // SAFETY: handle came from rove_bridge_create and is alive.
+    let bridge = unsafe { &mut *handle };
+    if bridge.join.as_ref().is_some_and(|j| j.running()) {
+        return -3;
+    }
+    let live = LiveWorld::new();
+    let cookie_source = move || cookie.clone();
+    bridge.join = Some(if is_teleport != 0 {
+        start_live_teleport(place_id, 0, cookie_source, Some(live.clone()), code)
+    } else {
+        start_live(place_id, 0, cookie_source, Some(live.clone()))
+    });
+    bridge.live = Some(live);
+    0
+}
+
+/// 1 while the join worker is still running, else 0 (null handle: 0).
+#[no_mangle]
+pub extern "C" fn rove_bridge_running(handle: *mut RoveBridge) -> c_int {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: handle came from rove_bridge_create and is alive.
+    let bridge = unsafe { &*handle };
+    if bridge.join.as_ref().is_some_and(|j| j.running()) { 1 } else { 0 }
+}
+
+/// Ask the current session to stop (same request v9's leave() makes).
+#[no_mangle]
+pub extern "C" fn rove_bridge_request_stop(handle: *mut RoveBridge) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: handle came from rove_bridge_create and is alive.
+    let bridge = unsafe { &*handle };
+    if let Some(live) = bridge.live.as_ref() {
+        live.request_stop();
+    }
+}
+
+/// Replication batches waiting on the handover (diagnostic count).
+#[no_mangle]
+pub extern "C" fn rove_bridge_pending(handle: *mut RoveBridge) -> u64 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: handle came from rove_bridge_create and is alive.
+    let bridge = unsafe { &*handle };
+    bridge.live.as_ref().map_or(0, |l| l.pending() as u64)
+}
+
+/// Consume one pending server redirect, if any (Phase E-2 signal).
+/// Returns 1 when a redirect was taken, 0 when none is pending, -1 on a
+/// bad handle or output pointer. On 1: `*out_place_id`/`*out_has_place`
+/// describe the target place when the redirect carries one;
+/// `*out_reserved_code` is a caller-owned C string (free with
+/// `rove_bridge_free_string`) or null when no code is present.
+#[no_mangle]
+pub extern "C" fn rove_bridge_take_redirect(
+    handle: *mut RoveBridge,
+    out_place_id: *mut u64,
+    out_has_place: *mut c_int,
+    out_reserved_code: *mut *mut c_char,
+) -> c_int {
+    if handle.is_null() || out_place_id.is_null() || out_has_place.is_null() || out_reserved_code.is_null() {
+        return -1;
+    }
+    // SAFETY: handle came from rove_bridge_create and is alive; the
+    // outputs are caller-provided and valid for this call.
+    let bridge = unsafe { &*handle };
+    let taken = bridge.live.as_ref().and_then(|l| l.take_redirect());
+    let redirect = match taken {
+        Some(r) => r,
+        None => return 0,
+    };
+    unsafe {
+        *out_place_id = redirect.place_id.unwrap_or(0);
+        *out_has_place = if redirect.place_id.is_some() { 1 } else { 0 };
+        *out_reserved_code = match redirect.reserved_server_access_code {
+            Some(code) => CString::new(code).map_or(ptr::null_mut(), |c| c.into_raw()),
+            None => ptr::null_mut(),
+        };
+    }
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live_world::Redirect;
+    use std::ffi::CStr as StdCStr;
+
+    fn take(handle: *mut RoveBridge) -> (c_int, u64, c_int, Option<String>) {
+        let (mut place, mut has, mut code) = (0u64, 0 as c_int, ptr::null_mut());
+        let rc = rove_bridge_take_redirect(handle, &mut place, &mut has, &mut code);
+        let text = if code.is_null() {
+            None
+        } else {
+            // SAFETY: bridge allocated this string for the caller.
+            let s = unsafe { StdCStr::from_ptr(code) }.to_str().unwrap().to_owned();
+            rove_bridge_free_string(code);
+            Some(s)
+        };
+        (rc, place, has, text)
+    }
+
+    #[test]
+    fn null_handles_are_safe() {
+        assert_eq!(rove_bridge_running(ptr::null_mut()), 0);
+        assert_eq!(rove_bridge_pending(ptr::null_mut()), 0);
+        assert_eq!(rove_bridge_join(ptr::null_mut(), 123, 0, ptr::null(), ptr::null()), -1);
+        rove_bridge_destroy(ptr::null_mut());
+        rove_bridge_free_string(ptr::null_mut());
+        rove_bridge_request_stop(ptr::null_mut());
+    }
+
+    #[test]
+    fn create_join_rejects_zero_place() {
+        let handle = rove_bridge_create();
+        assert!(!handle.is_null());
+        assert_eq!(rove_bridge_running(handle), 0);
+        assert_eq!(take(handle).0, 0);
+        assert_eq!(rove_bridge_join(handle, 0, 0, ptr::null(), ptr::null()), -2);
+        rove_bridge_destroy(handle);
+    }
+
+    #[test]
+    fn redirect_with_target_roundtrips_once() {
+        let handle = rove_bridge_create();
+        // Seed the same handover a real `start_live*` call would publish on.
+        unsafe { (*handle).live = Some(LiveWorld::new()) };
+        let live = unsafe { (*handle).live.as_ref().unwrap() };
+        live.publish_redirect(Redirect {
+            place_id: Some(456),
+            reserved_server_access_code: Some("sea-code".to_owned()),
+            ..Default::default()
+        });
+        let (rc, place, has, code) = take(handle);
+        assert_eq!((rc, place, has), (1, 456, 1));
+        assert_eq!(code.as_deref(), Some("sea-code"));
+        assert_eq!(take(handle).0, 0, "redirect is consumed once");
+        rove_bridge_destroy(handle);
+    }
+
+    #[test]
+    fn bare_redirect_has_no_target() {
+        let handle = rove_bridge_create();
+        unsafe { (*handle).live = Some(LiveWorld::new()) };
+        let live = unsafe { (*handle).live.as_ref().unwrap() };
+        live.publish_redirect(Redirect::connection_closed("closed", Some(1006)));
+        let (rc, _place, has, code) = take(handle);
+        assert_eq!((rc, has), (1, 0));
+        assert_eq!(code, None);
+        rove_bridge_destroy(handle);
+    }
+}

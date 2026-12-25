@@ -60,6 +60,9 @@ transport = ["rove-client-core/transport", "dep:tokio"]
 # Kept behind a flag so the offline halves (parsing, packets, replay) build and
 # test without a TLS stack or a socket.
 live = ["transport", "dep:ureq"]
+# The C++ player frontend drives the same live session over a C ABI
+# (bridge.rs). Networking stays here, as-is; nothing is reimplemented.
+bridge = ["live"]
 
 [dependencies.ureq]
 # The same client rustudio-account uses, with default TLS.

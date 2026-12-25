@@ -1,0 +1,75 @@
+name: C++ Player (bridge + Vulkan shell)
+
+# Focused C++ player on branch cpp-player-m2: host tests for the C++ core
+# and teleport session driver, the Rust Rove bridge (existing networking
+# as-is over a C ABI), and a compile/link proof of the Vulkan-only Android
+# library. No APK is packaged or published from this workflow: per the
+# delivery gate, nothing reaches the phone until the client is fully done.
+
+on:
+  push:
+    branches: [cpp-player-m2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: Host C++ tests + Rust bridge tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: C++ core + bridge/teleport session tests
+        run: make -C cpp-player clean test
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Rust bridge tests (existing Rove networking, bridged as-is)
+        run: |
+          set -euo pipefail
+          cargo test -p rustudio-join --features bridge --lib bridge:: 2>&1 | tee bridge-tests.log
+          cargo check -p rustudio-join --features bridge 2>&1 | tee bridge-check.log
+      - name: No legacy graphics linkage in C++ code
+        run: |
+          set -euo pipefail
+          if grep -rInE 'GLES|OpenGL|#include <EGL|egl[A-Z]' cpp-player/src cpp-player/include cpp-player/android; then
+            echo "ERROR: non-Vulkan graphics API found in C++ player code" >&2
+            exit 1
+          fi
+          echo "graphics API surface: Vulkan only"
+
+  android:
+    name: Android Vulkan library (compile/link proof, no APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Android SDK + NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;26.3.11579264"
+      - name: Build arm64 Vulkan library
+        run: |
+          set -euo pipefail
+          echo "NDK: $ANDROID_NDK_ROOT"
+          cmake -S cpp-player/android -B build-android \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-android --parallel 2 2>&1 | tee android-build.log
+          so="$(find build-android -name 'libroveplayer.so' | head -1)"
+          test -n "$so"
+          file "$so"
+          echo "=== NEEDED libraries"
+          llvm-readelf -d "$so" | grep NEEDED || true
+          echo "=== must link system Vulkan"
+          llvm-readelf -d "$so" | grep -q "libvulkan.so"
+          echo "=== must NOT link any other graphics stack"
+          if llvm-readelf -d "$so" | grep -iE 'gles|egl'; then
+            echo "ERROR: non-Vulkan graphics library linked" >&2
+            exit 1
+          fi
+          echo "=== bridge symbols (weak until librove_bridge links in)"
+          llvm-nm -u "$so" | grep rove_bridge || echo "(none required yet)"

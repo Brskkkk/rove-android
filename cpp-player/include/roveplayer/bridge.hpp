@@ -1,0 +1,47 @@
+#pragma once
+// Transport over Rove's existing Rust networking, used AS-IS.
+// The Rust side (crates/rustudio-join/src/bridge.rs) wraps the same
+// start_live / start_live_teleport + LiveWorld path player v9 uses:
+// allocation, sign-in, WebTransport session and redirect publishing all
+// stay in Rust. This header is only the C++ frontend binding to that C ABI.
+// cookieRef is an opaque reference the platform layer resolves to the
+// signed-in cookie at connect time; the value is never logged here.
+#include "roveplayer/transport.hpp"
+#include <cstdint>
+#include <functional>
+
+namespace rove {
+// The C ABI surface (all optional in host tests, which inject a fake).
+struct BridgeApi {
+    std::function<void*()> create;
+    std::function<int(void*, uint64_t, int, const char*, const char*)> join;
+    std::function<int(void*)> running;
+    // 1 redirect taken, 0 none, <0 error. Code string freed via freeString.
+    std::function<int(void*, uint64_t*, int*, char**)> takeRedirect;
+    std::function<void(char*)> freeString;
+    std::function<void(void*)> requestStop;
+    std::function<void(void*)> destroy;
+    bool complete() const {
+        return create && join && running && takeRedirect && freeString && requestStop && destroy;
+    }
+};
+// Binds to the real Rust bridge when linked (Android); the weak-symbol
+// resolver lives in the Android shell. Empty until librove_bridge is linked.
+BridgeApi nativeBridgeApi();
+
+class RoveBridgeTransport : public Transport {
+public:
+    explicit RoveBridgeTransport(BridgeApi api) : api_(std::move(api)) {}
+    ~RoveBridgeTransport() override { disconnect(); }
+    bool connect(const JoinTarget& target, const std::string& cookieRef, std::string& error) override;
+    std::optional<TransportEvents> poll() override;
+    void sendInput(const Vec3&, bool) override;  // input uplink rides the Rust session; no-op at this seam
+    void disconnect() override;
+    bool connected() const { return handle_ != nullptr; }
+    uint64_t lastPlace() const { return lastPlace_; }
+private:
+    BridgeApi api_;
+    void* handle_ = nullptr;
+    uint64_t lastPlace_ = 0;
+};
+} // namespace rove

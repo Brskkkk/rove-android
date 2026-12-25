@@ -70,6 +70,9 @@ pub mod physics_sender;
 // The handover that makes a join *stay* joined (M3): the document moves between
 // the session's thread and the renderer's instead of being copied or diffed.
 pub mod live_world;
+// C ABI adapter over the live join path for the C++ player frontend.
+#[cfg(feature = "bridge")]
+pub mod bridge;
 
 /// Decode typed remote values at the live event boundary, including records
 /// that the session could not normalize as a whole.
