@@ -180,9 +180,14 @@ jobs:
           fi
           "$APKSIGNER" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out dist/rove-player-cpp.apk dist-apk/aligned.apk
           "$APKSIGNER" verify --verbose --print-certs dist/rove-player-cpp.apk
-          "$AAPT2" dump badging dist/rove-player-cpp.apk | tee badging.txt
+          echo "=== badging versionCode proof"
+          "$AAPT2" dump badging dist/rove-player-cpp.apk > badging.txt 2> badging.err || true
+          cat badging.txt
+          cat badging.err
           grep -q "versionCode='1'" badging.txt || { echo "ERROR: badging versionCode is not 1" >&2; exit 1; }
-          "$ZIPALIGN" -c -p 16 dist/rove-player-cpp.apk
+          echo "=== zipalign check proof"
+          "$ZIPALIGN" -c -v -p 16 dist/rove-player-cpp.apk || { echo "ERROR: zipalign -c -p 16 failed" >&2; echo "--- diagnostic: zipalign -c -v -p 4 ---"; "$ZIPALIGN" -c -v -p 4 dist/rove-player-cpp.apk || true; exit 1; }
+          echo "=== stored libs + resources.arsc proof"
           python3 -c "import zipfile,struct; z=zipfile.ZipFile('dist/rove-player-cpp.apk'); bad=[i.filename for i in z.infolist() if i.filename.startswith('lib/') and i.compress_type!=0]; assert not bad, bad; arsc=z.read('resources.arsc'); pkg=struct.unpack_from('<I',arsc,8)[0]; assert pkg>=1, pkg; print('stored libs + non-empty resources.arsc OK, packages=', pkg)"
           unzip -l dist/rove-player-cpp.apk
           sha256sum dist/rove-player-cpp.apk
