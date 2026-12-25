@@ -18,6 +18,7 @@
 #include "roveplayer/vm.hpp"
 #include "roveplayer/luau_vm.hpp"
 #include "roveplayer/player_scripts.hpp"
+#include "roveplayer/assets.hpp"
 #include <cmath>
 #include <cstdio>
 #include <deque>
@@ -1033,12 +1034,157 @@ static void testCFrameVectorAndPlayerModule() {
     CHECK(vm2.runChunkNumber("return workspace.CurrentCamera ~= nil and 1 or 0", v, err) && near(v, 1));
 }
 
+// ---------- assets: refs, OBJ, SolidMesh order, procedural, DDS BC1 ----------
+static void putU32(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>(v)); b.push_back(static_cast<uint8_t>(v >> 8));
+    b.push_back(static_cast<uint8_t>(v >> 16)); b.push_back(static_cast<uint8_t>(v >> 24));
+}
+static void putU64(std::vector<uint8_t>& b, uint64_t v) {
+    putU32(b, static_cast<uint32_t>(v)); putU32(b, static_cast<uint32_t>(v >> 32));
+}
+static void putF32(std::vector<uint8_t>& b, float f) {
+    uint32_t u = 0; std::memcpy(&u, &f, 4); putU32(b, u);
+}
+static void putVec3s(std::vector<uint8_t>& b, const std::vector<std::array<float, 3>>& vs) {
+    putU64(b, vs.size());
+    for (auto& v : vs) { putF32(b, v[0]); putF32(b, v[1]); putF32(b, v[2]); }
+}
+static void putDeltaList(std::vector<uint8_t>& b, const std::vector<uint32_t>& vals) {
+    putU64(b, vals.size());
+    int64_t prev = 0;
+    for (size_t i = 0; i < vals.size(); ++i) {
+        int64_t d = (i == 0) ? static_cast<int64_t>(vals[i]) : static_cast<int64_t>(vals[i]) - prev;
+        prev = vals[i];
+        // Single-byte delta: reader does int8(byte<<1)>>1, so byte == d
+        // for the small non-negative deltas used in this fixture.
+        b.push_back(static_cast<uint8_t>(d & 0x7f));
+    }
+}
+static void testAssets() {
+    // parseAssetRef
+    auto r1 = parseAssetRef("rbxassetid://12345");
+    CHECK(r1 && r1->id == 12345 && !r1->version.has_value() && r1->valid());
+    auto r2 = parseAssetRef("rbxassetid://999?version=7");
+    CHECK(r2 && r2->id == 999 && r2->version.has_value() && *r2->version == 7);
+    auto r3 = parseAssetRef("12345");
+    CHECK(r3 && r3->id == 12345);
+    CHECK(!parseAssetRef("rbxassetid://0").has_value());
+    CHECK(!parseAssetRef("rbxasset://123").has_value());
+    CHECK(!parseAssetRef("hello").has_value());
+    CHECK(!parseAssetRef("").has_value());
+    CHECK(parseAssetRef("rbxassetid://42").has_value() &&
+          parseAssetRef("rbxassetid://42")->canonicalKey() == "rbxassetid://42");
+
+    // OBJ triangle with vt/vn, normalized positions, flipped v uv.
+    {
+        const char* obj =
+            "v 0 0 0\n"
+            "v 2 0 0\n"
+            "v 0 2 0\n"
+            "vt 0 0\n"
+            "vt 1 0\n"
+            "vt 0 1\n"
+            "vn 0 0 1\n"
+            "f 1/1/1 2/2/1 3/3/1\n";
+        std::vector<uint8_t> bytes(obj, obj + std::strlen(obj));
+        MeshData m; std::string err;
+        CHECK(parseMesh(bytes, m, err));
+        CHECK(m.vertexCount() == 3);
+        CHECK(m.hasUvs);
+        if (m.positions.size() >= 3 && m.uvs.size() >= 6) {
+            CHECK(near(m.positions[0], -0.5) && near(m.positions[1], -0.5) && near(m.positions[2], 0));
+            CHECK(near(m.uvs[0], 0) && near(m.uvs[1], 1.0));
+            CHECK(near(m.uvs[2], 1.0) && near(m.uvs[3], 1.0));
+            CHECK(near(m.uvs[4], 0) && near(m.uvs[5], 0.0));
+        } else { CHECK(false); }
+        CHECK(near(m.extent.x, 2.0) && near(m.center.x, 1.0));
+        CHECK(m.colors.empty());
+    }
+
+    // SolidMesh fixture in Rust order: positions, normals, UVs, colours.
+    // Pins UV-before-colour: distinct payloads would garble if swapped.
+    {
+        std::vector<uint8_t> b;
+        const char* hdr = "SolidMesh";
+        for (int i = 0; i < 9; ++i) b.push_back(static_cast<uint8_t>(hdr[i]));
+        putU32(b, 0);  // version
+        putVec3s(b, {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}});          // positions
+        putVec3s(b, {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}});          // normals
+        putU64(b, 3);                                            // uv count
+        putF32(b, 0.25f); putF32(b, 0.75f);
+        putF32(b, 0.5f);  putF32(b, 0.5f);
+        putF32(b, 1.0f);  putF32(b, 0.0f);
+        putVec3s(b, {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}});          // colours
+        putDeltaList(b, {0, 1, 2});  // pi
+        putDeltaList(b, {0, 0, 0});  // ni
+        putDeltaList(b, {0, 1, 2});  // ui
+        putDeltaList(b, {0, 1, 2});  // ci
+        MeshData m; std::string err;
+        CHECK(parseMesh(b, m, err));
+        if (!err.empty()) std::printf("  solidmesh err: %s\n", err.c_str());
+        CHECK(m.vertexCount() == 3);
+        CHECK(m.hasUvs);
+        if (m.uvs.size() >= 6) {
+            CHECK(near(m.uvs[0], 0.25) && near(m.uvs[1], 0.75));
+            CHECK(near(m.uvs[2], 0.5) && near(m.uvs[3], 0.5));
+            CHECK(near(m.uvs[4], 1.0) && near(m.uvs[5], 0.0));
+        } else { CHECK(false); }
+        CHECK(m.colors.size() == 3);
+        if (m.colors.size() == 3) {
+            CHECK(near(m.colors[0][0], 1.0) && near(m.colors[0][1], 0.0) && near(m.colors[0][2], 0.0));
+            CHECK(near(m.colors[1][0], 0.0) && near(m.colors[1][1], 1.0) && near(m.colors[1][2], 0.0));
+            CHECK(near(m.colors[2][0], 0.0) && near(m.colors[2][1], 0.0) && near(m.colors[2][2], 1.0));
+        }
+        CHECK(near(m.positions[0], -0.5) && near(m.extent.x, 2.0));
+    }
+
+    // Procedural shapes: already normalized unit geometry.
+    {
+        MeshData block = proceduralGeometry(ShapeKind::Block);
+        CHECK(block.vertexCount() == 36);
+        CHECK(near(block.extent.x, 1.0) && near(block.center.x, 0.0));
+        CHECK(block.hasUvs && block.colors.empty());
+        MeshData wedge = proceduralGeometry(ShapeKind::Wedge);
+        CHECK(wedge.vertexCount() == 24);
+        CHECK(!proceduralGeometry(ShapeKind::Ball).empty());
+        CHECK(!proceduralGeometry(ShapeKind::Cylinder).empty());
+        CHECK(!proceduralGeometry(ShapeKind::CornerWedge).empty());
+    }
+
+    // Synthetic DDS DXT1/BC1 4x4, all indices 0 -> c0 colour (red 0xF800).
+    {
+        std::vector<uint8_t> dds(128 + 8, 0);
+        std::memcpy(dds.data(), "DDS ", 4);
+        auto put32 = [&](size_t off, uint32_t v) { std::memcpy(dds.data() + off, &v, 4); };
+        put32(4, 124); put32(12, 4); put32(16, 4);
+        put32(80, 0x4);  // FOURCC flag
+        dds[84] = 'D'; dds[85] = 'X'; dds[86] = 'T'; dds[87] = '1';
+        put32(88, 0);
+        // BC1 block: c0=0xF800 (red), c1=0x07E0 (green), indices = 0.
+        dds[128] = 0x00; dds[129] = 0xF8; dds[130] = 0xE0; dds[131] = 0x07;
+        ImageData img; std::string err;
+        CHECK(decodeTexture(dds, img, err));
+        CHECK(img.width == 4 && img.height == 4 && img.rgba.size() == 64);
+        if (img.rgba.size() == 64) {
+            CHECK(img.rgba[0] == 255 && img.rgba[1] == 0 && img.rgba[2] == 0 && img.rgba[3] == 255);
+            size_t o = 15 * 4;
+            CHECK(img.rgba[o] == 255 && img.rgba[o + 1] == 0 && img.rgba[o + 2] == 0);
+        }
+    }
+    // Truncated DDS fails honestly.
+    {
+        std::vector<uint8_t> tiny = {'D', 'D', 'S', ' '};
+        ImageData img; std::string err;
+        CHECK(!decodeTexture(tiny, img, err));
+    }
+}
+
 int main() {
     testPlaceId(); testWorld(); testReplication(); testJoinTarget();
     testCamera(); testGuiAndInput(); testRenderList(); testHonestStubs();
     testBridgeAndTeleport(); testBridgeTransportFakeApi();
     testReplicationJson(); testBridgeChunkPoll();
-    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi(); testPlaceEntry(); testLuauVm(); testLuauInstanceBridge(); testCharacterController(); testUDim2WireAndGuiBuilder(); testLuauSignalsScriptsMultiTouch(); testCFrameVectorAndPlayerModule();
+    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi(); testPlaceEntry(); testLuauVm(); testLuauInstanceBridge(); testCharacterController(); testUDim2WireAndGuiBuilder(); testLuauSignalsScriptsMultiTouch(); testCFrameVectorAndPlayerModule(); testAssets();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

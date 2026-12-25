@@ -36,7 +36,7 @@ add_library(roveplayer SHARED
   ../src/join_target.cpp ../src/camera.cpp ../src/gui.cpp ../src/input.cpp
   ../src/render_list.cpp ../src/bridge.cpp ../src/session.cpp
   ../src/json.cpp ../src/replication_json.cpp ../src/place_entry.cpp
-  ../src/luau_vm.cpp ../src/character.cpp ../src/player_scripts.cpp
+  ../src/luau_vm.cpp ../src/character.cpp ../src/player_scripts.cpp ../src/assets.cpp
   bridge_native.cpp main_android.cpp
   $<TARGET_OBJECTS:luau_vendor>)
 target_include_directories(roveplayer PRIVATE ../include)
@@ -44,7 +44,7 @@ foreach(_luau_inc VM Compiler Ast Common Bytecode Config)
   target_include_directories(roveplayer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../rove/vendor/luau/${_luau_inc}/include")
 endforeach()
 target_compile_options(roveplayer PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(roveplayer native_app_glue android log vulkan)
+target_link_libraries(roveplayer native_app_glue android log vulkan z)
 # Rove bridge (existing Rust networking as-is): CI builds
 # librustudio_join.so with --features bridge for aarch64-linux-android,
 # renames it librove_bridge.so (SONAME set at Rust link time), and passes

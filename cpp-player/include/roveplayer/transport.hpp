@@ -57,6 +57,10 @@ public:
     // Wire-id reverse lookup (m8c): the character controller needs the
     // root's pose key and both wire strings. Defaults: unknown, so
     // transports without a replication converter fail honestly.
+    // Asset bytes for rbxassetid content (meshes/textures). Default:
+    // unsupported, cache falls back to procedural shapes honestly.
+    virtual bool fetchAssetBytes(uint64_t /*assetId*/, std::optional<uint64_t> /*version*/,
+                                 uint64_t /*placeId*/, std::vector<uint8_t>& /*out*/) { return false; }
     virtual std::optional<uint64_t> poseRootKey(InstanceId) const { return std::nullopt; }
     virtual std::optional<std::string> wireIdFor(InstanceId) const { return std::nullopt; }
     virtual void disconnect() = 0;

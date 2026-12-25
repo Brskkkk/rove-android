@@ -1,0 +1,4 @@
+Vendored single-header library: stb_image.h (nothings/stb, master)
+upstream: https://github.com/nothings/stb/blob/master/stb_image.h
+License: MIT or public domain (see header). Downloaded pinned copy, 278442 bytes.
+Used only for PNG/JPEG texture decode in src/assets.cpp.

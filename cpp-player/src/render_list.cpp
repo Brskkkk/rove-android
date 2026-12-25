@@ -1,11 +1,13 @@
 #include "roveplayer/render_list.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace rove {
 bool isRenderableClass(const std::string& c) {
     return c == "Part" || c == "MeshPart" || c == "WedgePart" || c == "CornerWedgePart" ||
            c == "TruncatedPart" || c == "UnionOperation" || c == "NegateOperation" ||
+           c == "IntersectOperation" || c == "PartOperation" || c == "TrussPart" ||
            c == "SpawnLocation";
 }
 Mat4 matMul(const Mat4& a, const Mat4& b) {
@@ -59,18 +61,81 @@ Mat4 orthoMatrix(double width, double height) {
 Mat4 modelMatrix(const DrawCommand& cmd) {
     Mat4 r; for (int i = 0; i < 16; ++i) r.m[i] = 0.0f;
     Vec3 back = cmd.look * -1.0;
-    r.m[0] = static_cast<float>(cmd.right.x * cmd.size.x);
-    r.m[1] = static_cast<float>(cmd.right.y * cmd.size.x);
-    r.m[2] = static_cast<float>(cmd.right.z * cmd.size.x);
-    r.m[4] = static_cast<float>(cmd.up.x * cmd.size.y);
-    r.m[5] = static_cast<float>(cmd.up.y * cmd.size.y);
-    r.m[6] = static_cast<float>(cmd.up.z * cmd.size.y);
-    r.m[8] = static_cast<float>(back.x * cmd.size.z);
-    r.m[9] = static_cast<float>(back.y * cmd.size.z);
-    r.m[10] = static_cast<float>(back.z * cmd.size.z);
+    Vec3 size = cmd.size;
+    if (!cmd.isUnion && cmd.meshId.empty() && !cmd.shapeEllipsoid) {
+        if (cmd.shape == ShapeKind::Ball) {
+            double m = std::min(size.x, std::min(size.y, size.z));
+            size = {m, m, m};
+        } else if (cmd.shape == ShapeKind::Cylinder) {
+            double m = std::min(size.y, size.z);
+            size = {size.x, m, m};
+        }
+    }
+    r.m[0] = static_cast<float>(cmd.right.x * size.x);
+    r.m[1] = static_cast<float>(cmd.right.y * size.x);
+    r.m[2] = static_cast<float>(cmd.right.z * size.x);
+    r.m[4] = static_cast<float>(cmd.up.x * size.y);
+    r.m[5] = static_cast<float>(cmd.up.y * size.y);
+    r.m[6] = static_cast<float>(cmd.up.z * size.y);
+    r.m[8] = static_cast<float>(back.x * size.z);
+    r.m[9] = static_cast<float>(back.y * size.z);
+    r.m[10] = static_cast<float>(back.z * size.z);
     r.m[12] = static_cast<float>(cmd.position.x);
     r.m[13] = static_cast<float>(cmd.position.y);
     r.m[14] = static_cast<float>(cmd.position.z);
+    r.m[15] = 1.0f;
+    return r;
+}
+Mat4 meshModelMatrix(const DrawCommand& cmd, const Vec3& meshExtent, const Vec3& meshCenter) {
+    Vec3 scaleVec{1, 1, 1};
+    Vec3 shift{};
+    auto comp = [](double v, double d) { return d != 0.0 ? v : 0.0; };
+    (void)comp;
+    if (cmd.isUnion) {
+        scaleVec = cmd.size;
+        double c[3] = {meshCenter.x, meshCenter.y, meshCenter.z};
+        double e[3] = {meshExtent.x, meshExtent.y, meshExtent.z};
+        double sz[3] = {cmd.size.x, cmd.size.y, cmd.size.z};
+        double sh[3];
+        for (int a = 0; a < 3; ++a) {
+            double f = 0.0;
+            if (e[a] > 1e-6) {
+                double ratio = c[a] / e[a];
+                if (std::fabs(ratio) > 1e-5) f = ratio;
+            }
+            sh[a] = f * sz[a];
+        }
+        shift = {sh[0], sh[1], sh[2]};
+    } else if (cmd.meshFitToPart) {
+        if (cmd.hasInitialSize) {
+            scaleVec = {cmd.size.x * meshExtent.x / cmd.initialSize.x,
+                        cmd.size.y * meshExtent.y / cmd.initialSize.y,
+                        cmd.size.z * meshExtent.z / cmd.initialSize.z};
+        } else {
+            scaleVec = cmd.size;
+        }
+    } else {
+        scaleVec = {meshExtent.x * cmd.meshScale.x, meshExtent.y * cmd.meshScale.y,
+                    meshExtent.z * cmd.meshScale.z};
+        shift = {cmd.meshOffset.x + meshCenter.x * cmd.meshScale.x,
+                 cmd.meshOffset.y + meshCenter.y * cmd.meshScale.y,
+                 cmd.meshOffset.z + meshCenter.z * cmd.meshScale.z};
+    }
+    Mat4 r; for (int i = 0; i < 16; ++i) r.m[i] = 0.0f;
+    Vec3 back = cmd.look * -1.0;
+    r.m[0] = static_cast<float>(cmd.right.x * scaleVec.x);
+    r.m[1] = static_cast<float>(cmd.right.y * scaleVec.x);
+    r.m[2] = static_cast<float>(cmd.right.z * scaleVec.x);
+    r.m[4] = static_cast<float>(cmd.up.x * scaleVec.y);
+    r.m[5] = static_cast<float>(cmd.up.y * scaleVec.y);
+    r.m[6] = static_cast<float>(cmd.up.z * scaleVec.y);
+    r.m[8] = static_cast<float>(back.x * scaleVec.z);
+    r.m[9] = static_cast<float>(back.y * scaleVec.z);
+    r.m[10] = static_cast<float>(back.z * scaleVec.z);
+    Vec3 world = cmd.position + cmd.right * shift.x + cmd.up * shift.y + back * shift.z;
+    r.m[12] = static_cast<float>(world.x);
+    r.m[13] = static_cast<float>(world.y);
+    r.m[14] = static_cast<float>(world.z);
     r.m[15] = 1.0f;
     return r;
 }
@@ -126,8 +191,8 @@ std::vector<DrawCommand> buildRenderList(const World& world, const Vec3& cameraP
         else {
             int64_t shapeEnum = 1;
             if (enumProp(world, n->id, "Shape", shapeEnum)) {
-                if (shapeEnum == 0) cmd.shape = ShapeKind::Ball;
-                else if (shapeEnum == 2) cmd.shape = ShapeKind::Cylinder;
+                if (shapeEnum == 0) { cmd.shape = ShapeKind::Ball; cmd.shapeEllipsoid = false; }
+                else if (shapeEnum == 2) { cmd.shape = ShapeKind::Cylinder; cmd.shapeEllipsoid = false; }
                 else if (shapeEnum == 3) cmd.shape = ShapeKind::Wedge;
                 else if (shapeEnum == 4) cmd.shape = ShapeKind::CornerWedge;
             }
@@ -144,6 +209,36 @@ std::vector<DrawCommand> buildRenderList(const World& world, const Vec3& cameraP
             cmd.meshId = firstContent(n->id, "MeshId", "MeshContent");
             cmd.textureId = firstContent(n->id, "TextureID", "TextureContent");
             cmd.meshFitToPart = !cmd.meshId.empty();
+        }
+        if (cmd.className == "MeshPart") {
+            if (const Value* isz = world.getProperty(n->id, "InitialSize")) {
+                if (const Vec3* v = isz->as<Vec3>()) {
+                    if (std::isfinite(v->x) && std::isfinite(v->y) && std::isfinite(v->z) &&
+                        std::min({v->x, v->y, v->z}) > 1e-4) {
+                        cmd.initialSize = *v;
+                        cmd.hasInitialSize = true;
+                    }
+                }
+            }
+        }
+        if (cmd.className == "UnionOperation" || cmd.className == "NegateOperation" ||
+            cmd.className == "IntersectOperation" || cmd.className == "PartOperation") {
+            cmd.isUnion = true;
+            const char* names[4] = {"SolidMeshHolder", "MeshData2", "MeshData", "MeshContent"};
+            for (const char* nm : names) {
+                if (const std::string* bs = contentStringProp(world, n->id, nm)) {
+                    cmd.unionBytes = *bs;
+                    break;
+                }
+            }
+            if (!cmd.unionBytes.empty()) {
+                uint64_t h = 1469598103934665603ull;
+                for (unsigned char ch : cmd.unionBytes) { h ^= ch; h *= 1099511628211ull; }
+                char buf[48];
+                std::snprintf(buf, sizeof(buf), "union:%016llx:%zu",
+                              static_cast<unsigned long long>(h), cmd.unionBytes.size());
+                cmd.unionKey = buf;
+            }
         }
         for (InstanceId childId : n->children) {
             const Instance* child = world.find(childId);
@@ -165,8 +260,8 @@ std::vector<DrawCommand> buildRenderList(const World& world, const Vec3& cameraP
             int64_t meshType = -1;
             if (enumProp(world, childId, "MeshType", meshType)) {
                 if (meshType == 2) cmd.shape = ShapeKind::Wedge;
-                else if (meshType == 3) cmd.shape = ShapeKind::Ball;
-                else if (meshType == 4) cmd.shape = ShapeKind::Cylinder;
+                else if (meshType == 3) { cmd.shape = ShapeKind::Ball; cmd.shapeEllipsoid = true; }
+                else if (meshType == 4) { cmd.shape = ShapeKind::Cylinder; cmd.shapeEllipsoid = true; }
                 else if (meshType == 11) cmd.shape = ShapeKind::CornerWedge;
             }
             break;

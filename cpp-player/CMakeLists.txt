@@ -14,13 +14,17 @@ add_library(rove_player_core
   src/place_id.cpp src/instance.cpp src/replication.cpp src/join_target.cpp
   src/camera.cpp src/gui.cpp src/input.cpp src/render_list.cpp
   src/bridge.cpp src/session.cpp src/json.cpp src/replication_json.cpp
-  src/place_entry.cpp src/luau_vm.cpp src/character.cpp
+  src/place_entry.cpp src/luau_vm.cpp src/character.cpp src/player_scripts.cpp src/assets.cpp
   $<TARGET_OBJECTS:luau_vendor>)
 target_include_directories(rove_player_core PUBLIC include)
 foreach(_luau_inc VM Compiler Ast Common Bytecode Config)
   target_include_directories(rove_player_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../rove/vendor/luau/${_luau_inc}/include")
 endforeach()
 target_compile_options(rove_player_core PRIVATE -Wall -Wextra -Werror)
+find_package(Threads REQUIRED)
+find_package(ZLIB REQUIRED)
+target_link_libraries(rove_player_core PUBLIC ZLIB::ZLIB Threads::Threads)
+include(FindThreads)
 add_executable(rove_player_demo src/main.cpp)
 target_link_libraries(rove_player_demo PRIVATE rove_player_core)
 enable_testing()

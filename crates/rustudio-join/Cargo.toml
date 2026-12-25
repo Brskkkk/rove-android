@@ -69,7 +69,7 @@ transport = ["rove-client-core/transport", "dep:tokio"]
 live = ["transport", "dep:ureq"]
 # The C++ player frontend drives the same live session over a C ABI
 # (bridge.rs). Networking stays here, as-is; nothing is reimplemented.
-bridge = ["live"]
+bridge = ["live", "dep:rustudio-account"]
 
 [dependencies.ureq]
 # The same client rustudio-account uses, with default TLS.

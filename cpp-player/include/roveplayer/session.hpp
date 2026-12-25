@@ -41,6 +41,12 @@ public:
     // Reverse wire-id lookup forwarded to the transport (m8c).
     std::optional<uint64_t> poseRootKey(InstanceId id) const { return transport_.poseRootKey(id); }
     std::optional<std::string> wireIdFor(InstanceId id) const { return transport_.wireIdFor(id); }
+    // Asset fetch for the cache worker: forwards with the current place
+    // so place-scoped delivery resolves like the Rust session does.
+    bool fetchAssetBytes(uint64_t assetId, std::optional<uint64_t> version,
+                         std::vector<uint8_t>& out) {
+        return transport_.fetchAssetBytes(assetId, version, currentPlace_, out);
+    }
     const ReplicationApplier& applier() const { return applier_; }
     SessionSettings& settings() { return settings_; }
     const std::string& lastError() const { return lastError_; }

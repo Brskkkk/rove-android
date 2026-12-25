@@ -299,8 +299,28 @@ is CI run8 on this commit. No APK packaged (delivery gate), no FPS claim.
   `TextureId|TextureContent`, with `Scale`/`Offset` and
   `meshFitToPart=false`), mirroring v9 rustudio-render `scene.rs`.
   Empty content strings count as absent.
-- Still missing: asset fetch/decode for `rbxassetid://` content, mesh
-  vertex/index geometry, texture decode + Vulkan buffers/samplers —
-  the shell still draws every command as a sized cube. CSG/union
-  geometry also remains. Nothing device-tested; no APK (delivery gate).
-- Host verification for this slice: 336 passed, 0 failed (324 + 12).
+- Asset fetch/decode slice: `assets.hpp/cpp` parses `rbxassetid://`
+  refs (optional `?version=`, roblox.com `?id=`, bare digits; legacy
+  `rbxasset://` invalid), decodes mesh geometry (.mesh v2/v3/v4/v5
+  indexed, v1 text, chunked v6/v7, SolidMesh delta-coded with Rust
+  field order positions/normals/UVs/colours, CSGMDL, OBJ fallback)
+  with Rust-matching normalization (positions `(p-center)/extent`,
+  unit normals, colours kept only when present and not all white),
+  and textures (PNG/JPEG via vendored stb_image; DDS BC1/BC2/BC3 and
+  masked formats). An async `AssetCache` (worker thread, dedupe,
+  generation invalidation) fetches through the Rust bridge
+  (`rove_bridge_fetch_asset`, existing Rove account session), and
+  `$bytes_hex` replication values convert to fetched mesh/texture
+  bytes. Procedural Block/Ball/Cylinder/Wedge/CornerWedge geometry
+  remains the fallback when content is absent or decoding fails.
+  The Android Vulkan shell now uploads real mesh buffers, textures
+  and samplers from this cache instead of drawing sized cubes for
+  every part; union/CSG geometry via `ensureUnion` keys.
+- Still missing: CSG/union geometry beyond cache keying, device
+  proof of mesh/texture rendering and of the carried input list
+  (camera orbit, game-UI taps, teleport). Nothing device-tested;
+  no APK until fully done (delivery gate).
+- Host verification: 376 passed, 0 failed (336 + 40 asset checks:
+  refs, OBJ normalization/UV flip, SolidMesh UV-before-colour
+  fixture pinning both payloads, procedural shapes, synthetic DDS
+  BC1 decode) under clang++ -Wall -Wextra -Werror.

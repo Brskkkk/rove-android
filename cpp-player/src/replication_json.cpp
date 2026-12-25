@@ -297,6 +297,21 @@ std::optional<Value> ReplicationJsonConverter::convertValue(const Json& v) {
                 out.v = RefValue{idFor(*s)};
                 return out;
             }
+        } else if (key == "$bytes_hex" || key == "$buffer_hex") {
+            // BinaryString/SolidMesh bytes: raw string Value (render_list
+            // union capture reads it as geometry bytes, never as text).
+            if (auto* hexStr = inner.asStr()) {
+                if (hexStr->size() % 2 == 0) {
+                    std::string out;
+                    bool ok = true;
+                    for (size_t i = 0; i + 1 < hexStr->size(); i += 2) {
+                        int hi = hexVal((*hexStr)[i]), lo = hexVal((*hexStr)[i + 1]);
+                        if (hi < 0 || lo < 0) { ok = false; break; }
+                        out += static_cast<char>(hi * 16 + lo);
+                    }
+                    if (ok) return Value(out);
+                }
+            }
         } else if (key == "$string" || key == "$shared_string") {
             if (auto* s = inner.asStr()) return Value(*s);
         } else if (key == "$number") {

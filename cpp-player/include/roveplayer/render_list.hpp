@@ -50,10 +50,25 @@ struct DrawCommand {
     bool meshFitToPart = false;          // MeshPart meshes fit the Size box; SpecialMesh keeps its own Scale/Offset
     Vec3 meshScale{1, 1, 1};             // SpecialMesh Scale (MeshPart: unused)
     Vec3 meshOffset{};                   // SpecialMesh Offset (MeshPart: unused)
+    // CSG / union geometry (slice 2): raw SolidMesh/CSGMDL bytes captured
+    // from SolidMeshHolder/MeshData2/MeshData props ($bytes_hex), keyed by
+    // a stable content hash for the shell's GPU buffer map.
+    std::string unionBytes;
+    std::string unionKey;
+    bool isUnion = false;
+    Vec3 initialSize{};                  // MeshPart InitialSize (fit basis)
+    bool hasInitialSize = false;
+    bool shapeEllipsoid = true;          // SpecialMesh Ball/Cylinder keep Size;
+                                         // Part.Shape Ball/Cylinder splat min-side
 };
 // Model matrix for one draw: unit cube scaled by size, rotated by the
 // basis, translated to position. Columns are right/up/back scaled.
 Mat4 modelMatrix(const DrawCommand& cmd);
+// Model matrix for a decoded mesh (normalized positions): MeshPart fits
+// extent into Size (through InitialSize when present), SpecialMesh keeps
+// extent*Scale shifted by Offset + bounds centre, unions fit Size with
+// the centre/extent local shift (game_view.rs / mesh_bvh.rs semantics).
+Mat4 meshModelMatrix(const DrawCommand& cmd, const Vec3& meshExtent, const Vec3& meshCenter);
 std::vector<DrawCommand> buildRenderList(const World& world, const Vec3& cameraPos,
                                          double maxDistance = 512.0);
 bool isRenderableClass(const std::string& className);

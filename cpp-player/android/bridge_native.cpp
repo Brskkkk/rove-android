@@ -17,6 +17,8 @@ __attribute__((weak)) char* rove_bridge_take_chunk_json(void*, int);
 __attribute__((weak)) int rove_bridge_set_character_pose(void*, uint64_t, const float*, const double*, const double*, int, int);
 __attribute__((weak)) void rove_bridge_clear_character_pose(void*);
 __attribute__((weak)) int rove_bridge_queue_humanoid_state(void*, const char*, const char*, uint32_t);
+__attribute__((weak)) int rove_bridge_fetch_asset(void*, uint64_t, uint64_t, uint64_t, uint8_t**, uint64_t*);
+__attribute__((weak)) void rove_bridge_free_asset_bytes(uint8_t*, uint64_t);
 }
 
 namespace rove {
@@ -47,6 +49,12 @@ BridgeApi nativeBridgeApi() {
     }
     if (rove_bridge_clear_character_pose) {
         api.clearCharacterPose = [](void* h) { rove_bridge_clear_character_pose(h); };
+    }
+    if (rove_bridge_fetch_asset && rove_bridge_free_asset_bytes) {
+        api.fetchAsset = [](void* h, uint64_t id, uint64_t ver, uint64_t place, uint8_t** out, uint64_t* len) {
+            return rove_bridge_fetch_asset(h, id, ver, place, out, len);
+        };
+        api.freeAssetBytes = [](uint8_t* p, uint64_t len) { rove_bridge_free_asset_bytes(p, len); };
     }
     if (rove_bridge_queue_humanoid_state) {
         api.queueHumanoidState = [](void* h, const char* hum, const char* root, uint32_t state) {

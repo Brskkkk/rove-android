@@ -11,8 +11,10 @@
 // Luau VM runs embedded PlayerModule + replicated game scripts, the
 // GUI is rebuilt from the live world each Playing frame, GUI taps fire
 // Activated/MouseButton1Click into Luau, and GUI elements draw as
-// ortho quads. Still missing: mesh/texture assets (every renderable
-// draws as its sized cube for now).
+// ortho quads. Asset slice: rbxassetid meshes/textures fetch off-thread
+// through the Rove bridge session, decode in the core, and upload here
+// as Vulkan vertex buffers / images+samplers; CSG union bytes render
+// when parsed, everything else falls back to procedural shapes.
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
 #include <android/input.h>
@@ -24,8 +26,11 @@
 #include <cstddef>
 #include <cstring>
 #include <ctime>
+#include <map>
+#include <memory>
 #include <vector>
 #include "cube_spv.h"
+#include "roveplayer/assets.hpp"
 #include "roveplayer/bridge.hpp"
 #include "roveplayer/camera.hpp"
 #include "roveplayer/character.hpp"
@@ -42,7 +47,7 @@
 #define VK_CALL(x) do { VkResult _r = (x); if (_r != VK_SUCCESS) { LOGE("vk failed %d at %s:%d", (int)_r, __FILE__, __LINE__); } } while (0)
 
 namespace {
-struct Vertex { float pos[3]; float norm[3]; };
+struct Vertex { float pos[3]; float norm[3]; float uv[2]; float col[4]; };
 // Unit cube, 36 vertices, faces +X -X +Y -Y +Z -Z.
 const Vertex kCube[36] = {
     // +X
@@ -64,8 +69,25 @@ const Vertex kCube[36] = {
     {{ .5f,-.5f,-.5f},{0,0,-1}}, {{-.5f,-.5f,-.5f},{0,0,-1}}, {{-.5f, .5f,-.5f},{0,0,-1}},
     {{ .5f,-.5f,-.5f},{0,0,-1}}, {{-.5f, .5f,-.5f},{0,0,-1}}, {{ .5f, .5f,-.5f},{0,0,-1}},
 };
-struct Push { rove::Mat4 mvp; float color[4]; };
-static_assert(sizeof(Push) == 80, "push constants must stay within the 128-byte guarantee");
+struct Push {
+    rove::Mat4 mvp;
+    float color[4];
+    float uvScaleOffset[4];
+    float useTexture;
+    float vcolMode;
+    float pad[2];
+};
+static_assert(sizeof(Push) == 112, "push constants must stay within the 128-byte guarantee");
+struct GpuMesh {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t count = 0;
+};
+struct GpuTex {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
 
 // 3x5 bitmap glyphs for the place-entry keypad (the shell's only text).
 const char* const* glyphFor(char c) {
@@ -128,6 +150,17 @@ struct VkShell {
     VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
     VkBuffer vbuf = VK_NULL_HANDLE;
     VkDeviceMemory vbufMem = VK_NULL_HANDLE;
+    VkDescriptorSetLayout descLayout = VK_NULL_HANDLE;
+    VkDescriptorPool descPool = VK_NULL_HANDLE;
+    VkDescriptorSet descSet = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    VkImage whiteImage = VK_NULL_HANDLE;
+    VkDeviceMemory whiteMem = VK_NULL_HANDLE;
+    VkImageView whiteView = VK_NULL_HANDLE;
+    std::map<std::string, GpuMesh> gpuMeshes;
+    std::map<std::string, GpuTex> gpuTexs;
+    std::map<std::string, rove::MeshData> procCache;
+    uint32_t blockCount = 36;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore semA = VK_NULL_HANDLE, semD = VK_NULL_HANDLE;
@@ -218,6 +251,180 @@ struct VkShell {
         return m;
     }
 
+    bool createVertexBuffer(const rove::MeshData& md, GpuMesh& out) {
+        out.count = static_cast<uint32_t>(md.vertexCount());
+        if (!out.count) return false;
+        std::vector<Vertex> verts;
+        verts.resize(out.count);
+        for (uint32_t i = 0; i < out.count; ++i) {
+            Vertex& v = verts[i];
+            v.pos[0] = md.positions[i * 3]; v.pos[1] = md.positions[i * 3 + 1]; v.pos[2] = md.positions[i * 3 + 2];
+            v.norm[0] = md.normals[i * 3]; v.norm[1] = md.normals[i * 3 + 1]; v.norm[2] = md.normals[i * 3 + 2];
+            if (md.uvs.size() >= static_cast<size_t>(i * 2 + 2)) { v.uv[0] = md.uvs[i * 2]; v.uv[1] = md.uvs[i * 2 + 1]; }
+            if (i < md.colors.size()) {
+                v.col[0] = md.colors[i][0]; v.col[1] = md.colors[i][1];
+                v.col[2] = md.colors[i][2]; v.col[3] = md.colors[i][3];
+            } else { v.col[0] = v.col[1] = v.col[2] = v.col[3] = 1.0f; }
+        }
+        VkBufferCreateInfo vbi{};
+        vbi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        vbi.size = verts.size() * sizeof(Vertex); vbi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        vbi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(dev, &vbi, nullptr, &out.buffer) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(dev, out.buffer, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = findMemType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (vkAllocateMemory(dev, &mai, nullptr, &out.memory) != VK_SUCCESS) { vkDestroyBuffer(dev, out.buffer, nullptr); out.buffer = VK_NULL_HANDLE; return false; }
+        void* mapped = nullptr;
+        vkMapMemory(dev, out.memory, 0, verts.size() * sizeof(Vertex), 0, &mapped);
+        if (mapped) { std::memcpy(mapped, verts.data(), verts.size() * sizeof(Vertex)); vkUnmapMemory(dev, out.memory); }
+        vkBindBufferMemory(dev, out.buffer, out.memory, 0);
+        return true;
+    }
+    GpuMesh* meshBufferFor(const std::string& key, const rove::MeshData& md) {
+        auto it = gpuMeshes.find(key);
+        if (it != gpuMeshes.end()) return &it->second;
+        GpuMesh gm;
+        if (!createVertexBuffer(md, gm)) return nullptr;
+        auto inserted = gpuMeshes.emplace(key, gm);
+        return &inserted.first->second;
+    }
+    bool createTexture(const rove::ImageData& img, GpuTex& out) {
+        if (img.empty()) return false;
+        VkDeviceSize bytes = static_cast<VkDeviceSize>(img.rgba.size());
+        VkBuffer stage = VK_NULL_HANDLE;
+        VkDeviceMemory stageMem = VK_NULL_HANDLE;
+        VkBufferCreateInfo sbi{};
+        sbi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        sbi.size = bytes; sbi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        sbi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(dev, &sbi, nullptr, &stage) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(dev, stage, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = findMemType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (vkAllocateMemory(dev, &mai, nullptr, &stageMem) != VK_SUCCESS) { vkDestroyBuffer(dev, stage, nullptr); return false; }
+        void* mapped = nullptr;
+        vkMapMemory(dev, stageMem, 0, bytes, 0, &mapped);
+        if (mapped) { std::memcpy(mapped, img.rgba.data(), img.rgba.size()); vkUnmapMemory(dev, stageMem); }
+        vkBindBufferMemory(dev, stage, stageMem, 0);
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {static_cast<uint32_t>(img.width), static_cast<uint32_t>(img.height), 1};
+        ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL; ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(dev, &ii, nullptr, &out.image) != VK_SUCCESS) {
+            vkDestroyBuffer(dev, stage, nullptr); vkFreeMemory(dev, stageMem, nullptr); return false;
+        }
+        VkMemoryRequirements ireq{};
+        vkGetImageMemoryRequirements(dev, out.image, &ireq);
+        VkMemoryAllocateInfo imai{};
+        imai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        imai.allocationSize = ireq.size;
+        imai.memoryTypeIndex = findMemType(ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (vkAllocateMemory(dev, &imai, nullptr, &out.memory) != VK_SUCCESS) {
+            vkDestroyImage(dev, out.image, nullptr); out.image = VK_NULL_HANDLE;
+            vkDestroyBuffer(dev, stage, nullptr); vkFreeMemory(dev, stageMem, nullptr); return false;
+        }
+        vkBindImageMemory(dev, out.image, out.memory, 0);
+        VkCommandBuffer one = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cai{};
+        cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(dev, &cai, &one) != VK_SUCCESS) {
+            vkDestroyImage(dev, out.image, nullptr); vkFreeMemory(dev, out.memory, nullptr); out.image = VK_NULL_HANDLE; out.memory = VK_NULL_HANDLE;
+            vkDestroyBuffer(dev, stage, nullptr); vkFreeMemory(dev, stageMem, nullptr); return false;
+        }
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(one, &bi);
+        VkImageMemoryBarrier bar{};
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bar.srcAccessMask = 0; bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.image = out.image; bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(one, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
+        VkBufferImageCopy region{};
+        region.bufferOffset = 0; region.bufferRowLength = 0; region.bufferImageHeight = 0;
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {static_cast<uint32_t>(img.width), static_cast<uint32_t>(img.height), 1};
+        vkCmdCopyBufferToImage(one, stage, out.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(one, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
+        vkEndCommandBuffer(one);
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1; si.pCommandBuffers = &one;
+        vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue);
+        vkFreeCommandBuffers(dev, pool, 1, &one);
+        vkDestroyBuffer(dev, stage, nullptr); vkFreeMemory(dev, stageMem, nullptr);
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = out.image; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        return vkCreateImageView(dev, &vi, nullptr, &out.view) == VK_SUCCESS;
+    }
+    GpuTex* textureForKey(const std::string& key, const rove::ImageData& img) {
+        auto it = gpuTexs.find(key);
+        if (it != gpuTexs.end()) return &it->second;
+        GpuTex gt;
+        if (!createTexture(img, gt)) return nullptr;
+        auto inserted = gpuTexs.emplace(key, gt);
+        return &inserted.first->second;
+    }
+    void bindTexture(VkCommandBuffer command, VkImageView view) {
+        if (!view || !descSet) return;
+        VkDescriptorImageInfo info{};
+        info.sampler = sampler; info.imageView = view;
+        info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = descSet; write.dstBinding = 0; write.dstArrayElement = 0;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; write.descriptorCount = 1;
+        write.pImageInfo = &info;
+        vkUpdateDescriptorSets(dev, 1, &write, 0, nullptr);
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &descSet, 0, nullptr);
+    }
+    void clearGpuAssets() {
+        if (!dev) return;
+        vkDeviceWaitIdle(dev);
+        for (auto& kv : gpuMeshes) {
+            if (kv.second.buffer) vkDestroyBuffer(dev, kv.second.buffer, nullptr);
+            if (kv.second.memory) vkFreeMemory(dev, kv.second.memory, nullptr);
+        }
+        gpuMeshes.clear();
+        for (auto& kv : gpuTexs) {
+            if (kv.second.view) vkDestroyImageView(dev, kv.second.view, nullptr);
+            if (kv.second.image) vkDestroyImage(dev, kv.second.image, nullptr);
+            if (kv.second.memory) vkFreeMemory(dev, kv.second.memory, nullptr);
+        }
+        gpuTexs.clear();
+        if (whiteView) { vkDestroyImageView(dev, whiteView, nullptr); whiteView = VK_NULL_HANDLE; }
+        if (whiteImage) { vkDestroyImage(dev, whiteImage, nullptr); whiteImage = VK_NULL_HANDLE; }
+        if (whiteMem) { vkFreeMemory(dev, whiteMem, nullptr); whiteMem = VK_NULL_HANDLE; }
+        procCache.clear();
+    }
+    bool ensureWhiteTexture(const rove::ImageData& fallback) {
+        (void)fallback;
+        if (whiteView) return true;
+        rove::ImageData white;
+        white.width = 1; white.height = 1; white.rgba = {255, 255, 255, 255};
+        GpuTex gt;
+        if (!createTexture(white, gt)) return false;
+        whiteImage = gt.image; whiteMem = gt.memory; whiteView = gt.view;
+        return true;
+    }
+
     bool makePipelineAndCube() {
         VkShaderModule vs = makeModule(kCubeVertSpv, kCubeVertSpvCount);
         VkShaderModule fs = makeModule(kCubeFragSpv, kCubeFragSpvCount);
@@ -228,13 +435,15 @@ struct VkShell {
         stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = fs; stages[1].pName = "main";
         VkVertexInputBindingDescription bind{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-        VkVertexInputAttributeDescription attrs[2]{};
+        VkVertexInputAttributeDescription attrs[4]{};
         attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, pos)};
         attrs[1] = {0, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, norm)};
+        attrs[2] = {0, 2, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)};
+        attrs[3] = {0, 3, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, col)};
         VkPipelineVertexInputStateCreateInfo vi{};
         vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         vi.vertexBindingDescriptionCount = 1; vi.pVertexBindingDescriptions = &bind;
-        vi.vertexAttributeDescriptionCount = 2; vi.pVertexAttributeDescriptions = attrs;
+        vi.vertexAttributeDescriptionCount = 4; vi.pVertexAttributeDescriptions = attrs;
         VkPipelineInputAssemblyStateCreateInfo ia{};
         ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
         ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -265,10 +474,37 @@ struct VkShell {
         VkPipelineDynamicStateCreateInfo dynInfo{};
         dynInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
         dynInfo.dynamicStateCount = 2; dynInfo.pDynamicStates = dyn;
+        // One combined image sampler (binding 0, fragment), updated per draw.
+        VkDescriptorSetLayoutBinding dlb{};
+        dlb.binding = 0; dlb.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        dlb.descriptorCount = 1; dlb.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo dli{};
+        dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dli.bindingCount = 1; dli.pBindings = &dlb;
+        if (vkCreateDescriptorSetLayout(dev, &dli, nullptr, &descLayout) != VK_SUCCESS) return false;
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+        VkDescriptorPoolCreateInfo dpi{};
+        dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &dps;
+        if (vkCreateDescriptorPool(dev, &dpi, nullptr, &descPool) != VK_SUCCESS) return false;
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = descPool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &descLayout;
+        if (vkAllocateDescriptorSets(dev, &dsai, &descSet) != VK_SUCCESS) return false;
+        VkSamplerCreateInfo smi{};
+        smi.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        smi.magFilter = VK_FILTER_LINEAR; smi.minFilter = VK_FILTER_LINEAR;
+        smi.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        smi.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        smi.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        smi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        smi.minLod = 0.0f; smi.maxLod = 0.0f;
+        if (vkCreateSampler(dev, &smi, nullptr, &sampler) != VK_SUCCESS) return false;
         VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push)};
         VkPipelineLayoutCreateInfo pli{};
         pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-        pli.setLayoutCount = 0; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &range;
+        pli.setLayoutCount = 1; pli.pSetLayouts = &descLayout;
+        pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &range;
         if (vkCreatePipelineLayout(dev, &pli, nullptr, &pipeLayout) != VK_SUCCESS) return false;
         VkGraphicsPipelineCreateInfo gpi{};
         gpi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -407,7 +643,8 @@ struct VkShell {
     }
 
     void drawFrame(const rove::PlayerSession& session, const rove::OrbitCamera& camera,
-                       const rove::PlaceEntry* entry, const rove::GuiScreen* gui) {
+                       const rove::PlaceEntry* entry, const rove::GuiScreen* gui,
+                       rove::AssetCache* assets = nullptr) {
         if (!ready) return;
         uint32_t img = 0;
         VkResult r = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, semA, VK_NULL_HANDLE, &img);
@@ -438,21 +675,80 @@ struct VkShell {
         VkRect2D scissor{{0, 0}, extent};
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        if (!whiteView) { rove::ImageData unused; ensureWhiteTexture(unused); }
         VkDeviceSize offset = 0;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf, &offset);
+        VkBuffer boundBuf = VK_NULL_HANDLE;
+        auto clampf = [](double v) { return (float)(v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v)); };
         for (const auto& d : draws) {
+            std::shared_ptr<const rove::MeshData> meshHolder;
+            std::shared_ptr<const rove::ImageData> texHolder;
+            if (assets) {
+                if (d.isUnion && !d.unionKey.empty()) {
+                    assets->ensureUnion(d.unionKey, d.unionBytes);
+                    meshHolder = assets->unionMeshFor(d.unionKey);
+                } else if (!d.meshId.empty()) {
+                    assets->requestMesh(d.meshId);
+                    meshHolder = assets->meshFor(d.meshId);
+                }
+                if (!d.textureId.empty()) {
+                    assets->requestTexture(d.textureId);
+                    texHolder = assets->textureFor(d.textureId);
+                }
+            }
+            GpuMesh* gm = nullptr;
+            rove::Mat4 model;
+            float vcolMode = 0.0f;
+            if (meshHolder) {
+                std::string key = d.isUnion ? d.unionKey : rove::AssetCache::meshKeyFor(d.meshId);
+                gm = meshBufferFor(key, *meshHolder);
+                if (gm) {
+                    model = rove::meshModelMatrix(d, meshHolder->extent, meshHolder->center);
+                    if (!meshHolder->colors.empty())
+                        vcolMode = meshHolder->colorsTint ? 1.0f : 2.0f;
+                }
+            }
+            if (!gm) {
+                std::string key = "shape:" + std::to_string(static_cast<int>(d.shape));
+                auto proc = procCache.find(key);
+                if (proc == procCache.end()) {
+                    auto inserted = procCache.emplace(key, rove::proceduralGeometry(d.shape));
+                    proc = inserted.first;
+                }
+                gm = meshBufferFor(key, proc->second);
+                model = rove::modelMatrix(d);
+                vcolMode = 0.0f;
+            }
+            if (!gm) continue;
+            bool textured = false;
+            VkImageView texView = whiteView;
+            if (meshHolder && texHolder && meshHolder->hasUvs) {
+                GpuTex* gt = textureForKey(rove::AssetCache::textureKeyFor(d.textureId), *texHolder);
+                if (gt && gt->view) { texView = gt->view; textured = true; }
+            }
+            if (gm->buffer != boundBuf) {
+                vkCmdBindVertexBuffers(cmd, 0, 1, &gm->buffer, &offset);
+                boundBuf = gm->buffer;
+            }
+            bindTexture(cmd, texView);
             Push push{};
-            push.mvp = rove::matMul(vp, rove::modelMatrix(d));
-            auto clampf = [](double v) { return (float)(v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v)); };
+            push.mvp = rove::matMul(vp, model);
             push.color[0] = clampf(d.color.x);
             push.color[1] = clampf(d.color.y);
             push.color[2] = clampf(d.color.z);
             double a = 1.0 - d.transparency;
             push.color[3] = clampf(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a));
+            push.uvScaleOffset[0] = 1.0f; push.uvScaleOffset[1] = 1.0f;
+            push.useTexture = textured ? 1.0f : 0.0f;
+            push.vcolMode = vcolMode;
             vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push), &push);
-            vkCmdDraw(cmd, 36, 1, 0, 0);
+            vkCmdDraw(cmd, gm->count, 1, 0, 0);
         }
 
+        {
+            VkDeviceSize boff = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf, &boff);
+            bindTexture(cmd, whiteView);
+        }
         if (gui) {
             // Live game/Core GUI: non-ScreenGui elements as ortho quads
             // in draw order, bg alpha from BackgroundTransparency,
@@ -472,7 +768,7 @@ struct VkShell {
                 pc.mvp = rove::matMul(guiOrtho, rove::modelMatrix(q));
                 pc.color[0] = r; pc.color[1] = g; pc.color[2] = b; pc.color[3] = a;
                 vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push), &pc);
-                vkCmdDraw(cmd, 36, 1, 0, 0);
+                vkCmdDraw(cmd, blockCount, 1, 0, 0);
             };
             for (const rove::GuiElement* el : elements) {
                 if (!el || el->className == "ScreenGui") continue;
@@ -519,7 +815,7 @@ struct VkShell {
                 pc.mvp = rove::matMul(ortho, rove::modelMatrix(q));
                 pc.color[0] = r; pc.color[1] = g; pc.color[2] = b; pc.color[3] = 1.0f;
                 vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push), &pc);
-                vkCmdDraw(cmd, 36, 1, 0, 0);
+                vkCmdDraw(cmd, blockCount, 1, 0, 0);
             };
             auto drawText = [&](const std::string& text, double cx, double cy,
                                 double charH, float r, float g, float b) {
@@ -585,6 +881,11 @@ struct VkShell {
         ready = false;
         if (dev) {
             vkDeviceWaitIdle(dev);
+            clearGpuAssets();
+            if (descPool) { vkDestroyDescriptorPool(dev, descPool, nullptr); descPool = VK_NULL_HANDLE; }
+            if (descLayout) { vkDestroyDescriptorSetLayout(dev, descLayout, nullptr); descLayout = VK_NULL_HANDLE; }
+            if (sampler) { vkDestroySampler(dev, sampler, nullptr); sampler = VK_NULL_HANDLE; }
+            descSet = VK_NULL_HANDLE;
             if (pool) vkDestroyCommandPool(dev, pool, nullptr);
             if (pipeline) vkDestroyPipeline(dev, pipeline, nullptr);
             if (pipeLayout) vkDestroyPipelineLayout(dev, pipeLayout, nullptr);
@@ -751,6 +1052,10 @@ void android_main(android_app* app) {
     rove::InputRouter input(camera, &gui, 800, 450);
     rove::CharacterController character;
     rove::PlaceEntry entry;
+    rove::AssetCache assets([&session](uint64_t id, std::optional<uint64_t> version,
+                                       uint64_t /*place*/, std::vector<uint8_t>& out) {
+        return session.fetchAssetBytes(id, version, out);
+    });
     MainCtx ctx{&shell, &input, &entry, &session, &vm};
     app->userData = &ctx;
     app->onAppCmd = handleCmd;
@@ -799,9 +1104,12 @@ void android_main(android_app* app) {
                     haveTs = true;
                 }
             }
+            assets.setPlaceId(session.currentPlace());
             if (session.state() == rove::PlayerSession::State::Playing) {
                 if (!vmAttached || session.gpuGeneration() != vmGeneration) {
                     vmGeneration = session.gpuGeneration();
+                    assets.reset();
+                    shell.clearGpuAssets();
                     vm.resetForNewPlace();
                     vm.attachWorld(session.world());
                     playerScriptsInstalled = false;
@@ -848,9 +1156,11 @@ void android_main(android_app* app) {
             bool entryShown = session.state() == rove::PlayerSession::State::Idle ||
                               session.state() == rove::PlayerSession::State::Failed;
             shell.drawFrame(session, camera, entryShown ? &entry : nullptr,
-                          session.state() == rove::PlayerSession::State::Playing ? &gui : nullptr);
+                          session.state() == rove::PlayerSession::State::Playing ? &gui : nullptr,
+                          &assets);
         }
     }
+    assets.reset();
     session.leave();
     shell.teardown();
     LOGI("roveplayer android_main exit");

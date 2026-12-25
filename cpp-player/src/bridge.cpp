@@ -7,8 +7,25 @@ namespace rove {
 // with weak-symbol bindings to librove_bridge when it is linked in.
 __attribute__((weak)) BridgeApi nativeBridgeApi() { return BridgeApi{}; }
 
+bool RoveBridgeTransport::fetchAssetBytes(uint64_t assetId, std::optional<uint64_t> version,
+                                          uint64_t placeId, std::vector<uint8_t>& out) {
+    std::lock_guard<std::recursive_mutex> lk(fetchMutex_);
+    if (!handle_ || !api_.complete() || !api_.fetchAsset || !api_.freeAssetBytes || assetId == 0) return false;
+    uint8_t* ptr = nullptr;
+    uint64_t len = 0;
+    int rc = api_.fetchAsset(handle_, assetId, version.value_or(0), placeId, &ptr, &len);
+    if (rc != 1 || !ptr) {
+        if (ptr) api_.freeAssetBytes(ptr, len);
+        return false;
+    }
+    out.assign(ptr, ptr + len);
+    api_.freeAssetBytes(ptr, len);
+    return true;
+}
+
 bool RoveBridgeTransport::connect(const JoinTarget& target, const std::string& cookieRef,
                                   std::string& error) {
+    std::lock_guard<std::recursive_mutex> lk(fetchMutex_);
     if (!api_.complete()) {
         error = "rove bridge not linked in this build (librove_bridge missing)";
         return false;
@@ -94,6 +111,7 @@ bool RoveBridgeTransport::queueHumanoidState(const std::string& humanoidWireId,
 }
 
 void RoveBridgeTransport::disconnect() {
+    std::lock_guard<std::recursive_mutex> lk(fetchMutex_);
     if (handle_ && api_.complete()) {
         api_.requestStop(handle_);
         api_.destroy(handle_);

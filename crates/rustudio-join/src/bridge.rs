@@ -12,9 +12,10 @@
 //! down, and calls `rove_bridge_join` again with `is_teleport = 1`, a fresh
 //! ticket being obtained inside `start_live_teleport` exactly as in v9.
 //!
-//! Secrets: the cookie is handed in once per join, moved into the `FnOnce`
-//! the join worker calls on its own thread, and never stored on this
-//! struct, logged, or returned. A reserved-server code from a redirect is
+//! Secrets: the cookie is handed in once per join, moved into the join
+//! worker, and never logged or returned. For asset fetches the bridge also
+//! keeps one memory-only copy behind a mutex solely to build the account
+//! session lazily (cleared on destroy); it is never stored on disk. A reserved-server code from a redirect is
 //! returned as a freshly allocated C string the caller frees with
 //! `rove_bridge_free_string`; it is never logged here.
 
@@ -23,12 +24,19 @@ use crate::live_world::LiveWorld;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::ptr;
+use std::sync::{Arc, Mutex};
 
 /// One live join, as `LiveJoin` in the v9 player holds it: the worker
 /// handle plus the world handover it publishes replication/redirects into.
+struct FetchState {
+    session: Option<rustudio_account::Session>,
+}
 struct RoveBridge {
     join: Option<crate::join::Join>,
     live: Option<LiveWorld>,
+    cookie: Option<String>,
+    fetch_gate: Arc<Mutex<()>>,
+    fetch_state: Arc<Mutex<FetchState>>,
 }
 
 fn cstr_owned(ptr: *const c_char) -> Result<Option<String>, ()> {
@@ -50,7 +58,13 @@ pub extern "C" fn rove_bridge_version() -> *const c_char {
 /// Create an empty bridge. Returns null only if allocation fails.
 #[no_mangle]
 pub extern "C" fn rove_bridge_create() -> *mut RoveBridge {
-    Box::into_raw(Box::new(RoveBridge { join: None, live: None }))
+    Box::into_raw(Box::new(RoveBridge {
+        join: None,
+        live: None,
+        cookie: None,
+        fetch_gate: Arc::new(Mutex::new(())),
+        fetch_state: Arc::new(Mutex::new(FetchState { session: None })),
+    }))
 }
 
 /// Destroy a bridge: ask the session to stop, then drop worker + world.
@@ -61,6 +75,8 @@ pub extern "C" fn rove_bridge_destroy(handle: *mut RoveBridge) {
     }
     // SAFETY: handle came from rove_bridge_create and is destroyed once.
     let bridge = unsafe { Box::from_raw(handle) };
+    // Wait out any in-flight asset fetch before dropping the session.
+    let _gate = bridge.fetch_gate.lock();
     if let Some(live) = bridge.live.as_ref() {
         live.request_stop();
     }
@@ -112,6 +128,7 @@ pub extern "C" fn rove_bridge_join(
     if bridge.join.as_ref().is_some_and(|j| j.running()) {
         return -3;
     }
+    bridge.cookie = cookie.clone();
     let live = LiveWorld::new();
     let cookie_source = move || cookie.clone();
     bridge.join = Some(if is_teleport != 0 {
@@ -325,6 +342,91 @@ pub extern "C" fn rove_bridge_take_chunk_json(
     match serde_json::to_string(&doc) {
         Ok(text) => CString::new(text).map_or(ptr::null_mut(), |c| c.into_raw()),
         Err(_) => ptr::null_mut(),
+    }
+}
+
+
+/// Download one asset (mesh/texture bytes) for the C++ AssetCache.
+/// Authenticated through the same account session path the join uses
+/// (`set_place_context` + `download_asset_typed`), falling back to the
+/// anonymous public delivery for unversioned public assets only.
+/// `version == 0` means none. Returns 1 ok (buffer via out_ptr/out_len,
+/// freed with rove_bridge_free_asset_bytes), -1 null handle/out,
+/// -2 asset id 0, -3 no usable session, -4 download failed.
+#[no_mangle]
+pub extern "C" fn rove_bridge_fetch_asset(
+    handle: *mut RoveBridge,
+    asset_id: u64,
+    version: u64,
+    place_id: u64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut u64,
+) -> c_int {
+    if handle.is_null() || out_ptr.is_null() || out_len.is_null() {
+        return -1;
+    }
+    if asset_id == 0 {
+        return -2;
+    }
+    // SAFETY: handle came from rove_bridge_create and destroy() waits on
+    // fetch_gate, which the C++ side also holds around this call.
+    let bridge = unsafe { &*handle };
+    let _gate = bridge.fetch_gate.lock();
+    let version = if version == 0 { None } else { Some(version) };
+    rustudio_account::session::set_place_context(place_id);
+    let downloader = {
+        let mut state = bridge.fetch_state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.session.is_none() {
+            let cookie = match bridge.cookie.as_deref().and_then(rustudio_account::Cookie::new) {
+                Some(c) => c,
+                None => return -3,
+            };
+            match rustudio_account::Session::validate(cookie) {
+                Ok(session) => state.session = Some(session),
+                Err(_) => return -3,
+            }
+        }
+        state.session.as_ref().map(|s| s.downloader())
+    };
+    let downloader = match downloader {
+        Some(d) => d,
+        None => return -3,
+    };
+    let bytes = downloader
+        .download_asset_typed(asset_id, version)
+        .or_else(|_| {
+            if version.is_none() {
+                rustudio_account::api::public_asset_typed(asset_id)
+            } else {
+                downloader.download_asset_typed(asset_id, version)
+            }
+        });
+    let mut bytes = match bytes {
+        Ok(b) => b,
+        Err(_) => return -4,
+    };
+    if bytes.is_empty() {
+        return -4;
+    }
+    let len = bytes.len() as u64;
+    let ptr = bytes.as_mut_ptr();
+    std::mem::forget(bytes);
+    unsafe {
+        *out_ptr = ptr;
+        *out_len = len;
+    }
+    1
+}
+
+/// Free a buffer returned by rove_bridge_fetch_asset.
+#[no_mangle]
+pub extern "C" fn rove_bridge_free_asset_bytes(ptr: *mut u8, len: u64) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: ptr/len came from a Vec<u8> leaked by rove_bridge_fetch_asset.
+    unsafe {
+        drop(Vec::from_raw_parts(ptr, len as usize, len as usize));
     }
 }
 

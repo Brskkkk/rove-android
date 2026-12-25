@@ -10,6 +10,7 @@
 #include "roveplayer/transport.hpp"
 #include <cstdint>
 #include <functional>
+#include <mutex>
 
 namespace rove {
 // The C ABI surface (all optional in host tests, which inject a fake).
@@ -30,6 +31,10 @@ struct BridgeApi {
     std::function<int(void*, uint64_t, const float*, const double*, const double*, int, int)> setCharacterPose;
     std::function<void(void*)> clearCharacterPose;
     std::function<int(void*, const char*, const char*, uint32_t)> queueHumanoidState;
+    // Optional (asset slice): authenticated asset download over the same
+    // session. 1 = ok, out buffer freed via freeAssetBytes.
+    std::function<int(void*, uint64_t, uint64_t, uint64_t, uint8_t**, uint64_t*)> fetchAsset;
+    std::function<void(uint8_t*, uint64_t)> freeAssetBytes;
     bool complete() const {
         return create && join && running && takeRedirect && freeString && requestStop && destroy;
     }
@@ -49,6 +54,8 @@ public:
     void clearCharacterPose() override;
     bool queueHumanoidState(const std::string& humanoidWireId,
                             const std::string& rootWireId, uint32_t state) override;
+    bool fetchAssetBytes(uint64_t assetId, std::optional<uint64_t> version,
+                         uint64_t placeId, std::vector<uint8_t>& out) override;
     std::optional<uint64_t> poseRootKey(InstanceId id) const override { return converter_.poseRootKey(id); }
     std::optional<std::string> wireIdFor(InstanceId id) const override { return converter_.wireIdFor(id); }
     void disconnect() override;
@@ -60,5 +67,8 @@ private:
     void* handle_ = nullptr;
     uint64_t lastPlace_ = 0;
     ReplicationJsonConverter converter_;
+    // Held across a whole fetch and around connect/disconnect so the
+    // asset worker thread can never call into a destroyed bridge handle.
+    std::recursive_mutex fetchMutex_;
 };
 } // namespace rove
