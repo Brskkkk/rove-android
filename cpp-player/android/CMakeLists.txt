@@ -21,13 +21,27 @@ message(STATUS "Using ANDROID_NDK=${ANDROID_NDK}")
 add_library(native_app_glue STATIC
   native_app_glue/android_native_app_glue.c)
 target_include_directories(native_app_glue PUBLIC native_app_glue)
+# Vendored C++ Luau (repo-relative rove/vendor/luau, MIT): the native
+# VM compiled into the player (m8a). Globbed because the vendor tree is
+# upstream-managed; configure-time listing is stable for a checkout.
+file(GLOB LUAU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../../rove/vendor/luau/*/src/*.cpp")
+add_library(luau_vendor OBJECT ${LUAU_SOURCES})
+foreach(_luau_inc VM Compiler Ast Common Bytecode Config)
+  target_include_directories(luau_vendor PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../rove/vendor/luau/${_luau_inc}/include")
+endforeach()
+# Upstream vendor code: warnings inhibited (it does not survive -Werror).
+target_compile_options(luau_vendor PRIVATE -w)
 add_library(roveplayer SHARED
   ../src/place_id.cpp ../src/instance.cpp ../src/replication.cpp
   ../src/join_target.cpp ../src/camera.cpp ../src/gui.cpp ../src/input.cpp
   ../src/render_list.cpp ../src/bridge.cpp ../src/session.cpp
   ../src/json.cpp ../src/replication_json.cpp ../src/place_entry.cpp
-  bridge_native.cpp main_android.cpp)
+  bridge_native.cpp main_android.cpp
+  $<TARGET_OBJECTS:luau_vendor>)
 target_include_directories(roveplayer PRIVATE ../include)
+foreach(_luau_inc VM Compiler Ast Common Bytecode Config)
+  target_include_directories(roveplayer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../rove/vendor/luau/${_luau_inc}/include")
+endforeach()
 target_compile_options(roveplayer PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(roveplayer native_app_glue android log vulkan)
 # Rove bridge (existing Rust networking as-is): CI builds

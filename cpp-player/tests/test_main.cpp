@@ -15,6 +15,7 @@
 #include "roveplayer/replication_json.hpp"
 #include "roveplayer/session.hpp"
 #include "roveplayer/vm.hpp"
+#include "roveplayer/luau_vm.hpp"
 #include <cmath>
 #include <cstdio>
 #include <deque>
@@ -621,12 +622,53 @@ static void testPlaceEntry() {
     CHECK(near(o.m[12], -1.0) && near(o.m[13], 1.0));
 }
 
+
+static void testLuauVm() {
+    NativeLuauVm vm;
+    CHECK(vm.linked());
+    std::string err;
+    double v = 0;
+    CHECK(vm.runChunkNumber("return 6 * 7", v, err) && near(v, 42));
+    // Datatype bindings: Vector3 / Color3 / CFrame fields and math.
+    CHECK(vm.runChunkNumber(
+        "local v = Vector3.new(1, 2, 3)\n"
+        "local c = Color3.new(0.5, 0.25, 1)\n"
+        "local f = CFrame.new(10, 5, 0)\n"
+        "return v.Y + c.B + f.Position.X", v, err) && near(v, 13));
+    CHECK(vm.runChunkNumber(
+        "local a = Vector3.new(1, 2, 3) + Vector3.new(10, 20, 30)\nreturn a.Z", v, err)
+        && near(v, 33));
+    CHECK(vm.runChunkNumber("return Vector3.new(3, 4, 0).Magnitude", v, err) && near(v, 5));
+    CHECK(vm.runChunkNumber("return (2 * Vector3.new(1, 1, 1)).X", v, err) && near(v, 2));
+    CHECK(vm.runChunkNumber(
+        "return typeof(Vector3.new(0,0,0)) == 'Vector3' and 7 or 0", v, err) && near(v, 7));
+    CHECK(vm.runChunkNumber(
+        "local c = CFrame.new(1, 2, 3) return c.Position.Y + c.Z", v, err) && near(v, 5));
+    // print capture (no stdout in the client path).
+    vm.clearOutput();
+    CHECK(vm.runChunk("print('hello', 42)", err));
+    CHECK(vm.output().find("hello") != std::string::npos);
+    CHECK(vm.output().find("42") != std::string::npos);
+    CHECK(vm.runChunk("warn('careful')", err));
+    CHECK(vm.output().find("warn:") != std::string::npos);
+    // Honest failures: syntax error, bad constructor args, non-number return.
+    CHECK(!vm.runChunk("local x = = 1", err) && !err.empty());
+    CHECK(vm.runChunkNumber("return Vector3.new().X", v, err) && near(v, 0));  // Roblox: no-arg = zero
+    CHECK(!vm.runChunk("Vector3.new(1, 2)", err) && !err.empty());
+    CHECK(!vm.runChunkNumber("return 'nope'", v, err) && !err.empty());
+    CHECK(!vm.runChunk("error('boom')", err) && err.find("boom") != std::string::npos);
+    // NullVm stays the honest fallback (existing stub contract).
+    NullVm nullVm;
+    CHECK(!nullVm.linked());
+    CHECK(!nullVm.runChunk("return 1", err));
+}
+
 int main() {
     testPlaceId(); testWorld(); testReplication(); testJoinTarget();
     testCamera(); testGuiAndInput(); testRenderList(); testHonestStubs();
     testBridgeAndTeleport(); testBridgeTransportFakeApi();
     testReplicationJson(); testBridgeChunkPoll();
-    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi(); testPlaceEntry();
+    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi(); testPlaceEntry(); testLuauVm();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

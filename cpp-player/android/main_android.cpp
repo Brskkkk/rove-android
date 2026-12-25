@@ -602,7 +602,7 @@ static int32_t handleInput(android_app* app, AInputEvent* event) {
     };
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
         if (!entryActive) return 0;
-        if (AKeyEvent_getAction(event) != AKEY_ACTION_DOWN) return 1;
+        if (AKeyEvent_getAction(event) != AKEY_EVENT_ACTION_DOWN) return 1;
         int32_t kc = AKeyEvent_getKeyCode(event);
         rove::EntryKey key;
         if (kc >= AKEYCODE_0 && kc <= AKEYCODE_9) {
