@@ -61,9 +61,26 @@ jobs:
             NDK="$(find "$ANDROID_SDK_ROOT/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort | tail -1)"
           fi
           echo "NDK: $NDK"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android-clang"
-          export CC_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android-clang"
-          export AR_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          # NDK clang wrappers carry an API-level suffix
+          # (aarch64-linux-android26-clang); the bare
+          # aarch64-linux-android-clang name does not exist (run8 failure).
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANG=""
+          for cand in "$BIN/aarch64-linux-android26-clang" "$BIN/aarch64-linux-android-clang"; do
+            if [ -x "$cand" ]; then CLANG="$cand"; break; fi
+          done
+          if [ -z "$CLANG" ]; then
+            CLANG="$(find "$BIN" -maxdepth 1 -name 'aarch64-linux-android*-clang' -type f -print -quit)"
+          fi
+          echo "NDK clang: $CLANG"
+          test -n "$CLANG"
+          test -x "$CLANG"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
+          export CC_aarch64_linux_android="$CLANG"
+          if [ -x "${CLANG}++" ]; then
+            export CXX_aarch64_linux_android="${CLANG}++"
+          fi
+          export AR_aarch64_linux_android="$BIN/llvm-ar"
           # SONAME librove_bridge.so so the C++ lib's DT_NEEDED matches the
           # file we stage into the app; filename alone does not set NEEDED.
           export RUSTFLAGS="-C link-arg=-Wl,-soname,librove_bridge.so"
