@@ -71,6 +71,12 @@ live = ["transport", "dep:ureq"]
 # (bridge.rs). Networking stays here, as-is; nothing is reimplemented.
 bridge = ["live", "dep:rustudio-account"]
 
+# Account session for asset fetch (bridge.rs): cookie validate +
+# typed asset download. Optional, only via the bridge feature.
+[dependencies.rustudio-account]
+path = "../rustudio-account"
+optional = true
+
 [dependencies.ureq]
 # The same client rustudio-account uses, with default TLS.
 version = "3.5"
