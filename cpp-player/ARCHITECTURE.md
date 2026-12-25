@@ -223,3 +223,60 @@ is CI run8 on this commit. No APK packaged (delivery gate), no FPS claim.
   this commit. Host verification: `make -C cpp-player clean test`
   267 passed, 0 failed (234 + 33 m8c). Android compile/link proof is CI
   on this commit. No APK packaged (delivery gate), no device proof yet.
+
+## m9/m10 PlayerModule + Android shell wiring (cpp-player-m2, on top of 118d2a5)
+
+- m9 Luau surface: the loader segfault was string-bearing userdata
+  (`EnumItem`, `EnumCategory`, `RBXScriptSignal`) assigned into
+  uninitialized `lua_newuserdata` memory — fixed with placement-new plus
+  `__gc` destructors (ASan had masked it with zeroed allocations). Added a
+  require-cycle guard, `BindableEvent.Event` / `BindableEvent:Fire(...)`
+  forwarding arguments, and the PlayerModule load surface (extra
+  UIS/RunService/GuiService/Players signals, `VREnabled`, touch/keyboard/
+  gamepad booleans, `TouchControlsEnabled`, `AvatarGestures`,
+  `VRService:GetUserCFrameEnabled()` = false).
+- m10 CFrame/Vector completeness + loader blockers: full CFrame forms
+  (`new(Vector3)`, 12-number rotation matrices, `fromOrientation`,
+  `fromEulerAngles*`/`Angles`, `ToEulerAnglesYXZ`, `lookAt`/`lookAlong`,
+  `fromMatrix`, `Rotation` field, `LookVector`/`RightVector`/`UpVector`/
+  `ZVector`, `.p`/`Position`, `PointToWorldSpace`/`PointToObjectSpace`,
+  `GetComponents`), plus `Ray`, `RaycastParams`, `OverlapParams` and
+  `TweenInfo` datatype bindings (placement-new + `__gc`, `__newindex`
+  fields, `AddToFilter`/`RemoveFromFilter`) that PlayerModule touches at
+  load. `PlayerScriptsLoader` now runs clean in the host repro
+  (`installPlayerModuleScripts` + `runWorldScripts`), including a
+  replicated-style Workspace `Camera` / `CurrentCamera` `$ref`.
+  Workspace raycast entry points (`Raycast`, `FindPartOnRay*`,
+  `GetPartBoundsInBox`) are handled in the instance bridge.
+- Android shell wiring (`main_android.cpp`, Vulkan-only unchanged):
+  `MainCtx` carries `NativeLuauVm*` (declared after `PlayerSession` so it
+  is destroyed first). On first Playing frame or `gpuGeneration()` change
+  the VM resets for the new place and attaches the world; while the
+  DataModel exists it refreshes globals, retries
+  `installPlayerModuleScripts()` until installed, runs world scripts
+  (errors logged once), rebuilds GUI from the world per frame
+  (`GuiScreen::rebuildFromWorld` + `layout()`), then steps the VM before
+  `CharacterController::step()` so a ControlModule-set
+  `Humanoid.MoveDirection` is consumed the same frame. VM output drains
+  to logcat and clears. Non-Playing clears GUI roots and VM attach state.
+  Touch is all-pointer (DOWN/POINTER_DOWN/MOVE/POINTER_UP/UP/CANCEL via
+  action index + `AMotionEvent_getPointerCount`); a GUI-first Down that
+  consumes in the InputRouter fires `Activated` + `MouseButton1Click`
+  into Luau. `VkShell::drawFrame` now takes the `GuiScreen` and draws
+  non-ScreenGui elements as ortho quads after world cubes (background
+  alpha from `bgTransparency`, bitmap text centered). `player_scripts.cpp`
+  added to the Android CMake target.
+- NDK signature review (this pass): `AMotionEvent_getPointerCount`
+  returns `size_t`, `AMotionEvent_getPointerId/X/Y` take
+  `(event, size_t)`, `AMotionEvent_getAction` returns `int32_t` — the
+  shell casts accordingly. `main_android.cpp`/`bridge_native.cpp`
+  syntax-checked locally with `-Werror` against stub Android headers
+  extended with the pointer-count API; the real arm64 compile/link is CI
+  on this commit. CI Vulkan-only proofs are unchanged: NEEDED must carry
+  `libvulkan.so` + `librove_bridge.so`, no GLES/EGL, no undefined
+  `rove_bridge_*` in the player lib.
+- Host verification: `make -C cpp-player clean test` 324 passed,
+  0 failed (267 m8c + m9/m10 CFrame/Vector/PlayerModule-loader checks).
+  Still nothing device- or server-tested from the C++ shell; no FPS
+  claim. Remaining after CI: meshes/textures beyond sized cubes.
+  No APK packaged (delivery gate: first APK is the finished client).

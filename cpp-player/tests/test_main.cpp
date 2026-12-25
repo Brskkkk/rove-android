@@ -17,6 +17,7 @@
 #include "roveplayer/session.hpp"
 #include "roveplayer/vm.hpp"
 #include "roveplayer/luau_vm.hpp"
+#include "roveplayer/player_scripts.hpp"
 #include <cmath>
 #include <cstdio>
 #include <deque>
@@ -814,12 +815,180 @@ static void testCharacterController() {
     st = nullptr;
 }
 
+static void testUDim2WireAndGuiBuilder() {
+    // $udim2 nested {$udim:[scale,offset]}, {x,y} named, $vector2 anchor.
+    ReplicationJsonConverter conv;
+    Batch batch;
+    std::string err;
+    const char* chunk = R"JSON({"actions":[
+      {"kind":"create","id":"2:1","node":{"id":"2:1","class_name":"DataModel","name":"Place","parent":null}},
+      {"kind":"create","id":"2:2","node":{"id":"2:2","class_name":"Players","name":"Players","parent":"2:1","properties":{"LocalPlayer":{"$ref":"2:3"}}}},
+      {"kind":"create","id":"2:3","node":{"id":"2:3","class_name":"Player","name":"P1","parent":"2:2"}},
+      {"kind":"create","id":"2:4","node":{"id":"2:4","class_name":"PlayerGui","name":"PlayerGui","parent":"2:3"}},
+      {"kind":"create","id":"2:5","node":{"id":"2:5","class_name":"ScreenGui","name":"Gui","parent":"2:4",
+        "properties":{"IgnoreGuiInset":true}}},
+      {"kind":"create","id":"2:6","node":{"id":"2:6","class_name":"TextButton","name":"ShopButton","parent":"2:5",
+        "properties":{
+          "Position":{"$udim2":[{"$udim":[0.5,0]},{"$udim":[0.5,0]}]},
+          "Size":{"$udim2":{"x":{"scale":0,"offset":120},"y":{"$udim":[0,40]}}},
+          "AnchorPoint":{"$vector2":[0.5,0.5]},
+          "Text":"Shop","BackgroundColor3":{"$color3":[0.1,0.2,0.3]}}}}
+    ],"completed":true})JSON";
+    CHECK(conv.convertChunk(chunk, batch, err));
+    World w;
+    ReplicationApplier applier(w);
+    CHECK(applier.applyBatch(batch));
+    InstanceId btn = conv.mappedId("2:6");
+    const Value* pos = w.getProperty(btn, "Position");
+    CHECK(pos && pos->as<UDim2Value>() && near(pos->as<UDim2Value>()->x.scale, 0.5));
+    const Value* sz = w.getProperty(btn, "Size");
+    CHECK(sz && sz->as<UDim2Value>() && near(sz->as<UDim2Value>()->x.offset, 120.0) &&
+          near(sz->as<UDim2Value>()->y.offset, 40.0));
+    const Value* ap = w.getProperty(btn, "AnchorPoint");
+    CHECK(ap && ap->as<Vector2Value>() && near(ap->as<Vector2Value>()->x, 0.5));
+    CHECK(conv.stats().unconvertedValues == 0);
+    // Gui builder: IgnoreGuiInset root is NOT started below the top bar,
+    // the centered 120x40 button is hit at viewport center.
+    GuiScreen gui;
+    gui.viewport = {0, 0, 800, 450};
+    CHECK(gui.rebuildFromWorld(w));
+    gui.layout();
+    const GuiElement* hit = gui.hitTest(400, 225);
+    CHECK(hit && hit->id == btn && hit->text == "Shop");
+    CHECK(gui.hitTest(10, 10) == nullptr);
+    std::vector<const GuiElement*> drawEls;
+    gui.collectDrawElements(drawEls);
+    CHECK(drawEls.size() >= 2);  // ScreenGui root + button
+}
+
+static void testLuauSignalsScriptsMultiTouch() {
+    World w;
+    InstanceId dm = w.create("DataModel", "Place");
+    InstanceId playersSvc = w.create("Players", "Players", dm);
+    InstanceId player = w.create("Player", "P1", playersSvc);
+    InstanceId pg = w.create("PlayerGui", "PlayerGui", player);
+    InstanceId sg = w.create("ScreenGui", "Gui", pg);
+    InstanceId btn = w.create("TextButton", "Buy", sg);
+    w.setProperty(btn, "Text", Value(std::string("Buy")));
+    // ModuleScript + LocalScript sources for require/runWorldScripts.
+    InstanceId mod = w.create("ModuleScript", "Counter", pg);
+    w.setProperty(mod, "Source", Value(std::string("local M = {n = 0}\nfunction M.inc() M.n = M.n + 1 end\nreturn M")));
+    InstanceId ls = w.create("LocalScript", "Boot", pg);
+    w.setProperty(ls, "Source", Value(std::string(
+        "local m = require(script.Parent.Counter)\n"
+        "m.inc()\n"
+        "script.Parent.Gui.Buy.Activated:Connect(function(input)\n"
+        "  script.Parent.Gui.Buy.Text = 'clicked ' .. tostring(input.Position.X)\n"
+        "end)\n"
+        "local c2 = script.Parent.Gui.Buy.MouseButton1Click:Connect(function() end)\n"
+        "c2:Disconnect()\n")));
+    NativeLuauVm vm;
+    vm.attachWorld(w);
+    std::string err;
+    double v = 0;
+    // UDim2/Vector2/Enum bindings.
+    CHECK(vm.runChunkNumber("return UDim2.new(0.5, 10, 0, 20).X.Offset", v, err) && near(v, 10));
+    CHECK(vm.runChunkNumber("return UDim2.fromScale(1, 0.5).Y.Scale", v, err) && near(v, 0.5));
+    CHECK(vm.runChunkNumber("return Vector2.new(3, 4).Magnitude", v, err) && near(v, 5));
+    CHECK(vm.runChunkNumber(
+        "return Enum.UserInputType.Touch == Enum.UserInputType.Touch and Enum.UserInputType.Touch.Name == 'Touch' and 1 or 0",
+        v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber(
+        "return Enum.ContextActionResult.Pass ~= Enum.ContextActionResult.Sink and 1 or 0", v, err) && near(v, 1));
+    // GetService synthesis and its signals + Instance.new.
+    CHECK(vm.runChunkNumber(
+        "local u = game:GetService('UserInputService')\nreturn u.ClassName == 'UserInputService' and 1 or 0", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber(
+        "local f = Instance.new('Frame', workspace)\nreturn f:IsA('GuiObject') and f.Parent == workspace and 1 or 0", v, err) && near(v, 1));
+    // Script runner: require(ModuleScript) + Activated:Connect wiring.
+    CHECK(vm.runWorldScripts(err));
+    CHECK(vm.runWorldScripts(err));  // second call: nothing reruns
+    vm.fireActivated(btn, 123, 45);
+    const Value* txt = w.getProperty(btn, "Text");
+    CHECK(txt && txt->as<std::string>() && *txt->as<std::string>() == "clicked 123");
+    // require returns the same cached table (n survives).
+    CHECK(vm.runChunkNumber(
+        "local m = require(game.Players.P1.PlayerGui.Counter)\nreturn m.n", v, err) && near(v, 1));
+    // Multi-touch: joystick (left) and look (right) held simultaneously;
+    // a second left Down falls through instead of stealing the stick.
+    OrbitCamera cam;
+    GuiScreen emptyGui;
+    emptyGui.viewport = {0, 0, 800, 450};
+    InputRouter router(cam, &emptyGui, 800, 450);
+    router.onTouch(TouchEvent{TouchEvent::Type::Down, 1, 100, 300});
+    CHECK(router.joystickActive && !router.looking);
+    router.onTouch(TouchEvent{TouchEvent::Type::Down, 2, 120, 320});  // left again: look fallback
+    CHECK(router.joystickActive && router.looking);
+    router.onTouch(TouchEvent{TouchEvent::Type::Move, 1, 100, 240});  // stick up
+    Vec3 dir = router.moveDirection();
+    CHECK(dir.length() > 0.5);
+    router.onTouch(TouchEvent{TouchEvent::Type::Move, 2, 700, 300});  // look drag still works
+    CHECK(router.cameraDragSamples >= 1);
+    router.onTouch(TouchEvent{TouchEvent::Type::Up, 1, 100, 240});
+    CHECK(!router.joystickActive && router.looking);
+    router.onTouch(TouchEvent{TouchEvent::Type::Up, 2, 700, 300});
+    CHECK(!router.looking);
+}
+
+static void testCFrameVectorAndPlayerModule() {
+    NativeLuauVm vm;
+    std::string err;
+    double v = 0;
+    CHECK(vm.runChunkNumber("local a = Vector3.new(1,2,3) * Vector3.new(2,3,4)\nreturn a.X + a.Y + a.Z", v, err) && near(v, 20));
+    CHECK(vm.runChunkNumber("local a = Vector3.new(2,6,12) / Vector3.new(2,3,4)\nreturn a.X + a.Y + a.Z", v, err) && near(v, 6));
+    CHECK(vm.runChunkNumber("local a = Vector3.new(2,6,12) / 2\nreturn a.X + a.Y + a.Z", v, err) && near(v, 10));
+    CHECK(vm.runChunkNumber("return Vector3.new(1,2,3):Dot(Vector3.new(4,5,6))", v, err) && near(v, 32));
+    CHECK(vm.runChunkNumber("local c = Vector3.new(1,0,0):Cross(Vector3.new(0,1,0))\nreturn c.X + c.Y + c.Z", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber("local c = Vector3.new(0,0,0):Lerp(Vector3.new(10,20,30), 0.5)\nreturn c.X + c.Y + c.Z", v, err) && near(v, 30));
+    CHECK(vm.runChunkNumber("return Vector3.zero.X + Vector3.one.Y + Vector3.xAxis.Z + Vector3.yAxis.Y + Vector3.zAxis.Z", v, err) && near(v, 3));
+    CHECK(vm.runChunkNumber("local a = Vector3.FromAxis(Enum.Axis.Y)\nlocal b = Vector3.fromNormalId(Enum.NormalId.Left)\nreturn a.Y + b.X", v, err) && near(v, 0));
+    CHECK(vm.runChunkNumber("local m = Vector3.min(Vector3.new(1,5,3), Vector3.new(4,2,0))\nlocal n = Vector3.max(Vector3.new(1,5,3), Vector3.new(4,2,0))\nreturn m.X + m.Y + m.Z + n.X + n.Y + n.Z", v, err) && near(v, 1 + 2 + 0 + 4 + 5 + 3));
+    CHECK(vm.runChunkNumber("local c = CFrame.new(Vector3.new(1,2,3))\nreturn c.Position.X + c.p.Y + c.Z", v, err) && near(v, 6));
+    CHECK(vm.runChunkNumber("local c = CFrame.new(Vector3.new(0,0,0), Vector3.new(0,0,-5))\nreturn c.LookVector.Z", v, err) && near(v, -1));
+    CHECK(vm.runChunkNumber("local c = CFrame.new(1,2,3, 0,0,0,1)\nreturn c.Position.X + c.LookVector.Z + c.RightVector.X", v, err) && near(v, 1 - 1 + 1));
+    CHECK(vm.runChunkNumber("local c = CFrame.new(1,2,3, 1,0,0, 0,1,0, 0,0,1)\nreturn c.Position.Y + c.RightVector.X + c.UpVector.Y + c.ZVector.Z", v, err) && near(v, 2 + 1 + 1 + 1));
+    CHECK(vm.runChunkNumber("return CFrame.Angles(0.3,0.5,0.7):FuzzyEq(CFrame.fromEulerAnglesXYZ(0.3,0.5,0.7)) and CFrame.fromEulerAngles(0.3,0.5,0.7):FuzzyEq(CFrame.fromEulerAnglesXYZ(0.3,0.5,0.7)) and 1 or 0", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber("local x,y,z = CFrame.fromEulerAnglesYXZ(0.3,0.5,0.7):ToEulerAnglesYXZ()\nreturn (math.abs(x-0.3)<1e-4 and math.abs(y-0.5)<1e-4 and math.abs(z-0.7)<1e-4) and 1 or 0", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber("local a = CFrame.fromOrientation(0.3,0.5,0.7)\nlocal b = CFrame.fromEulerAnglesYXZ(0.3,0.5,0.7)\nreturn a:FuzzyEq(b) and 1 or 0", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber("local t = {CFrame.lookAt(Vector3.zero, Vector3.new(0,-1,0)):GetComponents()}\nlocal want = {0,1,0,0,0,1,1,0,0}\nlocal ok = true\nfor i=1,9 do if math.abs(t[i+3]-want[i])>1e-4 then ok=false end end\nreturn ok and 1 or 0", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber("local c = CFrame.lookAlong(Vector3.new(1,2,3), Vector3.new(0,0,-5))\nreturn c.Position.X + c.Position.Y + c.Position.Z + c.LookVector.Z", v, err) && near(v, 5));
+    CHECK(vm.runChunkNumber("local c = CFrame.new(1,0,0) * CFrame.new(0,2,0)\nreturn c.Position.X + c.Position.Y + c.Position.Z", v, err) && near(v, 3));
+    CHECK(vm.runChunkNumber("local c = CFrame.new(1,2,3) + Vector3.new(10,0,-3)\nreturn c.Position.X + c.Position.Z", v, err) && near(v, 11));
+    CHECK(vm.runChunkNumber("local cf = CFrame.fromEulerAnglesXYZ(0.2,-0.4,0.9) + Vector3.new(3,4,5)\nreturn (cf * cf:Inverse()):FuzzyEq(CFrame.identity) and 1 or 0", v, err) && near(v, 1));
+    CHECK(vm.runChunkNumber("local c = (CFrame.new(5,5,5)).Rotation\nreturn c.Position.X + c.Position.Y + c.Position.Z", v, err) && near(v, 0));
+    CHECK(vm.runChunkNumber("local c = CFrame.new(1,2,3)\nlocal p = c:PointToWorldSpace(Vector3.new(1,1,1))\nlocal q = c:PointToObjectSpace(Vector3.new(2,3,4))\nreturn p.X + p.Y + p.Z + q.X + q.Y + q.Z", v, err) && near(v, 12));
+    CHECK(vm.runChunkNumber("local c = CFrame.fromMatrix(Vector3.new(1,2,3), Vector3.xAxis, Vector3.yAxis)\nreturn c.Position.X + c.ZVector.Z + c.RightVector.X", v, err) && near(v, 3));
+    CHECK(vm.runChunkNumber("return select('#', CFrame.new(1,2,3):GetComponents())", v, err) && near(v, 12));
+    // PlayerModule loader (m10): minimal replicated-style world.
+    World w;
+    InstanceId dm = w.create("DataModel", "Place");
+    InstanceId wsId = w.create("Workspace", "Workspace", dm);
+    InstanceId camId = w.create("Camera", "Camera", wsId);
+    w.setProperty(camId, "CFrame", Value(CFrame::identity({0, 5, 10})));
+    w.setProperty(wsId, "CurrentCamera", Value(RefValue{camId}));
+    InstanceId playersId = w.create("Players", "Players", dm);
+    InstanceId playerId = w.create("Player", "P1", playersId);
+    w.setProperty(playersId, "LocalPlayer", Value(RefValue{playerId}));
+    InstanceId pgId = w.create("PlayerGui", "PlayerGui", playerId);
+    (void)pgId;
+    CHECK(installPlayerModuleScripts(w));
+    CHECK(!installPlayerModuleScripts(w));  // idempotent
+    NativeLuauVm vm2;
+    vm2.attachWorld(w);
+    bool ok = vm2.runWorldScripts(err);
+    if (!ok) std::printf("PlayerModule loader error: %s\n", err.c_str());
+    CHECK(ok);
+    CHECK(vm2.runChunkNumber("return workspace.CurrentCamera ~= nil and 1 or 0", v, err) && near(v, 1));
+    vm2.stepFrame(1.0 / 60.0, 1.0 / 60.0);
+    CHECK(vm2.runChunkNumber("return workspace.CurrentCamera ~= nil and 1 or 0", v, err) && near(v, 1));
+}
+
 int main() {
     testPlaceId(); testWorld(); testReplication(); testJoinTarget();
     testCamera(); testGuiAndInput(); testRenderList(); testHonestStubs();
     testBridgeAndTeleport(); testBridgeTransportFakeApi();
     testReplicationJson(); testBridgeChunkPoll();
-    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi(); testPlaceEntry(); testLuauVm(); testLuauInstanceBridge(); testCharacterController();
+    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi(); testPlaceEntry(); testLuauVm(); testLuauInstanceBridge(); testCharacterController(); testUDim2WireAndGuiBuilder(); testLuauSignalsScriptsMultiTouch(); testCFrameVectorAndPlayerModule();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

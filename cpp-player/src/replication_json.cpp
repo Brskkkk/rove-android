@@ -77,6 +77,47 @@ bool unpackRotation(const std::string& hex, double m[9]) {
     return true;
 }
 
+bool readUDim(const Json& v, UDim& out) {
+    const Json* part = &v;
+    if (v.type == Json::Type::Obj) {
+        if (const Json* u = v.get("$udim")) part = u;
+    }
+    if (part->type == Json::Type::Arr && part->arr.size() == 2 &&
+        part->arr[0].type == Json::Type::Num && part->arr[1].type == Json::Type::Num) {
+        out.scale = part->arr[0].num; out.offset = part->arr[1].num; return true;
+    }
+    if (part->type == Json::Type::Obj) {
+        const Json* sc = part->get("scale"); const Json* off = part->get("offset");
+        if (sc && off && sc->type == Json::Type::Num && off->type == Json::Type::Num) {
+            out.scale = sc->num; out.offset = off->num; return true;
+        }
+    }
+    return false;
+}
+bool readUDim2(const Json& v, UDim2Value& out) {
+    if (v.type == Json::Type::Arr && v.arr.size() == 2) return readUDim(v.arr[0], out.x) && readUDim(v.arr[1], out.y);
+    if (v.type == Json::Type::Obj) {
+        const Json* x = v.get("x"); const Json* y = v.get("y");
+        if (x && y) return readUDim(*x, out.x) && readUDim(*y, out.y);
+    }
+    return false;
+}
+bool readVector2(const Json& v, Vector2Value& out) {
+    const Json* part = &v;
+    if (v.type == Json::Type::Obj) { if (const Json* u = v.get("$vector2")) part = u; }
+    if (part->type == Json::Type::Arr && part->arr.size() == 2 &&
+        part->arr[0].type == Json::Type::Num && part->arr[1].type == Json::Type::Num) {
+        out.x = part->arr[0].num; out.y = part->arr[1].num; return true;
+    }
+    if (part->type == Json::Type::Obj) {
+        const Json* x = part->get("x"); const Json* y = part->get("y");
+        if (x && y && x->type == Json::Type::Num && y->type == Json::Type::Num) {
+            out.x = x->num; out.y = y->num; return true;
+        }
+    }
+    return false;
+}
+
 CFrame frameFromBasis(const double pos[3], const double m[9]) {
     CFrame c;
     c.position = {pos[0], pos[1], pos[2]};
@@ -270,10 +311,21 @@ std::optional<Value> ReplicationJsonConverter::convertValue(const Json& v) {
             // rove sends both as 0..1 float triples; stored as Vec3 until a
             // dedicated Color3 type exists (render_list reads it as color).
             double a[3];
-            if (numArr(&inner, 3, a)) return Value(Vec3{a[0], a[1], a[2]});
+            if (numArr(&inner, 3, a)) {
+                if (key == "$color3uint8" && (a[0] > 1.0 || a[1] > 1.0 || a[2] > 1.0)) {
+                    a[0] /= 255.0; a[1] /= 255.0; a[2] /= 255.0;
+                }
+                return Value(Vec3{a[0], a[1], a[2]});
+            }
         } else if (key == "$vector3") {
             double a[3];
             if (numArr(&inner, 3, a)) return Value(Vec3{a[0], a[1], a[2]});
+        } else if (key == "$udim") {
+            UDim u; if (readUDim(inner, u)) return Value(u);
+        } else if (key == "$udim2") {
+            UDim2Value u; if (readUDim2(inner, u)) return Value(u);
+        } else if (key == "$vector2") {
+            Vector2Value u; if (readVector2(inner, u)) return Value(u);
         } else if (key == "$cframe") {
             CFrame c;
             if (convertCFrame(inner, c)) return Value(c);

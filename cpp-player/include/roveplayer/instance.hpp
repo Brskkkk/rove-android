@@ -42,6 +42,7 @@ public:
     Instance* find(InstanceId id);
     const Instance* find(InstanceId id) const;
     Instance* findChild(InstanceId parent, const std::string& name);
+    const Instance* findChild(InstanceId parent, const std::string& name) const;
     Instance* findDescendant(InstanceId root, const std::string& path); // "A.B.C"
     bool reparent(InstanceId id, InstanceId newParent);
     bool setProperty(InstanceId id, const std::string& key, Value value);

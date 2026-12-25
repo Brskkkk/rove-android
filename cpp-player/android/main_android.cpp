@@ -2,14 +2,17 @@
 // through the device system loader (libvulkan.so): there is deliberately
 // no second graphics path in this app.
 //
-// Milestone m6: a real pipeline (unit cube, depth, push-constant MVP +
-// color) drawing buildRenderList(session.world(), camera) every frame,
-// with the Rove bridge session polled on the frame loop and MotionEvents
-// routed GUI-first -> joystick / look into OrbitCamera. The m8c
+// A real pipeline (unit cube, depth, push-constant MVP + color) draws
+// buildRenderList(session.world(), camera) every frame, with the Rove
+// bridge session polled on the frame loop and MotionEvents (all
+// pointers) routed GUI-first -> joystick / look into OrbitCamera. The
 // character controller binds camera focus to the local character and
-// publishes poses each frame while Playing. Still not wired: Luau core
-// scripts / game-UI Activated dispatch, and mesh/texture assets (every
-// renderable draws as its sized cube for now).
+// publishes poses each frame while Playing. m9/m10 wiring: the native
+// Luau VM runs embedded PlayerModule + replicated game scripts, the
+// GUI is rebuilt from the live world each Playing frame, GUI taps fire
+// Activated/MouseButton1Click into Luau, and GUI elements draw as
+// ortho quads. Still missing: mesh/texture assets (every renderable
+// draws as its sized cube for now).
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
 #include <android/input.h>
@@ -28,6 +31,8 @@
 #include "roveplayer/character.hpp"
 #include "roveplayer/gui.hpp"
 #include "roveplayer/input.hpp"
+#include "roveplayer/luau_vm.hpp"
+#include "roveplayer/player_scripts.hpp"
 #include "roveplayer/place_entry.hpp"
 #include "roveplayer/render_list.hpp"
 #include "roveplayer/session.hpp"
@@ -402,7 +407,7 @@ struct VkShell {
     }
 
     void drawFrame(const rove::PlayerSession& session, const rove::OrbitCamera& camera,
-                       const rove::PlaceEntry* entry) {
+                       const rove::PlaceEntry* entry, const rove::GuiScreen* gui) {
         if (!ready) return;
         uint32_t img = 0;
         VkResult r = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, semA, VK_NULL_HANDLE, &img);
@@ -446,6 +451,59 @@ struct VkShell {
             push.color[3] = clampf(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a));
             vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push), &push);
             vkCmdDraw(cmd, 36, 1, 0, 0);
+        }
+
+        if (gui) {
+            // Live game/Core GUI: non-ScreenGui elements as ortho quads
+            // in draw order, bg alpha from BackgroundTransparency,
+            // bitmap text centered in the element rect. ScreenGui roots
+            // are skipped (they cover the viewport; their children are
+            // the visible elements).
+            std::vector<const rove::GuiElement*> elements;
+            gui->collectDrawElements(elements);
+            rove::Mat4 guiOrtho = rove::orthoMatrix((double)extent.width, (double)extent.height);
+            auto clamp01 = [](double v) { return (float)(v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v)); };
+            auto pushGuiQuad = [&](double cx, double cy, double z, double w, double h,
+                                   float r, float g, float b, float a) {
+                rove::DrawCommand q;
+                q.position = {cx, cy, z};
+                q.size = {w, h, 1.0};
+                Push pc{};
+                pc.mvp = rove::matMul(guiOrtho, rove::modelMatrix(q));
+                pc.color[0] = r; pc.color[1] = g; pc.color[2] = b; pc.color[3] = a;
+                vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push), &pc);
+                vkCmdDraw(cmd, 36, 1, 0, 0);
+            };
+            for (const rove::GuiElement* el : elements) {
+                if (!el || el->className == "ScreenGui") continue;
+                if (el->abs.w <= 0.0 || el->abs.h <= 0.0) continue;
+                double alpha = 1.0 - el->bgTransparency;
+                if (alpha > 0.01) {
+                    pushGuiQuad(el->abs.x + el->abs.w / 2.0, el->abs.y + el->abs.h / 2.0,
+                                -0.4, el->abs.w, el->abs.h,
+                                clamp01(el->bgColor.x), clamp01(el->bgColor.y),
+                                clamp01(el->bgColor.z), clamp01(alpha));
+                }
+                if (!el->text.empty()) {
+                    double charH = el->abs.h * 0.5;
+                    double cell = charH / 5.0;
+                    double adv = cell * 4.0;
+                    double totalW = adv * (double)el->text.size() - cell;
+                    double x0 = el->abs.x + el->abs.w / 2.0 - totalW / 2.0;
+                    double cy = el->abs.y + el->abs.h / 2.0;
+                    for (size_t i = 0; i < el->text.size(); ++i) {
+                        const char* const* rows = glyphFor(el->text[i]);
+                        if (!rows) continue;
+                        for (int rr = 0; rr < 5; ++rr)
+                            for (int cc = 0; cc < 3; ++cc)
+                                if (rows[rr][cc] == '1')
+                                    pushGuiQuad(x0 + (double)i * adv + cc * cell + cell * 0.5,
+                                                cy - charH * 0.5 + rr * cell + cell * 0.5,
+                                                -0.8, cell * 0.82, cell * 0.82,
+                                                1.0f, 1.0f, 1.0f, 1.0f);
+                    }
+                }
+            }
         }
 
         if (entry) {
@@ -564,6 +622,7 @@ struct MainCtx {
     rove::InputRouter* input = nullptr;
     rove::PlaceEntry* entry = nullptr;
     rove::PlayerSession* session = nullptr;
+    rove::NativeLuauVm* vm = nullptr;
     double vw = 0, vh = 0;   // last known viewport, for keypad hit-tests
 };
 
@@ -585,10 +644,11 @@ static void handleCmd(android_app* app, int32_t command) {
     }
 }
 
-// MotionEvents -> InputRouter (GUI tap first, then joystick / look).
-// Pointer index 0 only in this milestone; multi-touch goes with the
-// home/input milestone. The orbit camera rotates from these events and
-// its focus follows the character via CharacterController (m8c).
+// MotionEvents (all pointers) -> InputRouter (GUI tap first, then
+// joystick / look). A Down the router consumed as a GUI tap fires
+// Activated + MouseButton1Click into the Luau VM here. The orbit
+// camera rotates from these events and its focus follows the
+// character via CharacterController (m8c).
 static int32_t handleInput(android_app* app, AInputEvent* event) {
     auto* ctx = (MainCtx*)app->userData;
     if (!ctx) return 0;
@@ -628,12 +688,18 @@ static int32_t handleInput(android_app* app, AInputEvent* event) {
         return 1;
     }
     if (!ctx->input || AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return 0;
-    int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+    int32_t rawAction = AMotionEvent_getAction(event);
+    int32_t action = rawAction & AMOTION_EVENT_ACTION_MASK;
+    size_t pointerCount = (size_t)AMotionEvent_getPointerCount(event);
+    if (pointerCount == 0) pointerCount = 1;
+    int32_t actionIndex = (rawAction & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+                          AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+    if (actionIndex < 0 || (size_t)actionIndex >= pointerCount) actionIndex = 0;
     if (entryActive) {
         // Home entry owns the screen: keypad taps only, no camera routing.
-        if (action == AMOTION_EVENT_ACTION_DOWN) {
-            double x = AMotionEvent_getX(event, 0);
-            double y = AMotionEvent_getY(event, 0);
+        if (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
+            double x = AMotionEvent_getX(event, (size_t)actionIndex);
+            double y = AMotionEvent_getY(event, (size_t)actionIndex);
             auto keys = rove::placeEntryLayout(ctx->vw, ctx->vh);
             const rove::EntryKey* hit = rove::hitPlaceEntryKey(keys, x, y);
             if (hit) {
@@ -643,16 +709,33 @@ static int32_t handleInput(android_app* app, AInputEvent* event) {
         }
         return 1;
     }
-    int32_t pointerId = AMotionEvent_getPointerId(event, 0);
-    double x = AMotionEvent_getX(event, 0);
-    double y = AMotionEvent_getY(event, 0);
-    rove::TouchEvent::Type type = rove::TouchEvent::Type::Move;
-    if (action == AMOTION_EVENT_ACTION_DOWN) type = rove::TouchEvent::Type::Down;
-    else if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL) type = rove::TouchEvent::Type::Up;
-    uint64_t tapsBefore = ctx->input->guiTapCount;
-    ctx->input->onTouch(rove::TouchEvent{type, pointerId, x, y});
-    if (ctx->input->guiTapCount != tapsBefore) {
-        LOGI("gui tap id=%llu", (unsigned long long)ctx->input->lastGuiTap.value_or(0));
+    auto sendTouch = [&](rove::TouchEvent::Type type, size_t idx) {
+        int32_t pointerId = AMotionEvent_getPointerId(event, idx);
+        double x = AMotionEvent_getX(event, idx);
+        double y = AMotionEvent_getY(event, idx);
+        uint64_t tapsBefore = ctx->input->guiTapCount;
+        ctx->input->onTouch(rove::TouchEvent{type, pointerId, x, y});
+        // A GUI-first Down consumed by InputRouter fires the game's
+        // Activated + MouseButton1Click here (game UIs were dead in v9
+        // because taps never reached Luau).
+        if (type == rove::TouchEvent::Type::Down &&
+            ctx->input->guiTapCount != tapsBefore && ctx->input->lastGuiTap && ctx->vm) {
+            rove::InstanceId tapId = (rove::InstanceId)*ctx->input->lastGuiTap;
+            ctx->vm->fireActivated(tapId, x, y);
+            ctx->vm->fireEvent(tapId, "MouseButton1Click", x, y);
+            LOGI("gui tap fired id=%llu", (unsigned long long)tapId);
+        }
+    };
+    if (action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
+        sendTouch(rove::TouchEvent::Type::Down, (size_t)actionIndex);
+    } else if (action == AMOTION_EVENT_ACTION_MOVE) {
+        for (size_t i = 0; i < pointerCount; ++i) sendTouch(rove::TouchEvent::Type::Move, i);
+    } else if (action == AMOTION_EVENT_ACTION_POINTER_UP) {
+        sendTouch(rove::TouchEvent::Type::Up, (size_t)actionIndex);
+    } else if (action == AMOTION_EVENT_ACTION_UP) {
+        sendTouch(rove::TouchEvent::Type::Up, 0);
+    } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
+        for (size_t i = 0; i < pointerCount; ++i) sendTouch(rove::TouchEvent::Type::Up, i);
     }
     return 1;
 }
@@ -661,13 +744,14 @@ void android_main(android_app* app) {
     VkShell shell;
     rove::RoveBridgeTransport transport(rove::nativeBridgeApi());
     rove::PlayerSession session(transport);
+    rove::NativeLuauVm vm;
     rove::OrbitCamera camera;
     rove::GuiScreen gui;
     gui.viewport = {0, 0, 800, 450};
     rove::InputRouter input(camera, &gui, 800, 450);
     rove::CharacterController character;
     rove::PlaceEntry entry;
-    MainCtx ctx{&shell, &input, &entry, &session};
+    MainCtx ctx{&shell, &input, &entry, &session, &vm};
     app->userData = &ctx;
     app->onAppCmd = handleCmd;
     app->onInputEvent = handleInput;
@@ -678,6 +762,10 @@ void android_main(android_app* app) {
     }
     struct timespec lastTs {};
     bool haveTs = false;
+    uint64_t vmGeneration = 0;
+    bool vmAttached = false;
+    bool playerScriptsInstalled = false;
+    double vmElapsed = 0.0;
     LOGI("roveplayer android_main start");
     while (!app->destroyRequested) {
         int events = 0;
@@ -712,15 +800,55 @@ void android_main(android_app* app) {
                 }
             }
             if (session.state() == rove::PlayerSession::State::Playing) {
+                if (!vmAttached || session.gpuGeneration() != vmGeneration) {
+                    vmGeneration = session.gpuGeneration();
+                    vm.resetForNewPlace();
+                    vm.attachWorld(session.world());
+                    playerScriptsInstalled = false;
+                    vmElapsed = 0.0;
+                    vmAttached = true;
+                    LOGI("luau vm attached for place gen=%llu", (unsigned long long)vmGeneration);
+                }
+                bool hasDataModel = false;
+                for (const rove::Instance* n : session.world().all()) {
+                    if (n->className == "DataModel") { hasDataModel = true; break; }
+                }
+                if (hasDataModel) {
+                    vm.refreshGlobals();
+                    if (!playerScriptsInstalled &&
+                        rove::installPlayerModuleScripts(session.world())) {
+                        playerScriptsInstalled = true;
+                        LOGI("PlayerModule scripts installed");
+                    }
+                    std::string scriptErr;
+                    if (!vm.runWorldScripts(scriptErr) && !scriptErr.empty()) {
+                        LOGE("world scripts error: %s", scriptErr.c_str());
+                    }
+                    gui.rebuildFromWorld(session.world());
+                    gui.layout();
+                } else {
+                    gui.roots.clear();
+                }
+                vmElapsed += dt;
+                vm.stepFrame(dt, vmElapsed);
+                if (!vm.output().empty()) {
+                    LOGI("luau output: %s", vm.output().c_str());
+                    vm.clearOutput();
+                }
                 bool jump = input.consumeJumpPressed();
                 auto stepResult = character.step(session, input.moveDirection(), jump, dt);
                 if (stepResult.resolved) camera.followTarget(character.focusPosition());
             } else {
                 character.reset();
+                vmAttached = false;
+                playerScriptsInstalled = false;
+                vmElapsed = 0.0;
+                gui.roots.clear();
             }
             bool entryShown = session.state() == rove::PlayerSession::State::Idle ||
                               session.state() == rove::PlayerSession::State::Failed;
-            shell.drawFrame(session, camera, entryShown ? &entry : nullptr);
+            shell.drawFrame(session, camera, entryShown ? &entry : nullptr,
+                          session.state() == rove::PlayerSession::State::Playing ? &gui : nullptr);
         }
     }
     session.leave();

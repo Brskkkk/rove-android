@@ -43,6 +43,11 @@ Instance* World::findChild(InstanceId parent, const std::string& name) {
     for (auto c : p->children) if (Instance* n = find(c)) if (n->name == name) return n;
     return nullptr;
 }
+const Instance* World::findChild(InstanceId parent, const std::string& name) const {
+    const Instance* p = find(parent); if (!p) return nullptr;
+    for (auto c : p->children) if (const Instance* n = find(c)) if (n->name == name) return n;
+    return nullptr;
+}
 Instance* World::findDescendant(InstanceId root, const std::string& path) {
     Instance* cur = find(root); if (!cur) return nullptr;
     size_t start = 0;

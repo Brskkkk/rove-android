@@ -8,6 +8,7 @@
 // topmost ACTIVE element, and the input router consumes the tap there
 // before camera look ever sees it.
 #include "roveplayer/types.hpp"
+#include "roveplayer/instance.hpp"
 #include <string>
 #include <vector>
 
@@ -28,8 +29,12 @@ struct GuiElement {
     UDim2Like size{};
     bool active = false;     // GuiButton.Activated requires Active
     bool visible = true;
+    bool respectTopbarInset = true;  // roots only: ScreenGui.IgnoreGuiInset=false
+    double anchorX = 0.0, anchorY = 0.0;
     int zIndex = 1;
     std::string text;
+    Vec3 bgColor{0.64, 0.64, 0.66};
+    double bgTransparency = 0.0;
     Rect abs{};              // filled by layout()
     std::vector<GuiElement> children;
 };
@@ -41,6 +46,12 @@ public:
     std::vector<GuiElement> roots;     // ScreenGuis / top-level elements
 
     void layout();
+    // Rebuild roots from the live World: LocalPlayer.PlayerGui ScreenGuis
+    // then DataModel.CoreGui ScreenGuis (later = on top for hit testing).
+    // Returns true when any root was found. layout() must follow.
+    bool rebuildFromWorld(const World& world);
+    // Visible elements in draw order (parents before children).
+    void collectDrawElements(std::vector<const GuiElement*>& out) const;
     // Topmost active, visible element under the point, or nullptr.
     // Higher ZIndex wins; later siblings win ties (render order).
     const GuiElement* hitTest(double px, double py) const;

@@ -14,12 +14,24 @@ void InputRouter::onTouch(const TouchEvent& ev) {
             }
         }
         // 2) Left region = joystick, right region = camera look.
-        if (ev.x < vw_ * 0.45) {
-            joyPointer_ = ev.pointerId; joystickActive = true;
-            joyOriginX_ = ev.x; joyOriginY_ = ev.y; stickDeflection = {};
+        // Multi-touch (m9): a Down never steals a slot that is already
+        // held; it falls through to the free destination instead, so
+        // joystick + look can be held at the same time.
+        bool wantJoy = ev.x < vw_ * 0.45;
+        if (wantJoy && joyPointer_ >= 0 && ev.pointerId != joyPointer_) wantJoy = false;
+        if (!wantJoy && lookPointer_ >= 0 && ev.pointerId != lookPointer_) wantJoy = true;
+        if (wantJoy) {
+            if (joyPointer_ >= 0 && ev.pointerId != joyPointer_) { /* both held: ignore */ }
+            else {
+                joyPointer_ = ev.pointerId; joystickActive = true;
+                joyOriginX_ = ev.x; joyOriginY_ = ev.y; stickDeflection = {};
+            }
         } else {
-            lookPointer_ = ev.pointerId; looking = true;
-            lastLookX_ = ev.x; lastLookY_ = ev.y;
+            if (lookPointer_ >= 0 && ev.pointerId != lookPointer_) { /* both held: ignore */ }
+            else {
+                lookPointer_ = ev.pointerId; looking = true;
+                lastLookX_ = ev.x; lastLookY_ = ev.y;
+            }
         }
         break;
     }
