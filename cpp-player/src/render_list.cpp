@@ -43,6 +43,19 @@ Mat4 viewMatrix(const CFrame& cam) {
     r.m[15] = 1.0f;
     return r;
 }
+Mat4 orthoMatrix(double width, double height) {
+    Mat4 r; for (int i = 0; i < 16; ++i) r.m[i] = 0.0f;
+    double w = width > 1e-9 ? width : 1.0;
+    double h = height > 1e-9 ? height : 1.0;
+    r.m[0] = static_cast<float>(2.0 / w);    // x: 0..w -> -1..1
+    r.m[5] = static_cast<float>(-2.0 / h);   // y: 0..h -> 1..-1 (flip)
+    r.m[10] = 0.5f;   // z: -1..1 -> Vulkan NDC 0..1
+    r.m[14] = 0.5f;
+    r.m[12] = -1.0f;
+    r.m[13] = 1.0f;
+    r.m[15] = 1.0f;
+    return r;
+}
 Mat4 modelMatrix(const DrawCommand& cmd) {
     Mat4 r; for (int i = 0; i < 16; ++i) r.m[i] = 0.0f;
     Vec3 back = cmd.look * -1.0;

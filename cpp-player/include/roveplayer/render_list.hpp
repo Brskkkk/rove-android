@@ -23,6 +23,9 @@ Mat4 perspectiveMatrix(double fovYRadians, double aspect, double nearZ, double f
 // World->view for a Roblox-style camera frame (right=X, up=Y, look=-Z):
 // rows are the frame axes, translation is -dot(axis, eye).
 Mat4 viewMatrix(const CFrame& cameraFrame);
+// Screen-space ortho for home/entry UI: viewport pixels (top-left
+// origin, y down) map to NDC x[-1,1], y[-1,1] with Vulkan's y flip.
+Mat4 orthoMatrix(double width, double height);
 struct DrawCommand {
     InstanceId instance = 0;
     std::string className;

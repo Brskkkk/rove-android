@@ -7,6 +7,7 @@
 #include "roveplayer/instance.hpp"
 #include "roveplayer/join_target.hpp"
 #include "roveplayer/place_id.hpp"
+#include "roveplayer/place_entry.hpp"
 #include "roveplayer/render_list.hpp"
 #include "roveplayer/replication.hpp"
 #include "roveplayer/transport.hpp"
@@ -558,12 +559,74 @@ static void testBridgeUplinkFakeApi() {
     st = nullptr;
 }
 
+
+static void testPlaceEntry() {
+    PlaceEntry e;
+    CHECK(e.text().empty() && !e.canJoin());
+    CHECK(e.appendDigit('1'));
+    CHECK(!e.appendDigit('a'));            // non-digits filtered
+    CHECK(!e.appendDigit(' '));
+    CHECK(e.appendDigit('2'));
+    CHECK(e.text() == "12");
+    uint64_t joined = 0;
+    CHECK(!e.submit(joined) == false);     // "12" is a valid place id
+    CHECK(joined == 12);
+    e.clear();
+    CHECK(e.text().empty() && e.error().empty());
+    CHECK(!e.submit(joined));              // empty: honest error, no join
+    CHECK(!e.error().empty());
+    CHECK(!e.canJoin());
+    e.backspace();                          // safe on empty
+    for (char d : std::string("189707")) e.appendDigit(d);
+    CHECK(e.canJoin() && e.parsed() == std::optional<uint64_t>(189707));
+    CHECK(e.submit(joined) && joined == 189707);
+    e.backspace();
+    CHECK(e.text() == "18970");
+    PlaceEntry full;                        // buffer cap
+    for (int i = 0; i < 30; ++i) full.appendDigit('7');
+    CHECK(full.text().size() == PlaceEntry::kMaxDigits);
+    // Keypad layout + hit test (800x450 viewport).
+    auto keys = placeEntryLayout(800, 450);
+    CHECK(keys.size() == 13);
+    const EntryKey* five = nullptr;
+    const EntryKey* join = nullptr;
+    for (const auto& k : keys) {
+        if (k.kind == EntryKey::Kind::Digit && k.digit == '5') five = &k;
+        if (k.kind == EntryKey::Kind::Join) join = &k;
+    }
+    CHECK(five != nullptr && join != nullptr);
+    if (five) {
+        double cx = five->rect.x + five->rect.w / 2;
+        double cy = five->rect.y + five->rect.h / 2;
+        const EntryKey* hit = hitPlaceEntryKey(keys, cx, cy);
+        CHECK(hit && hit->kind == EntryKey::Kind::Digit && hit->digit == '5');
+    }
+    CHECK(hitPlaceEntryKey(keys, -10, -10) == nullptr);
+    if (join) CHECK(join->rect.w > 200);    // JOIN spans all three columns
+    // Apply: digits append, JOIN with content submits, empty JOIN errors.
+    PlaceEntry e2;
+    uint64_t out = 0;
+    for (char want : {'4', '2'})
+        for (const auto& k : keys) if (k.digit == want) applyPlaceEntryKey(e2, k, out);
+    CHECK(e2.text() == "42");
+    if (join) CHECK(applyPlaceEntryKey(e2, *join, out) && out == 42);
+    PlaceEntry e3;
+    if (join) CHECK(!applyPlaceEntryKey(e3, *join, out) && !e3.error().empty());
+    // Display strip sits above the first key row.
+    Rect disp = placeEntryDisplayRect(800, 450);
+    CHECK(disp.w > 0 && disp.h > 0 && !keys.empty() && disp.y + disp.h <= keys[0].rect.y + 1);
+    // Ortho screen mapping endpoints (entries, column-major).
+    Mat4 o = orthoMatrix(800, 450);
+    CHECK(near(o.m[0], 2.0 / 800.0, 1e-6) && near(o.m[5], -2.0 / 450.0, 1e-6));
+    CHECK(near(o.m[12], -1.0) && near(o.m[13], 1.0));
+}
+
 int main() {
     testPlaceId(); testWorld(); testReplication(); testJoinTarget();
     testCamera(); testGuiAndInput(); testRenderList(); testHonestStubs();
     testBridgeAndTeleport(); testBridgeTransportFakeApi();
     testReplicationJson(); testBridgeChunkPoll();
-    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi();
+    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi(); testPlaceEntry();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

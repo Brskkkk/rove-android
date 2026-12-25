@@ -131,8 +131,13 @@ jobs:
           fi
           echo "=== must link the Rove bridge by SONAME"
           "$READELF" -d "$so" | grep -q "librove_bridge.so" || { echo "ERROR: librove_bridge.so not in NEEDED" >&2; exit 1; }
-          echo "=== no undefined rove_bridge symbols may remain"
-          if "$NM" -u "$so" | grep rove_bridge; then
+          echo "=== no STRONG undefined rove_bridge symbols may remain"
+          # bridge_native.cpp declares rove_bridge_* weak on purpose (the
+          # no-bridge fallback build). With librove_bridge.so in NEEDED
+          # those weak undefineds resolve at load; only a strong 'U'
+          # entry means the bridge really is missing (run9's check
+          # matched the weak 'w' lines and failed a correct link).
+          if "$NM" -u "$so" | grep -E '^[[:space:]]*U[[:space:]]+.*rove_bridge_'; then
             echo "ERROR: undefined rove_bridge symbols (bridge not really linked)" >&2; exit 1
           fi
           echo "=== bridge library itself: exports + Vulkan-only"

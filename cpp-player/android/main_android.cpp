@@ -12,6 +12,7 @@
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
 #include <android/input.h>
+#include <android/keycodes.h>
 #include "android_native_app_glue.h"
 #include <android/log.h>
 #include <android/native_window.h>
@@ -24,6 +25,7 @@
 #include "roveplayer/camera.hpp"
 #include "roveplayer/gui.hpp"
 #include "roveplayer/input.hpp"
+#include "roveplayer/place_entry.hpp"
 #include "roveplayer/render_list.hpp"
 #include "roveplayer/session.hpp"
 
@@ -56,6 +58,45 @@ const Vertex kCube[36] = {
 };
 struct Push { rove::Mat4 mvp; float color[4]; };
 static_assert(sizeof(Push) == 80, "push constants must stay within the 128-byte guarantee");
+
+// 3x5 bitmap glyphs for the place-entry keypad (the shell's only text).
+const char* const* glyphFor(char c) {
+    static const char* const d0[5] = {"111","101","101","101","111"};
+    static const char* const d1[5] = {"010","110","010","010","111"};
+    static const char* const d2[5] = {"111","001","111","100","111"};
+    static const char* const d3[5] = {"111","001","111","001","111"};
+    static const char* const d4[5] = {"101","101","111","001","001"};
+    static const char* const d5[5] = {"111","100","111","001","111"};
+    static const char* const d6[5] = {"111","100","111","101","111"};
+    static const char* const d7[5] = {"111","001","001","010","010"};
+    static const char* const d8[5] = {"111","101","111","101","111"};
+    static const char* const d9[5] = {"111","101","111","001","111"};
+    static const char* const lC[5] = {"111","100","100","100","111"};
+    static const char* const lL[5] = {"100","100","100","100","111"};
+    static const char* const lR[5] = {"110","101","110","101","101"};
+    static const char* const lD[5] = {"110","101","101","101","110"};
+    static const char* const lE[5] = {"111","100","110","100","111"};
+    static const char* const lJ[5] = {"001","001","001","101","010"};
+    static const char* const lO[5] = {"010","101","101","101","010"};
+    static const char* const lI[5] = {"111","010","010","010","111"};
+    static const char* const lN[5] = {"101","111","111","101","101"};
+    static const char* const lA[5] = {"010","101","111","101","101"};
+    static const char* const lP[5] = {"110","101","110","100","100"};
+    static const char* const lT[5] = {"111","010","010","010","010"};
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    switch (c) {
+        case '0': return d0; case '1': return d1; case '2': return d2;
+        case '3': return d3; case '4': return d4; case '5': return d5;
+        case '6': return d6; case '7': return d7; case '8': return d8;
+        case '9': return d9; case 'C': return lC; case 'L': return lL;
+        case 'R': return lR; case 'D': return lD; case 'E': return lE;
+        case 'J': return lJ; case 'O': return lO; case 'I': return lI;
+        case 'N': return lN; case 'A': return lA; case 'P': return lP;
+        case 'T': return lT;
+        default: return nullptr;
+    }
+}
+
 } // namespace
 
 struct VkShell {
@@ -357,7 +398,8 @@ struct VkShell {
         return true;
     }
 
-    void drawFrame(const rove::PlayerSession& session, const rove::OrbitCamera& camera) {
+    void drawFrame(const rove::PlayerSession& session, const rove::OrbitCamera& camera,
+                       const rove::PlaceEntry* entry) {
         if (!ready) return;
         uint32_t img = 0;
         VkResult r = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, semA, VK_NULL_HANDLE, &img);
@@ -401,6 +443,58 @@ struct VkShell {
             push.color[3] = clampf(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a));
             vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push), &push);
             vkCmdDraw(cmd, 36, 1, 0, 0);
+        }
+
+        if (entry) {
+            // Home place-ID entry (session Idle/Failed): display strip,
+            // keypad quads with 3x5 bitmap labels, error line above.
+            rove::Mat4 ortho = rove::orthoMatrix((double)extent.width, (double)extent.height);
+            auto pushQuad = [&](double cx, double cy, double z, double w, double h,
+                                float r, float g, float b) {
+                rove::DrawCommand q;
+                q.position = {cx, cy, z};
+                q.size = {w, h, 1.0};
+                Push pc{};
+                pc.mvp = rove::matMul(ortho, rove::modelMatrix(q));
+                pc.color[0] = r; pc.color[1] = g; pc.color[2] = b; pc.color[3] = 1.0f;
+                vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Push), &pc);
+                vkCmdDraw(cmd, 36, 1, 0, 0);
+            };
+            auto drawText = [&](const std::string& text, double cx, double cy,
+                                double charH, float r, float g, float b) {
+                double cell = charH / 5.0;
+                double adv = cell * 4.0;
+                double totalW = adv * (double)text.size() - cell;
+                double x0 = cx - totalW / 2.0;
+                for (size_t i = 0; i < text.size(); ++i) {
+                    const char* const* rows = glyphFor(text[i]);
+                    if (!rows) continue;
+                    for (int rr = 0; rr < 5; ++rr)
+                        for (int cc = 0; cc < 3; ++cc)
+                            if (rows[rr][cc] == '1')
+                                pushQuad(x0 + (double)i * adv + cc * cell + cell * 0.5,
+                                         cy - charH * 0.5 + rr * cell + cell * 0.5,
+                                         -0.8, cell * 0.82, cell * 0.82, r, g, b);
+                }
+            };
+            double vw = (double)extent.width, vh = (double)extent.height;
+            rove::Rect disp = rove::placeEntryDisplayRect(vw, vh);
+            pushQuad(disp.x + disp.w / 2, disp.y + disp.h / 2, -0.4, disp.w, disp.h,
+                     0.85f, 0.86f, 0.88f);
+            if (!entry->text().empty())
+                drawText(entry->text(), disp.x + disp.w / 2, disp.y + disp.h / 2,
+                         disp.h * 0.62, 0.08f, 0.08f, 0.1f);
+            for (const auto& k : rove::placeEntryLayout(vw, vh)) {
+                float r = 0.16f, g = 0.17f, b = 0.2f;
+                if (k.kind == rove::EntryKey::Kind::Join) { r = 0.13f; g = 0.5f; b = 0.24f; }
+                else if (k.kind != rove::EntryKey::Kind::Digit) { r = 0.5f; g = 0.2f; b = 0.18f; }
+                pushQuad(k.rect.x + k.rect.w / 2, k.rect.y + k.rect.h / 2, -0.4,
+                         k.rect.w, k.rect.h, r, g, b);
+                drawText(k.label, k.rect.x + k.rect.w / 2, k.rect.y + k.rect.h / 2,
+                         k.rect.h * 0.5, 1.0f, 1.0f, 1.0f);
+            }
+            if (!entry->error().empty())
+                drawText(entry->error(), vw / 2, disp.y - 14, 18, 1.0f, 0.35f, 0.3f);
         }
         vkCmdEndRenderPass(cmd);
         VK_CALL(vkEndCommandBuffer(cmd));
@@ -465,6 +559,9 @@ struct VkShell {
 struct MainCtx {
     VkShell* shell = nullptr;
     rove::InputRouter* input = nullptr;
+    rove::PlaceEntry* entry = nullptr;
+    rove::PlayerSession* session = nullptr;
+    double vw = 0, vh = 0;   // last known viewport, for keypad hit-tests
 };
 
 static void handleCmd(android_app* app, int32_t command) {
@@ -491,8 +588,58 @@ static void handleCmd(android_app* app, int32_t command) {
 // Luau milestone; the orbit camera itself rotates from these events.
 static int32_t handleInput(android_app* app, AInputEvent* event) {
     auto* ctx = (MainCtx*)app->userData;
-    if (!ctx || !ctx->input || AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return 0;
+    if (!ctx) return 0;
+    bool entryActive = ctx->session && ctx->entry &&
+        (ctx->session->state() == rove::PlayerSession::State::Idle ||
+         ctx->session->state() == rove::PlayerSession::State::Failed);
+    auto submitJoin = [&](uint64_t placeId) {
+        std::string err;
+        if (!ctx->session->joinPlace(placeId, err)) {
+            LOGE("join place %llu failed: %s", (unsigned long long)placeId, err.c_str());
+        } else {
+            LOGI("joining place %llu", (unsigned long long)placeId);
+        }
+    };
+    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
+        if (!entryActive) return 0;
+        if (AKeyEvent_getAction(event) != AKEY_ACTION_DOWN) return 1;
+        int32_t kc = AKeyEvent_getKeyCode(event);
+        rove::EntryKey key;
+        if (kc >= AKEYCODE_0 && kc <= AKEYCODE_9) {
+            key.kind = rove::EntryKey::Kind::Digit;
+            key.digit = (char)('0' + (kc - AKEYCODE_0));
+        } else if (kc >= AKEYCODE_NUMPAD_0 && kc <= AKEYCODE_NUMPAD_9) {
+            key.kind = rove::EntryKey::Kind::Digit;
+            key.digit = (char)('0' + (kc - AKEYCODE_NUMPAD_0));
+        } else if (kc == AKEYCODE_DEL) {
+            key.kind = rove::EntryKey::Kind::Backspace;
+        } else if (kc == AKEYCODE_ENTER || kc == AKEYCODE_NUMPAD_ENTER) {
+            key.kind = rove::EntryKey::Kind::Join;
+        } else if (kc == AKEYCODE_ESCAPE) {
+            key.kind = rove::EntryKey::Kind::Clear;
+        } else {
+            return 0;
+        }
+        uint64_t joined = 0;
+        if (rove::applyPlaceEntryKey(*ctx->entry, key, joined)) submitJoin(joined);
+        return 1;
+    }
+    if (!ctx->input || AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return 0;
     int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+    if (entryActive) {
+        // Home entry owns the screen: keypad taps only, no camera routing.
+        if (action == AMOTION_EVENT_ACTION_DOWN) {
+            double x = AMotionEvent_getX(event, 0);
+            double y = AMotionEvent_getY(event, 0);
+            auto keys = rove::placeEntryLayout(ctx->vw, ctx->vh);
+            const rove::EntryKey* hit = rove::hitPlaceEntryKey(keys, x, y);
+            if (hit) {
+                uint64_t joined = 0;
+                if (rove::applyPlaceEntryKey(*ctx->entry, *hit, joined)) submitJoin(joined);
+            }
+        }
+        return 1;
+    }
     int32_t pointerId = AMotionEvent_getPointerId(event, 0);
     double x = AMotionEvent_getX(event, 0);
     double y = AMotionEvent_getY(event, 0);
@@ -515,12 +662,13 @@ void android_main(android_app* app) {
     rove::GuiScreen gui;
     gui.viewport = {0, 0, 800, 450};
     rove::InputRouter input(camera, &gui, 800, 450);
-    MainCtx ctx{&shell, &input};
+    rove::PlaceEntry entry;
+    MainCtx ctx{&shell, &input, &entry, &session};
     app->userData = &ctx;
     app->onAppCmd = handleCmd;
     app->onInputEvent = handleInput;
     if (rove::nativeBridgeApi().complete()) {
-        LOGI("rove bridge linked; session idle until place-ID entry (next milestone)");
+        LOGI("rove bridge linked; place-ID entry shown while session is idle");
     } else {
         LOGE("rove bridge NOT linked in this build (nativeBridgeApi incomplete)");
     }
@@ -539,9 +687,13 @@ void android_main(android_app* app) {
                 gui.viewport = {0, 0, (double)shell.extent.width, (double)shell.extent.height};
                 gui.layout();
                 input.setViewport((double)shell.extent.width, (double)shell.extent.height);
+                ctx.vw = (double)shell.extent.width;
+                ctx.vh = (double)shell.extent.height;
             }
             session.frame();
-            shell.drawFrame(session, camera);
+            bool entryShown = session.state() == rove::PlayerSession::State::Idle ||
+                              session.state() == rove::PlayerSession::State::Failed;
+            shell.drawFrame(session, camera, entryShown ? &entry : nullptr);
         }
     }
     session.leave();

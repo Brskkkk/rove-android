@@ -25,7 +25,7 @@ add_library(roveplayer SHARED
   ../src/place_id.cpp ../src/instance.cpp ../src/replication.cpp
   ../src/join_target.cpp ../src/camera.cpp ../src/gui.cpp ../src/input.cpp
   ../src/render_list.cpp ../src/bridge.cpp ../src/session.cpp
-  ../src/json.cpp ../src/replication_json.cpp
+  ../src/json.cpp ../src/replication_json.cpp ../src/place_entry.cpp
   bridge_native.cpp main_android.cpp)
 target_include_directories(roveplayer PRIVATE ../include)
 target_compile_options(roveplayer PRIVATE -Wall -Wextra -Werror)
