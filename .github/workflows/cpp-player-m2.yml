@@ -150,3 +150,35 @@ jobs:
           grep rove_bridge_ bridge-exports.txt | head -20 || true
           "$NM" -D --defined-only "$bso" | grep -q rove_bridge_create || { echo "ERROR: bridge exports missing" >&2; exit 1; }
           echo "=== bridge packaging proof OK"
+
+      - name: Package signable APK (arm64)
+        run: |
+          set -euo pipefail
+          BT="$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort | tail -1)"
+          echo "build-tools: $BT"
+          test -n "$BT"
+          AAPT2="$BT/aapt2"; ZIPALIGN="$BT/zipalign"; APKSIGNER="$BT/apksigner"
+          test -x "$AAPT2"; test -x "$ZIPALIGN"; test -x "$APKSIGNER"
+          so="$(find build-android -name 'libroveplayer.so' -print -quit)"
+          test -n "$so"; test -f "$so"
+          mkdir -p dist-apk/lib/arm64-v8a dist
+          cp "$so" dist-apk/lib/arm64-v8a/libroveplayer.so
+          cp cpp-player/android/bridge-lib/librove_bridge.so dist-apk/lib/arm64-v8a/librove_bridge.so
+          AJAR="$ANDROID_SDK_ROOT/platforms/android-34/android.jar"
+          test -f "$AJAR"
+          "$AAPT2" link -o dist-apk/base.apk -I "$AJAR" --manifest cpp-player/android/AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34
+          (cd dist-apk && zip -q base.apk lib/arm64-v8a/libroveplayer.so lib/arm64-v8a/librove_bridge.so)
+          "$ZIPALIGN" -f -p 4 dist-apk/base.apk dist-apk/aligned.apk
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          "$APKSIGNER" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out dist/rove-player-cpp.apk dist-apk/aligned.apk
+          "$APKSIGNER" verify --verbose --print-certs dist/rove-player-cpp.apk
+          unzip -l dist/rove-player-cpp.apk
+          sha256sum dist/rove-player-cpp.apk
+      - name: Upload player APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rove-player-cpp-arm64
+          path: dist/rove-player-cpp.apk
+          if-no-files-found: error

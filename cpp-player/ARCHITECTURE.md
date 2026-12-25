@@ -316,10 +316,14 @@ is CI run8 on this commit. No APK packaged (delivery gate), no FPS claim.
   The Android Vulkan shell now uploads real mesh buffers, textures
   and samplers from this cache instead of drawing sized cubes for
   every part; union/CSG geometry via `ensureUnion` keys.
-- Still missing: CSG/union geometry beyond cache keying, device
-  proof of mesh/texture rendering and of the carried input list
-  (camera orbit, game-UI taps, teleport). Nothing device-tested;
-  no APK until fully done (delivery gate).
+- CSGMDL union bytes parse through the same mesh decoder and are
+  keyed via `ensureUnion`/`unionMeshFor`; the shell draws them when
+  parsed and falls back to procedural shapes otherwise.
+- Still missing: device proof of mesh/texture rendering and of the
+  carried input list (camera orbit, game-UI taps, teleport).
+  Nothing device-tested yet; the delivery gate means no APK until
+  the client is code-complete and CI-green, with device proof
+  stated plainly as the remaining step.
 - Host verification: 376 passed, 0 failed (336 + 40 asset checks:
   refs, OBJ normalization/UV flip, SolidMesh UV-before-colour
   fixture pinning both payloads, procedural shapes, synthetic DDS
