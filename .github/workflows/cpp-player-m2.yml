@@ -168,7 +168,12 @@ jobs:
           test -f "$AJAR"
           # Installable-APK requirements (first APK showed versionCode 0,
           # an empty resources.arsc with 0 packages, and compressed native
-          # libs, and Android rejected it as an invalid package):
+          # libs, and Android rejected it as an invalid package; the
+          # corrected build then failed device scanning with
+          # INSTALL_FAILED_INVALID_APK "code is missing" because this
+          # native-only APK has no classes.dex but did not declare
+          # android:hasCode="false" -- PackageManager defaults hasCode
+          # to true and assertCodePolicy then demands classes.dex):
           # compile a real string resource so the app package exists,
           # store libs uncompressed, zipalign -p 4 (-p page-aligns .so to
           # 16K; positional 4 aligns other stored entries like resources.arsc).
@@ -185,11 +190,18 @@ jobs:
           "$AAPT2" dump badging dist/rove-player-cpp.apk > badging.txt 2> badging.err || true
           cat badging.txt
           cat badging.err
-          grep -q "versionCode='1'" badging.txt || { echo "ERROR: badging versionCode is not 1" >&2; exit 1; }
+          grep -q "versionCode='2'" badging.txt || { echo "ERROR: badging versionCode is not 2" >&2; exit 1; }
           echo "=== zipalign check proof"
           "$ZIPALIGN" -c -v -p 4 dist/rove-player-cpp.apk || { echo "ERROR: zipalign -c -v -p 4 failed" >&2; exit 1; }
           echo "=== stored libs + resources.arsc proof"
-          python3 -c "import zipfile,struct; z=zipfile.ZipFile('dist/rove-player-cpp.apk'); bad=[i.filename for i in z.infolist() if i.filename.startswith('lib/') and i.compress_type!=0]; assert not bad, bad; arsc=z.read('resources.arsc'); pkg=struct.unpack_from('<I',arsc,8)[0]; assert pkg>=1, pkg; print('stored libs + non-empty resources.arsc OK, packages=', pkg)"
+          python3 -c "import zipfile,struct; z=zipfile.ZipFile('dist/rove-player-cpp.apk'); bad=[i.filename for i in z.infolist() if i.filename.startswith('lib/') and i.compress_type!=0]; assert not bad, bad; arsc=z.read('resources.arsc'); pkg=struct.unpack_from('<I',arsc,8)[0]; assert pkg>=1, pkg; assert 'classes.dex' not in z.namelist(), 'native-only APK unexpectedly contains classes.dex (hasCode=false would then be wrong)'; print('stored libs + non-empty resources.arsc OK, packages=', pkg, '; no classes.dex (native-only)')"
+          echo "=== hasCode=false proof (native-only: no classes.dex, so PackageManager must not expect code)"
+          grep -q 'android:hasCode="false"' cpp-player/android/AndroidManifest.xml || { echo "ERROR: source manifest lacks android:hasCode=\"false\"" >&2; exit 1; }
+          "$AAPT2" dump xmltree --file AndroidManifest.xml dist/rove-player-cpp.apk > xmltree.txt 2> xmltree.err || "$AAPT2" dump xmltree dist/rove-player-cpp.apk AndroidManifest.xml > xmltree.txt 2>> xmltree.err || true
+          cat xmltree.txt
+          cat xmltree.err
+          grep -E 'hasCode\(0x0101000c\)=false|hasCode.*=false|android:hasCode.*false' xmltree.txt > /dev/null || { echo "ERROR: binary manifest does not declare hasCode=false (device would fail scanning: code is missing)" >&2; exit 1; }
+          echo "hasCode=false (binary manifest) + no classes.dex OK"
           unzip -l dist/rove-player-cpp.apk
           sha256sum dist/rove-player-cpp.apk
       - name: Upload player APK artifact

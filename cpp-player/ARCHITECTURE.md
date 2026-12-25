@@ -328,3 +328,25 @@ is CI run8 on this commit. No APK packaged (delivery gate), no FPS claim.
   refs, OBJ normalization/UV flip, SolidMesh UV-before-colour
   fixture pinning both payloads, procedural shapes, synthetic DDS
   BC1 decode) under clang++ -Wall -Wextra -Werror.
+
+## Install fix 2: "code is missing" device scanning failure (2026-12-25)
+
+- The corrected APK from the fix above (versionCode 1, CI run
+  51781792551 green) still failed to install on Jr's Android 13 phone:
+  `INSTALL_FAILED_INVALID_APK: Scanning Failed.: Package .../base.apk
+  code is missing`.
+- Root cause (Android `ScanPackageUtils.assertCodePolicy`): when a
+  package declares `hasCode=true` (the manifest default when the
+  attribute is absent), PackageManager requires `classes.dex` in the
+  APK. This player is native-only (NativeActivity + .so files, no dex
+  at all), and the manifest never declared `android:hasCode="false"`,
+  in the source XML or in the binary manifest inside the APK. The
+  earlier CI proofs (badging versionCode, zipalign, stored libs,
+  non-empty resources.arsc, apksigner) never checked hasCode, so they
+  all passed while device scanning still rejected the package.
+- Fix: `<application android:hasCode="false" ...>` in
+  `cpp-player/android/AndroidManifest.xml`, versionCode bumped to 2.
+  CI now proves it on the built APK: no `classes.dex` in the zip AND
+  `aapt2 dump xmltree` on the binary manifest shows
+  `hasCode=false`. Vulkan/link proofs and the other packaging proofs
+  are unchanged. Still no device proof until Jr installs this build.
