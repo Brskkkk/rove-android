@@ -40,14 +40,17 @@ struct VkShell {
         teardown();
         window = win;
         const char* instExt[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
-        VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        VkApplicationInfo appInfo{};
+        appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         appInfo.apiVersion = VK_API_VERSION_1_0;
-        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ici.pApplicationInfo = &appInfo;
         ici.enabledExtensionCount = 2;
         ici.ppEnabledExtensionNames = instExt;
         if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) { LOGE("no vulkan instance"); return false; }
-        VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+        VkAndroidSurfaceCreateInfoKHR sci{};
+        sci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
         sci.window = win;
         auto createSurf = (PFN_vkCreateAndroidSurfaceKHR)vkGetInstanceProcAddr(inst, "vkCreateAndroidSurfaceKHR");
         if (!createSurf || createSurf(inst, &sci, nullptr, &surf) != VK_SUCCESS) { LOGE("no surface"); teardown(); return false; }
@@ -74,20 +77,25 @@ struct VkShell {
         }
         if (!foundQueue) { LOGE("no graphics+present queue"); teardown(); return false; }
         float prio = 1.0f;
-        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qci.queueFamilyIndex = qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
         const char* devExt[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = devExt;
         if (vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) { LOGE("no device"); teardown(); return false; }
         vkGetDeviceQueue(dev, qfam, 0, &queue);
         if (!makeSwapchain()) { teardown(); return false; }
-        VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFenceCreateInfo fenceInfo{};
+        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;  // first frame waits on a signaled fence
         VK_CALL(vkCreateFence(dev, &fenceInfo, nullptr, &fence));
-        VK_CALL(vkCreateSemaphore(dev, &VkSemaphoreCreateInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, nullptr, &semA));
-        VK_CALL(vkCreateSemaphore(dev, &VkSemaphoreCreateInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, nullptr, &semD));
+        VkSemaphoreCreateInfo semInfo{};
+        semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        VK_CALL(vkCreateSemaphore(dev, &semInfo, nullptr, &semA));
+        VK_CALL(vkCreateSemaphore(dev, &semInfo, nullptr, &semD));
         ready = true;
         LOGI("vulkan shell ready %ux%u", extent.width, extent.height);
         return true;
@@ -110,7 +118,8 @@ struct VkShell {
         }
         uint32_t imgCount = caps.minImageCount + 1;
         if (caps.maxImageCount && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
-        VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        VkSwapchainCreateInfoKHR sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
         sci.surface = surf; sci.minImageCount = imgCount; sci.imageFormat = fmt;
         sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
         sci.imageExtent = extent; sci.imageArrayLayers = 1;
@@ -127,7 +136,8 @@ struct VkShell {
         vkGetSwapchainImagesKHR(dev, swap, &n, images.data());
         views.resize(n);
         for (uint32_t i = 0; i < n; ++i) {
-            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
             vi.image = images[i]; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt;
             vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             VK_CALL(vkCreateImageView(dev, &vi, nullptr, &views[i]));
@@ -139,21 +149,25 @@ struct VkShell {
         VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         VkSubpassDescription sub{}; sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         sub.colorAttachmentCount = 1; sub.pColorAttachments = &ref;
-        VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
         rpi.attachmentCount = 1; rpi.pAttachments = &att;
         rpi.subpassCount = 1; rpi.pSubpasses = &sub;
         if (vkCreateRenderPass(dev, &rpi, nullptr, &rp) != VK_SUCCESS) return false;
         fbs.resize(n);
         for (uint32_t i = 0; i < n; ++i) {
-            VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            VkFramebufferCreateInfo fi{};
+            fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
             fi.renderPass = rp; fi.attachmentCount = 1; fi.pAttachments = &views[i];
             fi.width = extent.width; fi.height = extent.height; fi.layers = 1;
             VK_CALL(vkCreateFramebuffer(dev, &fi, nullptr, &fbs[i]));
         }
-        VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        VkCommandPoolCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         cpi.queueFamilyIndex = qfam;
         VK_CALL(vkCreateCommandPool(dev, &cpi, nullptr, &pool));
-        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        VkCommandBufferAllocateInfo cai{};
+        cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
         VK_CALL(vkAllocateCommandBuffers(dev, &cai, &cmd));
         return true;
@@ -168,11 +182,13 @@ struct VkShell {
         VK_CALL(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
         VK_CALL(vkResetFences(dev, 1, &fence));
         VK_CALL(vkResetCommandBuffer(cmd, 0));
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         VK_CALL(vkBeginCommandBuffer(cmd, &bi));
         VkClearValue clear{};
         clear.color = {{0.05f, 0.08f, 0.12f, 1.0f}};
-        VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         rbi.renderPass = rp; rbi.framebuffer = fbs[img];
         rbi.renderArea = {{0, 0}, extent};
         rbi.clearValueCount = 1; rbi.pClearValues = &clear;
@@ -180,12 +196,14 @@ struct VkShell {
         vkCmdEndRenderPass(cmd);
         VK_CALL(vkEndCommandBuffer(cmd));
         VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.waitSemaphoreCount = 1; si.pWaitSemaphores = &semA; si.pWaitDstStageMask = &waitStage;
         si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
         si.signalSemaphoreCount = 1; si.pSignalSemaphores = &semD;
         VK_CALL(vkQueueSubmit(queue, 1, &si, fence));
-        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        VkPresentInfoKHR pi{};
+        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &semD;
         pi.swapchainCount = 1; pi.pSwapchains = &swap; pi.pImageIndices = &img;
         r = vkQueuePresentKHR(queue, &pi);
