@@ -6,6 +6,7 @@
 // stay in Rust. This header is only the C++ frontend binding to that C ABI.
 // cookieRef is an opaque reference the platform layer resolves to the
 // signed-in cookie at connect time; the value is never logged here.
+#include "roveplayer/replication_json.hpp"
 #include "roveplayer/transport.hpp"
 #include <cstdint>
 #include <functional>
@@ -21,6 +22,10 @@ struct BridgeApi {
     std::function<void(char*)> freeString;
     std::function<void(void*)> requestStop;
     std::function<void(void*)> destroy;
+    // Optional (m3): one budgeted replication chunk as a JSON string the
+    // caller frees via freeString; null when nothing is pending. Absent on
+    // the m2 ABI, in which case poll() simply carries no batches yet.
+    std::function<char*(void*, int)> takeChunkJson;
     bool complete() const {
         return create && join && running && takeRedirect && freeString && requestStop && destroy;
     }
@@ -39,9 +44,11 @@ public:
     void disconnect() override;
     bool connected() const { return handle_ != nullptr; }
     uint64_t lastPlace() const { return lastPlace_; }
+    const ReplicationJsonConverter::Stats& replicationStats() const { return converter_.stats(); }
 private:
     BridgeApi api_;
     void* handle_ = nullptr;
     uint64_t lastPlace_ = 0;
+    ReplicationJsonConverter converter_;
 };
 } // namespace rove

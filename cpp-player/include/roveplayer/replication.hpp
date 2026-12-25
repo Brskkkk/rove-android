@@ -22,7 +22,13 @@ struct Op {
     Value value;                  // SetProperty / SetAttribute
     std::string tag;              // AddTag / RemoveTag
 };
-struct Batch { uint64_t seq = 0; std::vector<Op> ops; };
+struct Batch {
+    uint64_t seq = 0;
+    std::vector<Op> ops;
+    // Wire tag 13 followed this (chunk of a) batch: end of initial JoinData.
+    bool initialWorldTag = false;
+    bool completedChunk = true;  // false for a budgeted prefix of a wire batch
+};
 
 class ReplicationApplier {
 public:

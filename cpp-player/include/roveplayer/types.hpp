@@ -50,8 +50,15 @@ struct CFrame {
 // One replicated value. Deliberately small: the live client only needs
 // these on the wire. Richer Roblox datatypes (NumberSequence, Faces, ...)
 // join when the property schema port reaches them.
+// A replicated instance reference ($ref on the wire). The numeric id is the
+// C++ World id the wire string id was mapped to by the replication converter.
+struct RefValue {
+    uint64_t id = 0;
+    bool operator==(const RefValue& o) const { return id == o.id; }
+};
+
 struct Value {
-    std::variant<std::monostate, bool, int64_t, double, std::string, Vec3, CFrame> v;
+    std::variant<std::monostate, bool, int64_t, double, std::string, Vec3, CFrame, RefValue> v;
     Value() = default;
     Value(bool b) : v(b) {}
     Value(int64_t i) : v(i) {}
@@ -72,6 +79,7 @@ struct Value {
             std::string operator()(const std::string&) const { return "string"; }
             std::string operator()(Vec3) const { return "Vector3"; }
             std::string operator()(CFrame) const { return "CFrame"; }
+            std::string operator()(const RefValue&) const { return "Ref"; }
         };
         return std::visit(V{}, v);
     }

@@ -235,7 +235,10 @@ struct VkShell {
             if (surf) vkDestroySurfaceKHR(inst, surf, nullptr);
             vkDestroyInstance(inst, nullptr);
         }
-        inst = phys = dev = queue = surf = swap = rp = pool = cmd = fence = semA = semD = VK_NULL_HANDLE;
+        inst = VK_NULL_HANDLE; phys = VK_NULL_HANDLE; dev = VK_NULL_HANDLE;
+        queue = VK_NULL_HANDLE; surf = VK_NULL_HANDLE; swap = VK_NULL_HANDLE;
+        rp = VK_NULL_HANDLE; pool = VK_NULL_HANDLE; cmd = VK_NULL_HANDLE;
+        fence = VK_NULL_HANDLE; semA = VK_NULL_HANDLE; semD = VK_NULL_HANDLE;
         images.clear(); views.clear(); fbs.clear();
     }
 };
@@ -266,7 +269,7 @@ void android_main(android_app* app) {
         int events = 0;
         android_poll_source* source = nullptr;
         int timeout = shell.ready ? 0 : 100;
-        int rc = ALooper_pollAll(timeout, nullptr, &events, (void**)&source);
+        int rc = ALooper_pollOnce(timeout, &events, (void**)&source);
         if (rc >= 0 && source) {
             source->process(app, source);
             continue;

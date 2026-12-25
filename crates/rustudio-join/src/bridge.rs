@@ -67,7 +67,8 @@ pub extern "C" fn rove_bridge_destroy(handle: *mut RoveBridge) {
     drop(bridge);
 }
 
-/// Free a string returned by rove_bridge_take_redirect. Null is a no-op.
+/// Free a string returned by rove_bridge_take_redirect or
+/// rove_bridge_take_chunk_json. Null is a no-op.
 #[no_mangle]
 pub extern "C" fn rove_bridge_free_string(ptr: *mut c_char) {
     if ptr.is_null() {
@@ -192,6 +193,47 @@ pub extern "C" fn rove_bridge_take_redirect(
     1
 }
 
+
+/// Take one budgeted replication chunk as a JSON string the caller frees
+/// with `rove_bridge_free_string`: {"actions":[...],
+/// "initial_world_tag":bool, "completed":bool}. `completed` is true when
+/// this chunk drained the rest of its wire batch; `initial_world_tag`
+/// then carries that batch's tag-13 marker. Returns null when nothing is
+/// pending, `max_actions <= 0`, or the handle is bad. The deadline is a
+/// short internal budget (the take itself is a queue lock + drain, so it
+/// never waits on the network).
+#[no_mangle]
+pub extern "C" fn rove_bridge_take_chunk_json(
+    handle: *mut RoveBridge,
+    max_actions: c_int,
+) -> *mut c_char {
+    if handle.is_null() || max_actions <= 0 {
+        return ptr::null_mut();
+    }
+    // SAFETY: handle came from rove_bridge_create and is alive.
+    let bridge = unsafe { &*handle };
+    let Some(live) = bridge.live.as_ref() else {
+        return ptr::null_mut();
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+    let Some(chunk) = live.take_replication_chunk(deadline, max_actions as usize) else {
+        return ptr::null_mut();
+    };
+    let (completed, initial_world_tag) = match &chunk.completed {
+        Some((_, tag)) => (true, *tag),
+        None => (false, false),
+    };
+    let doc = serde_json::json!({
+        "actions": chunk.actions,
+        "initial_world_tag": initial_world_tag,
+        "completed": completed,
+    });
+    match serde_json::to_string(&doc) {
+        Ok(text) => CString::new(text).map_or(ptr::null_mut(), |c| c.into_raw()),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +301,55 @@ mod tests {
         let (rc, _place, has, code) = take(handle);
         assert_eq!((rc, has), (1, 0));
         assert_eq!(code, None);
+        rove_bridge_destroy(handle);
+    }
+
+    fn take_chunk(handle: *mut RoveBridge, max_actions: c_int) -> Option<serde_json::Value> {
+        let ptr = rove_bridge_take_chunk_json(handle, max_actions);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: bridge allocated this string for the caller.
+        let text = unsafe { StdCStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        rove_bridge_free_string(ptr);
+        serde_json::from_str(&text).ok()
+    }
+
+    #[test]
+    fn chunk_json_null_without_live_or_budget() {
+        let handle = rove_bridge_create();
+        assert!(take_chunk(handle, 16).is_none(), "no live world yet");
+        assert!(take_chunk(handle, 0).is_none(), "zero budget takes nothing");
+        assert!(take_chunk(ptr::null_mut(), 16).is_none(), "null handle");
+        rove_bridge_destroy(handle);
+    }
+
+    #[test]
+    fn chunk_json_splits_batch_and_carries_tag() {
+        use crate::live_world::Counters;
+        let handle = rove_bridge_create();
+        unsafe { (*handle).live = Some(LiveWorld::new()) };
+        let live = unsafe { (*handle).live.as_ref().unwrap() };
+        let actions = vec![
+            serde_json::json!({"kind": "create", "id": "1:2"}),
+            serde_json::json!({"kind": "create", "id": "1:3"}),
+            serde_json::json!({"kind": "set", "id": "1:3"}),
+        ];
+        live.publish_with_initial_tag(actions, Counters::default(), true);
+
+        let first = take_chunk(handle, 2).expect("first chunk");
+        assert_eq!(first["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(first["actions"][0]["kind"], "create");
+        assert_eq!(first["completed"], false);
+        assert_eq!(first["initial_world_tag"], false, "tag arrives with the tail");
+
+        let second = take_chunk(handle, 2).expect("second chunk");
+        assert_eq!(second["actions"].as_array().unwrap().len(), 1);
+        assert_eq!(second["actions"][0]["kind"], "set");
+        assert_eq!(second["completed"], true);
+        assert_eq!(second["initial_world_tag"], true);
+
+        assert!(take_chunk(handle, 2).is_none(), "queue drained");
         rove_bridge_destroy(handle);
     }
 }

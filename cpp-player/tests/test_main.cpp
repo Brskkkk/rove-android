@@ -11,6 +11,7 @@
 #include "roveplayer/replication.hpp"
 #include "roveplayer/transport.hpp"
 #include "roveplayer/bridge.hpp"
+#include "roveplayer/replication_json.hpp"
 #include "roveplayer/session.hpp"
 #include "roveplayer/vm.hpp"
 #include <cmath>
@@ -326,10 +327,119 @@ static void testBridgeTransportFakeApi() {
     st = nullptr;
 }
 
+
+static void testReplicationJson() {
+    ReplicationJsonConverter conv;
+    Batch batch;
+    std::string err;
+    // Child arrives before its parent (receipt order), then parent, a set
+    // with $ref + rename + attribute snapshot, one attribute action, one event.
+    const char* chunk1 = R"JSON({
+      "actions":[
+        {"kind":"create","id":"1:10","node":{"id":"1:10","class_name":"Part","name":"Spawn","parent":"1:99",
+          "properties":{"Size":{"$vector3":[4,1,4]},"Anchored":true,
+                        "CFrame":{"$cframe":{"position":[1,2,3],"rotation_id":2}}},
+          "attributes_known":true,"attributes":{"Round":{"$int":2}}}},
+        {"kind":"create","id":"1:99","node":{"id":"1:99","class_name":"Workspace","name":"Workspace","parent":"0:1"}},
+        {"kind":"set","id":"1:10","fields":{"Name":"Renamed","Target":{"$ref":"1:99"}},
+          "attribute_snapshot":{"attributes_known":true,"attributes":{"Level":5}}},
+        {"kind":"attribute","id":"1:10","attribute_update":{"known":true,"name":"Mode","value":"fast"}},
+        {"kind":"event","id":"1:99","name":"Something"}
+      ],
+      "initial_world_tag":true,"completed":true
+    })JSON";
+    CHECK(conv.convertChunk(chunk1, batch, err));
+    CHECK(batch.seq == 1 && batch.initialWorldTag && batch.completedChunk);
+    CHECK(batch.ops.size() == 11);
+    CHECK(conv.stats().creates == 2 && conv.stats().sets == 1);
+    CHECK(conv.stats().attributes == 1 && conv.stats().eventsSkipped == 1);
+    CHECK(conv.mappedId("1:10") != 0 && conv.mappedId("1:99") != 0 && conv.mappedId("nope") == 0);
+
+    World w;
+    ReplicationApplier applier(w);
+    CHECK(applier.applyBatch(batch));
+    InstanceId ws = conv.mappedId("1:99");
+    InstanceId part = conv.mappedId("1:10");
+    CHECK(w.find(ws) && w.find(ws)->className == "Workspace");
+    Instance* renamed = w.findChild(ws, "Renamed");   // waiting-parent reparent + SetName landed
+    CHECK(renamed && renamed->id == part);
+    const Value* size = w.getProperty(part, "Size");
+    CHECK(size && size->as<Vec3>() && near(size->as<Vec3>()->x, 4.0) && near(size->as<Vec3>()->z, 4.0));
+    const Value* cf = w.getProperty(part, "CFrame");
+    CHECK(cf && cf->as<CFrame>());
+    CHECK(cf && near(cf->as<CFrame>()->position.y, 2.0));
+    CHECK(cf && near(cf->as<CFrame>()->look.z, -1.0) && near(cf->as<CFrame>()->right.x, 1.0));  // selector 2 = identity basis
+    const Value* target = w.getProperty(part, "Target");
+    CHECK(target && target->as<RefValue>() && target->as<RefValue>()->id == ws);
+    CHECK(renamed && renamed->attributes.count("Round") && renamed->attributes["Round"].as<int64_t>() && *renamed->attributes["Round"].as<int64_t>() == 2);
+    CHECK(renamed && renamed->attributes.count("Level") && renamed->attributes["Level"].as<int64_t>() && *renamed->attributes["Level"].as<int64_t>() == 5);
+    CHECK(renamed && renamed->attributes.count("Mode") && renamed->attributes["Mode"].as<std::string>() && *renamed->attributes["Mode"].as<std::string>() == "fast");
+
+    // Packed quaternion (identity) + an unknown action kind.
+    const char* chunk2 = R"JSON({"actions":[
+      {"kind":"set","id":"1:10","fields":{"CFrame":{"$cframe":{"position":[7,8,9],"rotation_id":0,"packed_rotation":"0000000000c0"}}}},
+      {"kind":"mystery","id":"1:10"}
+    ],"completed":true})JSON";
+    Batch b2;
+    CHECK(conv.convertChunk(chunk2, b2, err));
+    CHECK(b2.seq == 2 && conv.stats().unknownActions == 1);
+    CHECK(applier.applyBatch(b2));
+    const Value* cf2 = w.getProperty(part, "CFrame");
+    CHECK(cf2 && cf2->as<CFrame>() && near(cf2->as<CFrame>()->position.x, 7.0));
+    CHECK(cf2 && near(cf2->as<CFrame>()->up.y, 1.0) && near(cf2->as<CFrame>()->look.z, -1.0));
+
+    // Remove destroys; malformed chunks fail without producing a batch.
+    Batch b3;
+    CHECK(conv.convertChunk(R"JSON({"actions":[{"kind":"remove","id":"1:10"}],"completed":true})JSON", b3, err));
+    CHECK(applier.applyBatch(b3));
+    CHECK(w.find(part) == nullptr);
+    Batch bad;
+    CHECK(!conv.convertChunk("not json", bad, err));
+    CHECK(!conv.convertChunk("[]", bad, err));
+
+    // reset() (teleport/leave) drops wire-id mapping and restarts seq.
+    conv.reset();
+    CHECK(conv.mappedId("1:99") == 0);
+    Batch b4;
+    CHECK(conv.convertChunk(R"JSON({"actions":[]})JSON", b4, err));
+    CHECK(b4.seq == 1 && b4.ops.empty() && b4.completedChunk);
+}
+
+static void testBridgeChunkPoll() {
+    struct State { bool served = false; };
+    static State* st = nullptr;
+    State local; st = &local;
+    BridgeApi api;
+    api.create = [] { return static_cast<void*>(st); };
+    api.join = [](void*, uint64_t, int, const char*, const char*) { return 0; };
+    api.running = [](void*) { return 1; };
+    api.takeRedirect = [](void*, uint64_t*, int*, char**) { return 0; };
+    api.freeString = [](char* p) { std::free(p); };
+    api.requestStop = [](void*) {};
+    api.destroy = [](void*) {};
+    api.takeChunkJson = [](void*, int) {
+        if (st->served) return static_cast<char*>(nullptr);
+        st->served = true;
+        return strdup(R"JSON({"actions":[{"kind":"create","id":"9:1","node":{"id":"9:1","class_name":"Workspace","name":"Workspace","parent":null}}],"completed":true})JSON");
+    };
+    RoveBridgeTransport tr(api);
+    std::string err;
+    CHECK(tr.connect(JoinTarget::place(5), "", err));
+    auto ev = tr.poll();
+    CHECK(ev.has_value() && ev->batches.size() == 1);
+    CHECK(ev && ev->batches[0].ops.size() == 1 && ev->batches[0].ops[0].kind == OpKind::CreateInstance);
+    CHECK(tr.replicationStats().creates == 1 && tr.replicationStats().batches == 1);
+    auto ev2 = tr.poll();  // drained: running, no batches
+    CHECK(ev2.has_value() && ev2->batches.empty() && !ev2->redirect.has_value());
+    tr.disconnect();
+    st = nullptr;
+}
+
 int main() {
     testPlaceId(); testWorld(); testReplication(); testJoinTarget();
     testCamera(); testGuiAndInput(); testRenderList(); testHonestStubs();
     testBridgeAndTeleport(); testBridgeTransportFakeApi();
+    testReplicationJson(); testBridgeChunkPoll();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -110,3 +110,25 @@ but that is not device proof; it must still pass on Jr's phone in m5.
   path is built or linked (CI greps the sources and the .so NEEDED list).
 - Delivery gate: no shell/intermediate APK is packaged or sent. The
   first APK dropped in chat is the finished playable client.
+
+## m3 replication ingest (same branch)
+
+- The bridge carries replication: `rove_bridge_take_chunk_json` returns one
+  budgeted `LiveWorld::take_replication_chunk` prefix as
+  {"actions":[...], "initial_world_tag":bool, "completed":bool}, caller-owned,
+  freed with `rove_bridge_free_string`. One chunk per `poll()`.
+- C++ side: a small self-contained JSON reader (`json.hpp/cpp`) and
+  `ReplicationJsonConverter`, which maps wire actions (create/set/remove/
+  attribute/event) to typed Ops exactly as v9's `Live::apply` does —
+  waiting-parent creates wire to root and reparent when the parent arrives,
+  Name/Parent are structural, attribute snapshots apply only when
+  `attributes_known`, `$ref/$string/$number/$int/$enum/$vector3/$cframe`
+  values convert (selector/packed/9-number CFrame forms), and unconverted
+  shapes are counted, never invented. Events are counted and skipped here;
+  script dispatch belongs to the Luau milestone.
+- Input uplink is deliberately NOT guessed yet (`sendInput` stays a no-op at
+  this seam): it must follow the v9 character pose/physics-frame queue path,
+  mapped in the next milestone.
+- Host-verified: C++ 139/139 checks (104 m1/m2 + 35 converter/transport).
+  Rust bridge chunk tests run in CI (local host disk is too full to build).
+  Still nothing device- or server-tested; no APK per the delivery gate.

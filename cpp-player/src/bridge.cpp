@@ -27,27 +27,47 @@ bool RoveBridgeTransport::connect(const JoinTarget& target, const std::string& c
         return false;
     }
     lastPlace_ = target.placeId;
+    converter_.reset();
     return true;
 }
 
 std::optional<TransportEvents> RoveBridgeTransport::poll() {
     if (!handle_ || !api_.complete()) return std::nullopt;
+    TransportEvents ev;
+    bool any = false;
     uint64_t place = 0; int hasPlace = 0; char* code = nullptr;
     int rc = api_.takeRedirect(handle_, &place, &hasPlace, &code);
-    std::optional<std::string> reserved;
     if (code) {
-        reserved = std::string(code);
+        std::string reserved = code;
         api_.freeString(code);
-    }
-    if (rc == 1) {
-        TransportEvents ev;
+        if (rc == 1) {
+            Redirect r;
+            r.placeId = hasPlace ? place : 0;
+            r.reservedServerAccessCode = reserved;
+            ev.redirect = r;
+            any = true;
+        }
+    } else if (rc == 1) {
         Redirect r;
         r.placeId = hasPlace ? place : 0;
-        r.reservedServerAccessCode = reserved;
         ev.redirect = r;
-        return ev;
+        any = true;
     }
-    if (rc == 0 && api_.running(handle_)) return TransportEvents{};
+    if (api_.takeChunkJson) {
+        // One budgeted chunk per poll; the frame loop polls again next frame.
+        char* json = api_.takeChunkJson(handle_, 512);
+        if (json) {
+            std::string err;
+            Batch batch;
+            if (converter_.convertChunk(json, batch, err)) {
+                ev.batches.push_back(std::move(batch));
+                any = true;
+            }
+            if (api_.freeString) api_.freeString(json);
+        }
+    }
+    if (any) return ev;
+    if (api_.running(handle_)) return TransportEvents{};
     return std::nullopt;
 }
 
@@ -59,5 +79,6 @@ void RoveBridgeTransport::disconnect() {
         api_.destroy(handle_);
     }
     handle_ = nullptr;
+    converter_.reset();
 }
 } // namespace rove

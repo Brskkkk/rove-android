@@ -12,6 +12,7 @@ __attribute__((weak)) int rove_bridge_take_redirect(void*, uint64_t*, int*, char
 __attribute__((weak)) void rove_bridge_free_string(char*);
 __attribute__((weak)) void rove_bridge_request_stop(void*);
 __attribute__((weak)) void rove_bridge_destroy(void*);
+__attribute__((weak)) char* rove_bridge_take_chunk_json(void*, int);
 }
 
 namespace rove {
@@ -29,6 +30,11 @@ BridgeApi nativeBridgeApi() {
     api.freeString = [](char* p) { rove_bridge_free_string(p); };
     api.requestStop = [](void* h) { rove_bridge_request_stop(h); };
     api.destroy = [](void* h) { rove_bridge_destroy(h); };
+    if (rove_bridge_take_chunk_json) {
+        api.takeChunkJson = [](void* h, int maxActions) {
+            return rove_bridge_take_chunk_json(h, maxActions);
+        };
+    }
     return api;
 }
 } // namespace rove
