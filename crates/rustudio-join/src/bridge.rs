@@ -80,6 +80,10 @@ pub extern "C" fn rove_bridge_destroy(handle: *mut RoveBridge) {
     if let Some(live) = bridge.live.as_ref() {
         live.request_stop();
     }
+    // Release the gate before moving `bridge` (the guard borrows it).
+    // The wait already happened when lock() acquired; the C++ side
+    // serializes fetch vs destroy, so no fetch can start here.
+    drop(_gate);
     drop(bridge);
 }
 
