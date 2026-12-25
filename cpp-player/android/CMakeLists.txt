@@ -5,8 +5,17 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Vulkan-only rendering: this target links the system Vulkan loader
 # (libvulkan.so from the device) and nothing else for graphics.
 if(NOT ANDROID_NDK)
-  message(FATAL_ERROR "ANDROID_NDK is required (pass the NDK toolchain file)")
+  if(DEFINED ENV{ANDROID_NDK_ROOT})
+    set(ANDROID_NDK $ENV{ANDROID_NDK_ROOT})
+  elseif(DEFINED ENV{ANDROID_NDK_HOME})
+    set(ANDROID_NDK $ENV{ANDROID_NDK_HOME})
+  elseif(DEFINED ANDROID_NDK_ROOT)
+    set(ANDROID_NDK ${ANDROID_NDK_ROOT})
+  else()
+    message(FATAL_ERROR "ANDROID_NDK is required (pass the NDK toolchain file)")
+  endif()
 endif()
+message(STATUS "Using ANDROID_NDK=${ANDROID_NDK}")
 add_library(native_app_glue STATIC
   ${ANDROID_NDK}/sources/android/native_app_glue/native_app_glue.c)
 target_include_directories(native_app_glue PUBLIC
