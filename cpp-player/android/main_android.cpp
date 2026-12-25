@@ -269,7 +269,7 @@ void android_main(android_app* app) {
         int events = 0;
         android_poll_source* source = nullptr;
         int timeout = shell.ready ? 0 : 100;
-        int rc = ALooper_pollOnce(timeout, &events, (void**)&source);
+        int rc = ALooper_pollOnce(timeout, nullptr, &events, (void**)&source);
         if (rc >= 0 && source) {
             source->process(app, source);
             continue;
