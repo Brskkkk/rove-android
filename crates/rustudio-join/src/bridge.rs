@@ -27,8 +27,7 @@ use std::ptr;
 /// One live join, as `LiveJoin` in the v9 player holds it: the worker
 /// handle plus the world handover it publishes replication/redirects into.
 struct RoveBridge {
-    join: Option
-crate::join::Join>,
+    join: Option<crate::join::Join>,
     live: Option<LiveWorld>,
 }
 

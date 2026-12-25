@@ -16,10 +16,11 @@ if(NOT ANDROID_NDK)
   endif()
 endif()
 message(STATUS "Using ANDROID_NDK=${ANDROID_NDK}")
+# Vendored AOSP native_app_glue (Apache-2.0, see native_app_glue/NOTICE):
+# newer NDKs no longer ship this source, so the shell carries its own copy.
 add_library(native_app_glue STATIC
-  ${ANDROID_NDK}/sources/android/native_app_glue/native_app_glue.c)
-target_include_directories(native_app_glue PUBLIC
-  ${ANDROID_NDK}/sources/android/native_app_glue)
+  native_app_glue/android_native_app_glue.c)
+target_include_directories(native_app_glue PUBLIC native_app_glue)
 add_library(roveplayer SHARED
   ../src/place_id.cpp ../src/instance.cpp ../src/replication.cpp
   ../src/join_target.cpp ../src/camera.cpp ../src/gui.cpp ../src/input.cpp

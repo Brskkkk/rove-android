@@ -5,7 +5,7 @@
 // is consumed by the renderer milestone that follows.
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
-#include <android/native_app_glue.h>
+#include "android_native_app_glue.h"
 #include <android/log.h>
 #include <android/native_window.h>
 #include <cstring>
