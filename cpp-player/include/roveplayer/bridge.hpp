@@ -49,6 +49,8 @@ public:
     void clearCharacterPose() override;
     bool queueHumanoidState(const std::string& humanoidWireId,
                             const std::string& rootWireId, uint32_t state) override;
+    std::optional<uint64_t> poseRootKey(InstanceId id) const override { return converter_.poseRootKey(id); }
+    std::optional<std::string> wireIdFor(InstanceId id) const override { return converter_.wireIdFor(id); }
     void disconnect() override;
     bool connected() const { return handle_ != nullptr; }
     uint64_t lastPlace() const { return lastPlace_; }

@@ -2,6 +2,7 @@
 // Plain asserts, no framework: every check prints PASS/FAIL and the
 // process exits non-zero on any failure.
 #include "roveplayer/camera.hpp"
+#include "roveplayer/character.hpp"
 #include "roveplayer/gui.hpp"
 #include "roveplayer/input.hpp"
 #include "roveplayer/instance.hpp"
@@ -704,12 +705,121 @@ static void testLuauInstanceBridge() {
     CHECK(!vm.runChunk("game.Workspace.Base.ClassName = 'MeshPart'", err) && !err.empty());
 }
 
+static void testCharacterController() {
+    struct State {
+        bool served = false;
+        uint64_t root = 0; float pos[3] = {0,0,0}; double rot[9] = {0};
+        double vel[3] = {0,0,0}; int grounded = -1, hstate = -1, poses = 0;
+        std::string hum, rootWire; uint32_t queuedState = 0; int queued = 0;
+    };
+    static State* st = nullptr;
+    State local; st = &local;
+    BridgeApi api;
+    api.create = [] { return static_cast<void*>(st); };
+    api.join = [](void*, uint64_t, int, const char*, const char*) { return 0; };
+    api.running = [](void*) { return 1; };
+    api.takeRedirect = [](void*, uint64_t*, int*, char**) { return 0; };
+    api.freeString = [](char* p) { std::free(p); };
+    api.requestStop = [](void*) {};
+    api.destroy = [](void*) {};
+    api.takeChunkJson = [](void*, int) {
+        if (st->served) return static_cast<char*>(nullptr);
+        st->served = true;
+        return strdup(R"JSON({"actions":[
+          {"kind":"create","id":"2:1","node":{"id":"2:1","class_name":"DataModel","name":"Place","parent":null}},
+          {"kind":"create","id":"2:2","node":{"id":"2:2","class_name":"Workspace","name":"Workspace","parent":"2:1","properties":{"Gravity":196.2}}},
+          {"kind":"create","id":"2:3","node":{"id":"2:3","class_name":"Part","name":"Floor","parent":"2:2","properties":{"Size":{"$vector3":[40,1,40]},"CFrame":{"$cframe":{"position":[0,-0.5,0],"rotation_id":2}}}}},
+          {"kind":"create","id":"2:4","node":{"id":"2:4","class_name":"Players","name":"Players","parent":"2:1","properties":{"LocalPlayer":{"$ref":"2:5"}}}},
+          {"kind":"create","id":"2:5","node":{"id":"2:5","class_name":"Player","name":"Player1","parent":"2:4","properties":{"Character":{"$ref":"2:6"}}}},
+          {"kind":"create","id":"2:6","node":{"id":"2:6","class_name":"Model","name":"Character","parent":"2:5","properties":{"PrimaryPart":{"$ref":"2:7"}}}},
+          {"kind":"create","id":"2:7","node":{"id":"2:7","class_name":"Part","name":"HumanoidRootPart","parent":"2:6","properties":{"CFrame":{"$cframe":{"position":[0,3,0],"rotation_id":2}},"Size":{"$vector3":[2,2,1]}}}},
+          {"kind":"create","id":"2:8","node":{"id":"2:8","class_name":"Humanoid","name":"Humanoid","parent":"2:6","properties":{"WalkSpeed":16,"JumpHeight":7.2}}}
+        ],"completed":true})JSON");
+    };
+    api.setCharacterPose = [](void*, uint64_t root, const float* p, const double* r,
+                              const double* v, int grounded, int hs) {
+        st->root = root; st->grounded = grounded; st->hstate = hs; ++st->poses;
+        for (int i = 0; i < 3; ++i) { st->pos[i] = p[i]; st->vel[i] = v[i]; }
+        for (int i = 0; i < 9; ++i) st->rot[i] = r[i];
+        return root == 0 ? 0 : 1;
+    };
+    api.queueHumanoidState = [](void*, const char* hum, const char* root, uint32_t state) {
+        st->hum = hum ? hum : ""; st->rootWire = root ? root : "";
+        st->queuedState = state; ++st->queued; return 0;
+    };
+    RoveBridgeTransport tr(api);
+    PlayerSession session(tr);
+    std::string err;
+    CHECK(session.joinPlace(123, err));
+    session.frame();
+    CHECK(session.world().size() >= 8);
+    auto res0 = resolveLocalCharacter(session.world());
+    CHECK(res0.has_value());
+    InstanceId rootId = res0 ? res0->root : 0;
+    InstanceId humId = res0 ? res0->humanoid : 0;
+    CHECK(res0 && near(res0->walkSpeed, 16.0) && near(res0->gravity, 196.2));
+    CHECK(session.poseRootKey(rootId) == std::optional<uint64_t>((2ULL << 32) | 7ULL));
+    CHECK(session.wireIdFor(humId) == std::optional<std::string>("2:8"));
+    const double dt = 1.0 / 60.0;
+    CharacterController ctl;
+    auto r1 = ctl.step(session, Vec3{0, 0, -1}, false, dt);
+    CHECK(r1.resolved && r1.grounded && r1.state == 8);
+    CHECK(r1.poseSent && r1.stateQueued);
+    CHECK(local.root == ((2ULL << 32) | 7ULL) && local.queued == 1 && local.queuedState == 8);
+    CHECK(local.hum == "2:8" && local.rootWire == "2:7");
+    CHECK(near(local.pos[1], 3.0, 1e-4) && near(local.pos[2], -16.0 / 60.0, 1e-4));
+    CHECK(near(local.vel[2], -16.0, 1e-6) && near(local.vel[1], 0.0));
+    const Value* cfv = session.world().getProperty(rootId, "CFrame");
+    CHECK(cfv && cfv->as<CFrame>() && near(cfv->as<CFrame>()->position.z, -16.0 / 60.0));
+    CHECK(near(ctl.focusPosition().y, 5.0) && near(ctl.focusPosition().z, -16.0 / 60.0));
+    int posesBefore = local.poses;
+    auto r2 = ctl.step(session, Vec3{}, false, dt);
+    CHECK(r2.grounded && r2.state == 8 && !r2.stateQueued);
+    CHECK(local.poses == posesBefore + 1 && local.queued == 1);
+    auto r3 = ctl.step(session, Vec3{1, 0, 0}, false, dt);
+    CHECK(near(r3.position.x, 16.0 / 60.0));
+    CHECK(near(local.rot[2], -1.0) && near(local.rot[6], 1.0) && near(local.rot[0], 0.0));
+    double takeoff = std::sqrt(2.0 * 196.2 * 7.2);
+    auto r4 = ctl.step(session, Vec3{}, true, dt);
+    CHECK(!r4.grounded && r4.state == 3 && r4.stateQueued);
+    CHECK(near(r4.position.y, 3.0 + takeoff * dt));
+    CHECK(near(local.vel[1], takeoff, 1e-6) && local.hstate == 3 && local.grounded == 0);
+    CHECK(local.queued == 2 && local.queuedState == 3);
+    bool landed = false;
+    CharacterController::Result rl;
+    for (int i = 0; i < 240; ++i) {
+        rl = ctl.step(session, Vec3{}, false, dt);
+        if (rl.grounded) { landed = true; break; }
+    }
+    CHECK(landed && near(rl.position.y, 3.0) && rl.state == 8);
+    CHECK(local.queued == 4 && local.queuedState == 8);  // Jumping->Freefall->Running all queued
+    CHECK(session.world().setProperty(humId, "MoveDirection", Value(Vec3{0, 0, -1})));
+    double zBefore = rl.position.z, xBefore = rl.position.x;
+    auto r5 = ctl.step(session, Vec3{1, 0, 0}, false, dt);
+    CHECK(near(r5.position.z, zBefore - 16.0 / 60.0) && near(r5.position.x, xBefore));
+    CHECK(session.world().setProperty(humId, "MoveDirection", Value(Vec3{0, 0, 0})));
+    CHECK(session.world().setProperty(rootId, "CFrame", Value(CFrame::identity({100, 10, 0}))));
+    auto r6 = ctl.step(session, Vec3{}, false, dt);
+    CHECK(r6.resolved && !r6.grounded && r6.state == 5 && r6.stateQueued);
+    CHECK(near(r6.position.x, 100.0) && near(r6.position.y, 10.0));
+    CHECK(local.queued == 5 && local.queuedState == 5);
+    auto r7 = ctl.step(session, Vec3{}, false, dt);
+    CHECK(r7.position.y < 10.0 && r7.state == 5);
+    FakeTransport idle;
+    PlayerSession empty(idle);
+    CharacterController ctl2;
+    auto r8 = ctl2.step(empty, Vec3{0, 0, -1}, true, dt);
+    CHECK(!r8.resolved && !r8.poseSent && !r8.stateQueued);
+    tr.disconnect();
+    st = nullptr;
+}
+
 int main() {
     testPlaceId(); testWorld(); testReplication(); testJoinTarget();
     testCamera(); testGuiAndInput(); testRenderList(); testHonestStubs();
     testBridgeAndTeleport(); testBridgeTransportFakeApi();
     testReplicationJson(); testBridgeChunkPoll();
-    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi(); testPlaceEntry(); testLuauVm(); testLuauInstanceBridge();
+    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi(); testPlaceEntry(); testLuauVm(); testLuauInstanceBridge(); testCharacterController();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

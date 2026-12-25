@@ -203,3 +203,23 @@ Host verification for m5+m6 core changes: `make -C cpp-player clean test`
 `main_android.cpp` + `bridge_native.cpp` syntax-checked locally against
 stub Android headers with `-Werror`; the real compile/link + bridge proof
 is CI run8 on this commit. No APK packaged (delivery gate), no FPS claim.
+- m8c character controller + camera bind: `CharacterController` resolves
+  the local character like v9 (Players.LocalPlayer -> Character ->
+  PrimaryPart, with Humanoid.RootPart / HumanoidRootPart / Torso
+  fallbacks), integrates movement (router direction, or a game-set
+  Humanoid.MoveDirection when nonzero) with WalkSpeed/JumpHeight/
+  JumpPower (mech constants; commanded jump speed leaves at 1.06x,
+  clamped [0,1000]) and workspace Gravity, grounds on an axis-aligned
+  scan of collidable renderable tops (rotated parts ignored by the
+  scan), writes the root CFrame back, publishes a pose every step
+  (row-major right/up/back, the play.rs order) and queues
+  humanoid-state changes only on change (3 Jumping, 5 Freefall,
+  8 Running). A far-away replicated CFrame is adopted as a teleport.
+  `Transport::poseRootKey/wireIdFor` added; the Rove bridge transport
+  overrides them from its converter and `PlayerSession` forwards. The
+  Android shell steps the controller while Playing with a monotonic dt
+  clamped to 0.1s and follows camera focus to root + 2 studs. CI runs
+  51755539018 (m8a) and 51755841705 (m8b) both completed SUCCESS before
+  this commit. Host verification: `make -C cpp-player clean test`
+  267 passed, 0 failed (234 + 33 m8c). Android compile/link proof is CI
+  on this commit. No APK packaged (delivery gate), no device proof yet.

@@ -36,6 +36,7 @@ add_library(roveplayer SHARED
   ../src/join_target.cpp ../src/camera.cpp ../src/gui.cpp ../src/input.cpp
   ../src/render_list.cpp ../src/bridge.cpp ../src/session.cpp
   ../src/json.cpp ../src/replication_json.cpp ../src/place_entry.cpp
+  ../src/luau_vm.cpp ../src/character.cpp
   bridge_native.cpp main_android.cpp
   $<TARGET_OBJECTS:luau_vendor>)
 target_include_directories(roveplayer PRIVATE ../include)

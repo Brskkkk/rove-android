@@ -5,10 +5,11 @@
 // Milestone m6: a real pipeline (unit cube, depth, push-constant MVP +
 // color) drawing buildRenderList(session.world(), camera) every frame,
 // with the Rove bridge session polled on the frame loop and MotionEvents
-// routed GUI-first -> joystick / look into OrbitCamera. Not yet wired:
-// place-ID entry UI (cookie + join button, next milestone), the Luau
-// character controller that binds camera focus and publishes poses, and
-// mesh/texture assets (every renderable draws as its sized cube for now).
+// routed GUI-first -> joystick / look into OrbitCamera. The m8c
+// character controller binds camera focus to the local character and
+// publishes poses each frame while Playing. Still not wired: Luau core
+// scripts / game-UI Activated dispatch, and mesh/texture assets (every
+// renderable draws as its sized cube for now).
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
 #include <android/input.h>
@@ -19,10 +20,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <ctime>
 #include <vector>
 #include "cube_spv.h"
 #include "roveplayer/bridge.hpp"
 #include "roveplayer/camera.hpp"
+#include "roveplayer/character.hpp"
 #include "roveplayer/gui.hpp"
 #include "roveplayer/input.hpp"
 #include "roveplayer/place_entry.hpp"
@@ -584,8 +587,8 @@ static void handleCmd(android_app* app, int32_t command) {
 
 // MotionEvents -> InputRouter (GUI tap first, then joystick / look).
 // Pointer index 0 only in this milestone; multi-touch goes with the
-// home/input milestone. Camera focus binding to the character is the
-// Luau milestone; the orbit camera itself rotates from these events.
+// home/input milestone. The orbit camera rotates from these events and
+// its focus follows the character via CharacterController (m8c).
 static int32_t handleInput(android_app* app, AInputEvent* event) {
     auto* ctx = (MainCtx*)app->userData;
     if (!ctx) return 0;
@@ -662,6 +665,7 @@ void android_main(android_app* app) {
     rove::GuiScreen gui;
     gui.viewport = {0, 0, 800, 450};
     rove::InputRouter input(camera, &gui, 800, 450);
+    rove::CharacterController character;
     rove::PlaceEntry entry;
     MainCtx ctx{&shell, &input, &entry, &session};
     app->userData = &ctx;
@@ -672,6 +676,8 @@ void android_main(android_app* app) {
     } else {
         LOGE("rove bridge NOT linked in this build (nativeBridgeApi incomplete)");
     }
+    struct timespec lastTs {};
+    bool haveTs = false;
     LOGI("roveplayer android_main start");
     while (!app->destroyRequested) {
         int events = 0;
@@ -691,6 +697,27 @@ void android_main(android_app* app) {
                 ctx.vh = (double)shell.extent.height;
             }
             session.frame();
+            double dt = 1.0 / 60.0;
+            {
+                struct timespec now {};
+                if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+                    if (haveTs) {
+                        dt = (double)(now.tv_sec - lastTs.tv_sec) +
+                             (double)(now.tv_nsec - lastTs.tv_nsec) / 1e9;
+                        if (dt < 0.0) dt = 0.0;
+                        if (dt > 0.1) dt = 0.1;
+                    }
+                    lastTs = now;
+                    haveTs = true;
+                }
+            }
+            if (session.state() == rove::PlayerSession::State::Playing) {
+                bool jump = input.consumeJumpPressed();
+                auto stepResult = character.step(session, input.moveDirection(), jump, dt);
+                if (stepResult.resolved) camera.followTarget(character.focusPosition());
+            } else {
+                character.reset();
+            }
             bool entryShown = session.state() == rove::PlayerSession::State::Idle ||
                               session.state() == rove::PlayerSession::State::Failed;
             shell.drawFrame(session, camera, entryShown ? &entry : nullptr);

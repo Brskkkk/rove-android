@@ -54,6 +54,11 @@ public:
         (void)humanoidWireId; (void)rootWireId; (void)state;
         return false;
     }
+    // Wire-id reverse lookup (m8c): the character controller needs the
+    // root's pose key and both wire strings. Defaults: unknown, so
+    // transports without a replication converter fail honestly.
+    virtual std::optional<uint64_t> poseRootKey(InstanceId) const { return std::nullopt; }
+    virtual std::optional<std::string> wireIdFor(InstanceId) const { return std::nullopt; }
     virtual void disconnect() = 0;
 };
 class NullTransport : public Transport {

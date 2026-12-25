@@ -36,6 +36,11 @@ public:
     uint64_t teardowns() const { return teardowns_; }
     uint64_t gpuGeneration() const { return gpuGeneration_; }
     const World& world() const { return world_; }
+    World& world() { return world_; }  // character controller writes root CFrame
+    Transport& transport() { return transport_; }
+    // Reverse wire-id lookup forwarded to the transport (m8c).
+    std::optional<uint64_t> poseRootKey(InstanceId id) const { return transport_.poseRootKey(id); }
+    std::optional<std::string> wireIdFor(InstanceId id) const { return transport_.wireIdFor(id); }
     const ReplicationApplier& applier() const { return applier_; }
     SessionSettings& settings() { return settings_; }
     const std::string& lastError() const { return lastError_; }
