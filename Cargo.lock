@@ -4844,6 +4844,7 @@ dependencies = [
  "mlua",
  "rbx_dom_weak",
  "rove-client-core",
+ "rustudio-account",
  "rustudio-core",
  "rustudio-live",
  "serde",
