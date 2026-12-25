@@ -166,14 +166,24 @@ jobs:
           cp cpp-player/android/bridge-lib/librove_bridge.so dist-apk/lib/arm64-v8a/librove_bridge.so
           AJAR="$ANDROID_SDK_ROOT/platforms/android-34/android.jar"
           test -f "$AJAR"
-          "$AAPT2" link -o dist-apk/base.apk -I "$AJAR" --manifest cpp-player/android/AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34
-          (cd dist-apk && zip -q base.apk lib/arm64-v8a/libroveplayer.so lib/arm64-v8a/librove_bridge.so)
-          "$ZIPALIGN" -f -p 4 dist-apk/base.apk dist-apk/aligned.apk
+          # Installable-APK requirements (first APK showed versionCode 0,
+          # an empty resources.arsc with 0 packages, and compressed native
+          # libs, and Android rejected it as an invalid package):
+          # compile a real string resource so the app package exists,
+          # store libs uncompressed, page-align (16K) before signing.
+          "$AAPT2" compile --dir cpp-player/android/res -o dist-apk/res.zip
+          "$AAPT2" link -o dist-apk/base.apk -I "$AJAR" --manifest cpp-player/android/AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34 dist-apk/res.zip
+          (cd dist-apk && zip -0 -q base.apk lib/arm64-v8a/libroveplayer.so lib/arm64-v8a/librove_bridge.so)
+          "$ZIPALIGN" -f -p 16 dist-apk/base.apk dist-apk/aligned.apk
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
           fi
           "$APKSIGNER" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out dist/rove-player-cpp.apk dist-apk/aligned.apk
           "$APKSIGNER" verify --verbose --print-certs dist/rove-player-cpp.apk
+          "$AAPT2" dump badging dist/rove-player-cpp.apk | tee badging.txt
+          grep -q "versionCode='1'" badging.txt || { echo "ERROR: badging versionCode is not 1" >&2; exit 1; }
+          "$ZIPALIGN" -c -p 16 dist/rove-player-cpp.apk
+          python3 -c "import zipfile,struct; z=zipfile.ZipFile('dist/rove-player-cpp.apk'); bad=[i.filename for i in z.infolist() if i.filename.startswith('lib/') and i.compress_type!=0]; assert not bad, bad; arsc=z.read('resources.arsc'); pkg=struct.unpack_from('<I',arsc,8)[0]; assert pkg>=1, pkg; print('stored libs + non-empty resources.arsc OK, packages=', pkg)"
           unzip -l dist/rove-player-cpp.apk
           sha256sum dist/rove-player-cpp.apk
       - name: Upload player APK artifact
