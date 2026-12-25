@@ -36,6 +36,11 @@ public:
     void reset();
     const Stats& stats() const { return stats_; }
     uint64_t mappedId(const std::string& wireId) const;  // 0 if unseen
+    std::optional<std::string> wireIdFor(InstanceId id) const;
+    // (scope << 32) | index for a wire id "scope:index" — the physics
+    // uplink's root key, parsed exactly as v9's parse_wire_id does
+    // (both halves u32, scope 0 rejected). nullopt when unusable.
+    std::optional<uint64_t> poseRootKey(InstanceId id) const;
 private:
     InstanceId idFor(const std::string& wireId);
     std::optional<Value> convertValue(const Json& v);
@@ -47,6 +52,7 @@ private:
     void convertAction(const Json& action, Batch& batch);
 
     std::map<std::string, InstanceId> ids_;
+    std::map<InstanceId, std::string> revIds_;
     std::map<std::string, std::vector<std::string>> waitingChildren_;  // parent wire -> child wires
     std::map<InstanceId, std::set<std::string>> attributeNames_;       // for snapshot deletions
     uint64_t nextId_ = 1;

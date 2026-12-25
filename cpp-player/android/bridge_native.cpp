@@ -3,6 +3,7 @@
 // app they resolve; until that packaging milestone, nativeBridgeApi()
 // returns an empty API and connect() fails honestly instead of faking a join.
 #include "roveplayer/bridge.hpp"
+#include <cstdint>
 
 extern "C" {
 __attribute__((weak)) void* rove_bridge_create();
@@ -13,6 +14,9 @@ __attribute__((weak)) void rove_bridge_free_string(char*);
 __attribute__((weak)) void rove_bridge_request_stop(void*);
 __attribute__((weak)) void rove_bridge_destroy(void*);
 __attribute__((weak)) char* rove_bridge_take_chunk_json(void*, int);
+__attribute__((weak)) int rove_bridge_set_character_pose(void*, uint64_t, const float*, const double*, const double*, int, int);
+__attribute__((weak)) void rove_bridge_clear_character_pose(void*);
+__attribute__((weak)) int rove_bridge_queue_humanoid_state(void*, const char*, const char*, uint32_t);
 }
 
 namespace rove {
@@ -33,6 +37,20 @@ BridgeApi nativeBridgeApi() {
     if (rove_bridge_take_chunk_json) {
         api.takeChunkJson = [](void* h, int maxActions) {
             return rove_bridge_take_chunk_json(h, maxActions);
+        };
+    }
+    if (rove_bridge_set_character_pose) {
+        api.setCharacterPose = [](void* h, uint64_t root, const float* p, const double* r,
+                                  const double* v, int grounded, int state) {
+            return rove_bridge_set_character_pose(h, root, p, r, v, grounded, state);
+        };
+    }
+    if (rove_bridge_clear_character_pose) {
+        api.clearCharacterPose = [](void* h) { rove_bridge_clear_character_pose(h); };
+    }
+    if (rove_bridge_queue_humanoid_state) {
+        api.queueHumanoidState = [](void* h, const char* hum, const char* root, uint32_t state) {
+            return rove_bridge_queue_humanoid_state(h, hum, root, state);
         };
     }
     return api;

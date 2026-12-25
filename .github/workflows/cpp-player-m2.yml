@@ -69,14 +69,17 @@ jobs:
           so="$(find build-android -name 'libroveplayer.so' | head -1)"
           test -n "$so"
           file "$so"
+          READELF="$(command -v llvm-readelf || find "$NDK/toolchains" -name llvm-readelf -type f | head -1)"
+          NM="$(command -v llvm-nm || find "$NDK/toolchains" -name llvm-nm -type f | head -1)"
+          test -n "$READELF"
           echo "=== NEEDED libraries"
-          llvm-readelf -d "$so" | grep NEEDED || true
+          "$READELF" -d "$so" | grep NEEDED || true
           echo "=== must link system Vulkan"
-          llvm-readelf -d "$so" | grep -q "libvulkan.so"
+          "$READELF" -d "$so" | grep -q "libvulkan.so"
           echo "=== must NOT link any other graphics stack"
-          if llvm-readelf -d "$so" | grep -iE 'gles|egl'; then
+          if "$READELF" -d "$so" | grep -iE 'gles|egl'; then
             echo "ERROR: non-Vulkan graphics library linked" >&2
             exit 1
           fi
           echo "=== bridge symbols (weak until librove_bridge links in)"
-          llvm-nm -u "$so" | grep rove_bridge || echo "(none required yet)"
+          "$NM" -u "$so" | grep rove_bridge || echo "(none required yet)"

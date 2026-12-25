@@ -132,3 +132,23 @@ but that is not device proof; it must still pass on Jr's phone in m5.
 - Host-verified: C++ 139/139 checks (104 m1/m2 + 35 converter/transport).
   Rust bridge chunk tests run in CI (local host disk is too full to build).
   Still nothing device- or server-tested; no APK per the delivery gate.
+
+## m4 input uplink plumbing (same branch)
+
+- The bridge carries the v9 input uplink: `rove_bridge_set_character_pose`
+  (root key `(scope << 32) | index`, position f32[3], rotation f64[9],
+  velocity f64[3], grounded, explicit HumanoidStateType byte 0..=18) via
+  `set_character_pose_with_state_at`, `rove_bridge_clear_character_pose`,
+  and `rove_bridge_queue_humanoid_state` (wire-id strings). No wire format
+  is reimplemented; the Rust session encodes and sends exactly as v9.
+- C++ side: `CharacterPoseInput` on the Transport interface (default
+  unsupported), implemented by `RoveBridgeTransport` over optional BridgeApi
+  functions; the converter gained the reverse wire-id map and
+  `poseRootKey()` (v9 `parse_wire_id` parity: u32 halves, scope 0 rejected).
+  The character controller that produces poses (Luau PlayerModule driving
+  Humanoid) is the next milestone; until then nothing calls the uplink in
+  real play and `sendInput` remains the legacy thin seam.
+- Host-verified: C++ 159/159 checks. Vulkan shell: `libroveplayer.so`
+  (arm64) now compiles AND links in CI; its NEEDED check needed the NDK's
+  llvm-readelf by path (fixed in the workflow). Still no device/server
+  proof and no APK per the delivery gate.

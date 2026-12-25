@@ -194,6 +194,100 @@ pub extern "C" fn rove_bridge_take_redirect(
 }
 
 
+
+/// Publish one stepped character pose for the physics uplink (the same
+/// handover v9's frame driver feeds via `set_character_pose`). `root_key`
+/// is `(scope << 32) | index` of the character root's wire id; arrays are
+/// borrowed for this call only. Returns 1 when the pose was accepted
+/// (root/state/finiteness are validated inside LiveWorld), else 0.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rove_bridge_set_character_pose(
+    handle: *mut RoveBridge,
+    root_key: u64,
+    position: *const f32,
+    rotation: *const f64,
+    velocity: *const f64,
+    grounded: c_int,
+    humanoid_state: c_int,
+) -> c_int {
+    if handle.is_null() || position.is_null() || rotation.is_null() || velocity.is_null() {
+        return 0;
+    }
+    // SAFETY: handle came from rove_bridge_create and is alive; the arrays
+    // are caller-owned with the documented lengths (3 / 9 / 3) for this call.
+    let bridge = unsafe { &*handle };
+    let Some(live) = bridge.live.as_ref() else {
+        return 0;
+    };
+    let position = unsafe { std::slice::from_raw_parts(position, 3) };
+    let rotation = unsafe { std::slice::from_raw_parts(rotation, 9) };
+    let velocity = unsafe { std::slice::from_raw_parts(velocity, 3) };
+    if !(0..=18).contains(&humanoid_state) {
+        return 0;
+    }
+    let accepted = live.set_character_pose_with_state_at(
+        root_key,
+        [position[0], position[1], position[2]],
+        [rotation[0], rotation[1], rotation[2], rotation[3], rotation[4],
+         rotation[5], rotation[6], rotation[7], rotation[8]],
+        [velocity[0], velocity[1], velocity[2]],
+        grounded != 0,
+        humanoid_state as u8,
+        std::time::Instant::now(),
+    );
+    if accepted { 1 } else { 0 }
+}
+
+/// Revoke the published character pose immediately (same call v9 makes
+/// when the editor/client no longer owns the character).
+#[no_mangle]
+pub extern "C" fn rove_bridge_clear_character_pose(handle: *mut RoveBridge) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: handle came from rove_bridge_create and is alive.
+    let bridge = unsafe { &*handle };
+    if let Some(live) = bridge.live.as_ref() {
+        live.clear_character_pose();
+    }
+}
+
+/// Queue one humanoid-state change (jump/land/etc.) for the session, the
+/// same queue v9's frame driver drains into `queue_humanoid_state`.
+/// Returns 0 queued, -1 bad handle/arguments, -2 a C string was not valid
+/// UTF-8, -3 the queue rejected it (e.g. an over-long wire id).
+#[no_mangle]
+pub extern "C" fn rove_bridge_queue_humanoid_state(
+    handle: *mut RoveBridge,
+    humanoid_wire_id: *const c_char,
+    root_wire_id: *const c_char,
+    state: u32,
+) -> c_int {
+    if handle.is_null() {
+        return -1;
+    }
+    let humanoid = match cstr_owned(humanoid_wire_id) {
+        Ok(Some(v)) => v,
+        Ok(None) => return -1,
+        Err(()) => return -2,
+    };
+    let root = match cstr_owned(root_wire_id) {
+        Ok(Some(v)) => v,
+        Ok(None) => return -1,
+        Err(()) => return -2,
+    };
+    // SAFETY: handle came from rove_bridge_create and is alive.
+    let bridge = unsafe { &*handle };
+    let Some(live) = bridge.live.as_ref() else {
+        return -1;
+    };
+    match live.queue_humanoid_state(humanoid, root, state) {
+        Ok(()) => 0,
+        Err(_) => -3,
+    }
+}
+
 /// Take one budgeted replication chunk as a JSON string the caller frees
 /// with `rove_bridge_free_string`: {"actions":[...],
 /// "initial_world_tag":bool, "completed":bool}. `completed` is true when
@@ -350,6 +444,46 @@ mod tests {
         assert_eq!(second["initial_world_tag"], true);
 
         assert!(take_chunk(handle, 2).is_none(), "queue drained");
+        rove_bridge_destroy(handle);
+    }
+
+    #[test]
+    fn character_pose_roundtrips_and_clears() {
+        let handle = rove_bridge_create();
+        unsafe { (*handle).live = Some(LiveWorld::new()) };
+        let live = unsafe { (*handle).live.as_ref().unwrap() };
+        let pos = [1.0f32, 2.0, 3.0];
+        let rot = [1.0f64, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let vel = [0.0f64, -4.0, 0.5];
+        let root_key = (3u64 << 32) | 17;
+        assert_eq!(rove_bridge_set_character_pose(handle, root_key, pos.as_ptr(), rot.as_ptr(), vel.as_ptr(), 1, 8), 1);
+        let pose = live.character_pose().expect("pose published");
+        assert_eq!(pose.root, root_key);
+        assert_eq!(pose.position, [1.0, 2.0, 3.0]);
+        assert_eq!(pose.humanoid_state, 8, "explicit state byte rides the pose");
+        assert_eq!(rove_bridge_set_character_pose(handle, 0, pos.as_ptr(), rot.as_ptr(), vel.as_ptr(), 1, 8), 0, "root 0 rejected");
+        assert_eq!(rove_bridge_set_character_pose(ptr::null_mut(), root_key, pos.as_ptr(), rot.as_ptr(), vel.as_ptr(), 1, 8), 0);
+        assert_eq!(rove_bridge_set_character_pose(handle, root_key, ptr::null(), rot.as_ptr(), vel.as_ptr(), 1, 8), 0);
+        assert_eq!(rove_bridge_set_character_pose(handle, root_key, pos.as_ptr(), rot.as_ptr(), vel.as_ptr(), 1, 99), 0, "impossible state byte rejected");
+        rove_bridge_clear_character_pose(handle);
+        assert!(live.character_pose().is_none(), "cleared pose is gone");
+        rove_bridge_clear_character_pose(ptr::null_mut());
+        rove_bridge_destroy(handle);
+    }
+
+    #[test]
+    fn humanoid_state_queue_codes() {
+        let handle = rove_bridge_create();
+        unsafe { (*handle).live = Some(LiveWorld::new()) };
+        let hum = CString::new("1:3").unwrap();
+        let root = CString::new("1:4").unwrap();
+        assert_eq!(rove_bridge_queue_humanoid_state(handle, hum.as_ptr(), root.as_ptr(), 8), 0);
+        assert_eq!(rove_bridge_queue_humanoid_state(ptr::null_mut(), hum.as_ptr(), root.as_ptr(), 8), -1);
+        assert_eq!(rove_bridge_queue_humanoid_state(handle, ptr::null(), root.as_ptr(), 8), -1);
+        let bad = [0xffu8, 0];
+        assert_eq!(rove_bridge_queue_humanoid_state(handle, bad.as_ptr() as *const c_char, root.as_ptr(), 8), -2);
+        let long_id = CString::new("x".repeat(33)).unwrap();
+        assert_eq!(rove_bridge_queue_humanoid_state(handle, long_id.as_ptr(), root.as_ptr(), 8), -3, "queue rejects over-long ids");
         rove_bridge_destroy(handle);
     }
 }

@@ -73,6 +73,26 @@ std::optional<TransportEvents> RoveBridgeTransport::poll() {
 
 void RoveBridgeTransport::sendInput(const Vec3&, bool) {}
 
+bool RoveBridgeTransport::sendCharacterPose(const CharacterPoseInput& pose) {
+    if (!handle_ || !api_.complete() || !api_.setCharacterPose || pose.rootKey == 0) return false;
+    const float pos[3] = {static_cast<float>(pose.position.x),
+                          static_cast<float>(pose.position.y),
+                          static_cast<float>(pose.position.z)};
+    const double vel[3] = {pose.velocity.x, pose.velocity.y, pose.velocity.z};
+    return api_.setCharacterPose(handle_, pose.rootKey, pos, pose.rotation, vel,
+                                 pose.grounded ? 1 : 0, pose.humanoidState) == 1;
+}
+
+void RoveBridgeTransport::clearCharacterPose() {
+    if (handle_ && api_.complete() && api_.clearCharacterPose) api_.clearCharacterPose(handle_);
+}
+
+bool RoveBridgeTransport::queueHumanoidState(const std::string& humanoidWireId,
+                                             const std::string& rootWireId, uint32_t state) {
+    if (!handle_ || !api_.complete() || !api_.queueHumanoidState) return false;
+    return api_.queueHumanoidState(handle_, humanoidWireId.c_str(), rootWireId.c_str(), state) == 0;
+}
+
 void RoveBridgeTransport::disconnect() {
     if (handle_ && api_.complete()) {
         api_.requestStop(handle_);

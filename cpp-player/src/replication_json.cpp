@@ -167,6 +167,7 @@ InstanceId ReplicationJsonConverter::idFor(const std::string& wireId) {
     if (it != ids_.end()) return it->second;
     InstanceId id = nextId_++;
     ids_[wireId] = id;
+    revIds_[id] = wireId;
     return id;
 }
 
@@ -175,8 +176,36 @@ uint64_t ReplicationJsonConverter::mappedId(const std::string& wireId) const {
     return it == ids_.end() ? 0 : it->second;
 }
 
+std::optional<std::string> ReplicationJsonConverter::wireIdFor(InstanceId id) const {
+    auto it = revIds_.find(id);
+    if (it == revIds_.end()) return std::nullopt;
+    return it->second;
+}
+
+std::optional<uint64_t> ReplicationJsonConverter::poseRootKey(InstanceId id) const {
+    auto wire = wireIdFor(id);
+    if (!wire) return std::nullopt;
+    size_t colon = wire->find(':');
+    if (colon == std::string::npos) return std::nullopt;
+    auto parseU32 = [](const std::string& text) -> std::optional<uint64_t> {
+        if (text.empty() || text.size() > 10) return std::nullopt;
+        uint64_t v = 0;
+        for (char c : text) {
+            if (c < '0' || c > '9') return std::nullopt;
+            v = v * 10 + static_cast<uint64_t>(c - '0');
+        }
+        if (v > 0xffffffffULL) return std::nullopt;
+        return v;
+    };
+    auto scope = parseU32(wire->substr(0, colon));
+    auto index = parseU32(wire->substr(colon + 1));
+    if (!scope || !index || *scope == 0) return std::nullopt;
+    return (*scope << 32) | *index;
+}
+
 void ReplicationJsonConverter::reset() {
     ids_.clear();
+    revIds_.clear();
     waitingChildren_.clear();
     attributeNames_.clear();
     nextId_ = 1;

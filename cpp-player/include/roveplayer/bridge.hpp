@@ -26,6 +26,10 @@ struct BridgeApi {
     // caller frees via freeString; null when nothing is pending. Absent on
     // the m2 ABI, in which case poll() simply carries no batches yet.
     std::function<char*(void*, int)> takeChunkJson;
+    // Optional (m4): input uplink over the same session. 1 = accepted.
+    std::function<int(void*, uint64_t, const float*, const double*, const double*, int, int)> setCharacterPose;
+    std::function<void(void*)> clearCharacterPose;
+    std::function<int(void*, const char*, const char*, uint32_t)> queueHumanoidState;
     bool complete() const {
         return create && join && running && takeRedirect && freeString && requestStop && destroy;
     }
@@ -40,7 +44,11 @@ public:
     ~RoveBridgeTransport() override { disconnect(); }
     bool connect(const JoinTarget& target, const std::string& cookieRef, std::string& error) override;
     std::optional<TransportEvents> poll() override;
-    void sendInput(const Vec3&, bool) override;  // input uplink rides the Rust session; no-op at this seam
+    void sendInput(const Vec3&, bool) override;  // legacy thin seam; real uplink is below
+    bool sendCharacterPose(const CharacterPoseInput& pose) override;
+    void clearCharacterPose() override;
+    bool queueHumanoidState(const std::string& humanoidWireId,
+                            const std::string& rootWireId, uint32_t state) override;
     void disconnect() override;
     bool connected() const { return handle_ != nullptr; }
     uint64_t lastPlace() const { return lastPlace_; }

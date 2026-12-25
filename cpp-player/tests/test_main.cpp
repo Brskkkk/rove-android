@@ -435,11 +435,91 @@ static void testBridgeChunkPoll() {
     st = nullptr;
 }
 
+
+static void testConverterReverseAndPoseKey() {
+    ReplicationJsonConverter conv;
+    Batch batch;
+    std::string err;
+    CHECK(conv.convertChunk(R"JSON({"actions":[
+      {"kind":"create","id":"3:17","node":{"id":"3:17","class_name":"Model","name":"Character","parent":"0:1"}},
+      {"kind":"create","id":"0:5","node":{"id":"0:5","class_name":"Folder","name":"Odd","parent":"0:1"}},
+      {"kind":"create","id":"garbage","node":{"id":"garbage","class_name":"Folder","name":"NoColon","parent":"0:1"}}
+    ],"completed":true})JSON", batch, err));
+    InstanceId root = conv.mappedId("3:17");
+    CHECK(root != 0);
+    CHECK(conv.wireIdFor(root) == std::optional<std::string>("3:17"));
+    CHECK(conv.poseRootKey(root) == std::optional<uint64_t>((3ULL << 32) | 17ULL));
+    CHECK(!conv.poseRootKey(conv.mappedId("0:5")).has_value());       // scope 0 rejected (v9 parity)
+    CHECK(!conv.poseRootKey(conv.mappedId("garbage")).has_value());   // no colon
+    CHECK(!conv.wireIdFor(999999).has_value());
+    CHECK(!conv.poseRootKey(999999).has_value());
+}
+
+static void testBridgeUplinkFakeApi() {
+    struct State {
+        uint64_t root = 0; float pos[3] = {0,0,0}; double rot[9] = {0};
+        double vel[3] = {0,0,0}; int grounded = -1; int hstate = -1; int poses = 0;
+        std::string hum, rootWire; uint32_t queuedState = 0; int queued = 0; int clears = 0;
+    };
+    static State* st = nullptr;
+    State local; st = &local;
+    BridgeApi api;
+    api.create = [] { return static_cast<void*>(st); };
+    api.join = [](void*, uint64_t, int, const char*, const char*) { return 0; };
+    api.running = [](void*) { return 1; };
+    api.takeRedirect = [](void*, uint64_t*, int*, char**) { return 0; };
+    api.freeString = [](char* p) { std::free(p); };
+    api.requestStop = [](void*) {};
+    api.destroy = [](void*) {};
+    api.setCharacterPose = [](void*, uint64_t root, const float* p, const double* r,
+                              const double* v, int grounded, int hs) {
+        st->root = root; st->grounded = grounded; st->hstate = hs; ++st->poses;
+        for (int i = 0; i < 3; ++i) { st->pos[i] = p[i]; st->vel[i] = v[i]; }
+        for (int i = 0; i < 9; ++i) st->rot[i] = r[i];
+        return root == 0 ? 0 : 1;
+    };
+    api.clearCharacterPose = [](void*) { ++st->clears; };
+    api.queueHumanoidState = [](void*, const char* hum, const char* root, uint32_t state) {
+        st->hum = hum; st->rootWire = root; st->queuedState = state; ++st->queued;
+        return 0;
+    };
+    RoveBridgeTransport tr(api);
+    std::string err;
+    CHECK(tr.connect(JoinTarget::place(5), "", err));
+    CharacterPoseInput pose;
+    pose.rootKey = (3ULL << 32) | 17ULL;
+    pose.position = {1, 2, 3};
+    pose.velocity = {0, -4, 0.5};
+    pose.grounded = false;
+    pose.humanoidState = 5;  // Freefall
+    CHECK(tr.sendCharacterPose(pose));
+    CHECK(local.root == pose.rootKey && local.hstate == 5 && local.grounded == 0);
+    CHECK(near(local.pos[1], 2.0) && near(local.vel[1], -4.0));
+    CHECK(near(local.rot[0], 1.0) && near(local.rot[4], 1.0));
+    pose.rootKey = 0;
+    CHECK(!tr.sendCharacterPose(pose));  // root 0 never reaches the bridge
+    CHECK(tr.queueHumanoidState("3:18", "3:17", 3));
+    CHECK(local.hum == "3:18" && local.rootWire == "3:17" && local.queuedState == 3);
+    tr.clearCharacterPose();
+    CHECK(local.clears == 1);
+    tr.disconnect();
+    // Without the uplink fns bound, sends fail honestly instead of faking.
+    RoveBridgeTransport bare(api);
+    BridgeApi thin = api; thin.setCharacterPose = nullptr; thin.queueHumanoidState = nullptr;
+    RoveBridgeTransport tr2(thin);
+    CHECK(tr2.connect(JoinTarget::place(5), "", err));
+    CHECK(!tr2.sendCharacterPose(pose));
+    CHECK(!tr2.queueHumanoidState("3:18", "3:17", 3));
+    tr2.disconnect();
+    st = nullptr;
+}
+
 int main() {
     testPlaceId(); testWorld(); testReplication(); testJoinTarget();
     testCamera(); testGuiAndInput(); testRenderList(); testHonestStubs();
     testBridgeAndTeleport(); testBridgeTransportFakeApi();
     testReplicationJson(); testBridgeChunkPoll();
+    testConverterReverseAndPoseKey(); testBridgeUplinkFakeApi();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
