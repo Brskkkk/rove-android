@@ -150,6 +150,9 @@ jobs:
           grep rove_bridge_ bridge-exports.txt | head -20 || true
           "$NM" -D --defined-only "$bso" | grep -q rove_bridge_create || { echo "ERROR: bridge exports missing" >&2; exit 1; }
           echo "=== bridge packaging proof OK"
+          echo "=== NativeActivity entry point proof (v2 instant-crashed on launch: glue archive member was never pulled, so libroveplayer.so exported no ANativeActivity_onCreate)"
+          "$NM" -D --defined-only "$so" | grep -E ' T ANativeActivity_onCreate$' || { echo "ERROR: libroveplayer.so does not export ANativeActivity_onCreate (NativeActivity launch would fail instantly)" >&2; exit 1; }
+          echo "ANativeActivity_onCreate exported OK"
 
       - name: Package signable APK (arm64)
         run: |
@@ -190,7 +193,7 @@ jobs:
           "$AAPT2" dump badging dist/rove-player-cpp.apk > badging.txt 2> badging.err || true
           cat badging.txt
           cat badging.err
-          grep -q "versionCode='2'" badging.txt || { echo "ERROR: badging versionCode is not 2" >&2; exit 1; }
+          grep -q "versionCode='3'" badging.txt || { echo "ERROR: badging versionCode is not 3" >&2; exit 1; }
           echo "=== zipalign check proof"
           "$ZIPALIGN" -c -v -p 4 dist/rove-player-cpp.apk || { echo "ERROR: zipalign -c -v -p 4 failed" >&2; exit 1; }
           echo "=== stored libs + resources.arsc proof"

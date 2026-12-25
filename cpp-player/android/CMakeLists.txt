@@ -45,6 +45,14 @@ foreach(_luau_inc VM Compiler Ast Common Bytecode Config)
 endforeach()
 target_compile_options(roveplayer PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(roveplayer native_app_glue android log vulkan z)
+# ANativeActivity_onCreate is the NativeActivity entry point: the
+# framework looks it up with dlsym at launch and nothing in our code
+# references it, so the linker otherwise never pulls the vendored glue
+# archive member and the shipped .so has no entry point at all (the v2
+# APK instant-crashed on launch for exactly this: no glue symbols in
+# libroveplayer.so, only our own android_main). Force the symbol
+# undefined at link time so the glue member is pulled in and exported.
+target_link_options(roveplayer PRIVATE "-Wl,-u,ANativeActivity_onCreate")
 # Rove bridge (existing Rust networking as-is): CI builds
 # librustudio_join.so with --features bridge for aarch64-linux-android,
 # renames it librove_bridge.so (SONAME set at Rust link time), and passes

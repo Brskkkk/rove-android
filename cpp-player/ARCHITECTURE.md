@@ -350,3 +350,28 @@ is CI run8 on this commit. No APK packaged (delivery gate), no FPS claim.
   `aapt2 dump xmltree` on the binary manifest shows
   `hasCode=false`. Vulkan/link proofs and the other packaging proofs
   are unchanged. Still no device proof until Jr installs this build.
+
+## Launch fix: v2 instant crash, NativeActivity entry point missing (2026-12-25)
+
+- The hasCode-fixed v3-of-the-line build (versionCode 2, CI run
+  51784255600 green) installed on Jr's Android 13 phone but crashed
+  instantly on launch. No Java/dex exists in this package, so the
+  crash had to be in the native load/startup path.
+- Root cause (proven from the shipped APK's libroveplayer.so):
+  `ANativeActivity_onCreate` and every other vendored
+  native_app_glue symbol were absent from the library's symbol
+  table entirely. Nothing in our code references the glue, so the
+  linker never pulled the static archive member; only our own
+  `android_main` was exported. NativeActivity looks up
+  `ANativeActivity_onCreate` via dlsym at launch, finds nothing,
+  and the process dies immediately. Every earlier CI proof checked
+  packaging/signing/linked-libraries, never the exported entry
+  point, so they all passed on a .so that could not start.
+- Fix: `target_link_options(roveplayer PRIVATE
+  "-Wl,-u,ANativeActivity_onCreate")` in
+  `cpp-player/android/CMakeLists.txt` forces the glue member in,
+  versionCode bumped to 3, and CI now asserts the built
+  libroveplayer.so exports `T ANativeActivity_onCreate`. Vulkan
+  and packaging proofs unchanged. Still no device proof until Jr
+  launches this build; if it does not start yet, the next step is
+  a logcat capture from his phone, not another blind guess.
